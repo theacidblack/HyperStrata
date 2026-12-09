@@ -6,6 +6,7 @@
 // unit's own file (owner decision 2026-12-04); it is not the inherited PLE or MTP code.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -100,7 +101,71 @@ bool mtp_head_subset(const void* weights, const void* x_q8_1, const int32_t* row
 /// Set the first n_out logits to -INFINITY: the untouched rows of a subset step.
 void mtp_head_mask(float* logits, int n_out, void* stream);
 
+// The MTP drafter's own sampler.  A draft is a guess, never a token: the verify pass checks it with the full head
+// before anything is written, so the draft may be filtered harder than the answer's sampler.  It is deterministic:
+// the pick is the argmax of the filtered logits (a random draft lowers acceptance, and the owner asked for settings,
+// not noise).  Temperature, top-p and min-p shape the distribution the confidence is taken over, and min-p is also
+// the rejection gate: a draft whose top token holds under `min_p` of it is dropped, which is what keeps a row the
+// block is unsure of out of the window.  The defaults are the recommended ones; the target's sampling is untouched.
+struct MtpDraftPick {
+    int32_t token;   ///< the guess; 0 when the logits hold no finite value, with prob 0 so the row is dropped
+    float prob;      ///< its share of the filtered draft distribution; 0 when min-p rejected the draft
+};
+
+constexpr float kMtpDraftMinP = 0.05f;    ///< --mtp-min-p default: a guess under 5 percent is not worth a row
+constexpr float kMtpDraftTopP = 0.95f;    ///< --mtp-top-p default: the nucleus the confidence is taken over
+constexpr float kMtpDraftTemp = 0.7f;     ///< --mtp-temperature default: under 1 sharpens a guess
+constexpr int kMtpDraftMaxDepth = 3;      ///< --mtp-max-depth default and hard ceiling: 4 is never proposed
+
+/// The top-p nucleus is found on a histogram of -log2(p / p_max), so one pass over the vocabulary suffices and no
+/// per-token sort is allocated.  A bin is kMtpBinWidth log2 units wide; a draft is therefore filtered to a bin, not
+/// to the token.  The host mirror below uses the same bins, so the test pins the rule the kernel implements.
+constexpr int kMtpBins = 64;
+constexpr float kMtpBinWidth = 0.5f;
+
+/// Pick the draft from `n` logits in device memory, filtered by the three settings.  Writes the pick to `out` (pinned
+/// host memory is fine, as likeliest() takes it).  One block, one pass for the maximum, one for the mass: no
+/// allocation, so it may run per guess.
+void mtp_draft_pick(const float* logits, int n, float temperature, float top_p, float min_p, MtpDraftPick* out,
+                    void* stream);
+
 #ifndef __CUDACC__
+/// A host reference of mtp_draft_pick over explicit arrays, for the numeric test.  Not used by the engine.  The
+/// top-p nucleus is found on the same kMtpBins log2 bins as the kernel, so the two implement one rule.
+inline MtpDraftPick mtp_draft_pick_ref(const float* logits, int n, float temperature, float top_p, float min_p,
+                                       float* bin_mass = nullptr) {
+    const float temp = temperature > 0.f ? temperature : 1.f;   // 0 would divide by zero; greed is temp-invariant
+    int top = -1;
+    float lmax = -INFINITY;
+    for (int i = 0; i < n; ++i)
+        if (top < 0 || logits[i] > lmax) top = i, lmax = logits[i];
+    if (top < 0 || !std::isfinite(lmax)) return {0, 0.f};
+    float mass[kMtpBins] = {};
+    double z = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const float l = logits[i];
+        if (!std::isfinite(l)) continue;
+        const float q = std::exp((l - lmax) / temp);
+        z += q;
+        int b = (int) (-std::log2((double) q) / (double) kMtpBinWidth);
+        b = std::clamp(b, 0, kMtpBins - 1);
+        mass[b] += q;
+    }
+    if (z <= 0.0) return {top, 0.f};
+    const float p_top = (float) (1.0 / z);
+    if (min_p > 0.f && p_top < min_p) return {top, 0.f};   // the draft's own floor: drop the row
+    // The nucleus: the smallest run of bins from the top whose mass reaches top_p of z.
+    const double need = (double) std::clamp(top_p, 0.f, 1.f) * z;
+    double kept = 0.0;
+    for (int b = 0; b < kMtpBins; ++b) {
+        kept += mass[b];
+        if (kept >= need) break;
+    }
+    if (bin_mass) std::copy(mass, mass + kMtpBins, bin_mass);
+    if (kept <= 0.0) return {top, p_top};
+    return {top, (float) (1.0 / kept)};
+}
+
 /// A host reference over explicit arrays, for the numeric test.  Not used by the engine.
 inline void mtp_pack_ref(const float* en, const float* hn, float* cat, int e, int hc, int rows) {
     const long long total = mtp_pack_total(e, hc, rows);

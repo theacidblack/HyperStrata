@@ -2890,6 +2890,26 @@ if(HYPER_BUILD_TESTS)
   add_executable(sel_doorbell_test tests/engines/qwen4/host/sel_doorbell_test.cpp)
   target_include_directories(sel_doorbell_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
   add_test(NAME sel_doorbell_test COMMAND sel_doorbell_test)
+  # PLE start/long-read overlap: the flag, the issue-before-consume order, and gather() as the due-now arm.
+  add_executable(ple_latency_test tests/engines/qwen4/host/ple_latency_test.cpp
+                                  src/hyper/arch/qwen4/ple/qwen4_ple.cpp
+                                  src/hyper/arch/qwen4/ple/reader/qwen4_ple_reader.cpp
+                                  src/hyper/arch/qwen4/ple/prefetch/qwen4_ple_prefetch.cpp
+                                  src/hyper/arch/qwen4/ple/block/qwen4_ple_block.cpp)
+  target_include_directories(ple_latency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME ple_latency_test COMMAND ple_latency_test)
+  # The draft/sample head seam: a draft row takes the bounded head, the trunk step takes the full head.
+  add_executable(output_lin_draft_test tests/engines/qwen4/host/output_lin_draft_test.cpp)
+  target_include_directories(output_lin_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME output_lin_draft_test COMMAND output_lin_draft_test)
+  # The live draft gear (1-2 base, 3 gated on a held decode rate, 2 s window) and the MTP sampling laws.
+  add_executable(mtp_gear_test tests/engines/qwen4/host/mtp_gear_test.cpp)
+  target_include_directories(mtp_gear_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME mtp_gear_test COMMAND mtp_gear_test)
+  # The idle keep-warm: the flag, no wake while a request runs, the 3 s gate, and the bounded touch plan.
+  add_executable(keepwarm_test tests/engines/qwen4/host/keepwarm_test.cpp)
+  target_include_directories(keepwarm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME keepwarm_test COMMAND keepwarm_test)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

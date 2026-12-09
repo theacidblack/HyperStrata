@@ -7,6 +7,7 @@
 #include "runtime/read_policy.hpp"
 #include "runtime/router_ahead.hpp"
 #include "runtime/net_load/policy.hpp"
+#include "runtime/engine/keepwarm.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -1462,6 +1463,47 @@ void Engine::load(const Options& o) {
             const double safety = std::atof(f);
             if (safety >= 0.0) sched_.set_safety_fraction(safety);
         }
+    }
+
+    // HYPER_QWEN4_KEEPWARM: the idle touch of what is resident on the card (runtime/engine/keepwarm.hpp).
+    // Windows' display driver demotes an idle process's VRAM allocations, and the first request after a
+    // long idle spell pays to re-commit them: seconds of 0 t/s on a load that answered at full speed a
+    // moment earlier.  This engine drops none of its own card memory (the trims in experts/residency.cpp
+    // and drop_pages() give HOST pages back), so there is nothing of its own to undo: one page read from
+    // each resident allocation every few seconds is enough for the driver to keep counting them warm.
+    // Nothing is written, allocated or copied in: the answers are the same bytes either way, and the
+    // control arm (HYPER_QWEN4_KEEPWARM=0) creates no thread and no stream at all.
+    {
+        keepwarm::stop(this);   // a second load() replaces the addresses the first one watched
+        std::vector<keepwarm::Region> keep;
+        const auto add = [&keep](unsigned long long base, size_t bytes) {
+            if (base != 0 && bytes != 0) keep.emplace_back(keepwarm::Region{base, bytes});
+        };
+        add((unsigned long long) (std::uintptr_t) dense_, dense_bytes_);   // the dense weights: one allocation
+        size_t at = 0;   // a piece of a Mapped sits at base + the bytes already mapped before it
+        for (const auto& pc : arena_.pieces) {
+            add(arena_.base + at, pc.second);
+            at += pc.second;
+        }
+        for (const Kv& k : kv_) {
+            at = 0;
+            for (const auto& pc : k.pieces) {
+                add(k.base + at, pc.second);
+                at += pc.second;
+            }
+        }
+        for (const Seq& q : seqs_)
+            for (const Kv& k : q.kv) {
+                at = 0;
+                for (const auto& pc : k.pieces) {
+                    add(k.base + at, pc.second);
+                    at += pc.second;
+                }
+            }
+        if (split_)
+            std::fprintf(stderr, "hyper: keep-warm: off on a layer split (one engine a process watches the card)\n");
+        else
+            keepwarm::start(this, keep, st_, device_);
     }
 }
 

@@ -854,7 +854,33 @@ void Qwen4::ple_apply(int n) {
     } copy_done;
     const int kChunk = kPleChunk;
     const size_t chunk_f = (size_t) kChunk * (size_t) ple_in_;
-    std::vector<uint32_t> rows, next_rows;
+    std::vector<uint32_t> rows, next_rows, warm_rows;
+    // HYPER_QWEN4_PLE_LATENCY=1: hand the pool the chunk after next, from tok_ directly, one iteration
+    // before its gather.  The hash here is advisory (a wrong pair can only read pages the gather will not
+    // need) and it never changes a row.  Mapped backing only: the positioned path's ahead() already overlaps
+    // the next chunk and keeps today's order and bytes.  Flag off, this is never called.
+    const bool latency = ple_.latency_armed() && ple_.is_mapped();
+    const auto warm_ahead = [&](int s0, int cnt) {
+        if (!latency || cnt <= 0 || s0 < 0 || s0 + cnt > n) return;
+        warm_rows.resize((size_t) cnt * (size_t) nhead);
+        for (int r = 0; r < cnt; ++r) {
+            const int s = s0 + r;
+            const int32_t tok = ple_id(p0 + s, tok_[s]);
+            int32_t q1, q2;
+            if (s >= 2) {
+                q1 = ple_id(p0 + s - 1, tok_[s - 1]);
+                q2 = ple_id(p0 + s - 2, tok_[s - 2]);
+            } else if (s == 1) {
+                q1 = ple_id(p0 + s - 1, tok_[s - 1]);
+                q2 = ring_tok(p0 - 1);
+            } else {
+                q1 = ring_tok(p0 - 1);
+                q2 = ring_tok(p0 - 2);
+            }
+            ple_.rows_for_context(tok, q1, q2, warm_rows.data() + (size_t) r * (size_t) nhead);
+        }
+        ple_.warm_rows_async(warm_rows.data(), warm_rows.size());
+    };
     int32_t p1 = ring_tok(p0 - 1), p2 = ring_tok(p0 - 2);
     int t0 = 0;
     int m = std::min(kChunk, n);
@@ -878,6 +904,10 @@ void Qwen4::ple_apply(int n) {
                 (ple_.last_error().empty() ? std::string("no reader reason was recorded") : ple_.last_error()) +
                 "; the shard holding per_layer_token_embd.weight is not readable");
     }
+    // The first next chunk is warmed before the loop, so it has the whole pre-loop and chunk-0 kernel window
+    // to land.  Chunk 0 itself is the chunk the first gather needed now; it cannot be warmed earlier than the
+    // pool's own prefault, and it keeps today's gather (a later chunk cannot help it).
+    warm_ahead(m, std::min(kChunk, n - m));
     for (;;) {
         // This pass is one layer, the first, and can take seconds cold: tell the read how far into it we are so
         // the progress line moves instead of freezing at the layer before.
@@ -956,7 +986,9 @@ void Qwen4::ple_apply(int n) {
         // compute thread is the clock, and a sync on it there is the cold-start cliff: the mapped arm warms
         // the row cache off this thread and this thread's gather then reads what the pool has landed, reading
         // the rest itself.  Nothing is waited for here; the positioned arm still submits its read batch.
-        if (ple_.is_mapped())
+        if (latency)
+            warm_ahead(t1 + m2, std::min(kChunk, n - (t1 + m2)));   // chunk i+2; i+1 was warmed last iteration
+        else if (ple_.is_mapped())
             ple_.warm_rows_async(next_rows.data(), (size_t) m2 * (size_t) nhead);  // gather reads the rest
         else
             (void) ple_.ahead(next_rows.data(), m2 * nhead);   // advisory: gather() reads what it still needs

@@ -201,7 +201,7 @@ int parse_args(int argc, char** argv, Args& out) {
             const std::string v = val();
             ngram_on = !(v == "off" || v == "0" || v == "no");
         } else if (a == "--mtp-guesses") {
-            // auto: the gearbox - 1..7 chosen every pass from the measured keep rate (HYPER_QWEN4_ADAPT_WINDOW).
+            // auto: the adaptive gear (HYPER_QWEN4_ADAPT_WINDOW), a 1-2-3 depth decided on a 2-second clock.
             // A number pins that many guesses, exactly as asked; 0 turns the block's guessing off.
             const std::string g = val();
             if (g == "auto") {
@@ -212,6 +212,34 @@ int parse_args(int argc, char** argv, Args& out) {
                     std::fprintf(stderr, "hyper: --mtp-guesses is 0 to 7, or auto\n");
                     return 2;
                 }
+            }
+        } else if (a == "--mtp-min-p") {
+            // The drafter's own sampling, not the target's: a guess under this share of the draft distribution is
+            // dropped, because it is rarely accepted and still costs a row.
+            o.mtp_min_p = std::strtof(val(), nullptr);
+            if (o.mtp_min_p < 0.f || o.mtp_min_p > 1.f) {
+                std::fprintf(stderr, "hyper: --mtp-min-p is 0 to 1\n");
+                return 2;
+            }
+        } else if (a == "--mtp-top-p") {
+            o.mtp_top_p = std::strtof(val(), nullptr);
+            if (o.mtp_top_p < 0.f || o.mtp_top_p > 1.f) {
+                std::fprintf(stderr, "hyper: --mtp-top-p is 0 to 1\n");
+                return 2;
+            }
+        } else if (a == "--mtp-temperature") {
+            // Under 1 sharpens a guess; 0 is greed, the same pick as any temperature on an argmax.
+            o.mtp_temperature = std::strtof(val(), nullptr);
+            if (o.mtp_temperature < 0.f || o.mtp_temperature > 4.f) {
+                std::fprintf(stderr, "hyper: --mtp-temperature is 0 to 4\n");
+                return 2;
+            }
+        } else if (a == "--mtp-max-depth") {
+            // The adaptive gear's ceiling.  1-3 only: depth 4 and up is never proposed (owner order 2026-12-09).
+            o.mtp_max_depth = std::atoi(val());
+            if (o.mtp_max_depth < 1 || o.mtp_max_depth > 3) {
+                std::fprintf(stderr, "hyper: --mtp-max-depth is 1 to 3\n");
+                return 2;
             }
         } else if (a == "--ngram-guesses") {
             // 0..7 is a fixed depth; "auto" lets the lookup size itself from the measured

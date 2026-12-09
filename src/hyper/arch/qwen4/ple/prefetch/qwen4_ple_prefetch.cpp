@@ -283,6 +283,12 @@ void PleTable::Impl::pf_worker() {
             prefetched = (uint64_t) prefetch_page_list(map_base, pages.data(), pages.size(), ranges);
             for (uint64_t page : pages) touch_page(page);
             touched = (uint64_t) pages.size();
+            // HYPER_QWEN4_PLE_LATENCY=1: fill the row cache for this block on this thread, right after its
+            // pages are resident.  The gather at layer 1 then reads warm rows instead of copying each row out
+            // of the view on the compute thread, and the prompt's first chunk stops paying a fault a page.
+            // warm_block writes empty slots only, so it can never evict a row the current token needs; off,
+            // the block does exactly what it did before, byte for byte.
+            if (latency_armed) warm_block(rows.data(), rows.size());
         } else if (!warming) {
             // This set was already prefetched in one call at submit time; the worker only faults it.
             for (size_t i = a; i < b; ++i) touch_page(pf_pages[i]);

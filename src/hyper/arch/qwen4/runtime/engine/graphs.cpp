@@ -536,6 +536,19 @@ void Engine::run(const int32_t* tokens, int n) {
             bool add = false;
         } late;   // the half whose experts are computed and that has not gone on
         std::exception_ptr failed;
+        // Built once, not once a layer and a half: the capture is by reference, so one object stands for every
+        // (layer, half) and the halves path stops allocating a std::function on the token path.  k_now carries
+        // which half it is; the call is synchronous inside moe(), so the loop cannot race the set.
+        int k_now = 0;
+        const std::function<void()> other = [&] {
+            try {
+                if (split_) cudaSetDevice(device_);
+                go_on(late.k, late.il, late.add);
+                half(k_now);
+            } catch (...) {
+                failed = std::current_exception();
+            }
+        };
         try {
             for (int k = 0; k < 2; ++k) go_on(k, -1, false);
             for (int il = lo_; il < hi_; ++il) {
@@ -543,15 +556,7 @@ void Engine::run(const int32_t* tokens, int n) {
                 if (!L.moe) continue;
                 for (int k = 0; k < 2; ++k) {
                     // by another thread while this one computes: it must leave the rows as it found them
-                    const std::function<void()> other = [&] {
-                        try {
-                            if (split_) cudaSetDevice(device_);
-                            go_on(late.k, late.il, late.add);
-                            half(k);
-                        } catch (...) {
-                            failed = std::current_exception();
-                        }
-                    };
+                    k_now = k;
                     const int m = half(k);
                     const bool add = moe(L, il, m, late.k >= 0 ? &other : nullptr);
                     if (failed) std::rethrow_exception(failed);
@@ -851,7 +856,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         next_->step(seqs, tokens, n);
     } else {
         output_rows(0, R, xn_);
-        output_lin(output_, xn_, wlogits_, R);
+        // The trunk's own sample.  Every row here is a written token, never a drafter's proposal: a guess row's
+        // logits sample the token after an accepted guess, so it is a final sample too and must stay full head.
+        Qwen4::output_head(*this, output_, xn_, wlogits_, R, false);
         finish_logits(wlogits_, R);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) R * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                            cs(st_)),

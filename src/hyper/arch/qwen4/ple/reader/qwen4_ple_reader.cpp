@@ -633,6 +633,7 @@ void PleTable::close() {
     impl_->split_pending = false;
     impl_->split_rows.clear();
     impl_->split_decoded.clear();
+    impl_->latency_armed = false;
 }
 
 bool PleTable::open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err) {
@@ -683,6 +684,13 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     // The keep-alive is off by default (0); it is read once here, never on the read path.
     const char* split_env = std::getenv("HYPER_QWEN4_PLE_SPLIT");
     im.split_armed = split_env != nullptr && split_env[0] == '1';
+    // The latency arm is read once here, next to the other PLE arms, so no read path touches the environment.
+    // Off (unset or "0") is today's path byte for byte: the prefault touches pages only.
+    const char* latency_env = std::getenv("HYPER_QWEN4_PLE_LATENCY");
+    im.latency_armed = latency_env != nullptr && latency_env[0] == '1';
+    if (im.latency_armed)
+        std::fprintf(stderr,
+                     "hyper: qwen4: PLE prefault also warms the row cache (HYPER_QWEN4_PLE_LATENCY=1)\n");
     im.split_outstanding = false;
     im.split_pending = false;
     im.split_rows.clear();

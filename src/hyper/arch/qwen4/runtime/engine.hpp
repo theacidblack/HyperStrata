@@ -179,6 +179,15 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    // The MTP drafter's own sampling, never the target's.  A draft is a guess, not a token: it is verified by the
+    // full head before anything is written, so it may be filtered harder than the answer's sampler, and it must not
+    // inherit the user's temperature/top-p/min-p either way.  The defaults are the recommended ones; the target's
+    // Sampling is untouched by all four.
+    float mtp_min_p = 0.05f;      ///< --mtp-min-p: a draft whose top token holds less of the draft distribution than
+                                  ///< this is dropped, because a guess that unsure is rarely accepted and costs a row
+    float mtp_top_p = 0.95f;      ///< --mtp-top-p: the nucleus mass the draft's reported confidence is taken over
+    float mtp_temperature = 0.7f; ///< --mtp-temperature: the draft logits' temperature, under 1 to sharpen a guess
+    int mtp_max_depth = 3;        ///< --mtp-max-depth: the ceiling of the adaptive draft gear, clamped to 1..3
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -270,10 +279,10 @@ struct Image {
 /// construction; decode.cpp defines it, so a run never re-reads the environment.
 bool qwen4_adapt_window_arm();
 
-/// HYPER_QWEN4_DRAFT_MAX=<2..8>: the widest pass the adaptive draft window may climb to.  The default is 3 and
-/// the floor is always 1; anything else, unset included, keeps the default.  Read once per engine, so a steady
-/// run never re-reads the environment.  This is the experiment's ceiling, not a tuning knob: only widening it
-/// is allowed, never a value below the floor.
+/// HYPER_QWEN4_DRAFT_MAX=<1..3>: the widest pass the adaptive draft gear may climb to.  The default is 3 and the
+/// floor is always 1; anything else, unset included, keeps the default.  Read once per engine, so a steady run
+/// never re-reads the environment.  Clamped to 3 here as well as in the option: depth 4 and up is never proposed
+/// (owner order 2026-12-09), so a value above 3 is the ceiling, not a wider gear.
 int qwen4_draft_max_arm();
 
 /// The draft controller's one decision, pure so a host test drives it with a short history and no engine.
@@ -464,14 +473,13 @@ public:
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
-    /// How many tokens this pass may propose (the known token included), from the windowed rate the last few
-    /// passes' guesses have been accepted at (note_pass_rows()).  `fixed` is today's answer, the one the caller
-    /// would use with the arm off: the first pass starts there, and HYPER_QWEN4_ADAPT_WINDOW=0 returns it
-    /// unchanged for every pass.
+    /// How many tokens this pass may propose: the gear the 2-second clock last chose (note_pass_rows()).  `fixed` is
+    /// today's answer and what HYPER_QWEN4_ADAPT_WINDOW=0 returns unchanged for every pass.  A request starts on the
+    /// base gear of 1 and climbs to 2 on the clock, never above --mtp-max-depth or 3.
     int propose_window(int fixed);
-    /// One pass proposed `proposed` rows and kept `accepted` of them: the one place the window moves.  A pass of
-    /// one row still counts; only a pass that proposed nothing is skipped.  Called once a pass, never a token; it
-    /// allocates nothing.
+    /// One pass proposed `proposed` rows and kept `accepted` of them.  It feeds the gear's window; the gear itself
+    /// only moves on the 2-second decision clock, so a pass never changes the depth.  Called once a pass, never a
+    /// token; it allocates nothing and reads the clock once.
     void note_pass_rows(int proposed, int accepted);
     /// The request's own line: the rows it proposed and accepted, their rate, and the window the next request
     /// starts from.  One line a request, nothing when the arm is off or no pass guessed.
@@ -1218,17 +1226,17 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
-    // The adaptive draft window (HYPER_QWEN4_ADAPT_WINDOW, on by default).  A pass is judged by the share of the
-    // rows it proposed that it kept, over a ring of the last eight passes rather than an EWMA, so a change of
-    // workload shows within a few passes.  A pass of one row is recorded: it is what tells the controller to
-    // climb back off the floor.  The ring and the depth start empty and neutral at every request.
+    // The adaptive draft gear (HYPER_QWEN4_ADAPT_WINDOW, on by default).  A 1-2-3 gearbox on a 2-second decision
+    // clock (spec::draft_gear_tick): 1 -> 2 when the window's kept share says guessing pays, 2 -> 3 only when that
+    // share is high and the measured decode rate did not fall, and one step down otherwise.  Depth 4 is never
+    // proposed.  The gear and its clock start neutral at every request, at the base gear of 1.
     bool adapt_window_ = qwen4_adapt_window_arm();   ///< the arm, read once
-    int adapt_max_ = qwen4_draft_max_arm();           ///< HYPER_QWEN4_DRAFT_MAX: 2..8, default 3
-    int adapt_w_ = 0;                 ///< the window this pass may propose, 1..adapt_max_; 0 until the first proposal
-    int adapt_prop_ring_[8] = {};     ///< the last eight passes' rows proposed
-    int adapt_acc_ring_[8] = {};      ///< and the rows they kept
-    int adapt_ring_at_ = 0;           ///< the slot the next pass writes
-    int adapt_ring_n_ = 0;            ///< how many of the eight slots hold a pass
+    int adapt_max_ = qwen4_draft_max_arm();           ///< HYPER_QWEN4_DRAFT_MAX: 1..3, default 3
+    int adapt_w_ = 0;                 ///< the gear this pass may propose, 1..ceil; 0 until the first proposal
+    double adapt_t0_ = 0.0;           ///< steady-clock seconds when the window opened; 0: no window yet
+    int64_t adapt_win_prop_ = 0;      ///< rows the current 2-second window proposed
+    int64_t adapt_win_acc_ = 0;       ///< and the rows it kept
+    double adapt_prev_rate_ = 0.0;    ///< the last window's decode rate, for "did not fall"; 0: none yet
     int64_t adapt_prop_ = 0, adapt_acc_ = 0;   ///< this request's rows proposed and kept, for its own line
     int64_t adapt_passes_ = 0;        ///< this request's passes that proposed a guess
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other

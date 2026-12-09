@@ -99,6 +99,16 @@ struct Engine::Swap {
 
 namespace {
 
+// HYPER_QWEN4_CACHE_FLOOR: the long-context floor is on by default (the owner wants the fast path
+// to be the default); =0 restores the pre-floor shrink decision byte for byte.  Read once.
+bool cache_floor_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_CACHE_FLOOR");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 // Engine::expert_rating() (EXPERT-RATING.md): R = hot + kRatingUsed * used + kRatingPartner * partner.  hot leads
 // (weight 1, implicit), used corrects (0.40), and a partner of a hot expert adds up to 0.25.  An outside expert wins a
 // slot when its R beats the resident's by kRatingMargin; a resident in the top kRatingGuardTop of used for its layer
@@ -237,6 +247,18 @@ void Engine::shrink_cache(size_t bytes) {
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
     // answer's cache is the one its first token saw; the request after it may size it again.
     if (freeze_experts_) return;
+    // The long-context floor (vram_hysteresis.hpp): a shrink from a squeeze, a KV growth or a staging
+    // loan may not take the cache below 1536 slots.  HYPER_QWEN4_CACHE_FLOOR=0 restores the old
+    // decision byte for byte; it is read once.  The record is the owner's 2026-12-09 run: 1950..1965
+    // slots decoded at 36..43 t/s, 1005 slots at 2.4 t/s.
+    const bool floor_on = cache_floor_on();
+    const size_t asked = bytes;
+    bytes = qwen4::cache_shrink_bytes(bytes, arena_.mapped, cached_, floor_on);
+    if (floor_on && bytes < asked) {
+        std::fprintf(stderr, "hyper: expert cache floor: %d slots, free %lld MiB, reserve %d MiB\n", cached_,
+                     (long long) vram_free_mib(), reserve_mib_);
+    }
+    if (floor_on && bytes == 0) return;
     size_t cut = arena_.mapped;
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     // HYPER_EXPERT_LAYER_COMPLETE: a whole layer is the unit that runs on the card, so no shrink may take a piece
@@ -601,6 +623,7 @@ bool Engine::mind_card_vram() {
     const int64_t free = (int64_t) (free_b >> 20);   // this card's
     if (!vmm_) {   // a cache in one allocation is filled again
         if (free >= reserve_mib_ / 4) return false;
+        if (cache_floor_on() && read_active_) return false;   // never inside a read's chunks
         resize_card_cache(opt_.vram_reserve_mib);
         return true;
     }
@@ -623,7 +646,16 @@ bool Engine::mind_card_vram() {
     // way when the squeeze is real and persistent.
     if (free < keep / 4) {
         if (!qwen4::squeeze_confirmed(squeeze_streak_, free, keep / 4)) return false;
-        shrink_cache(size_t(keep - free) << 20);
+        // The decision runs between requests, never inside a read: read_active_ covers every chunk of
+        // one request, so free seen low there is the request's own KV growth, not pressure to evict.
+        const bool floor_on = cache_floor_on();
+        const size_t want = size_t(keep - free) << 20;
+        const size_t allowed = qwen4::plan_cache_shrink(want, arena_.mapped, cached_, floor_on, read_active_);
+        if (floor_on && !read_active_ && allowed < want)
+            std::fprintf(stderr, "hyper: expert cache floor: %d slots, free %lld MiB, reserve %d MiB\n", cached_,
+                         (long long) free, reserve_mib_);
+        if (allowed == 0) return false;
+        shrink_cache(allowed);
         held_is_budget();
         return true;
     }

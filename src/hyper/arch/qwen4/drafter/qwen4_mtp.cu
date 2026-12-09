@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstddef>
 
 namespace hyper::qwen4 {
@@ -99,6 +100,93 @@ __global__ void head_mask_kernel(float* __restrict__ y, int n) {
     if (i < n) y[i] = -INFINITY;
 }
 
+// The draft sampler's own bins and reductions.  One block: the vocabulary is walked twice (the maximum, then the
+// mass), and the top-p nucleus is cut on a histogram of the same log2 bins the host mirror uses.  Everything lives
+// in shared memory, so a guess allocates nothing.
+__device__ __forceinline__ float block_max(float v, float* warp) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o, 32));
+    const int lane = int(threadIdx.x) & 31, wid = int(threadIdx.x) >> 5;
+    if (lane == 0) warp[wid] = v;
+    __syncthreads();
+    const int nw = (int(blockDim.x) + 31) >> 5;
+    v = threadIdx.x < nw ? warp[threadIdx.x] : -INFINITY;
+    if (wid == 0) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o, 32));
+        if (lane == 0) warp[0] = v;
+    }
+    __syncthreads();
+    return warp[0];
+}
+
+__device__ __forceinline__ float block_sum(float v, float* warp) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o, 32);
+    const int lane = int(threadIdx.x) & 31, wid = int(threadIdx.x) >> 5;
+    if (lane == 0) warp[wid] = v;
+    __syncthreads();
+    const int nw = (int(blockDim.x) + 31) >> 5;
+    v = threadIdx.x < nw ? warp[threadIdx.x] : 0.f;
+    if (wid == 0) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o, 32);
+        if (lane == 0) warp[0] = v;
+    }
+    __syncthreads();
+    return warp[0];
+}
+
+__global__ void mtp_draft_kernel(const float* __restrict__ logits, int n, float inv_t, float top_p, float min_p,
+                                 MtpDraftPick* __restrict__ out) {
+    __shared__ float warp[32];
+    __shared__ float hist[kMtpBins];
+    __shared__ int top_i;
+    __shared__ int reject;
+    const int tid = int(threadIdx.x), nt = int(blockDim.x);
+    if (tid < kMtpBins) hist[tid] = 0.f;
+    if (tid == 0) top_i = 0x7fffffff;
+    __syncthreads();
+    float lmax = -INFINITY;
+    for (int i = tid; i < n; i += nt) lmax = fmaxf(lmax, logits[i]);
+    lmax = block_max(lmax, warp);
+    // The first of the largest, as likeliest() takes it: the tie goes to the smallest row, so a repeat is the same
+    // pick.
+    for (int i = tid; i < n; i += nt)
+        if (logits[i] == lmax) atomicMin(&top_i, i);
+    __syncthreads();
+    const int top = top_i == 0x7fffffff ? -1 : top_i;
+    if (top < 0 || !isfinite(lmax)) {
+        if (tid == 0) out->token = 0, out->prob = 0.f;   // no finite logit: a dropped draft, never an invalid id
+        return;
+    }
+    float q_sum = 0.f;
+    for (int i = tid; i < n; i += nt) q_sum += expf((logits[i] - lmax) * inv_t);
+    const float z = block_sum(q_sum, warp);
+    if (tid == 0) reject = (z <= 0.f || !isfinite(z) || (min_p > 0.f && 1.f / z < min_p)) ? 1 : 0;
+    __syncthreads();
+    if (reject) {
+        if (tid == 0) out->token = top, out->prob = 0.f;
+        return;
+    }
+    for (int i = tid; i < n; i += nt) {
+        const float q = expf((logits[i] - lmax) * inv_t);
+        int b = int(-log2f(q) / kMtpBinWidth);
+        b = min(max(b, 0), kMtpBins - 1);
+        atomicAdd(&hist[b], q);
+    }
+    __syncthreads();
+    // The smallest run of bins from the top whose mass reaches top_p of the total.  One thread reads 64 bins, so the
+    // order the atomics landed in cannot change the cut.
+    float kept = 0.f;
+    const float need = fminf(fmaxf(top_p, 0.f), 1.f) * z;
+    for (int b = 0; b < kMtpBins; ++b) {
+        kept += hist[b];
+        if (kept >= need) break;
+    }
+    if (tid == 0) out->token = top, out->prob = kept > 0.f ? 1.f / kept : 1.f / z;
+}
+
 }  // namespace
 
 bool mtp_head_subset(const void* weights, const void* x_q8_1, const int32_t* rows, float* logits, int n_in, int n_out,
@@ -118,6 +206,13 @@ void mtp_head_mask(float* logits, int n_out, void* stream) {
     if (!logits || !stream || n_out <= 0) return;
     const int grid = (n_out + 255) / 256;
     head_mask_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(logits, n_out);
+}
+
+void mtp_draft_pick(const float* logits, int n, float temperature, float top_p, float min_p, MtpDraftPick* out,
+                    void* stream) {
+    if (!logits || !out || !stream || n <= 0) return;
+    const float inv_t = 1.f / (temperature > 0.f ? temperature : 1.f);   // 0: greed, which no temperature moves
+    mtp_draft_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(logits, n, inv_t, top_p, min_p, out);
 }
 
 }  // namespace hyper::qwen4

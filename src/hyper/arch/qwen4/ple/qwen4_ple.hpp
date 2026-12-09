@@ -328,6 +328,15 @@ public:
     /// read, in the same order, for the same bytes as today.
     bool split_enabled() const;
 
+    /// True when HYPER_QWEN4_PLE_LATENCY=1 was read at open.  Off is today's path exactly: the prompt
+    /// prefault touches pages and leaves the row cache to the compute thread's gather.  On, the prefault
+    /// pool also fills the row cache for each 256-token block it hashes ("warm"), so the layer-1 gather
+    /// reads warm rows instead of paying a serial demand fault a page on the compute thread; the prompt
+    /// chunk loop in the unit warms the chunk after next one iteration early for the same reason.  It
+    /// changes no bytes and no result: warm only fills empty cache slots and the gather still reads
+    /// whatever it does not find.  Read once here so no read path touches the environment.
+    bool latency_armed() const;
+
     /// ISSUE: submit the read for `rows` without waiting.  Mapped backing: a page-prefetch hint over the rows'
     /// unique pages (PrefetchVirtualMemory / MADV_WILLNEED); nothing is copied and nothing becomes resident.
     /// Positioned backing: ahead() submits the read batch and returns.  One token in flight per table: a second

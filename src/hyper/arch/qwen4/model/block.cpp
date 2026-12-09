@@ -323,6 +323,64 @@ void Qwen4::output_lin(const Dev& w, const float* x, float* y, int n) {
     lin(w, x, y, n);
 }
 
+// The draft half of the head: a row that only proposes a guess may score the conversation's own recent rows
+// instead of the whole 540 MB output.weight (drafter/qwen4_mtp.hpp, HYPER_QWEN4_HEAD_SUBSET=1).  A guess is
+// checked by the trunk and the accepted token's sample is the trunk's full head (output_lin()), so a bounded
+// candidate set here cannot change the model's output distribution.  Every other condition - the flag unset, a
+// head the subset kernel cannot take, a set below kHeadSubsetMin, a vocabulary no larger than the cap - falls
+// back to output_lin() unchanged, so an unarmed run issues exactly today's calls and bytes.
+void Qwen4::output_lin_draft(const Dev& w, const float* x, float* y, int n) {
+    if (!qwen4::head_subset_enabled() || w.type != kTypeQ8_0 || w.scale != 1.0f || w.n_in % 32 != 0 ||
+        mtp_cat_ == nullptr) {
+        output_lin(w, x, y, n);
+        return;
+    }
+    // The candidates: the bound sequence's own PLE position ring, newest first.  A stale slot is skipped, and a
+    // run with no PLE ring has no known token, so head_subset_ready() leaves the step on the full head.
+    int32_t recent[kPleRingRows];
+    int n_recent = 0;
+    const int s = bound();
+    if (s >= 0 && (size_t) s < ple_ring_seq_.size()) {
+        const PleRing& R = ple_ring_seq_[(size_t) s];
+        if (R.tag.size() == (size_t) kPleRingRows) {
+            for (int k = 1; k <= kPleRingRows; ++k) {
+                const int64_t p = pos_ - k;
+                if (p < 0) break;
+                const size_t slot = (size_t) (p % kPleRingRows);
+                if (R.tag[slot] != p) continue;
+                recent[n_recent++] = R.tok[slot];
+            }
+        }
+    }
+    int32_t cand[qwen4::kHeadSubsetCap];
+    const int n_cand = qwen4::head_subset_build(recent, n_recent, -1, w.n_out, qwen4::kHeadSubsetCap, cand);
+    if (!qwen4::head_subset_ready(n_cand) || w.n_out <= qwen4::kHeadSubsetCap) {
+        output_lin(w, x, y, n);
+        return;
+    }
+    // mtp_cat_ is the drafter's input scratch, finished by the time any draft head runs; the row ids ride it the
+    // way model/mtp.cpp does, so no new buffer is allocated a token.  The mask makes every row this step does not
+    // score -INFINITY, so an untouched row can never win the sample.
+    ck(cudaMemcpyAsync(mtp_cat_, cand, (size_t) n_cand * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "qwen4 head subset rows");
+    for (int r = 0; r < n; ++r) {
+        float* row = y + (size_t) r * w.n_out;
+        kernels::native_quantize_q8_1(x + (size_t) r * n_embd_, xq_, n_embd_, 1, st_);
+        qwen4::mtp_head_mask(row, w.n_out, st_);
+        if (!qwen4::mtp_head_subset(w.p, xq_, (const int32_t*) mtp_cat_, row, w.n_in, w.n_out, n_cand, st_)) {
+            // The kernel refused the shape: recompute every row on the full head rather than leave a masked logit.
+            output_lin(w, x, y, n);
+            return;
+        }
+    }
+}
+
+void Qwen4::output_head(Engine& e, const Dev& w, const float* x, float* y, int n, bool draft) {
+    Qwen4& q = static_cast<Qwen4&>(e);
+    if (draft) q.output_lin_draft(w, x, y, n);
+    else q.output_lin(w, x, y, n);
+}
+
 
 // A layer from its input to its router's copy.  Two hyper-connection modules replace the attention and FFN
 // norms: read the four streams to the branch input, run the branch, add b*h back to every stream, then the

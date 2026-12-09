@@ -7,6 +7,8 @@
 #include "runtime/read_policy.hpp"
 #include "runtime/router_ahead.hpp"
 #include "runtime/net_load/policy.hpp"
+#include "drafter/guesses.hpp"
+#include "drafter/qwen4_mtp.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -85,56 +87,84 @@ bool qwen4_adapt_window_arm() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
 }
 
-// HYPER_QWEN4_DRAFT_MAX=<2..8>: the widening experiment's ceiling on the adaptive draft window.  Anything else,
-// unset included, keeps the default 3.  The floor stays 1.  Read once per engine, so the run never re-reads it.
+// HYPER_QWEN4_DRAFT_MAX=<1..3>: the ceiling on the adaptive draft gear.  Anything else, unset included, keeps the
+// default 3; a value above 3 is clamped, because depth 4 and up is never proposed (owner order 2026-12-09).  The floor
+// stays 1.  Read once per engine, so the run never re-reads it.  The older per-pass rule qwen4_next_depth() is kept
+// in engine.hpp for its own test, but the engine no longer calls it: the gear is judged on the clock, not a pass.
 int qwen4_draft_max_arm() {
     const char* v = std::getenv("HYPER_QWEN4_DRAFT_MAX");
     if (!v || !*v) return 3;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 10);
-    if (end == v || *end != '\0' || n < 2 || n > 8) return 3;
-    return int(n);
+    if (end == v || *end != '\0' || n < 1) return 3;
+    return int(std::min<long>(n, 3));
 }
 
-// How many tokens this pass may propose.  The fixed rule is the floor the arm starts from; after that the pass
-// count is the measured one (note_pass_rows()).
+namespace {
+
+// Seconds on the steady clock the gear is judged by.  One read a pass, and no allocation: a pass already records
+// rows, so the clock is the only thing this adds to the per-pass path.
+double qwen4_clock_s() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+// The draft sample: the block's own settings, never the target's.  Temperature, top-p and min-p are the drafter's,
+// and a draft under its min-p is a draft the window drops (prob 0).  The pick struct is laid out as Likeliest, so a
+// guess array the sampler used before is written in place without a copy.
+static_assert(sizeof(Likeliest) == sizeof(qwen4::MtpDraftPick),
+              "the draft pick and Likeliest are the same two fields");
+static_assert(offsetof(Likeliest, token) == offsetof(qwen4::MtpDraftPick, token) &&
+                  offsetof(Likeliest, prob) == offsetof(qwen4::MtpDraftPick, prob),
+              "the draft pick and Likeliest are laid out the same");
+
+}  // namespace
+
+// How many tokens this pass may propose.  The gear is the 2-second clock's choice (note_pass_rows()); a request
+// starts on the base gear of 1 and climbs to 2, and 3 is only reached from a window whose acceptance was high and
+// whose rate held.  HYPER_QWEN4_ADAPT_WINDOW=0 keeps today's fixed number for every pass.
 int Engine::propose_window(int fixed) {
     // The activation matrices saw this request repeat itself: one guess is the whole budget left.  The answer is
     // untouched; only the row count a pass may propose is cut, and only for the rest of this request.
     if (conductor_ && conductor_->loop_cut()) return 1;
-    if (!adapt_window_) return fixed;            // the arm off: today's number, unchanged for every pass
-    if (adapt_w_ <= 0) adapt_w_ = std::clamp(fixed, 1, adapt_max_);   // the first pass starts where the fixed rule does
-    return std::clamp(adapt_w_, 1, adapt_max_);
+    if (!adapt_window_) return fixed;   // the arm off: today's number, unchanged for every pass
+    // The ceiling is the tighter of the environment's arm and --mtp-max-depth, and never above 3.
+    const int ceil = std::clamp(std::min(adapt_max_, opt_.mtp_max_depth), 1, spec::kGearCeil);
+    if (adapt_w_ <= 0) adapt_w_ = 1;    // the base gear: 1, then 2 on the clock
+    return std::clamp(adapt_w_, 1, ceil);
 }
 
-// One decision a pass.  The windowed rate is the share of the rows the last few passes proposed that they kept;
-// its pure decision (qwen4_next_depth) moves the window one step.  A pass of one row is recorded, because it is
-// the evidence that the floor is worth leaving; only a pass that guessed nothing (proposed == 0) is skipped.
+// One pass, as evidence for the gear's window.  A pass never moves the gear: only the 2-second decision clock does,
+// so a burst of guesses cannot walk the depth up and down between two tokens.  The window's acceptance is the share
+// of its rows that were kept, and its decode rate is the kept tokens over the seconds it took.
 void Engine::note_pass_rows(int proposed, int accepted) {
     if (!adapt_window_ || proposed <= 0) return;   // a pass that guessed nothing says nothing
     adapt_prop_ += proposed;
     adapt_acc_ += accepted;
     ++adapt_passes_;
-    // The ring keeps the last eight passes.  The decision only sums them, so the wrap order does not matter.
-    adapt_prop_ring_[adapt_ring_at_] = proposed;
-    adapt_acc_ring_[adapt_ring_at_] = accepted;
-    adapt_ring_at_ = (adapt_ring_at_ + 1) % 8;
-    if (adapt_ring_n_ < 8) ++adapt_ring_n_;
-    const int before = adapt_w_ > 0 ? adapt_w_ : proposed;
-    const int w = qwen4_next_depth(before, adapt_max_, adapt_prop_ring_, adapt_acc_ring_, adapt_ring_n_);
-    adapt_w_ = w;
-    // A gear shift is a rare event (at most one step a pass), so the line costs nothing and a run can be watched
-    // live: which gear it is in and what the windowed rate was when it moved.
-    if (w != before) {
-        long long prop = 0, acc = 0;
-        for (int i = 0; i < adapt_ring_n_; ++i) {
-            prop += adapt_prop_ring_[i];
-            acc += adapt_acc_ring_[i];
-        }
-        const double rate = prop > 0 ? double(acc) / double(prop) : 0.0;
-        std::fprintf(stderr, "hyper: qwen4 gear %d -> %d (rate %.2f, kept %d of %d)\n", before, w, rate, accepted,
-                     proposed);
+    adapt_win_prop_ += proposed;
+    adapt_win_acc_ += accepted;
+    const double now = qwen4_clock_s();
+    if (adapt_t0_ <= 0.0) {   // the first pass of the request opens the clock and only that
+        adapt_t0_ = now;
+        return;
     }
+    const double dt = now - adapt_t0_;
+    if (dt < spec::kGearPeriodS) return;   // the gear may move once a period, not once a pass
+    const double share = adapt_win_prop_ > 0 ? double(adapt_win_acc_) / double(adapt_win_prop_) : 0.0;
+    const double rate = dt > 0.0 ? double(adapt_win_acc_) / dt : 0.0;
+    const int before = adapt_w_ > 0 ? adapt_w_ : 1;
+    const int ceil = std::clamp(std::min(adapt_max_, opt_.mtp_max_depth), 1, spec::kGearCeil);
+    const int w = spec::draft_gear_tick(before, ceil, share, rate, adapt_prev_rate_);
+    adapt_w_ = w;
+    // A gear shift is a rare event (at most one a period), so the line costs nothing and a run can be watched live:
+    // which gear it is in, and what the window's acceptance and rate were when it moved.
+    if (w != before)
+        std::fprintf(stderr, "hyper: qwen4 gear %d -> %d (kept %.2f, %.1f t/s, kept %lld of %lld)\n", before, w, share,
+                     rate, (long long) adapt_win_acc_, (long long) adapt_win_prop_);
+    adapt_prev_rate_ = rate;
+    adapt_t0_ = now;
+    adapt_win_prop_ = adapt_win_acc_ = 0;
 }
 
 // The request's line, not the token's.  Off when the arm is off or no pass guessed, so a run without guesses (and
@@ -161,12 +191,13 @@ void Engine::adapt_request_end() {
                      adapt_prop_ > 0 ? double(adapt_acc_) / double(adapt_prop_) : 0.0, adapt_w_);
     adapt_prop_ = adapt_acc_ = 0;
     adapt_passes_ = 0;
-    // A fresh request starts neutral: the ring empty and the depth back at 2, so one bad request never starts the
-    // next one low and one good request never starts the next one high.  After the line above: that line states
-    // what this request settled on, not the neutral start of the next.
-    adapt_ring_n_ = 0;
-    adapt_ring_at_ = 0;
-    adapt_w_ = 2;
+    // A fresh request starts neutral: the window empty and the gear back on the base of 1, so one bad request never
+    // starts the next one low and one good request never starts the next one high.  After the line above: that line
+    // states what this request settled on, not the neutral start of the next.
+    adapt_t0_ = 0.0;
+    adapt_win_prop_ = adapt_win_acc_ = 0;
+    adapt_prev_rate_ = 0.0;
+    adapt_w_ = 1;
 }
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
@@ -670,9 +701,11 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    output_lin(head, step_h_, wlogits_, n);
+    Qwen4::output_head(*this, head, step_h_, wlogits_, n, true);
     finish_logits(wlogits_, n);
-    for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
+    for (int r = 0; r < n; ++r)   // the drafter's sampler: a draft under its min-p reports prob 0 and is left out
+        qwen4::mtp_draft_pick(wlogits_ + (size_t) r * head.n_out, head.n_out, opt_.mtp_temperature, opt_.mtp_top_p,
+                              opt_.mtp_min_p, reinterpret_cast<qwen4::MtpDraftPick*>(out + r), st_);
 }
 
 void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
@@ -1055,7 +1088,7 @@ void Engine::draft_step(int32_t token, int i) {
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    output_lin(head, own, logits_, 1);
+    Qwen4::output_head(*this, head, own, logits_, 1, true);
     finish_logits(logits_, 1);
 }
 
@@ -1085,9 +1118,11 @@ void Engine::guess_block(int32_t token) {
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);
-    output_lin(head, xn_, wlogits_, n - 1);
+    Qwen4::output_head(*this, head, xn_, wlogits_, n - 1, true);
     finish_logits(wlogits_, n - 1);
-    for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
+    for (int r = 0; r < n - 1; ++r)
+        qwen4::mtp_draft_pick(wlogits_ + (size_t) r * head.n_out, head.n_out, opt_.mtp_temperature, opt_.mtp_top_p,
+                              opt_.mtp_min_p, reinterpret_cast<qwen4::MtpDraftPick*>(h_block_ + r), st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     block_n_ = n - 1;
 }
@@ -1113,9 +1148,10 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (!draft_pre_drain_skippable(draft_sync_guard_, cover_moved_, read_active_))
         ck(cudaStreamSynchronize(cs(st_)), "draft");
     draft_step(token, i);
-    // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
-    // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    // The guess and its probability are found on the card, with the drafter's own temperature, top-p and min-p.  A
+    // vocabulary's softmax on the host takes up to 2 ms where the block is unsure, four times what the block takes.
+    qwen4::mtp_draft_pick(logits_, draft_rows(), opt_.mtp_temperature, opt_.mtp_top_p, opt_.mtp_min_p,
+                          reinterpret_cast<qwen4::MtpDraftPick*>(h_guess_), st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     if (i == 0) {
         ahead_pos_ = pos_;

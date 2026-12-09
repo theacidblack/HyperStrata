@@ -8,6 +8,7 @@
 #include "read_policy.hpp"
 #include "router_ahead.hpp"
 #include "net_load/policy.hpp"
+#include "engine/keepwarm.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -251,6 +252,7 @@ Engine::Engine() = default;
 
 Engine::~Engine() {
     next_.reset();
+    keepwarm::stop(this);   // the idle touch reads this engine's VRAM: it must be gone before any of it is freed
     OnCard here(device_, split_);
     map_quit_.store(true);
     if (warm_thread_.joinable()) warm_thread_.join();
@@ -498,6 +500,10 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
+    // HYPER_QWEN4_KEEPWARM: the one door every request's arithmetic goes through, so this is where the
+    // idle touch learns a request is running.  One relaxed store, and nothing at all on the off arm
+    // (keepwarm::note_compute() returns before it touches memory when the flag is 0).
+    keepwarm::note_compute();
     lin_raw(w, x, y, n, xq, rows_per_x);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
@@ -579,5 +585,205 @@ int most_likely(const float* logits, int n) {
     const float* at = std::find(logits, logits + n, largest(logits, n));
     return at == logits + n ? 0 : (int) (at - logits);
 }
+
+// ---- the idle keep-warm (runtime/engine/keepwarm.hpp) -------------------------------------------
+//
+// Its rules are in the header, inline, so the host test drives them with no card.  The thread and its
+// CUDA calls are here because this is the one compiled file the change may touch: the engine's own
+// header and the unit's BUILD.txt belong to other work in flight, and a new source file would need a
+// line there and a regenerated wrapper.  The state is therefore a file-scope singleton keyed by the
+// Engine pointer, and Engine's own members gain nothing.
+namespace keepwarm {
+
+namespace {
+
+// The engine's own clock: steady, so a wall-clock change cannot open or close the gate.
+std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// The flag is read once, here, for the whole process: a run never re-reads the environment.
+bool env_on() {
+    static const bool on = flag_from_env(std::getenv("HYPER_QWEN4_KEEPWARM")) == Flag::kOn;
+    return on;
+}
+
+struct Keeper {
+    std::mutex m;              // guards the fields start() and stop() write
+    std::condition_variable cv;  // ends a wait at once, so a stop never waits a poll out
+    std::thread thread;
+    bool ending = false;       // a stop is joining: no new thread until it has
+    std::atomic<bool> quit{false};
+    std::atomic<std::int64_t> last_compute_ns{0};
+    std::atomic<std::uint64_t> wakes{0};
+    std::vector<Region> regions;
+    void* engine = nullptr;
+    void* compute_stream = nullptr;
+    int device = 0;
+    void* host = nullptr;      // one pinned page: where a wake's read lands
+    void* stream = nullptr;    // the keeper's own stream, the lowest priority the card offers
+};
+
+Keeper& keeper() {
+    static Keeper k;
+    return k;
+}
+
+// Read one page back from each region.  A device-to-host copy with nothing written on the card: it
+// makes the driver see the allocation used, and it cannot change a byte the model reads.  A region
+// the card no longer has mapped (the arena and the KV caches grow and shrink) fails; its bytes go to
+// zero so the wake after this one passes over it and the log is not flooded.
+void touch(Keeper& k) {
+    const cudaStream_t stream = (cudaStream_t) k.stream;
+    for (Region& r : k.regions) {
+        if (r.base == 0 || r.bytes == 0) continue;
+        const std::size_t n = r.bytes < kTouchPage ? r.bytes : kTouchPage;
+        if (cudaMemcpyAsync(k.host, (const void*) (std::uintptr_t) r.base, n, cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void) cudaGetLastError();   // clear it: an unmapped piece is expected, not a fault
+            r.bytes = 0;
+        }
+    }
+}
+
+// The loop.  It never holds work while it waits: it waits, then asks the gate, then works.  A request
+// that begins at any moment is seen by the next poll (kPollMs) and, because the request's first
+// matmul stores into last_compute_ns before it does any compute, the gate stays shut for the whole
+// request and kIdleMs after it.  The work runs without the lock: start() and stop() cannot touch the
+// list while this thread is joinable, and stop() joins before it frees anything.
+void loop(Keeper* k) {
+    (void) cudaSetDevice(k->device);
+    std::unique_lock<std::mutex> lk(k->m);
+    while (!k->quit.load(std::memory_order_relaxed)) {
+        if (k->cv.wait_for(lk, std::chrono::milliseconds(kPollMs),
+                           [k] { return k->quit.load(std::memory_order_relaxed); }))
+            break;
+        lk.unlock();
+        bool busy = false;
+        if (k->compute_stream != nullptr) {
+            const cudaError_t q = cudaStreamQuery((cudaStream_t) k->compute_stream);
+            busy = q == cudaErrorNotReady;
+            if (q != cudaSuccess) (void) cudaGetLastError();
+        }
+        if (wake_due(now_ns(), k->last_compute_ns.load(std::memory_order_relaxed), busy)) {
+            touch(*k);
+            k->wakes.fetch_add(1, std::memory_order_relaxed);
+        }
+        lk.lock();
+    }
+}
+
+}  // namespace
+
+void note_compute() {
+    static const bool on = env_on();
+    if (!on) return;
+    keeper().last_compute_ns.store(now_ns(), std::memory_order_relaxed);
+}
+
+bool start(void* engine, const std::vector<Region>& regions, void* compute_stream, int device) {
+    if (!env_on()) return false;   // the off arm: no thread, no stream, no page, nothing at all
+    Keeper& k = keeper();
+    std::lock_guard<std::mutex> l(k.m);
+    if (k.ending || k.thread.joinable()) {   // one keeper a process is the bound; say so and keep it
+        std::fprintf(stderr, "hyper: keep-warm: already running; the engine for this load keeps its own touch\n");
+        return false;
+    }
+    const Plan plan = plan_regions(regions.size(), kTouchPage);
+    if (plan.count == 0) {
+        std::fprintf(stderr, "hyper: keep-warm: refused (no resident allocation to touch)\n");
+        return false;
+    }
+    // The resident set is thousands of mapping pieces; the plan's 96 are taken at an even stride through
+    // it, so the touch reaches the whole arena and the caches instead of their first few MiB.
+    std::vector<Region> chosen;
+    chosen.reserve(plan.count);
+    std::size_t wake_bytes = 0;
+    for (std::size_t i = 0; i < plan.count; ++i) {
+        const std::size_t at = plan.count <= 1 ? 0 : i * (regions.size() - 1) / (plan.count - 1);
+        chosen.push_back(regions[at]);
+        wake_bytes += regions[at].bytes < kTouchPage ? regions[at].bytes : kTouchPage;
+    }
+    if (cudaSetDevice(device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "hyper: keep-warm: refused (cudaSetDevice(%d) failed)\n", device);
+        return false;
+    }
+    cudaStream_t stream = nullptr;
+    int least = 0, greatest = 0;
+    (void) cudaDeviceGetStreamPriorityRange(&least, &greatest);
+    // The lowest priority the card offers: the touch never outranks a request's own work, so even a
+    // wake that raced a request's start could not take an SM from it.
+    if (cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "hyper: keep-warm: refused (no stream for the touch)\n");
+        return false;
+    }
+    void* host = nullptr;
+    if (cudaMallocHost(&host, kTouchPage) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaStreamDestroy(stream);
+        std::fprintf(stderr, "hyper: keep-warm: refused (no pinned page for the read-back)\n");
+        return false;
+    }
+    k.regions = std::move(chosen);
+    k.engine = engine;
+    k.compute_stream = compute_stream;
+    k.device = device;
+    k.host = host;
+    k.stream = stream;
+    k.quit.store(false, std::memory_order_relaxed);
+    k.last_compute_ns.store(now_ns(), std::memory_order_relaxed);   // idle counts from the load
+    try {
+        k.thread = std::thread(loop, &k);
+    } catch (...) {
+        k.engine = nullptr;
+        (void) cudaFreeHost(host);
+        k.host = nullptr;
+        (void) cudaStreamDestroy(stream);
+        k.stream = nullptr;
+        std::fprintf(stderr, "hyper: keep-warm: refused (no thread)\n");
+        return false;
+    }
+    std::fprintf(stderr,
+                 "hyper: keep-warm: %zu of %zu allocations (%zu KiB a wake), a wake after %lld ms idle "
+                 "(HYPER_QWEN4_KEEPWARM=0 turns it off)\n",
+                 plan.count, regions.size(), wake_bytes >> 10, (long long) kIdleMs);
+    return true;
+}
+
+void stop(void* engine) {
+    Keeper& k = keeper();
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> l(k.m);
+        if (k.engine != engine || !k.thread.joinable() || k.ending) return;
+        // `ending` keeps a start() from making a thread over the region list while this join runs; the
+        // handle is moved out because the join must not hold the lock the loop takes.
+        k.ending = true;
+        k.quit.store(true, std::memory_order_relaxed);
+        k.cv.notify_all();
+        t = std::move(k.thread);
+    }
+    t.join();   // the thread's own stream: joining first means the destroy below is safe
+    std::lock_guard<std::mutex> l(k.m);
+    std::fprintf(stderr, "hyper: keep-warm: %llu idle wakes this run\n",
+                 (unsigned long long) k.wakes.load(std::memory_order_relaxed));
+    (void) cudaSetDevice(k.device);   // the stream and the page belong to the card that made them
+    if (k.stream != nullptr) (void) cudaStreamDestroy((cudaStream_t) k.stream);
+    if (k.host != nullptr) (void) cudaFreeHost(k.host);
+    if (cudaGetLastError() != cudaSuccess) (void) cudaGetLastError();
+    k.stream = nullptr;
+    k.host = nullptr;
+    k.engine = nullptr;
+    k.compute_stream = nullptr;
+    k.regions.clear();
+    k.ending = false;
+}
+
+}  // namespace keepwarm
 
 }  // namespace hyper

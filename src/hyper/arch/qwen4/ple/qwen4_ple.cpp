@@ -142,6 +142,8 @@ bool PleTable::gather(const uint32_t* rows, int n, float* out) {
 // collect right before the block that reads the rows, one token in flight per table.
 bool PleTable::split_enabled() const { return impl_->split_armed; }
 
+bool PleTable::latency_armed() const { return impl_->latency_armed; }
+
 int PleTable::keepalive_ms() const { return impl_->keepalive_ms; }
 
 bool PleTable::issue(const uint32_t* rows, int n) {

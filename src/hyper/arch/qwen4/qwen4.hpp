@@ -42,8 +42,9 @@
 // draft_step().
 //
 // Deferred by name:
-//   the engine's end-to-end batched guess - draft_rows_of() feeds the single-stream nextn input, and the GDN trunk
-//   has no per-row recurrent snapshot for keep_step(), so --batch-mtp is accepted but batches no guess yet.
+//   the engine's end-to-end batched guess - draft_rows_of() feeds the single-stream nextn input, and batch_heads()
+//   is false, so --batch-mtp is accepted but batches no guess yet. The GDN trunk now leaves each step row's
+//   recurrent snapshot (rows_snaps()) for keep_step() to undo a rejected guess.
 #pragma once
 
 #include "runtime/engine.hpp"
@@ -111,6 +112,10 @@ protected:
     /// paragraph").  The whole path is exact and, measured on the archived prompt, not slower: the halves are off.
     /// HYPER_WINDOW_HALVES=1 forces them back for the A/B.
     bool window_halves() const override { return false; }
+    /// step()'s rows leave their sequence's recurrent state after a row (step() with guesses), so a guess rejected
+    /// by keep_step() is undone from the per-row snapshot. Granted only when the engine allocated the step snapshot
+    /// (the same place the base class gates it), so a run without --batch-mtp answers false exactly as before.
+    bool rows_snaps() const override { return step_snap_ != nullptr; }
     /// No shift_rows() override: Engine::shift_rows() already moves pos_ and every buffer a row, so this unit
     /// reads the shifted pos() directly.  Adding the shift a second time would run a window's second half at
     /// the wrong RoPE position, KV row and indexer row.

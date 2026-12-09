@@ -755,9 +755,18 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 use(rseq[(size_t) i]);
                 shift_rows(i);
                 pos_ = at[(size_t) i];
+                // A row bound to a sequence that carries a guess leaves that sequence's recurrent snapshot through
+                // the same place/bit the window path uses (Qwen4::gdn() reads snap_at_/snap_bits_); the row's place
+                // is the sequence's slot (rsnap[i]), so keep_step() can undo a rejected guess. It runs straight
+                // because a recorded head baked the pointer and bit it was made with, and a sequence's slot is not
+                // where another sequence's row left it. A row without a snapshot replays exactly as before.
+                float* snap = rsnap[(size_t) i];
+                snap_at_ = snap;
+                snap_bits_ = snap ? 1u : 0u;
                 const size_t head = (size_t) head_key(il, 1) * recs + 3 * wn + (size_t) i;
-                if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, 1); });
+                if (replay && L.fixed && !snap) replayed(L.heads, head, [&] { layer_head(L, il, 1); });
                 else layer_head(L, il, 1);
+                snap_bits_ = 0;   // the step's rows leave nothing else; matches the value set before the loop
                 shift_rows(-i);
                 pos_ = at[(size_t) i];
             }

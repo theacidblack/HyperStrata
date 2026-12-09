@@ -417,8 +417,24 @@ void Qwen4::idx_store_keys(Block& B, int64_t pos, int n) {
     // xq_ already holds xn_ in Q8_1 form from this layer's q projection, and nothing since has changed xn_:
     // reusing it drops a quantize launch a layer at decode.  A shape mismatch falls back to quantizing.
     lin(B.idx_k, xn_, idx_kraw_, n, B.idx_k.n_in == n_embd_ ? (const void*) xq_ : nullptr);
+    // A batched head's rows may belong to different sequences (Engine::rows_of_): each row's raw key belongs to
+    // that row's own sequence's indexer cache, at that row's own position, and one call must not pour every row
+    // into the cache of the sequence the engine happens to have bound.  The route is taken only when the engine
+    // published exactly this call's rows; a prompt chunk and a call with no table keep the bound path below.
+    // seq_buf(bound(), p) is p itself, so a one-row call with the row's sequence bound lands on the same pointer
+    // at the same position as the bound path, launch for launch.
+    const bool per_row = rows_of_ != nullptr && n_rows_of_ == n;
+    const long long* at = recording_ ? at_ : nullptr;
     if (!idx_tier_) {
-        qwen4::qsa_store_raw_fmt(idx_kraw_, B.idx_pool, pos, n, dim, qopt_.idx_fmt, st_, recording_ ? at_ : nullptr);
+        if (!per_row) {
+            qwen4::qsa_store_raw_fmt(idx_kraw_, B.idx_pool, pos, n, dim, qopt_.idx_fmt, st_, at);
+            return;
+        }
+        for (int r = 0; r < n; ++r) {
+            auto* cache = (uint8_t*) seq_buf(rows_of_[r].seq, B.idx_pool);
+            qwen4::qsa_store_raw_fmt(idx_kraw_ + (size_t) r * (size_t) dim, cache, rows_of_[r].pos, 1, dim,
+                                     qopt_.idx_fmt, st_, at ? at + 2 * (size_t) r : nullptr);
+        }
         return;
     }
     // The raw tier: the key is formatted into the shared device stage starting at row 0 (the store only
@@ -427,6 +443,25 @@ void Qwen4::idx_store_keys(Block& B, int64_t pos, int n) {
     // its four-row block is pooled, so a host copy here replaces the VRAM slab with no second reader.
     const size_t kb = (size_t) qwen4::qsa_key_bytes(dim, qopt_.idx_fmt);
     const int per = (int) std::max<size_t>(1, idx_tier_stage_bytes_ / kb);
+    if (per_row) {
+        // One row a time: the shared stage is a scratch buffer, not a cache, so formatting row r there and
+        // appending it under the row's own sequence keeps every sequence's ring fed from its own rows.  A raw
+        // key is appended once and read once (at its block's pool), so the per-row stage copy is the same
+        // traffic at m = 1 as the chunked bound path.
+        const char* why = nullptr;
+        for (int r = 0; r < n; ++r) {
+            qwen4::qsa_store_raw_fmt(idx_kraw_ + (size_t) r * (size_t) dim, idx_tier_stage_, 0, 1, dim,
+                                     qopt_.idx_fmt, st_, nullptr);
+            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer raw tier store");
+            ck(cudaMemcpy(idx_tier_host_.data(), idx_tier_stage_, kb, cudaMemcpyDeviceToHost),
+               "qwen4 indexer raw tier store");
+            if (!idx_raw_store_.append(B.attn_ord, rows_of_[r].pos, 1, idx_tier_host_.data(), &why,
+                                       rows_of_[r].seq))
+                throw std::runtime_error(std::string("HYPER_QWEN4_IDX_TIER: the raw key store refused an append: ") +
+                                         (why != nullptr ? why : "?"));
+        }
+        return;
+    }
     for (int off = 0; off < n; off += per) {
         const int m = std::min(per, n - off);
         qwen4::qsa_store_raw_fmt(idx_kraw_ + (size_t) off * (size_t) dim, idx_tier_stage_, 0, m, dim, qopt_.idx_fmt,
@@ -447,9 +482,28 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
     const int64_t b0 = pos / (int64_t) qwen4::kQsaRatio;
     const int64_t b1 = (pos + n) / (int64_t) qwen4::kQsaRatio;
     const float theta = qwen4::qsa_theta_scale(qwen4::kQsaRopeBase, qwen4::kQsaRotary);
+    // A pooled block key is the mean of four raw keys of ONE sequence, so a block never pools across rows of
+    // different sequences: a row that completes a block (its position is a block's last) pools that block in its
+    // own sequence's cache, from raw keys that this call or an earlier one wrote for that same sequence.  The
+    // rows of one call never share a block, so no block is pooled twice.  m = 1 takes the bound path below
+    // unchanged; both pool the same block at the same position when the row is the bound sequence's.
+    const bool per_row = rows_of_ != nullptr && n_rows_of_ == n;
     if (!idx_tier_) {
-        qwen4::qsa_pool_fmt(B.idx_pool, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
-                            b0, (int) (b1 - b0), rms_eps_, st_, recording_ ? at_ : nullptr, n, qopt_.idx_fmt);
+        if (!per_row) {
+            qwen4::qsa_pool_fmt(B.idx_pool, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn),
+                                theta, b0, (int) (b1 - b0), rms_eps_, st_, recording_ ? at_ : nullptr, n,
+                                qopt_.idx_fmt);
+            return;
+        }
+        for (int r = 0; r < n; ++r) {
+            const int64_t p = rows_of_[r].pos;
+            if (p % (int64_t) qwen4::kQsaRatio != (int64_t) qwen4::kQsaRatio - 1) continue;
+            const int64_t b = p / (int64_t) qwen4::kQsaRatio;
+            const void* cache = seq_buf(rows_of_[r].seq, B.idx_pool);
+            qwen4::qsa_pool_fmt(cache, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
+                                b, (int) (b + 1), rms_eps_, st_, recording_ ? at_ + 2 * (size_t) r : nullptr, 1,
+                                qopt_.idx_fmt);
+        }
         return;
     }
     if (b1 <= b0) return;
@@ -459,6 +513,37 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
     // the score path reads a raw key (the score kernel reads only the pooled array).
     const int kb = qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt);
     const int ratio = qwen4::kQsaRatio;
+    if (per_row) {
+        // A block's four raw rows come from its own sequence's store slice, and its pooled key goes into that
+        // sequence's pooled cache; the row that completes the block is the one that pools it, so a sequence's
+        // ring is drained by its own rows and never by another's.
+        for (int r = 0; r < n; ++r) {
+            const int64_t p = rows_of_[r].pos;
+            if (p % (int64_t) ratio != (int64_t) ratio - 1) continue;
+            const int64_t b = p / (int64_t) ratio;
+            const int s = rows_of_[r].seq;
+            const void* rows = nullptr;
+            const char* why = nullptr;
+            if (!idx_raw_store_.fetch(B.attn_ord, b * (int64_t) ratio, b * (int64_t) ratio + (int64_t) ratio - 1,
+                                      &rows, &why, s))
+                throw std::runtime_error(std::string("HYPER_QWEN4_IDX_TIER: the raw key store could not fetch a "
+                                                     "block row: ") + (why != nullptr ? why : "?"));
+            const size_t raw_bytes = (size_t) ratio * (size_t) kb;
+            ck(cudaMemcpy(idx_tier_stage_, rows, raw_bytes, cudaMemcpyHostToDevice),
+               "qwen4 indexer raw tier fetch");
+            const uint8_t* cache = idx_tier_stage_ - (size_t) b * (size_t) ratio * (size_t) kb;
+            const size_t pooled_off = raw_bytes + (size_t) b * (size_t) (ratio - 1) * (size_t) kb;
+            qwen4::qsa_pool_fmt(cache, pooled_off, ratio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
+                                b, (int) (b + 1), rms_eps_, st_, nullptr, 0, qopt_.idx_fmt);
+            auto* pooled = (uint8_t*) seq_buf(s, B.idx_pool);
+            ck(cudaMemcpyAsync(pooled + (size_t) b * (size_t) kb, idx_tier_stage_ + raw_bytes, (size_t) kb,
+                               cudaMemcpyDeviceToDevice, cs(st_)),
+               "qwen4 indexer raw tier pool");
+            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer raw tier pool");
+            idx_raw_store_.drop_pooled(B.attn_ord, p, s);
+        }
+        return;
+    }
     const int64_t per =
         std::max<int64_t>(1, (int64_t) (idx_tier_stage_bytes_ / (size_t) ((ratio + 1) * kb)));
     for (int64_t bc = b0; bc < b1; bc += per) {

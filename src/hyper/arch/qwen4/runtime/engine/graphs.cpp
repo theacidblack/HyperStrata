@@ -727,26 +727,23 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } clear{rows_of_};
     rows_of_ = rows.data();
     n_rows_of_ = R;
-    std::vector<int> key;
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
-        if (batch_heads()) {
-            const int64_t keep = pos_;
-            key.assign(1, R);
-            for (int i = 0; i < R; ++i) {
-                pos_ = at[(size_t) i];
-                key.push_back(rseq[(size_t) i]);
-                key.push_back(head_key(il, 1));
-                if (guesses) key.push_back(rsnap[(size_t) i] ? 1 : 0);   // a recording that leaves the state
-            }
-            pos_ = keep;
-            if (replay && L.fixed) {
-                void*& made = L.rows_heads[key];
-                if (!made) made = record([&] { layer_head(L, il, R); });
-                ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
-            } else {
-                layer_head(L, il, R);
-            }
+        if (batch_heads() && R > 1) {
+            // HYPER_QWEN4_BATCH_HEADS=1: one head call for the whole step (R > 1; a single row keeps the
+            // recorded per-row head, which bakes that one row's sequence correctly).  recording_ makes the head
+            // read each row's position and rotary turn from at_ (the step's own rows) instead of counting up from
+            // one sequence's pos.  Nothing is captured: layer_head() runs the indexer (idx_run) and maps each
+            // row's buffers by sequence (seq_buf/seq_state) on the host, so a graph would bake the pointer,
+            // position and bit it was made with.  For the same reason no L.rows_heads recording is keyed here;
+            // L.heads, the per-row path's recordings, is untouched.
+            struct Eager {
+                bool& r;
+                bool was;
+                ~Eager() { r = was; }
+            } eager{recording_, recording_};
+            recording_ = true;
+            layer_head(L, il, R);
         } else {
             // One row at a time, each with its own sequence bound: the head's attention rows, recurrent state and
             // recorded launch belong to that sequence (heads is parked and taken with it), so a step's rows from

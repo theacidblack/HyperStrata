@@ -1261,7 +1261,8 @@ void Engine::load(const Options& o) {
     // but not folded in here because their size needs the unit's own private constants: the PLE conv history
     // and its position ring per sequence (about 1.5 + 1 MiB a runner, under the 1024 MiB reserve); they are
     // named PENDING below rather than guessed.  The host tier's row table and page table are page-locked host
-    // memory (cudaHostAlloc mapped), not VRAM, so they are excluded too.
+    // memory (cudaHostAlloc mapped), not VRAM, so they are excluded from the VRAM sum; the host sum below also
+    // excludes them because no member reports their bytes, and says so.
     {
         hyper::Qwen4Shape cs;
         std::string cs_err;
@@ -1292,8 +1293,9 @@ void Engine::load(const Options& o) {
             // a tier off records one whole-context attention cache a sequence in bufs_ (per > 0 is a kv_alloc()
             // buffer, per == 0 is the indexer's, whose term is computed below), so the sum is one runner's KV.
             unsigned long long kv_bytes = 0;
+            int nseq = 1;   // one per runner either way; the host term below divides the same count
             if (kv_host_.on()) {
-                const int nseq = kv_host_.max_sequences() > 0 ? kv_host_.max_sequences() : 1;
+                nseq = kv_host_.max_sequences() > 0 ? kv_host_.max_sequences() : 1;
                 kv_bytes = (unsigned long long) (kv_host_.vram_bytes() / (size_t) nseq);
             } else {
                 for (const Buf& b : bufs_)
@@ -1301,14 +1303,26 @@ void Engine::load(const Options& o) {
                         kv_bytes += (unsigned long long) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
             }
             const char* kv_term = kv_host_.on() ? "kv slab" : "kv cache";
+            // The host tier pins a sequence's whole context in host RAM, not VRAM, so a runner's true cost has a
+            // side the VRAM sum never saw.  At 1M context q4_0 that is about 6.6 GB a runner: four runners fit
+            // the card and do not fit the machine, and the guard above refuses the same run.  host_bytes() is the
+            // tier's own authoritative figure; the row and page tables are pinned too but no member reports their
+            // bytes, so they are named PENDING on the line below, never guessed here.  Tier off: no host side,
+            // and the KV stays the VRAM term it already is.
+            unsigned long long host_per_runner = 0;
+            unsigned long long host_pinned = 0;
+            if (kv_host_.on()) {
+                host_pinned = (unsigned long long) kv_host_.host_bytes();
+                host_per_runner = host_pinned / (unsigned long long) nseq;
+            }
             // The recurrent state one sequence keeps, as alloc() sized it: state_n_ plus the draft rows.
             const unsigned long long state_bytes =
                 (unsigned long long) (state_n_ + (draft_ ? (size_t) rows_ * (size_t) n_embd_ : 0)) * sizeof(float);
             const unsigned long long per_runner = kv_bytes + idx_bytes + state_bytes;
-            // The largest per-runner term names what bounds the count.
-            const char* term = kv_bytes >= idx_bytes && kv_bytes >= state_bytes ? kv_term
-                               : idx_bytes >= state_bytes                       ? "indexer cache"
-                                                                                : "recurrent state";
+            // The largest per-runner VRAM term names what bounds the count when the card does.
+            const char* vram_term = kv_bytes >= idx_bytes && kv_bytes >= state_bytes ? kv_term
+                                    : idx_bytes >= state_bytes                      ? "indexer cache"
+                                                                                    : "recurrent state";
             size_t free_b = 0, total_b = 0;
             ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
             const int rsv = reserve_mib() > 0 ? reserve_mib() : 1024;   // the slab code's own default
@@ -1320,29 +1334,86 @@ void Engine::load(const Options& o) {
             const unsigned long long fixed = (unsigned long long) dense_bytes_ +
                                              (unsigned long long) scratch_at_ * sizeof(float) +
                                              (unsigned long long) stage_bytes_;
-            int fit = 0;
+            int fit_vram = 0;
             for (int n = 1; n <= 8; ++n) {
                 if (per_runner == 0 || fixed + (unsigned long long) n * per_runner <= cap)
-                    fit = n;
+                    fit_vram = n;
                 else
                     break;
             }
+            // The host budget is the guard's own: the RAM the OS reports now, less the same 2 GiB margin.  The
+            // tier was opened by alloc() above, so its already-pinned planes are no longer in that figure; they
+            // are added back, which restores the pre-pin budget the guard measured, so the two checks agree
+            // instead of the ladder double-charging the KV.  0 from the OS is "not measured": the host side is
+            // PENDING and the fit is VRAM-only, said on the line below, never guessed.
+            int fit_host = 8;
+            bool host_measured = false;
+            unsigned long long host_free = 0;
+            if (host_per_runner > 0) {
+                const size_t avail = available_physical_memory();
+                if (avail > 0) {
+                    const size_t margin = size_t(2) << 30;
+                    const unsigned long long reinstated = (unsigned long long) avail + host_pinned;
+                    host_free = reinstated > margin ? reinstated - margin : 0;
+                    host_measured = true;
+                    fit_host = 0;
+                    for (int n = 1; n <= 8; ++n) {
+                        if ((unsigned long long) n * host_per_runner <= host_free)
+                            fit_host = n;
+                        else
+                            break;
+                    }
+                }
+            }
+            const int fit = std::min(fit_vram, fit_host);
             const bool all_fit = fit >= 8;
+            const bool host_binds = host_measured && fit_host < fit_vram;
+            const char* term = host_binds ? "host kv RAM" : vram_term;
             std::fprintf(stderr,
                          "hyper: concurrency ladder: %d runners fit (%s first over) ; requested %d\n", fit,
                          all_fit ? "none over through 8" : term, requested);
+            if (host_per_runner > 0 && !host_measured)
+                std::fprintf(stderr,
+                             "hyper: concurrency ladder: host RAM PENDING (available_physical_memory() returned "
+                             "0), the fit is VRAM-only\n");
+            if (kv_host_.on())
+                std::fprintf(stderr,
+                             "hyper: concurrency ladder: host row/page tables PENDING (pinned, but the tier "
+                             "reports only host_bytes(), so they are excluded from the per-runner host sum)\n");
             // The two per-sequence PLE buffers are real VRAM but their size needs the unit's private constants;
             // they are named here rather than guessed, and the 1024 MiB reserve covers them.
             if (!cs.ple_layers.empty())
                 std::fprintf(stderr,
                              "hyper: concurrency ladder: PLE history/ring PENDING (per-sequence card buffers, "
                              "excluded from the per-runner sum)\n");
-            if (requested > fit)
-                throw std::runtime_error(
-                    "the concurrency ladder: this run asked for " + std::to_string(requested) +
-                    " runners, but the card fits " + std::to_string(fit) + " at context " +
-                    std::to_string(opt_.max_context) + " (the " + term +
-                    " term bounds it); lower --concurrency to " + std::to_string(fit));
+            if (requested > fit) {
+                // One fit, two wordings: the owner must never see the line and the refusal disagree.
+                std::string msg = "the concurrency ladder: this run asked for " + std::to_string(requested) +
+                                  " runners, but ";
+                if (host_binds) {
+                    msg += "host RAM fits " + std::to_string(fit) + " at context " +
+                           std::to_string(opt_.max_context) + " (the host kv RAM term bounds it: " +
+                           std::to_string(host_per_runner) +
+                           " bytes of pinned host KV a runner, after the same 2048 MiB margin)";
+                    if (opt_.max_context > 0) {
+                        // The actionable number at 1M is the context that would fit at the asked count.
+                        const unsigned long long per_token_host =
+                            std::max<unsigned long long>(1, host_per_runner / (unsigned long long) opt_.max_context);
+                        const unsigned long long ctx =
+                            host_free / (per_token_host * (unsigned long long) requested);
+                        msg += "; the largest context that fits at " + std::to_string(requested) +
+                               " runners is " + std::to_string(ctx) +
+                               " tokens (lower --max-context or --concurrency)";
+                    } else {
+                        msg += "; lower --concurrency to " + std::to_string(fit);
+                    }
+                } else {
+                    msg += "the card fits " + std::to_string(fit) + " at context " +
+                           std::to_string(opt_.max_context) + " (the " + term +
+                           " term bounds it); lower --concurrency to " + std::to_string(fit);
+                }
+                throw std::runtime_error(msg);
+            }
         } else {
             std::fprintf(stderr,
                          "hyper: concurrency ladder: PENDING (the model shape could not be read, no terms summed)\n");

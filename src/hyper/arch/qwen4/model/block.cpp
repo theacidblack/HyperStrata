@@ -114,7 +114,46 @@ void Qwen4::gdn(Block& B, int n) {
     // instead of written to scratch that nothing reads (2 MiB of state write a block, 30 blocks a token).
     float* snap = snap_bits_ ? snap_at_ : nullptr;
     const unsigned bits = snap_bits_;
-    if (gdn_fused_ && qwen4::gdn_use_fused(n)) {
+    // A batched head call may carry rows from several sequences.  Everything above (q|k|v, z, beta, alpha) reads
+    // only the row's token image and is already row-wide, but conv4_silu/gdn_step/gdn_fused read and write one
+    // sequence's recurrent state (B.past, B.s, both places in state_), so those rows cannot share one recurrence:
+    // each row runs it alone against its own sequence's state.
+    bool two_seqs = false;
+    if (rows_of_ != nullptr && n_rows_of_ == n)
+        for (int r = 1; r < n; ++r)
+            if (rows_of_[r].seq != rows_of_[0].seq) two_seqs = true;
+    if (two_seqs) {
+        // The same kernel family the n-row call above would take, so a row's arithmetic matches its sequence's
+        // bound path; only the state base and the snapshot place are the row's own.
+        const bool fused_one = gdn_fused_ && qwen4::gdn_use_fused(n);
+        for (int r = 0; r < n; ++r) {
+            const Row& row = rows_of_[r];
+            float* past = seq_state(row.seq, B.past);
+            float* s = seq_state(row.seq, B.s);
+            // A row's snapshot place is the one step() bound to the row (Row::snap), not the bound sequence's
+            // snap_at_; the bit is the row's own, so a guessed row still leaves the state it must undo.
+            float* conv_snap = row.snap ? row.snap + (B.past - state_) : nullptr;
+            float* state_snap = row.snap ? row.snap + (B.s - state_) : nullptr;
+            const unsigned row_bits = row.snap ? 1u : 0u;
+            float* z = z_ + (size_t) r * d_inner_;
+            float* out = gated_ + (size_t) r * d_inner_;
+            if (fused_one) {
+                qwen4::gdn_fused(proj_ + (size_t) r * conv_dim_, past, fp(B.conv),
+                                 alpha_ + (size_t) r * v_heads_, beta_ + (size_t) r * v_heads_, fp(B.dt), fp(B.a),
+                                 s, z, fp(B.norm), out, s_dim_, v_heads_, k_heads_, 1, rms_eps_, st_, conv_snap,
+                                 state_snap, rec_n_, row_bits);
+            } else {
+                float* qkv = qkv_ + (size_t) r * conv_dim_;
+                conv4_silu(proj_ + (size_t) r * conv_dim_, past, fp(B.conv), qkv, conv_dim_, 1, st_, conv_snap,
+                           rec_n_, row_bits);
+                gdn_step(qkv, alpha_ + (size_t) r * v_heads_, beta_ + (size_t) r * v_heads_, fp(B.dt), fp(B.a), s,
+                         ones_, fp(B.norm), out, s_dim_, v_heads_, k_heads_, 1, rms_eps_, st_, state_snap, rec_n_,
+                         row_bits);
+                axpy(out, 1.f / qwen4::kSiluOne, out, d_inner_, false, st_);
+                mul_sigmoid(out, z, d_inner_, 1, d_inner_, false, st_);
+            }
+        }
+    } else if (gdn_fused_ && qwen4::gdn_use_fused(n)) {
         // Few rows (a decode call): one launch instead of four, same arithmetic, and the sigmoid(z) gate is
         // fused in.  The snapshots take the chain's two bases and the real bit, never a null with 0.
         qwen4::gdn_fused(proj_, B.past, fp(B.conv), alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.norm), gated_,

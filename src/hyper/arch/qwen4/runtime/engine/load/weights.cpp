@@ -764,32 +764,71 @@ void Engine::start_warm(bool sync) {
 
 // The census: one row a memory class, from the member each class maps to (CENSUS-MAP.md).  A class
 // with no owner member yet keeps its row at 0 - a zero row is honest, an absent row is not.  O(classes):
-// twenty add() calls, no allocation, no card, no clock; it runs at load and once an answer, never a token.
+// one add() a class, no allocation, no card, no clock; it runs at load and once an answer, never a token.
 // Tier and reclaimable follow the census: Dense/GlobalDense/SharedExpert/MtpWeights are must-residencies,
 // the routed experts, KV, indexer halves, staging and PLE row cache are reclaimable, and every class with
 // no engine owner (Vision, Tokenizer, Process, PageCache, CudaContext, PinnedHost) is reported, not guessed.
 void Engine::census_classes() {
+    // The Qwen4 owners the Engine base cannot name.  This census is built into the Qwen4 unit only, so
+    // the downcast is exact and the accessors below are const and card-free.
+    const Qwen4& q4 = *static_cast<const Qwen4*>(this);
     net_load_.n = 0;
     net_load_.add(net_load::ClassId::Dense, net_load::Tier::Vram, dense_bytes_, false);
     net_load_.add(net_load::ClassId::GlobalDense, net_load::Tier::Vram, 0, false);        // no owner field yet (census): inside dense_bytes_
     net_load_.add(net_load::ClassId::RoutedExpert, net_load::Tier::Vram, exp_at_, true);  // the resident arena
     net_load_.add(net_load::ClassId::SharedExpert, net_load::Tier::Vram, 0, false);       // no owner field yet (census): inside dense_bytes_
-    net_load_.add(net_load::ClassId::Ple, net_load::Tier::Nvme, net_ple_cache_bytes(), true);  // row cache only, never the mapping
+    // The PLE shard is a read-only file mapping: its extent is rows * stride from PleTable::meta(), not
+    // the resident row cache, and it lives on the file (Nvme), never in private RAM.
+    net_load_.add(net_load::ClassId::Ple, net_load::Tier::Nvme, q4.ple_mapped_census_bytes(), true);
+    // The PLE row cache is heap RAM, bounded by the cache budget: net_ple_cache_bytes() is PleTable::cache_bytes().
+    // The positioned-read path's I/O slab (HYPER_PLE_MMAP=0) has no byte accessor on PleTable, so it is not counted.
+    net_load_.add(net_load::ClassId::PleCache, net_load::Tier::Ram, net_ple_cache_bytes(), true);
     unsigned long long kv_mapped = 0;
     for (const Kv& k : kv_) kv_mapped += k.mapped;   // what cover() has mapped now, not the reservation
     net_load_.add(net_load::ClassId::KvMain, net_load::Tier::Vram, kv_mapped, true);
-    net_load_.add(net_load::ClassId::KvIndexerRaw, net_load::Tier::Vram, 0, true);        // no owner field yet (census)
-    net_load_.add(net_load::ClassId::KvIndexerPooled, net_load::Tier::Vram, 0, true);     // no owner field yet (census)
+    // The host KV tier: host_bytes() is max_sequences * layers * max_blocks * slot_bytes, the WHOLE tier
+    // (every sequence's planes), plus each sequence's page table (one per layer): BlockState per block,
+    // a Slot and an in-use byte per slab slot.  All host RAM.
+    unsigned long long kv_host_ram = 0, kv_row_table = 0;
+    if (kv_host_.on()) {
+        kv_host_ram = (unsigned long long) kv_host_.host_bytes();
+        const unsigned long long seqs = (unsigned long long) kv_host_.max_sequences();
+        const unsigned long long layers = (unsigned long long) kv_host_.layers();
+        const unsigned long long blocks = (unsigned long long) kv_host_.max_blocks();
+        const unsigned long long quota = (unsigned long long) kv_host_.slots_per_sequence();
+        kv_host_ram += seqs * layers * (blocks * (unsigned long long) sizeof(kv_host::BlockState) +
+                                        quota * (unsigned long long) sizeof(kv_host::Slot) + quota);
+        // The pinned row-slot tables are max_rows int32 each, one sequence, one layer.
+        kv_row_table = seqs * layers * (unsigned long long) kv_host_.max_rows() * sizeof(int32_t);
+    }
+    net_load_.add(net_load::ClassId::KvHostRam, net_load::Tier::Ram, kv_host_ram, true);
+    // Raw indexer keys: the sum of each attention block's raw array, or the host RawStore's rows at the
+    // indexer key width when HYPER_QWEN4_IDX_TIER moved them off the card (then the row is host RAM).
+    const net_load::Tier idx_raw_tier = q4.idx_raw_tiered() ? net_load::Tier::Ram : net_load::Tier::Vram;
+    net_load_.add(net_load::ClassId::KvIndexerRaw, idx_raw_tier, q4.idx_raw_census_bytes(), true);
+    // Pooled indexer keys: each block's seq_alloc pool, (idx_pool_rows - 1) keys, the layout's n_blocks.
+    net_load_.add(net_load::ClassId::KvIndexerPooled, net_load::Tier::Vram, q4.idx_pooled_census_bytes(), true);
     net_load_.add(net_load::ClassId::KvDraft, net_load::Tier::Vram, 0, true);             // no owner field yet (census): in kv_
     net_load_.add(net_load::ClassId::MtpWeights, net_load::Tier::Vram, 0, false);         // no owner field yet (census): inside dense_bytes_
     net_load_.add(net_load::ClassId::Vision, net_load::Tier::Ram, 0, true);               // no owner field yet (census): main.cpp owns it
     net_load_.add(net_load::ClassId::GdnState, net_load::Tier::Vram, state_n_ * sizeof(float), false);
     net_load_.add(net_load::ClassId::Scratch, net_load::Tier::Vram, scratch_at_ * sizeof(float), false);
     net_load_.add(net_load::ClassId::Staging, net_load::Tier::Vram, stage_bytes_, true);
-    net_load_.add(net_load::ClassId::ExpertStaging, net_load::Tier::Vram, 0, true);       // same buffer as Staging (census)
+    // Zero on purpose: ExpertStaging is the same buffer stage_bytes_ counts in Staging, so counting it
+    // here would report one allocation twice.
+    net_load_.add(net_load::ClassId::ExpertStaging, net_load::Tier::Vram, 0, true);
     net_load_.add(net_load::ClassId::CudaContext, net_load::Tier::Vram, 0, false);        // no owner field yet (census): the driver owns it
-    net_load_.add(net_load::ClassId::PinnedHost, net_load::Tier::Ram, 0, false);          // no owner field yet (census): host_allocs_ keeps pointers, not bytes
+    // Pinned host memory with a byte member: the KV store stage (kv_stage_bytes_), the prompt read's host
+    // residual (h_res_rows_ * streams() * n_embd_ floats, hmalloc'd pinned), and the host KV tier's row-slot
+    // tables (kv_row_table, int32 max_rows each).  Other pinned buffers have no census accessor and stay out.
+    const unsigned long long h_res = (unsigned long long) h_res_rows_ * (unsigned long long) streams() *
+                                     (unsigned long long) n_embd_ * sizeof(float);
+    net_load_.add(net_load::ClassId::PinnedHost, net_load::Tier::Ram,
+                  (unsigned long long) kv_stage_bytes_ + h_res + kv_row_table, false);
     net_load_.add(net_load::ClassId::PageCache, net_load::Tier::Ram, 0, true);            // no owner field yet (census): the OS owns it
+    // The Conversations store is owned by the server session (cli/session.hpp), not the engine, so the
+    // census has no handle to its parked_bytes(); the row stays 0 rather than guessing (park_mib is a cap).
+    net_load_.add(net_load::ClassId::ParkedConversation, net_load::Tier::Ram, 0, true);
     net_load_.add(net_load::ClassId::Process, net_load::Tier::Ram, 0, false);             // no owner field yet (census): no RSS query
     net_load_.add(net_load::ClassId::Tokenizer, net_load::Tier::Ram, 0, true);            // no owner field yet (census): the server owns it
 }

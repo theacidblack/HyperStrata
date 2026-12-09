@@ -75,6 +75,11 @@ public:
     /// Set the unit's knobs before load().  Unset fields keep the published defaults.
     void set_options(const Qwen4Options& o) { qopt_ = o; }
     const Qwen4Options& options() const { return qopt_; }
+    /// Census-only byte figures: const, no allocation, no card.  See Engine::census_classes().
+    size_t idx_raw_census_bytes() const;      ///< every attention block's raw indexer keys (or the raw store's rows)
+    size_t idx_pooled_census_bytes() const;   ///< every attention block's seq_alloc pooled indexer pool
+    size_t ple_mapped_census_bytes() const;   ///< the PLE shard's read-only file mapping, 0 on the positioned path
+    bool idx_raw_tiered() const { return idx_tier_; }  ///< raw keys live in the host RawStore, not a VRAM slab
     ~Qwen4() override;   ///< frees the device selection workspace
 
     size_t card_row_bytes() const override;
@@ -451,6 +456,39 @@ bool Qwen4::batch_heads() const {
     for (const Block& b : blocks_)
         if (!b.gdn && b.idx_pool != nullptr) return true;
     return false;
+}
+
+// The raw indexer bytes: the per-layer raw array the VRAM slab holds, or, under HYPER_QWEN4_IDX_TIER,
+// the rows the host RawStore still holds across its three tiers at the indexer's key width.
+inline size_t Qwen4::idx_raw_census_bytes() const {
+    size_t bytes = 0;
+    for (const Block& b : blocks_) bytes += b.idx_raw_bytes;
+    if (idx_tier_) {
+        const qwen4::RawStats st = idx_raw_store_.stats();
+        const size_t key = (size_t) qwen4::qsa_key_bytes(qwen4::kQsaDim, qopt_.idx_fmt);
+        bytes += (size_t) (st.ring_rows + st.ram_rows + st.nvme_rows) * key;
+    }
+    return bytes;
+}
+
+// The pooled indexer bytes: each block's idx_pool allocation is the layout's n_blocks keys, and
+// idx_pool_rows is that count plus one spare row, so (idx_pool_rows - 1) keys is the allocation.
+inline size_t Qwen4::idx_pooled_census_bytes() const {
+    const size_t key = (size_t) qwen4::qsa_key_bytes(qwen4::kQsaDim, qopt_.idx_fmt);
+    size_t bytes = 0;
+    for (const Block& b : blocks_) {
+        if (b.gdn || b.idx_pool == nullptr || b.idx_pool_rows < 1) continue;
+        bytes += (size_t) (b.idx_pool_rows - 1) * key;
+    }
+    return bytes;
+}
+
+// The PLE shard mapping's extent: rows * stride, never the private row cache.  The positioned path
+// (HYPER_PLE_MMAP=0) has no mapping and reports 0.
+inline size_t Qwen4::ple_mapped_census_bytes() const {
+    if (!ple_on_ || !ple_.is_mapped()) return 0;
+    const qwen4::PleTableMeta& m = ple_.meta();
+    return (size_t) m.rows * (size_t) m.stride();
 }
 
 }  // namespace hyper

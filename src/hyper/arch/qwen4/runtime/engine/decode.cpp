@@ -122,6 +122,16 @@ void Engine::note_pass_rows(int proposed, int accepted) {
 // The request's line, not the token's.  Off when the arm is off or no pass guessed, so a run without guesses (and
 // the HYPER_QWEN4_ADAPT_WINDOW=0 control arm) prints nothing it did not print before.
 void Engine::adapt_request_end() {
+    // The heat map's own write, at the turn's end instead of between two tokens (follow() only counts the cadence):
+    // the encode and the file replace were a 1-5 ms stall inside a generation.  Same call, same bytes: write_heat_map()
+    // builds, trims, encodes and renames exactly as before, it just runs here.  Only the engine's thread reaches this
+    // point (Session::generate(), which the serve loop also runs), so one writer, never two.  Before the early return
+    // below: the map must not depend on the adaptive window's arm.  A request that throws writes nothing; the next
+    // turn's end, or the unload, writes the counter that stayed due.
+    if (heat_every_ && heat_at_ >= heat_every_) {
+        heat_at_ = 0;
+        write_heat_map();
+    }
     // The activation matrices' request boundary: remember this request's fingerprint and the depth it settled on,
     // and reset the per-request state.  Before the early return below so the matrices keep their cadence when no
     // pass guessed.  Off (or no conductor), it is one null test.
@@ -268,15 +278,12 @@ void Engine::follow(int written) {
         // was set, arm or not.  The load-time write at 4412 stays: it seeds from what was loaded.
         if (heat_on_) write_live_heat();   // the lab's Heat Map: the cache as it is now
         // The brain's file on its own, coarser cadence (HYPER_HEATMAP_EVERY written tokens), counted at this tick so
-        // the default (0) costs one compare every kLiveEvery tokens and nothing a token.  write_heat_map() never
-        // throws; a failure is one line, not a lost answer.
-        if (heat_every_) {
-            heat_at_ += (size_t) kLiveEvery;
-            if (heat_at_ >= heat_every_) {
-                heat_at_ = 0;
-                write_heat_map();
-            }
-        }
+        // the default (0) costs one compare every kLiveEvery tokens and nothing a token.  The count and its threshold
+        // stay here; the write does not.  Building, encoding and atomically replacing a 650 KiB file took 1-5 ms on
+        // this thread between two tokens, so a counter at or past the cadence is the "due" mark and
+        // adapt_request_end() writes it once the turn is over.  Nothing resets the count here: a request that outruns
+        // the cadence is due for its whole remainder and writes once, at its end, so the cadence is unchanged.
+        if (heat_every_) heat_at_ += (size_t) kLiveEvery;
     }
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;

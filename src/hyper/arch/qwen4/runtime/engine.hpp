@@ -674,9 +674,10 @@ protected:
     virtual bool reads_by_layer() const { return true; }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
-    /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
-    /// the first of a sequence's two rows, where every recurrent layer leaves the state after it (at its place in
-    /// state_, as a window's snapshots), for keep_step() to go back to; else null.
+    /// step()'s rows: each row's sequence and position, row after row, published for the whole step so the MoE path
+    /// reads a row's sequence even when the head is not batched; else null.  snap: for the first of a sequence's two
+    /// rows, where every recurrent layer leaves the state after it (at its place in state_, as a window's snapshots),
+    /// for keep_step() to go back to; else null.
     struct Row {
         int seq;
         int64_t pos;

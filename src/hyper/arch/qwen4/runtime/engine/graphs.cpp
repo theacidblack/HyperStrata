@@ -717,14 +717,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
     };
     const bool card = R < kStageRows && card_moe(R);
-    // an architecture that takes the rows in one head: their sequences and positions while it does
+    // each row's sequence, position and snapshot, for the architecture and the MoE floor: the MoE path needs the
+    // row's sequence even when the head is not batched, so rows_of_ is published for the whole step.
     std::vector<Row> rows;
-    if (batch_heads())
-        for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], rsnap[(size_t) i]});
+    for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], rsnap[(size_t) i]});
     struct Clear {
         const Row*& p;
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
+    rows_of_ = rows.data();
+    n_rows_of_ = R;
     std::vector<int> key;
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
@@ -738,8 +740,6 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 if (guesses) key.push_back(rsnap[(size_t) i] ? 1 : 0);   // a recording that leaves the state
             }
             pos_ = keep;
-            rows_of_ = rows.data();
-            n_rows_of_ = R;
             if (replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, R); });
@@ -747,7 +747,6 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             } else {
                 layer_head(L, il, R);
             }
-            rows_of_ = nullptr;
         } else {
             // One row at a time, each with its own sequence bound: the head's attention rows, recurrent state and
             // recorded launch belong to that sequence (heads is parked and taken with it), so a step's rows from

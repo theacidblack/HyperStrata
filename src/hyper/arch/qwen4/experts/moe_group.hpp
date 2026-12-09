@@ -11,7 +11,11 @@
 // The functions are pure: they read counts and lists and write only the plan.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hyper {
@@ -21,13 +25,60 @@ namespace qwen4 {
 // threshold".  An MMQ tile steps by 8, so a class narrower than 8 only adds launches; the first
 // threshold is 32, the same for the cached experts and for the staged experts the default arms.
 constexpr int kGroupTile[] = {32, 128};
-constexpr int kGroupClasses = (int) (sizeof(kGroupTile) / sizeof(kGroupTile[0])) + 1;
+constexpr int kGroupClasses = (int) (sizeof(kGroupTile) / sizeof(kGroupTile[0])) + 1;   // the default ladder's count
+
+// The most classes a runtime ladder may make: six thresholds plus the open-ended last class.  Every
+// table that a class indexes is sized for this, so a run-time ladder can never overflow it.
+constexpr int kMaxGroupClasses = 7;
+
+// HYPER_QWEN4_GROUP_TILE=<n>[,<n>...]: the class thresholds, one to six strictly rising values of 8 to
+// 256.  A class width is the padding a prompt pays on an MMQ tile, and the owner needs a control arm,
+// so the ladder is read here once instead of being fixed at compile time; unset, it is kGroupTile.
+inline std::vector<int> parse_group_tile(const char* env) {
+    if (env == nullptr || env[0] == '\0')
+        return std::vector<int>(kGroupTile, kGroupTile + kGroupClasses - 1);
+    const std::string s(env);
+    std::vector<int> out;
+    size_t at = 0;
+    for (;;) {
+        const size_t comma = s.find(',', at);
+        const std::string tok = s.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        char* end = nullptr;
+        const long v = std::strtol(tok.c_str(), &end, 10);
+        if (tok.empty() || end == tok.c_str() || *end != '\0' || v < 8 || v > 256)
+            throw std::runtime_error("HYPER_QWEN4_GROUP_TILE=" + s +
+                                     ": each threshold is a whole number from 8 to 256");
+        if (!out.empty() && v <= out.back())
+            throw std::runtime_error("HYPER_QWEN4_GROUP_TILE=" + s + ": the thresholds must strictly rise");
+        out.push_back((int) v);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    if ((int) out.size() > kMaxGroupClasses - 1)
+        throw std::runtime_error("HYPER_QWEN4_GROUP_TILE=" + s + ": at most " +
+                                 std::to_string(kMaxGroupClasses - 1) + " thresholds, each 8 to 256, rising");
+    return out;
+}
+
+// The ladder the engine reads on first use, from HYPER_QWEN4_GROUP_TILE.  ladder_reset() is the test
+// seam: it re-reads the variable in place, so a host test can try another value in one process.  The
+// engine never calls it, so production parses the environment exactly once.
+inline std::vector<int>& ladder_slot() {
+    static std::vector<int> v = parse_group_tile(std::getenv("HYPER_QWEN4_GROUP_TILE"));
+    return v;
+}
+inline const std::vector<int>& ladder() { return ladder_slot(); }
+inline void ladder_reset() { ladder_slot() = parse_group_tile(std::getenv("HYPER_QWEN4_GROUP_TILE")); }
+
+// The class count the runtime ladder makes: its thresholds plus the open-ended last class.
+inline int group_classes() { return (int) ladder().size() + 1; }
 
 // The class a row count falls in: 0 up to the first threshold, then each next, and the last class
 // for everything wider.
 inline int group_class(int rows) {
+    const std::vector<int>& t = ladder();
     int c = 0;
-    while (c < kGroupClasses - 1 && rows > kGroupTile[c]) ++c;
+    while (c < (int) t.size() && rows > t[c]) ++c;
     return c;
 }
 
@@ -49,7 +100,7 @@ inline int staged_class(const int* thresholds, int n, int rows) {
 // the whole round's widest without them.
 inline std::vector<int> staged_tiles_default(bool split_exact) {
     if (!split_exact) return {};
-    return std::vector<int>(kGroupTile, kGroupTile + kGroupClasses - 1);
+    return ladder();
 }
 
 // One chunk's group list.  Cached experts that have rows come first, class after class and, in a
@@ -62,7 +113,7 @@ inline void build_groups(std::vector<int32_t>& group, int& n_cached, int n_exper
                          const int32_t* chan, int n_chan, const int32_t* ahead, int n_ahead,
                          const uint8_t* sent, const uint8_t* on_cpu, uint8_t* const* slot) {
     group.clear();
-    for (int c = 0; c < kGroupClasses; ++c)
+    for (int c = 0; c < group_classes(); ++c)
         for (int j = 0; j < n_chan; ++j) {
             const int e = chan[j];
             if (count[e] > 0 && group_class(count[e]) == c) group.push_back(e);

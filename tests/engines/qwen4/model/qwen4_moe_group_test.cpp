@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,16 @@ void check(bool ok, const std::string& what) {
 uint32_t next_u32(uint32_t& s) {
     s = s * 1664525u + 1013904223u;
     return s;
+}
+
+// HYPER_QWEN4_GROUP_TILE, set the way the suite's other host tests set a flag.  nullptr unsets it.
+void set_env(const char* value) {
+#ifdef _WIN32
+    _putenv_s("HYPER_QWEN4_GROUP_TILE", value ? value : "");
+#else
+    if (value) setenv("HYPER_QWEN4_GROUP_TILE", value, 1);
+    else unsetenv("HYPER_QWEN4_GROUP_TILE");
+#endif
 }
 
 // One prompt call's routing: 1,024 tokens pick 8 of 256 experts each, so rr = 8,192 places.
@@ -148,6 +160,10 @@ std::string read_source(const std::filesystem::path& p) {
 int main() {
     std::printf("qwen4_moe_group_test\n");
 
+    // The ladder is read once; start from the unset default whatever the runner had, then try other values below.
+    set_env(nullptr);
+    hyper::qwen4::ladder_reset();
+
     // The class rule itself: a row count's class and a staged threshold list's class.
     check(hyper::qwen4::group_class(0) == 0 && hyper::qwen4::group_class(32) == 0 &&
               hyper::qwen4::group_class(33) == 1 && hyper::qwen4::group_class(128) == 1 &&
@@ -212,6 +228,42 @@ int main() {
           "source: the staged classes default on Mmq::split_exact(), not unconditionally");
     check(alloc.find("HYPER_STAGED_TILE_KINDS") != std::string::npos,
           "source: the staged-class arm stays the measured opt-in");
+
+    // A run-time ladder: the owner's control arm for the class padding.  These boundaries are reachable only
+    // through HYPER_QWEN4_GROUP_TILE; the compile-time default {32, 128} cannot produce them, so a revert fails.
+    set_env("16,32,64,128");
+    hyper::qwen4::ladder_reset();
+    const std::vector<int> lad = hyper::qwen4::ladder();
+    check(lad.size() == 4 && lad[0] == 16 && lad[3] == 128 && hyper::qwen4::group_classes() == 5,
+          "env: HYPER_QWEN4_GROUP_TILE sets a four-threshold ladder");
+    const bool bounds = hyper::qwen4::group_class(0) == 0 && hyper::qwen4::group_class(16) == 0 &&
+                        hyper::qwen4::group_class(17) == 1 && hyper::qwen4::group_class(32) == 1 &&
+                        hyper::qwen4::group_class(33) == 2 && hyper::qwen4::group_class(64) == 2 &&
+                        hyper::qwen4::group_class(65) == 3 && hyper::qwen4::group_class(128) == 3 &&
+                        hyper::qwen4::group_class(129) == 4;
+    check(bounds, "env: the run-time ladder's boundaries decide group_class()");
+    check(hyper::qwen4::staged_tiles_default(true) == lad,
+          "env: the staged default takes the run-time ladder");
+
+    // A malformed value is refused by name, never clamped or ignored.
+    bool threw = false;
+    set_env("32,16");
+    try {
+        hyper::qwen4::ladder_reset();
+    } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()).find("HYPER_QWEN4_GROUP_TILE") != std::string::npos;
+    }
+    check(threw, "env: a non-rising HYPER_QWEN4_GROUP_TILE is refused by name");
+    threw = false;
+    set_env("0,64");
+    try {
+        hyper::qwen4::ladder_reset();
+    } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()).find("8 to 256") != std::string::npos;
+    }
+    check(threw, "env: a threshold outside 8 to 256 is refused by name");
+    set_env(nullptr);
+    hyper::qwen4::ladder_reset();
 
     if (g_fail) {
         std::printf("qwen4_moe_group_test: %d of %d failed\n", g_fail, g_checks);

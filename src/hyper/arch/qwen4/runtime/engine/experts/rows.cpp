@@ -78,11 +78,12 @@ namespace hyper {
 static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
 
 namespace {
-// A launch's tiles are as wide as the most rows one of its matrices has, up to 128, and every matrix in it
-// computes whole tiles.  So a prompt batch's cached experts go by how many rows they have (moe_rows()): a launch
-// for the experts of up to 32 rows, one for those of up to 128, and one for the experts with more.  Narrower
-// widths saved less work than their launches cost.
-constexpr int kClasses = qwen4::kGroupClasses;   // the tile classes of experts/moe_group.hpp
+// A launch's tiles are as wide as the most rows one of its matrices has, up to the ladder's last threshold, and
+// every matrix in it computes whole tiles.  So a prompt batch's cached experts go by how many rows they have
+// (moe_rows()): one launch a class, the class list from experts/moe_group.hpp.  The tables below are sized for
+// kMaxGroupClasses, the most a runtime ladder may make; the walks use qwen4::group_classes(), the runtime count,
+// so an unset HYPER_QWEN4_GROUP_TILE leaves the unused tail of every table untouched.
+constexpr int kClasses = qwen4::kMaxGroupClasses;   // the most tile classes a runtime ladder makes
 
 int tile_class(int rows) { return qwen4::group_class(rows); }
 
@@ -447,8 +448,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         for (int g = round_[(size_t) r]; g <= round_[(size_t) r + 1]; ++g)
             rel[g - n_cached + r] = bounds[g] - bounds[round_[(size_t) r]];
     // A class's launch runs over every cached expert of a run of slots, and the others must have no rows in it:
-    // cb has, for each class, where an expert's rows start when only that class's experts have any.
-    for (int c = 0, at = 0; c < kClasses; ++c) {
+    // cb has, for each class, where an expert's rows start when only that class's experts have any.  The walk is
+    // the runtime ladder's classes; cb itself is sized for the maximum, so the classes past it stay as they were.
+    for (int c = 0, at = 0; c < qwen4::group_classes(); ++c) {
         int32_t* b = cb + (size_t) c * cb_row;
         for (int j = 0; j < n_chan; ++j) {
             b[j] = at;
@@ -519,7 +521,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     most[c] = std::max(most[c], rows);
                 }
             }
-            for (int c = 0; c < kClasses; ++c) {
+            for (int c = 0; c < qwen4::group_classes(); ++c) {
                 if (most[c] <= 0) continue;
                 runs_.push_back({c, j, m, most[c]});
             }

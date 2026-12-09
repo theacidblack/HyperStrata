@@ -78,11 +78,11 @@ namespace hyper {
 static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
 
 namespace {
-// A launch's tiles are as wide as the most rows one of its matrices has, up to 128, and every matrix in it
-// computes whole tiles.  So a prompt batch's cached experts go by how many rows they have (moe_rows()): a launch
-// for the experts of up to 32 rows, one for those of up to 128, and one for the experts with more.  Narrower
-// widths saved less work than their launches cost.
-constexpr int kClasses = qwen4::kGroupClasses;   // the tile classes of experts/moe_group.hpp
+// A launch's tiles are as wide as the most rows one of its matrices has, up to the ladder's last threshold, and
+// every matrix in it computes whole tiles.  So a prompt batch's cached experts go by how many rows they have
+// (moe_rows()): one launch a class, the class list from experts/moe_group.hpp.  kClasses sizes the tables below
+// for the most classes a runtime ladder may make; the walks use qwen4::group_classes(), the runtime count.
+constexpr int kClasses = qwen4::kMaxGroupClasses;   // the most tile classes a runtime ladder makes
 
 constexpr int kMaxStagedTiles = 8;   // the most size classes HYPER_STAGED_TILE_KINDS makes of the staged experts
 

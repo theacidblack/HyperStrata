@@ -189,19 +189,71 @@ if(HYPER_ENABLE_CUDA)
   add_compile_definitions(HYPER_LANE="${HYPER_LANE}")
   message(STATUS "Hyper: lane ${HYPER_LANE} (CUDA ${CUDAToolkit_VERSION})")
   option(HYPER_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
+  option(HYPER_SINGLE_ARCH "Build only for the card in this PC (native), for fast iteration" OFF)
+  # A lane is FAT: its default carries SASS for every card of that CUDA major, plus PTX for the newest one, so a
+  # card newer than the list can still run through JIT (the engine still refuses PTX JIT unless
+  # HYPER_ALLOW_PTX_JIT=1).  A lane never spans two CUDA majors: a binary links one libcudart and no loader can
+  # bridge two, so each major ships its own binary.
+  #
+  # The list comes from the toolkit version, never a guess: 12 keeps Turing 75, Ampere 80/86, Ada 89 and Hopper
+  # 90; 13 keeps those and adds Blackwell 100/103/120.  A value the toolkit cannot carry is dropped with a line
+  # rather than failing the configure.  Pascal 60/61 and Volta 70 join a CUDA 12 lane only with the experimental
+  # switch, exactly as before; CUDA 13 has no code for them and they are not added.
+  if(_hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 13.0)
+    set(_hyper_cuda_lane_archs 75 80 86 89 90 100 103 120)
+  elseif(_hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 12.0)
+    set(_hyper_cuda_lane_archs 75 80 86 89 90)
+  else()
+    # CUDA 11 and older is no lane in this tree: keep the floor alone rather than name an arch this toolkit
+    # may not have.
+    set(_hyper_cuda_lane_archs 75)
+  endif()
+  if(HYPER_EXPERIMENTAL_SM60 AND _hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 13.0)
+    message(STATUS "Hyper: HYPER_EXPERIMENTAL_SM60 is ON but CUDA ${_hyper_cuda_toolkit_version} has no sm_60, "
+      "sm_61 or sm_70; they are not added to the lane list.")
+  endif()
+  if(HYPER_EXPERIMENTAL_SM60 AND _hyper_cuda_toolkit_version VERSION_LESS 13.0)
+    list(PREPEND _hyper_cuda_lane_archs 60 61 70)
+  endif()
+  set(_hyper_cuda_lane_default "")
+  set(_hyper_cuda_lane_dropped "")
+  set(_hyper_cuda_lane_top "")
+  foreach(_a IN LISTS _hyper_cuda_lane_archs)
+    if(_a LESS 60
+       OR (_a LESS 75 AND NOT HYPER_EXPERIMENTAL_SM60)
+       OR (_a LESS 75 AND _hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 13.0)
+       OR (_a GREATER_EQUAL 100 AND _hyper_cuda_toolkit_version VERSION_LESS 13.0))
+      list(APPEND _hyper_cuda_lane_dropped "${_a}")
+      continue()
+    endif()
+    list(APPEND _hyper_cuda_lane_default "${_a}-real")
+    set(_hyper_cuda_lane_top "${_a}")
+  endforeach()
+  if(NOT _hyper_cuda_lane_top STREQUAL "")
+    list(APPEND _hyper_cuda_lane_default "${_hyper_cuda_lane_top}-virtual")
+  endif()
+  if(NOT _hyper_cuda_lane_dropped STREQUAL "")
+    message(STATUS "Hyper: not in the ${HYPER_LANE} lane list on CUDA ${_hyper_cuda_toolkit_version}: "
+      "${_hyper_cuda_lane_dropped} (this toolkit cannot build them).")
+  endif()
   if(NOT _hyper_cuda_archyper_arg STREQUAL "")
     # The caller's value wins as it stands: `86`, `86-real` (the lab's form), a list `75;86`, or `native`
     # for the card in this machine (CMake resolves `native`; the card must be present at configure time).
     set(CMAKE_CUDA_ARCHITECTURES "${_hyper_cuda_archyper_arg}" CACHE STRING "CUDA architectures" FORCE)
+  elseif(HYPER_SINGLE_ARCH)
+    # The fast path for a developer's own PC: one card, no PTX, the shortest build.  CMake resolves `native`
+    # from the card present at configure time; the result runs on no other card.
+    set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures" FORCE)
+    message(STATUS "Hyper: HYPER_SINGLE_ARCH=ON; building for the card in this PC only (native).  Fastest build and "
+      "smallest binary; the result runs on no other card.")
   else()
-    # Nothing passed: keep the documented default (RTX 50) rather than the toolkit's own default, so a fresh
-    # configure on Windows or Linux always lands on a value this tree accepts.
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
-    message(WARNING
-      "Hyper: no CMAKE_CUDA_ARCHITECTURES given; using 120 (RTX 50, compute capability 12.0).  The engine carries code "
-      "for that card alone, so every GPU below compute capability 12.0 refuses to run it at start (RTX 20/30/40 cards "
-      "included).  Pass -DCMAKE_CUDA_ARCHITECTURES=<value> for the card in this PC, such as 75 (RTX 20), 86 (RTX 30), "
-      "89 (RTX 40), or `native` for the card in this machine.")
+    # Nothing passed: the lane's whole generation, so the binary runs on every card of this CUDA major.
+    set(CMAKE_CUDA_ARCHITECTURES "${_hyper_cuda_lane_default}" CACHE STRING "CUDA architectures" FORCE)
+    message(STATUS "Hyper: no CMAKE_CUDA_ARCHITECTURES given; using the ${HYPER_LANE} lane: "
+      "${_hyper_cuda_lane_default}.  SASS for every card of this CUDA major, PTX for ${_hyper_cuda_lane_top} so a "
+      "newer card can run through JIT.  Build time and binary size grow with the list (PENDING, not measured); "
+      "run-time speed does not, because each card runs its own SASS.  Pass -DCMAKE_CUDA_ARCHITECTURES=<value> for "
+      "one card, or -DHYPER_SINGLE_ARCH=ON for the card in this PC.")
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120

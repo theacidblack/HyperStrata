@@ -1,8 +1,8 @@
 # Build the engine
 
 The engine is one program, `hyper`. You build it on a PC that has the right toolkit, and you run
-it on the PC that has the card. The one setting you must not skip is the CUDA architecture of the
-graphics card.
+it on the PC that has the card. A build carries the whole CUDA lane of its toolkit, so a fresh
+configure needs no architecture setting; name one only when you want a single card.
 
 The lab runs these commands for you. Use this page when you build without the lab. For the
 click-by-click install on Windows, use [INSTALL.md](INSTALL.md). On Linux, use
@@ -38,10 +38,28 @@ builds inside WSL and copies the Linux binary back. That is a real Linux build, 
 
 ## 2. Pick the CUDA architecture
 
-The build makes code for the cards you name. A build for one card does not run on another card.
+The build makes code for the cards of your lane, or for the cards you name. A build for one card
+does not run on another card.
 The engine supports these lanes. The CUDA toolkit for each lane is in one table, in
 [GPU_LANES.md](GPU_LANES.md); in short, lanes below `75` need CUDA 12.x, lanes `75` to `90` take
 CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or newer.
+
+You normally name no architecture at all. The build makes one binary per CUDA major, and that
+binary holds code for every card of its generation:
+
+| lane | binary | toolkit | SASS for | PTX for |
+| --- | --- | --- | --- | --- |
+| `cu12` | `hyper-cu12-0.2.0.exe` | CUDA 12.x | `75`, `80`, `86`, `89`, `90` | `90` |
+| `cu13` | `hyper-cu13-0.2.0.exe` | CUDA 13.x and newer | `75`, `80`, `86`, `89`, `90`, `100`, `103`, `120` | `120` |
+
+A lane never spans two CUDA majors: a binary links one CUDA runtime, and no loader can bridge
+two. Each major gets its own binary, and the name carries the lane, so a machine is never handed
+a binary its driver cannot load. On a CUDA 12 build with `-DHYPER_EXPERIMENTAL_SM60=ON`, the
+Pascal and Volta values `60`, `61` and `70` join the `cu12` list; CUDA 13 cannot build them.
+
+The fat default costs build time and binary size, not run-time speed: each card runs its own
+SASS, and only a card newer than the list is served by the PTX. The extra cost is PENDING; it
+has not been measured.
 
 | card | compute capability | value |
 | --- | --- | --- |
@@ -60,11 +78,14 @@ CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or newer.
 The lab does not offer the two aarch64 Jetson modules, Xavier (`72`) and Thor (`110`). They have
 no lane row, this tree has no NEON CPU kernels, and a card that reports one is refused.
 
-- The default is `120`. Set the value for your card, or the program runs on RTX 50 only.
+- With no value, the build takes the whole lane above. That is the default.
+- `-DHYPER_SINGLE_ARCH=ON` builds for the card in this PC only (`native`): the shortest build and
+  the smallest binary, for fast iteration. The result runs on that card alone.
 - A value with `-real` builds only the card's own code and no forward-compatible PTX. The lab
-  uses `86-real` on the reference machine.
+  uses `86-real` on the reference machine, its single-card fast path.
 - `native` builds for the card that is in the PC.
 - A list builds for several cards, as `86;89`.
+- An explicit `-DCMAKE_CUDA_ARCHITECTURES` always wins, as given and unchanged.
 - RTX 50 code needs CUDA 13.0 or newer. An older toolkit builds code that can fail on long
   prompts.
 - CUDA 13 removed `sm_60`, `sm_61` and `sm_70`. A GTX 10 or V100 build needs a CUDA 12.x toolkit.
@@ -82,9 +103,10 @@ What each lane can and cannot do, and why the cache advice differs on Pascal, is
 
 ## 3. Build for a card other than this one
 
-The build runs on any PC with the right toolkit. It does not need the card it is for. The output
-holds code only for the value you name; on Windows it is `hyper.exe`, on Linux `hyper`. Put that
-file on the card's PC.
+The build runs on any PC with the right toolkit. It does not need the card it is for. With no
+value the output holds the whole lane, every card of that CUDA major; with a value it holds code
+only for the card you name. On Windows the file is `hyper-cu13-0.2.0.exe` (or the `cu12` name for
+a CUDA 12 build), on Linux `hyper-cu13-0.2.0`. Put that file on the card's PC.
 
 The build and the architecture check are proven for `86`. A compile-only build exists for Linux
 x64 `86`, `90`, `100` and `120` at CUDA 13.0 (the CI build). No other lane has a recorded build;
@@ -119,10 +141,12 @@ For a GTX 10 (Pascal) card:
    ```bat
    cmake --build build-hyper --config Release --target hyper --parallel 6
    ```
-5. The program is `build-hyper\Release\hyper.exe`. Copy it to `build\hyper.exe`; the lab and the
-   server use that path. The build also copies `cublas64_*.dll` and `cublasLt64_*.dll` from the
-   toolkit beside it, because cuBLAS is loaded at startup. Keep those files next to `hyper.exe`
-   when you move it; a machine with only the NVIDIA driver and no CUDA toolkit then still runs it.
+5. The program is `build-hyper\Release\hyper-cu13-0.2.0.exe` (the `cu12` name on a CUDA 12
+   build), with `hyper.exe` written beside it as its copy. Copy `hyper.exe` to `build\hyper.exe`;
+   the lab and the server use that path. The build also copies `cublas64_*.dll` and
+   `cublasLt64_*.dll` from the toolkit beside it, because cuBLAS is loaded at startup. Keep those
+   files next to `hyper.exe` when you move it; a machine with only the NVIDIA driver and no CUDA
+   toolkit then still runs it.
 
 ## 5. Build on Linux
 
@@ -145,25 +169,30 @@ To build by hand:
    ```sh
    cmake --build build-hyper --target hyper --parallel "$(nproc)"
    ```
-3. The program is `build-hyper/hyper`. Copy it to `build/hyper`. cuBLAS is a shared library on
-   Linux, so the build copies `libcublas.so*` and `libcublasLt.so*` beside `build-hyper/hyper` and
-   sets the runtime path to `$ORIGIN`. A manual copy of the program alone leaves those libraries
-   behind; copy them beside `build/hyper` too, or keep the toolkit registered with `ldconfig` and
-   leave the runtime path to find it there. The CUDA runtime is linked statically. Check with
-   `ldd build/hyper`; if any library reads `not found`, set `LD_LIBRARY_PATH` to the toolkit's
-   `lib64` for that run and report the missing name.
+3. The program is `build-hyper/hyper-cu13-0.2.0` (the `cu12` name on a CUDA 12 build), with
+   `hyper` written beside it as its copy. Copy `hyper` to `build/hyper`. cuBLAS is a shared library
+   on Linux, so the build copies `libcublas.so*` and `libcublasLt.so*` beside `build-hyper/hyper`
+   and sets the runtime path to `$ORIGIN`. A manual copy of the program alone leaves those
+   libraries behind; copy them beside `build/hyper` too, or keep the toolkit registered with
+   `ldconfig` and leave the runtime path to find it there. The CUDA runtime is linked statically.
+   Check with `ldd build/hyper`; if any library reads `not found`, set `LD_LIBRARY_PATH` to the
+   toolkit's `lib64` for that run and report the missing name.
 
 4. aarch64 is refused. The CPU expert kernels are x86 only, so configure stops with a sentence
    that names the reason. Lane 121 is REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
 
-5. Always name the lane. Without `CMAKE_CUDA_ARCHITECTURES` the build targets `sm_120`, and every
-   card below 12.0 refuses the binary at start.
+5. No value is needed: without `CMAKE_CUDA_ARCHITECTURES` the build takes the whole `cu12` or
+   `cu13` lane, every card of that major. Pass the value only for one card, or
+   `-DHYPER_SINGLE_ARCH=ON` for the card in this PC.
 
 ## 6. Keep the build native
 
-A build is native to the PC: it uses the CPU instructions this PC has and the CUDA architecture
-you name. Other cards are covered by the architecture list, never by a portable build. There is no
-portable build and no switch for one.
+A build is native to the PC: it uses the CPU instructions this PC has and the CUDA lane or the
+architecture you name. Other cards are covered by the architecture list, never by a portable
+build. There is no portable build and no switch for one.
+
+The CUDA default is the lane list; `-DHYPER_SINGLE_ARCH=ON` narrows it to this PC's card for a
+fast iteration build, and `-DCMAKE_CUDA_ARCHITECTURES` wins over both.
 
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses by default (`cpu isa   auto`).

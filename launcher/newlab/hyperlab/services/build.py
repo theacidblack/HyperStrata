@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from .. import brand, plan, platform
-from . import build_config, engines
+from . import build_config, engines, update
 
 LineCallback = Callable[[str], None]
 
@@ -419,6 +420,103 @@ def shown_path(path: str | Path, lab) -> str:
         return platform.display_path(path)
 
 
+def _store_lane(current: plan.Plan) -> str:
+    """The CUDA lane this build belongs to, named the way the binary is: cu12 or cu13.
+
+    The engine names its own file `hyper-cu13-0.2.0.exe`, so the store's identity has to say
+    the same thing or a user reading both would see two different names for one build.  The
+    architecture list is still the honest description of what the binary carries, so it is
+    kept in the fallback when the toolkit cannot be named.
+    """
+    bases = plan.arch_bases(current.arch)
+    if not bases:
+        return ""
+    family = plan.lane_family(bases[0])
+    if family:
+        return f"cu{family}"
+    return "-".join(str(item) for item in bases)
+
+
+def _is_side_file(name: str, os_name: str) -> bool:
+    """True for a file a launch reads beside the engine: pictures, DLLs, PDB."""
+    lowered = name.lower()
+    if lowered == platform.vision_name(os_name).lower():
+        return True
+    if lowered.endswith(".pdb"):
+        return True
+    return any(Path(name).match(pattern) for pattern in side_dll_patterns(os_name))
+
+
+def _stage_engine(source: Path, target: Path, stage: Path, os_name: str) -> None:
+    """Copy the binary and every side file beside it that a launch reads."""
+    shutil.copy2(source, stage / source.name)
+    seen = {source.name.lower()}
+    for folder in (target.parent, source.parent):
+        try:
+            items = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for item in items:
+            name = item.name
+            if name.lower() in seen or not item.is_file():
+                continue
+            if not _is_side_file(name, os_name):
+                continue
+            seen.add(name.lower())
+            try:
+                shutil.copy2(item, stage / name)
+            except OSError:
+                continue
+
+
+def _install_into_store(
+    lab, current: plan.Plan, source: Path, target: Path, say: LineCallback
+) -> None:
+    """Keep this build in the engine store; the flat install stays the fallback.
+
+    The store can be refused for a reason the build cannot fix (an unwritable
+    lab home, a source tree with no readable version).  That is one printed
+    line, never a failed build: the engine already installed beside the flat
+    path is still launchable.
+    """
+    home = str(getattr(lab, "lab_home", "") or "")
+    dev_root = str(getattr(lab, "dev_root", "") or "")
+    stage: Path | None = None
+    try:
+        if not home:
+            raise update.UpdateError("the lab home is not known")
+        if not dev_root:
+            raise update.UpdateError("the source root is not known")
+        version = update.read_source_version(dev_root)
+        lane = _store_lane(current)
+        if not lane:
+            raise update.UpdateError("the build lane is not known")
+        root = Path(home)
+        root.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix="hyper-engine-"))
+        _stage_engine(source, target, stage, platform.host_os())
+        result = update.EngineStore(root).install(stage, version, lane)
+    except (update.UpdateError, OSError) as exc:
+        reason = str(exc) or exc.__class__.__name__
+        say(
+            f"[install] the kept-engine store was not used ({reason}); "
+            "the engine beside the flat install is still launchable."
+        )
+        return
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    say(
+        f"[install] kept {result.entry.version} {result.entry.lane} "
+        f"as the current engine ({result.entry.id})"
+    )
+    if result.removed:
+        names = ", ".join(
+            f"{item.version} {item.lane}" for item in result.removed
+        )
+        say(f"[install] the store removed the oldest kept engine(s): {names}")
+
+
 def install_built_engine(
     lab, current: plan.Plan, log: LineCallback | None = None
 ) -> InstallResult:
@@ -489,6 +587,7 @@ def install_built_engine(
         engines.add_row(lab, target, "this-pc", arch, probe=False)
     except Exception:  # noqa: BLE001 - the list is a record, not the build
         pass
+    _install_into_store(lab, current, source, target, say)
     shown = shown_path(target, lab)
     label = f"sm_{arch[0]}" if arch else "this PC"
     message = f"The build installed {shown} for {label}."

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from .. import platform
-from . import catalog_store
+from . import catalog_store, update
 
 DEFAULT_KEEP = 5
 MIN_KEEP = 1
@@ -227,6 +227,12 @@ def list_engines(lab: Any) -> list[dict[str, Any]]:
         if not row.get("label"):
             row["label"] = Path(path).stem
         rows.append(row)
+    for row in _store_rows(lab):
+        key = str(row.get("file") or "").lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        rows.append(dict(row))
     for path in _files_on_disk(lab):
         key = str(path).lower()
         if key in seen:
@@ -234,6 +240,37 @@ def list_engines(lab: Any) -> list[dict[str, Any]]:
         seen.add(key)
         rows.append(_row_from_file(lab, path))
     rows.sort(key=lambda row: (not row.get("active"), str(row.get("built") or ""), str(row.get("file") or "")))
+    return rows
+
+
+def _store_rows(lab: Any) -> list[dict[str, Any]]:
+    """The kept-engine store's entries as rows, one per binary it holds."""
+    home = str(getattr(lab, "lab_home", "") or "")
+    if not home:
+        return []
+    try:
+        entries = update.EngineStore(home).entries()
+    except (update.UpdateError, OSError):
+        return []
+    rows: list[dict[str, Any]] = []
+    for entry in entries:
+        binary = _exe_in(entry.path)
+        if binary is None:
+            continue
+        row = EngineRow(
+            id=entry.id,
+            file=str(binary),
+            label=f"hyper {entry.version}",
+            version=str(entry.version),
+            built=entry.built,
+            source="store",
+            active=entry.current,
+        ).as_dict()
+        try:
+            row["size"] = binary.stat().st_size
+        except OSError:
+            pass
+        rows.append(row)
     return rows
 
 

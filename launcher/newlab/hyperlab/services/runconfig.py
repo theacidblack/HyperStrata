@@ -23,7 +23,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import archs, args, catalog_store, gates, pin_selection
+from . import archs, args, catalog_store, gates, pin_selection, update
 from . import flags as flag_service
 from .. import platform
 
@@ -247,6 +247,29 @@ def _settings(base: Any) -> dict[str, Any]:
     return state.json if state.ok and isinstance(state.json, dict) else {}
 
 
+def _store_engine(base: Any) -> Path | None:
+    """The binary the kept-engine store marks current, when it is usable."""
+    home = str(getattr(base, "lab_home", "") or "")
+    if not home:
+        return None
+    try:
+        entry = update.EngineStore(home).current()
+    except (update.UpdateError, OSError):
+        return None
+    if entry is None:
+        return None
+    binary = Path(entry.path) / platform.engine_name()
+    return binary if binary.is_file() else None
+
+
+def resolve_engine(base: Any) -> Path:
+    """The engine to launch: the store's current build, else the flat file."""
+    stored = _store_engine(base)
+    if stored is not None:
+        return stored
+    return Path(str(getattr(base, "engine_file", "") or ""))
+
+
 def _number(value: Any, default: float) -> float:
     try:
         return float(str(value).strip())
@@ -437,7 +460,7 @@ def build_run_config(
     argv = ["--model", str(row.get("gguf") or "")] + engine_args
     ident = str(row.get("id") or "")
     stem = model_stem(row)
-    engine = Path(str(getattr(base, "engine_file", "") or ""))
+    engine = resolve_engine(base)
     has_engine = bool(str(engine)) and engine.is_file()
     keep_unproven = False
     if probe:
@@ -629,6 +652,7 @@ __all__ = [
     "run_config_path",
     "kv_slab_for",
     "ram_margin_for",
+    "resolve_engine",
     "sequences_for",
     "write_run_config",
 ]

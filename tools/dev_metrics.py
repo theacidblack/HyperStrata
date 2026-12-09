@@ -41,7 +41,6 @@ COLUMNS: tuple[str, ...] = (
     "cpu",
     "swaps",
     "ple_pages",
-    "ple_ms",
     "free_vram_mib",
 )
 FLAG_COLUMNS: tuple[str, ...] = ("ttft_ms", "answer_ms")

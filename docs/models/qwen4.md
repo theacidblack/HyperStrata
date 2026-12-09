@@ -576,11 +576,17 @@ against 84% off. The drafter still changes the answer above window 1, so a no-dr
     above 2048 tokens. `=2` forces the mask at any length, the short-context equivalence A/B. `=3` runs
     the mask kernel with an empty selection, the numeric A/B of the mask against dense attention. Values
     outside 0..3 fall back to 1 (`qwen4.cpp` 102-111).
-- Unit files: `src/hyper/arch/qwen4/model/qwen4.cpp` (887 lines, geometry, loader, caches, trunk), `qwen4.hpp`, `qwen4_hc.cu`
-  (4-stream read/write), `qwen4_ple.cpp` and `qwen4_ple_block.cu` (the NVMe reader and the block),
-  `qwen4_qsa.cpp` and `qwen4_qsa.cu` (the indexer), `qwen4_attend_mask.*` (sparse attention over the
-  selected blocks), `qwen4_layout.hpp` (the shape check), `qwen4_math.hpp` (delta net and gate helpers)
-  (`STATUS.md` 36-48).
+- Unit files: `src/hyper/arch/qwen4/model/qwen4.cpp` (855 lines, geometry and the trunk loop),
+  with the loader, attention, block and MTP paths split into `model/loader.cpp`, `model/attend.cpp`,
+  `model/attend_store.cpp`, `model/block.cpp` and `model/mtp.cpp`; `qwen4.hpp`, `qwen4_hc.cu`
+  (4-stream read/write), `ple/qwen4_ple.cpp` with the split reader, block
+  and prefetch under `ple/reader/`, `ple/block/` and `ple/prefetch/` (the NVMe reader and the block),
+  `attention/qwen4_qsa.cpp` and the split indexer device bodies under `attention/qsa/` (pool, score,
+  select, cache, raw store, tier), `qwen4_attend_mask.*` (sparse attention over the selected blocks for q4_0,
+  q8_0 and f16), `qwen4_layout.hpp` (the shape check), `qwen4_math.hpp` (delta net and gate helpers)
+  (`STATUS.md` 36-48). The engine host is split into `runtime/engine/` (with `experts/` and `load/`
+  subsplits) and the command line into `runtime/cli/` (main, serve, session); both are compiled
+  sources in `BUILD.txt`.
 - Refusals in the loader worth knowing: a trunk that is not 40 blocks, a conv width that is not 8192, block
   40 being a delta net, a KV format outside the three, a PLE table that is absent or in none of the files,
   a head count outside the reader's bound (`qwen4.cpp` 86-91, 117-136, 256-260, 268-277).

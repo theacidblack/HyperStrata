@@ -1,4 +1,4 @@
-"""Tests for tools/qwen4_ab.py: recorded log strings, no card, no model, no engine.
+"""Tests for tools/qwen4_ab_bin.py (the direct-binary A/B; the server/preset harness is tools/qwen4_ab.py): recorded log strings, no card, no model, no engine.
 
     python -m unittest tools.test_qwen4_ab
 """
@@ -17,7 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import qwen4_ab as AB  # noqa: E402
+import qwen4_ab_bin as AB  # noqa: E402
 
 TEL_EQ = ("TEL reqend id=1 prefill_ms=13223.2 dec_tok=268 dec_ms=3755.3 mean_ms=14.012 "
           "max_ms=-1 cache_hit_pct=0.6108 swap_bytes=-1 draft_acc=0.7765")

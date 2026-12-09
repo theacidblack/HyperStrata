@@ -413,7 +413,7 @@ class SharedChangedTests(unittest.TestCase):
     add_executable(hyper src/hyper/shell/main.cpp src/hyper/arch/qwen35/runtime/engine.cpp
                             src/hyper/arch/qwen35/model/qwen35.cpp src/hyper/arch/flint/model/flint.cpp
                             src/hyper/arch/inkling2/model/inkling2.cpp src/hyper/arch/inkling2/model/inkling2.cu
-                            src/hyper/arch/qwen4/model/qwen4.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cu
+                            src/hyper/arch/qwen4/model/qwen4.cpp src/hyper/arch/qwen4/attention/qsa/pool.cu
                             src/hyper/kernels.cu src/core/conversation.cpp)
     add_executable(other src/other/ignored.cpp)
     """
@@ -421,7 +421,7 @@ class SharedChangedTests(unittest.TestCase):
     def test_source_list_parser(self):
         sources = AG.parse_hyper_sources(self.CMAKE)
         self.assertIn("src/hyper/arch/qwen35/runtime/engine.cpp", sources)
-        self.assertIn("src/hyper/arch/qwen4/attention/qwen4_qsa.cu", sources)
+        self.assertIn("src/hyper/arch/qwen4/attention/qsa/pool.cu", sources)
         self.assertNotIn("src/other/ignored.cpp", sources)
 
     def test_shared_file_marks_all_four(self):
@@ -433,8 +433,8 @@ class SharedChangedTests(unittest.TestCase):
 
     def test_arch_file_marks_one(self):
         sources = AG.parse_hyper_sources(self.CMAKE)
-        need, _unknown = AG.map_shared_changes(["src/hyper/arch/qwen4/attention/qwen4_qsa.cu"], sources)
-        self.assertIn("src/hyper/arch/qwen4/attention/qwen4_qsa.cu", need["qwen4"])
+        need, _unknown = AG.map_shared_changes(["src/hyper/arch/qwen4/attention/qsa/pool.cu"], sources)
+        self.assertIn("src/hyper/arch/qwen4/attention/qsa/pool.cu", need["qwen4"])
         self.assertEqual(need["qwen35"], [])
         self.assertEqual(need["flint"], [])
         self.assertEqual(need["inkling2"], [])

@@ -65,9 +65,9 @@ tuning it carries; the lab's self-test fails if a created launcher drifts off it
 | `--loop-bf16` | - | - | on | - |
 | `--draft` | off | off | off | off |
 | `--mtp` | on | off | off | on |
-| `--mtp-guesses` | 3 | - | - | 2 |
+| `--mtp-guesses` | 3 | - | - | auto |
 | `--ngram` | on | on | on | on |
-| `--ngram-guesses` | 7 | 7 | 7 | 7 |
+| `--ngram-guesses` | 7 | 7 | 7 | auto |
 | `--ngram-match` | 2 | 0 | 2 | 2 |
 | sampling | 0.6 / 0.95 / 20 / 0 | 1.0 / 0.95 / 20 / 0 | 1.0 / 1.0 / 0 / 0 | 1.0 / 0.95 / 20 / 0 |
 
@@ -82,11 +82,13 @@ block and a window are chosen. The recorded
 Inkling prefill is 952 t/s with these flags and `--attn-requant q5_0` (`BENCH.md`). The expert
 profile is not part of the launcher; the engine fills it.
 
-Qwen4 now follows the Qwen3.6 canon: `--mtp on` with two guesses, `--window 8`, and the repeat
-lookup on with seven guesses and a match of 2. The window is eight because the measured step is
-nearly row-independent (1 row 130 ms, 3 rows 113 ms, 8 rows 108 ms), so a wider window is the
-decode lever. This is a hypothesis to measure, not a claimed speed. Earlier Qwen4 used a three-row
-window with the repeat lookup off; that is SUPERSEDED 2026-12-06. It also ships `--expert-policy
+Qwen4 follows the Qwen3.6 canon: `--mtp on`, `--window 8`, and the repeat lookup on with a
+match of 2. Both depth switches ship as `auto`: the engine picks one to seven guesses each pass
+from the measured keep rate and prints the gear it chose, so a number here is an override, not
+the default. The window is eight because the measured step is nearly row-independent (1 row
+130 ms, 3 rows 113 ms, 8 rows 108 ms), so a wider window is the decode lever. This is a
+hypothesis to measure, not a claimed speed. Earlier Qwen4 used a three-row window with the
+repeat lookup off; that is SUPERSEDED 2026-12-06. It also ships `--expert-policy
 adaptive` with `--expert-admit v2`. The other three families leave `--expert-admit` empty, so the
 engine keeps its v1 rule. Both are placement only: they choose which experts sit in VRAM and never change a
 result. `--expert-admit v2` amortizes a copy over the expert's measured uses instead of comparing

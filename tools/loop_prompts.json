@@ -1,0 +1,138 @@
+{
+  "qwen4": [
+    {
+      "id": "arith",
+      "text": "A depot receives three shipments on Monday. The first has 48 crates of 12 boxes, the second 27 crates of 15 boxes, the third 36 crates of 9 boxes. Every crate label overstates the true count by one box, so use one less than the label for every crate. On Tuesday a quarter of all boxes is shipped out, then 85 new boxes arrive. On Wednesday five ninths of the boxes then present are shipped out. On Thursday the rest is split evenly into 7 trucks and each truck gives 3 boxes away. How many boxes stay in each truck? Show every step, then check the whole chain by working backwards from your answer."
+    },
+    {
+      "id": "riddle",
+      "text": "A man walks into a bar and asks for a glass of water. The bartender draws a gun and points it at him. The man says thank you and walks out. Why did the bartender point the gun, why did the man thank him, and what was the man's condition? Give two readings, argue each, then argue against your own preferred reading and decide again."
+    },
+    {
+      "id": "proof",
+      "text": "Prove that 1 + 2 + ... + n = n(n+1)/2 for every positive integer n. Give three independent proofs: direct pairing, induction, and a combinatorial double count. Then prove that the sum of the first n odd numbers equals n squared, and connect the two results. Do not skip an algebraic step."
+    },
+    {
+      "id": "code",
+      "text": "Refactor this function so it returns the running maximum instead of the running sum, and fix the off-by-one while you do it:\n\ndef run(xs):\n    total = 0\n    out = []\n    for i in range(len(xs)):\n        total += xs[i]\n        out.append(total)\n    return out\n\nA caller expects out[i] to be the largest value among xs[0..i] and expects an empty input to give an empty list. State the hidden bug, write the fixed version, then trace it on [3, -1, 7, 2] and on [] and show every intermediate value."
+    },
+    {
+      "id": "verify",
+      "text": "Verify every step twice. Multiply 47 by 63, then divide the result by 7, then square that quotient, then subtract 1, then factor what remains. Show each step, then re-derive the entire chain from scratch a second way and state whether both chains agree. If they disagree, find the first step where they diverge and redo everything after it."
+    },
+    {
+      "id": "count",
+      "text": "For each number below, one at a time and in order, say whether it is prime and why: 91, 97, 111, 113, 119, 121, 127, 131, 137, 139, 143, 149, 151, 157, 161, 163, 167, 169, 173, 179, 181, 187, 191, 193, 197, 199, 203, 209, 211, 217, 223, 227, 229, 233, 239, 241. Then give the total count of primes and recount the whole list a second time."
+    },
+    {
+      "id": "plan",
+      "text": "You must schedule five talks A, B, C, D, E in three rooms over one day. A cannot follow C. B must be before D. E needs the big room and the big room is free only after lunch. C and D cannot share a room. No room holds two talks at once. Build a schedule that satisfies every constraint, then test it against each constraint twice, then show a second valid schedule and prove the first one is not unique."
+    },
+    {
+      "id": "false-premise",
+      "text": "A farmer has 17 sheep. All but 9 die. How many are left? State the trap in the question, then answer the version where all but 9 die and 4 of the survivors are sold the next day, and the version where all but 9 die and each survivor is worth 31 units. Show why each answer follows from the wording."
+    }
+  ],
+  "qwen36": [
+    {
+      "id": "arith",
+      "text": "A depot receives three shipments on Monday. The first has 48 crates of 12 boxes, the second 27 crates of 15 boxes, the third 36 crates of 9 boxes. Every crate label overstates the true count by one box, so use one less than the label for every crate. On Tuesday a quarter of all boxes is shipped out, then 85 new boxes arrive. On Wednesday five ninths of the boxes then present are shipped out. On Thursday the rest is split evenly into 7 trucks and each truck gives 3 boxes away. How many boxes stay in each truck? Show every step, then check the whole chain by working backwards from your answer."
+    },
+    {
+      "id": "riddle",
+      "text": "A man walks into a bar and asks for a glass of water. The bartender draws a gun and points it at him. The man says thank you and walks out. Why did the bartender point the gun, why did the man thank him, and what was the man's condition? Give two readings, argue each, then argue against your own preferred reading and decide again."
+    },
+    {
+      "id": "proof",
+      "text": "Prove that 1 + 2 + ... + n = n(n+1)/2 for every positive integer n. Give three independent proofs: direct pairing, induction, and a combinatorial double count. Then prove that the sum of the first n odd numbers equals n squared, and connect the two results. Do not skip an algebraic step."
+    },
+    {
+      "id": "code",
+      "text": "Refactor this function so it returns the running maximum instead of the running sum, and fix the off-by-one while you do it:\n\nfunction run(xs) {\n  var total = 0; var out = [];\n  for (var i = 0; i <= xs.length; i++) { total += xs[i]; out.push(total); }\n  return out;\n}\n\nA caller expects out[i] to be the largest value among xs[0..i] and an empty input to give an empty list. Name the hidden bug, write the fixed version, then trace it on [3, -1, 7, 2] and on [] and show every intermediate value."
+    },
+    {
+      "id": "verify",
+      "text": "Verify every step twice. Multiply 47 by 63, then divide the result by 7, then square that quotient, then subtract 1, then factor what remains. Show each step, then re-derive the entire chain from scratch a second way and state whether both chains agree. If they disagree, find the first step where they diverge and redo everything after it."
+    },
+    {
+      "id": "count",
+      "text": "For each number below, one at a time and in order, say whether it is divisible by 3 and why: 87, 91, 94, 99, 103, 108, 114, 119, 123, 129, 133, 138, 142, 147, 153, 158, 162, 167, 171, 176, 183, 189, 194, 198, 204, 209, 213, 218, 222, 228, 233, 239, 243, 249, 252, 258. Then give the total count and recount the whole list a second time."
+    },
+    {
+      "id": "plan",
+      "text": "You must schedule five talks A, B, C, D, E in three rooms over one day. A cannot follow C. B must be before D. E needs the big room and the big room is free only after lunch. C and D cannot share a room. No room holds two talks at once. Build a schedule that satisfies every constraint, then test it against each constraint twice, then show a second valid schedule and prove the first one is not unique."
+    },
+    {
+      "id": "false-premise",
+      "text": "A farmer has 17 sheep. All but 9 die. How many are left? State the trap in the question, then answer the version where all but 9 die and 4 of the survivors are sold the next day, and the version where all but 9 die and each survivor is worth 31 units. Show why each answer follows from the wording."
+    }
+  ],
+  "flint": [
+    {
+      "id": "arith",
+      "text": "A depot receives three shipments on Monday. The first has 48 crates of 12 boxes, the second 27 crates of 15 boxes, the third 36 crates of 9 boxes. Every crate label overstates the true count by one box, so use one less than the label for every crate. On Tuesday a quarter of all boxes is shipped out, then 85 new boxes arrive. On Wednesday five ninths of the boxes then present are shipped out. On Thursday the rest is split evenly into 7 trucks and each truck gives 3 boxes away. How many boxes stay in each truck? Show every step, then check the whole chain by working backwards from your answer."
+    },
+    {
+      "id": "riddle",
+      "text": "A man walks into a bar and asks for a glass of water. The bartender draws a gun and points it at him. The man says thank you and walks out. Why did the bartender point the gun, why did the man thank him, and what was the man's condition? Give two readings, argue each, then argue against your own preferred reading and decide again."
+    },
+    {
+      "id": "proof",
+      "text": "Prove that 1 + 2 + ... + n = n(n+1)/2 for every positive integer n. Give three independent proofs: direct pairing, induction, and a combinatorial double count. Then prove that the sum of the first n odd numbers equals n squared, and connect the two results. Do not skip an algebraic step."
+    },
+    {
+      "id": "code",
+      "text": "Refactor this function so it returns the running maximum instead of the running sum, and fix the off-by-one while you do it:\n\nint run(const int *xs, int n, int *out) {\n    int total = 0;\n    for (int i = 0; i <= n; i++) { total += xs[i]; out[i] = total; }\n    return total;\n}\n\nA caller expects out[i] to hold the largest value among xs[0..i], out to have room for n entries, and n == 0 to write nothing and return 0. Name the hidden bug, write the fixed version, then trace it on {3, -1, 7, 2} and on n == 0 and show every intermediate value."
+    },
+    {
+      "id": "verify",
+      "text": "Verify every step twice. Multiply 47 by 63, then divide the result by 7, then square that quotient, then subtract 1, then factor what remains. Show each step, then re-derive the entire chain from scratch a second way and state whether both chains agree. If they disagree, find the first step where they diverge and redo everything after it."
+    },
+    {
+      "id": "count",
+      "text": "For each number below, one at a time and in order, say whether it is even and why: 104, 107, 112, 115, 118, 121, 126, 129, 133, 136, 141, 144, 147, 150, 155, 158, 161, 164, 169, 172, 177, 180, 183, 186, 191, 194, 199, 202, 205, 208, 213, 216, 221, 224, 227, 230. Then give the total count and recount the whole list a second time."
+    },
+    {
+      "id": "plan",
+      "text": "You must schedule five talks A, B, C, D, E in three rooms over one day. A cannot follow C. B must be before D. E needs the big room and the big room is free only after lunch. C and D cannot share a room. No room holds two talks at once. Build a schedule that satisfies every constraint, then test it against each constraint twice, then show a second valid schedule and prove the first one is not unique."
+    },
+    {
+      "id": "false-premise",
+      "text": "A farmer has 17 sheep. All but 9 die. How many are left? State the trap in the question, then answer the version where all but 9 die and 4 of the survivors are sold the next day, and the version where all but 9 die and each survivor is worth 31 units. Show why each answer follows from the wording."
+    }
+  ],
+  "inkling2": [
+    {
+      "id": "arith",
+      "text": "A depot receives three shipments on Monday. The first has 48 crates of 12 boxes, the second 27 crates of 15 boxes, the third 36 crates of 9 boxes. Every crate label overstates the true count by one box, so use one less than the label for every crate. On Tuesday a quarter of all boxes is shipped out, then 85 new boxes arrive. On Wednesday five ninths of the boxes then present are shipped out. On Thursday the rest is split evenly into 7 trucks and each truck gives 3 boxes away. How many boxes stay in each truck? Show every step, then check the whole chain by working backwards from your answer."
+    },
+    {
+      "id": "riddle",
+      "text": "A man walks into a bar and asks for a glass of water. The bartender draws a gun and points it at him. The man says thank you and walks out. Why did the bartender point the gun, why did the man thank him, and what was the man's condition? Give two readings, argue each, then argue against your own preferred reading and decide again."
+    },
+    {
+      "id": "proof",
+      "text": "Prove that 1 + 2 + ... + n = n(n+1)/2 for every positive integer n. Give three independent proofs: direct pairing, induction, and a combinatorial double count. Then prove that the sum of the first n odd numbers equals n squared, and connect the two results. Do not skip an algebraic step."
+    },
+    {
+      "id": "code",
+      "text": "Refactor this function so it returns the running minimum instead of the running sum, and fix the off-by-one while you do it:\n\ndef run(xs):\n    total = 0\n    out = []\n    for i in range(len(xs) + 1):\n        total += xs[i]\n        out.append(total)\n    return out\n\nA caller expects out[i] to be the smallest value among xs[0..i] and an empty input to give an empty list. Name the hidden bug, write the fixed version, then trace it on [4, 9, -2, 5] and on [] and show every intermediate value."
+    },
+    {
+      "id": "verify",
+      "text": "Verify every step twice. Multiply 47 by 63, then divide the result by 7, then square that quotient, then subtract 1, then factor what remains. Show each step, then re-derive the entire chain from scratch a second way and state whether both chains agree. If they disagree, find the first step where they diverge and redo everything after it."
+    },
+    {
+      "id": "count",
+      "text": "For each number below, one at a time and in order, say whether it is greater than 150 and why: 101, 118, 134, 149, 152, 137, 163, 128, 176, 145, 191, 156, 122, 168, 203, 141, 159, 187, 115, 172, 208, 133, 166, 149, 154, 181, 126, 197, 143, 160, 214, 138, 175, 151, 189, 147. Then give the total count and recount the whole list a second time."
+    },
+    {
+      "id": "plan",
+      "text": "You must schedule five talks A, B, C, D, E in three rooms over one day. A cannot follow C. B must be before D. E needs the big room and the big room is free only after lunch. C and D cannot share a room. No room holds two talks at once. Build a schedule that satisfies every constraint, then test it against each constraint twice, then show a second valid schedule and prove the first one is not unique."
+    },
+    {
+      "id": "false-premise",
+      "text": "A farmer has 17 sheep. All but 9 die. How many are left? State the trap in the question, then answer the version where all but 9 die and 4 of the survivors are sold the next day, and the version where all but 9 die and each survivor is worth 31 units. Show why each answer follows from the wording."
+    }
+  ]
+}

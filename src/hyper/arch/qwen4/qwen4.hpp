@@ -432,8 +432,6 @@ private:
 // - HYPER_QWEN4_QSA=2: mode 1 leaves the dense attention path below 2048, and that path reads the bound
 //   sequence's cache for every row; the per-row sparse route (mode 2 forces it at any length) is exact.
 // - an indexer pool: attn() refuses a pool-less attention layer for the host tier for the same reason.
-// - no host KV tier: attend.cpp still resolves the host slab by the bound sequence (the store places rows,
-//   the sparse read does not), so the tier is excluded until that read is per row.
 // - no PLE table: ple_apply() hashes a call's rows against one sequence's ring at consecutive positions.
 //   batch_heads() takes no arguments, so it cannot see whether a call's rows cross sequences; every step of
 //   a concurrent decode does.  The arm therefore stays off while the table is on (HYPER_QWEN4_PLE=0 is the
@@ -441,6 +439,9 @@ private:
 // - no batch-MTP drafter: batch_heads() feeds steps_guesses(), and the draft block is not proven on the one
 //   call yet (a separate change owns that).
 // - no active decode profile window: its stages describe one call, so the arm keeps that report's per-row path.
+// The host KV tier is allowed: attn() selects each row on its own sequence, resolves its claims on that
+// sequence's row table at that row's position, and reads the row's slab through it, so a row never touches
+// the bound sequence's table.  m = 1 is exact: one row, its own sequence, no crossing.
 bool Qwen4::batch_heads() const {
     static const bool arm = [] {
         const char* v = std::getenv("HYPER_QWEN4_BATCH_HEADS");
@@ -448,7 +449,7 @@ bool Qwen4::batch_heads() const {
     }();
     if (!arm || qsa_mode_ != 2) return false;
     if (opt_.batch_mtp && draft_) return false;
-    if (kv_host_.on() || ple_on_) return false;
+    if (ple_on_) return false;
     if (qwen4::Profile::get().decode_armed()) return false;
     for (const Block& b : blocks_)
         if (!b.gdn && b.idx_pool != nullptr) return true;

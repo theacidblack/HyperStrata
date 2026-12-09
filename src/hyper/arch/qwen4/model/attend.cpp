@@ -188,21 +188,68 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (host_arm && (qsa_mode_ == 0 || qsa_mode_ == 3 || B.idx_pool == nullptr))
         throw std::runtime_error("the host KV tier needs the QSA indexer's block selection; "
                                  "HYPER_QWEN4_QSA=0 (dense) and =3 (dense selection) leave none");
-    // A batched head's rows may belong to different sequences (Engine::rows_of_): one row's QSA selection and
-    // sparse read must run against that row's own indexer cache and KV at that row's own position, never the
-    // bound sequence's.  Only a call whose published rows are exactly its own takes the route below; the host
-    // tier keys everything by the bound sequence (its store refuses a crossing run), so it keeps the bound path.
-    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n && !host_arm;
+    // A batched head's rows may belong to different sequences (Engine::rows_of_): one row's QSA selection, its
+    // claims and its sparse read must run against that row's own indexer cache and KV at that row's own
+    // position, never the bound sequence's.  The host tier keys its row table, arena and slab by sequence, so
+    // the per-row route below resolves and reads each row on its own sequence too; only a call whose published
+    // rows are exactly its own takes it, and every other call keeps the bound path unchanged.
+    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n;
     // The host arm always takes the sparse path: the slab is block-addressed and only QSA's selection names
     // the blocks to resolve.  A short context selects the whole prefix, the documented equivalence.
     const bool sparse = host_arm || qwen4::qsa_selection_runs(mtp_dense_, end, qsa_mode_, B.idx_pool != nullptr,
                                                               qwen4::mtp_qsa_enabled());
     if (sparse) {
         Profile::Dev dev(Stage::Idx, st_, n);
-        // The host tier reads idx_hsel_ below: the card selector runs here and idx_run() copies its rows to
-        // the host before this call returns (the CPU selector is the HYPER_QWEN4_QSA_SELECT=0 control arm).
-        // A per-row call selects each row on its own sequence in the sparse block below, one row a launch.
-        if (!per_row) idx_run(B, pos, n, host_arm);
+        if (per_row && host_arm) {
+            // The host tier resolves claims on the host, so this call's selection must be down before the
+            // read.  A sync a row would be n syncs a layer; instead each row selects into row 0 of the shared
+            // device buffers, its selection is copied to its own row there, and one copy brings the whole call
+            // down at the end: one sync a call, not one a row.  Each row scores its own sequence's indexer
+            // cache (seq_buf) from its own xn_/xq_ at its own position, exactly as the device route does.
+            // (The HYPER_QWEN4_QSA_SELECT=0 control arm already syncs a row inside idx_run's host selector, so
+            // there the copies batch but the syncs do not: a control run, never the default.)
+            const size_t top = (size_t) qwen4::kQsaTopBlocks;
+            for (int r = 0; r < n; ++r) {
+                Block Bb = B;
+                Bb.idx_pool = (uint8_t*) seq_buf(rows_of_[r].seq, B.idx_pool);
+                float* const save_xn = xn_;
+                void* const save_xq = xq_;
+                long long* const save_at = at_;
+                xn_ = xn_ + (size_t) r * (size_t) n_embd_;
+                if (xq_ != nullptr) xq_ = (uint8_t*) xq_ + (size_t) r * kernels::native_q8_1_bytes(n_embd_);
+                if (at_ != nullptr) at_ = at_ + 2 * (size_t) r;
+                {
+                    Profile::Dev idev(Stage::Idx, st_, 1);
+                    idx_run(Bb, rows_of_[r].pos, 1, false);
+                }
+                xn_ = save_xn;
+                xq_ = save_xq;
+                at_ = save_at;
+                // Row 0's selection already sits in its own row; a later row's is moved up beside it.
+                if (r > 0) {
+                    ck(cudaMemcpyAsync(idx_sel_ + (size_t) r * top, idx_sel_, top * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "qwen4 indexer selection");
+                    ck(cudaMemcpyAsync(idx_tail_ + (size_t) r * 2, idx_tail_, 2 * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "qwen4 indexer tail");
+                }
+            }
+            idx_hsel_.resize((size_t) n * top);
+            idx_htail_.resize((size_t) n * 2);
+            ck(cudaMemcpyAsync(idx_hsel_.data(), idx_sel_, (size_t) n * top * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer selection to the host");
+            ck(cudaMemcpyAsync(idx_htail_.data(), idx_tail_, (size_t) n * 2 * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer tail to the host");
+            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+        } else if (!per_row) {
+            // The host tier reads idx_hsel_ below: the card selector runs here and idx_run() copies its rows to
+            // the host before this call returns (the CPU selector is the HYPER_QWEN4_QSA_SELECT=0 control arm).
+            // A batched head selects each row on its own sequence in the sparse block below, one row a launch.
+            idx_run(B, pos, n, host_arm);
+        }
     }
     const size_t part = (size_t) chunk_ * n_head_ * (size_t) dense_ctx_;
     // The mask kernel's two shape guards are pinned at load, so they are not re-tested here: read_qwen4_shape
@@ -239,17 +286,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
         // function's remainder and they run for every arm.  (A return here skipped both, and the text was
         // garbage at every context above the sparse threshold.)
         if (host_arm) {
-            // Resolve in chunks: one chunk's selection union must fit the slab, so chunk_rows leaves one slot
-            // spare for the trailing block.  Each row's claims are placed in the slab before its attend launch.
             const int ord = B.attn_ord;
-            // The engine's bound sequence: the host tier keys blocks and row tables by sequence, so this
-            // call must resolve (and write) the sequence the engine holds, not a global block id space.
-            // This unit still refuses a second sequence under the host arm (model/qwen4.cpp), so today
-            // bound() is always 0; the call passes the real id so the key is correct the day that lifts.
-            const int seq = bound();
-            int32_t* rs = kv_host_.row_slot(ord, seq);
-            if (rs == nullptr)
-                throw std::runtime_error("the host KV tier has no row table for this attention block");
             std::vector<kv_host::Claim> resolved((size_t) qwen4::kQsaTopBlocks + 1);
             std::vector<int32_t> ext((size_t) qwen4::kQsaTopBlocks + 1);
             // The tier reads the selection here, so idx_run must have filled it on the host.  A card
@@ -259,90 +296,111 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 throw std::runtime_error(
                     "hyper: qwen4exp: the host KV tier needs the indexer selection on the host, but the "
                     "selector ran on the card; HYPER_QWEN4_QSA_SELECT=0 or HYPER_KV_HOST=0 avoids it");
-            // One chunk's selection union must fit this sequence's own slab quota, so chunk_rows leaves
-            // one slot spare for the trailing block.  The quota, not the whole slab, is the bound: a
-            // sequence may only claim inside its range and may only evict its own blocks.
+            // One chunk's selection union must fit the sequence's own slab quota, so chunk_rows leaves one
+            // slot spare for the trailing block.  The quota, not the whole slab, is the bound: a sequence may
+            // only claim inside its range and may only evict its own blocks.
             const int chunk_rows =
                 std::max(1, (kv_host_.slots_per_sequence() - 1) / (qwen4::kQsaTopBlocks + 1));
-            for (int r0 = 0; r0 < n; r0 += chunk_rows) {
-                const int cr = std::min(chunk_rows, n - r0);
-                for (int r = 0; r < cr; ++r) {
-                    const int rr = r0 + r;
-                    const int32_t* rowsel = idx_hsel_.data() + (size_t) rr * (size_t) qwen4::kQsaTopBlocks;
-                    int m = 0;
-                    while (m < qwen4::kQsaTopBlocks && rowsel[m] >= 0) ext[(size_t) m] = rowsel[m], ++m;
-                    // The trailing incomplete block is not in the selection, so hand it to resolve() too.
-                    // sel is authoritative in the tier: every block it names gets all its positions mapped
-                    // to its live slab row (never a stale row left by an earlier eviction).
-                    const int32_t tf = idx_htail_[(size_t) rr * 2], tl = idx_htail_[(size_t) rr * 2 + 1];
-                    if (tl >= tf) ext[(size_t) m++] = tf / 4;
-                    if (m == 0) {
-                        // The dense rule (a prefix shorter than one block): the walk reads the whole prefix.
-                        const int last = (int) ((pos + rr) / 4);
-                        if (last + 1 > (int) ext.size())
-                            throw std::runtime_error("the host KV tier cannot hold a dense selection");
-                        for (int b = 0; b <= last; ++b) ext[(size_t) m++] = b;
+            // A batched head's rows may belong to different sequences, and the tier keys its row table, its
+            // page table and its arena by sequence, so a row resolves on its own sequence's table at its own
+            // position.  A call with no row table keeps the bound sequence and counts up from pos, exactly as
+            // it did before, so m = 1 and a prompt chunk are unchanged.
+            const auto row_seq = [&](int r) { return per_row ? rows_of_[r].seq : bound(); };
+            const auto row_pos = [&](int r) { return per_row ? rows_of_[r].pos : pos + (int64_t) r; };
+            // A chunk is a run of consecutive rows of ONE sequence at consecutive positions: one launch walks
+            // one sequence's row table from the chunk's first position, so a run never spans two sequences and
+            // never carries a gap.  Within the run the chunk is still bounded by the quota above.
+            for (int r0 = 0; r0 < n;) {
+                const int seq = row_seq(r0);
+                int run = 1;
+                while (r0 + run < n && row_seq(r0 + run) == seq && row_pos(r0 + run) == row_pos(r0) + run) ++run;
+                // This sequence's row table: what the sparse read translates a position through.  The tier
+                // refuses a sequence it has no table for, so the refusal names it rather than reading -1 rows.
+                int32_t* rs = kv_host_.row_slot(ord, seq);
+                if (rs == nullptr)
+                    throw std::runtime_error("the host KV tier has no row table for this attention block");
+                for (int c0 = r0; c0 < r0 + run; c0 += chunk_rows) {
+                    const int cr = std::min(chunk_rows, r0 + run - c0);
+                    for (int r = 0; r < cr; ++r) {
+                        const int rr = c0 + r;
+                        const int64_t rp = row_pos(rr);
+                        const int32_t* rowsel = idx_hsel_.data() + (size_t) rr * (size_t) qwen4::kQsaTopBlocks;
+                        int m = 0;
+                        while (m < qwen4::kQsaTopBlocks && rowsel[m] >= 0) ext[(size_t) m] = rowsel[m], ++m;
+                        // The trailing incomplete block is not in the selection, so hand it to resolve() too.
+                        // sel is authoritative in the tier: every block it names gets all its positions mapped
+                        // to its live slab row (never a stale row left by an earlier eviction).
+                        const int32_t tf = idx_htail_[(size_t) rr * 2], tl = idx_htail_[(size_t) rr * 2 + 1];
+                        if (tl >= tf) ext[(size_t) m++] = tf / 4;
+                        if (m == 0) {
+                            // The dense rule (a prefix shorter than one block): the walk reads the whole prefix.
+                            const int last = (int) (rp / 4);
+                            if (last + 1 > (int) ext.size())
+                                throw std::runtime_error("the host KV tier cannot hold a dense selection");
+                            for (int b = 0; b <= last; ++b) ext[(size_t) m++] = b;
+                        }
+                        const int got = kv_host_.resolve(ord, ext.data(), m, 0, (int32_t) rp, ++kv_epoch_, rs,
+                                                         resolved.data(), (int) resolved.size(),
+                                                         kv_host::CallKind::Unknown, 0, seq);
+                        // resolve() resets the page table's overflow count at its own begin_call, so a
+                        // non-zero count here is exactly this row's: a block it could not place either way.
+                        if (kv_host_.page_table(ord, seq).overflow() > 0)
+                            throw std::runtime_error("the host KV tier overflowed its slab at position " +
+                                                     std::to_string(rp) + "; the slab cannot hold this selection");
+                        if (got > (int) resolved.size())
+                            throw std::runtime_error("the host KV tier claimed more blocks than its scratch holds");
+                        for (int c = 0; c < got; ++c)
+                            // kv_place_block() reads the sequence back from the claim's absolute slab slot, so
+                            // it places a block in the arena that owns it.
+                            kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
                     }
-                    const int got = kv_host_.resolve(ord, ext.data(), m, 0, (int32_t) (pos + rr), ++kv_epoch_, rs,
-                                                     resolved.data(), (int) resolved.size(), kv_host::CallKind::Unknown,
-                                                     0, seq);
-                    // resolve() resets the page table's overflow count at its own begin_call, so a
-                    // non-zero count here is exactly this row's: a block it could not place either way.
-                    if (kv_host_.page_table(ord, seq).overflow() > 0)
-                        throw std::runtime_error("the host KV tier overflowed its slab at position " +
-                                                 std::to_string(pos + rr) + "; the slab cannot hold this selection");
-                    if (got > (int) resolved.size())
-                        throw std::runtime_error("the host KV tier claimed more blocks than its scratch holds");
-                    for (int c = 0; c < got; ++c)
-                        // Same seq as row_slot()/resolve() above: kv_place_block() reads the sequence back from
-                        // the claim's absolute slab slot, so it places a block in the arena that owns it.
-                        kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
+                    const int64_t cpos = row_pos(c0);
+                    const size_t rowoff = (size_t) c0 * (size_t) n_head_ * (size_t) head_dim_;
+                    const float* cq = q_ + rowoff;
+                    float* cout = att_ + rowoff;
+                    const int32_t* csel = idx_sel_ + (size_t) c0 * (size_t) qwen4::kQsaTopBlocks;
+                    const int32_t* ctail = idx_tail_ + (size_t) c0 * 2;
+                    const long long* cat = at ? at + 2 * (size_t) c0 : nullptr;
+                    if (opt_.kv_format == KvFmt::kQ4_0) {
+                        if (mma && split)
+                            qwen4::attend_flash_q4_split(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
+                                                        head_dim_, n_head_, n_kv_, attn_scale_, csel,
+                                                        qwen4::kQsaTopBlocks, ctail, cout, flash_scratch_, st_, cat, rs);
+                        else if (mma)
+                            qwen4::attend_flash_q4(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
+                                                   head_dim_, n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks,
+                                                   ctail, cout, st_, cat, rs);
+                        else
+                            qwen4::attend_mask_q4(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
+                                                  head_dim_, n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks,
+                                                  ctail, cout, st_, cat, rs);
+                    } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                        if (mma && split)
+                            qwen4::attend_flash_q8_split(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr,
+                                                        head_dim_, n_head_, n_kv_, attn_scale_, csel,
+                                                        qwen4::kQsaTopBlocks, ctail, cout, flash_scratch_, st_, cat, rs);
+                        else if (mma)
+                            qwen4::attend_flash_q8(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr, head_dim_,
+                                                   n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
+                                                   st_, cat, rs);
+                        else
+                            qwen4::attend_mask_q8(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr, head_dim_,
+                                                  n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
+                                                  st_, cat, rs);
+                    } else {
+                        if (mma && split)
+                            qwen4::attend_flash_f16_split(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_,
+                                                          attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
+                                                          flash_scratch_, st_, cat, rs);
+                        else if (mma)
+                            qwen4::attend_flash_f16(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                    csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
+                        else
+                            qwen4::attend_mask_f16(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                   csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
+                    }
                 }
-                const int64_t cpos = pos + r0;
-                const size_t rowoff = (size_t) r0 * (size_t) n_head_ * (size_t) head_dim_;
-                const float* cq = q_ + rowoff;
-                float* cout = att_ + rowoff;
-                const int32_t* csel = idx_sel_ + (size_t) r0 * (size_t) qwen4::kQsaTopBlocks;
-                const int32_t* ctail = idx_tail_ + (size_t) r0 * 2;
-                const long long* cat = at ? at + 2 * (size_t) r0 : nullptr;
-                if (opt_.kv_format == KvFmt::kQ4_0) {
-                    if (mma && split)
-                        qwen4::attend_flash_q4_split(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
-                                                    head_dim_, n_head_, n_kv_, attn_scale_, csel,
-                                                    qwen4::kQsaTopBlocks, ctail, cout, flash_scratch_, st_, cat, rs);
-                    else if (mma)
-                        qwen4::attend_flash_q4(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
-                                               head_dim_, n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks,
-                                               ctail, cout, st_, cat, rs);
-                    else
-                        qwen4::attend_mask_q4(cq, B.k_quants, B.k_qscales, B.v_quants, B.v_qscales, cpos, cr,
-                                              head_dim_, n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks,
-                                              ctail, cout, st_, cat, rs);
-                } else if (opt_.kv_format == KvFmt::kQ8_0) {
-                    if (mma && split)
-                        qwen4::attend_flash_q8_split(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr,
-                                                    head_dim_, n_head_, n_kv_, attn_scale_, csel,
-                                                    qwen4::kQsaTopBlocks, ctail, cout, flash_scratch_, st_, cat, rs);
-                    else if (mma)
-                        qwen4::attend_flash_q8(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr, head_dim_,
-                                               n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
-                                               st_, cat, rs);
-                    else
-                        qwen4::attend_mask_q8(cq, B.k_codes, B.k_scales, B.v_codes, B.v_scales, cpos, cr, head_dim_,
-                                              n_head_, n_kv_, attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
-                                              st_, cat, rs);
-                } else {
-                    if (mma && split)
-                        qwen4::attend_flash_f16_split(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_,
-                                                      attn_scale_, csel, qwen4::kQsaTopBlocks, ctail, cout,
-                                                      flash_scratch_, st_, cat, rs);
-                    else if (mma)
-                        qwen4::attend_flash_f16(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_, attn_scale_,
-                                                csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
-                    else
-                        qwen4::attend_mask_f16(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_, attn_scale_,
-                                               csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
-                }
+                r0 += run;
             }
         } else {
             // One row's sparse read from a cache pointer set and a position.  The bound path hands it this

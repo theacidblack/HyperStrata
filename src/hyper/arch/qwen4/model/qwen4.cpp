@@ -245,9 +245,17 @@ void Qwen4::alloc_caches() {
                 const int rsv = reserve_mib() > 0 ? reserve_mib() : 1024;
                 const size_t reserve = (size_t) rsv << 20;
                 const size_t spare = free_b > reserve ? free_b - reserve : 0;
+                // Which side of the trade the spare goes to.  The recorded costs say an expert miss costs about 30x
+                // a KV block miss a token while expert coverage is below 70%, so a MiB moved from KV to the
+                // expert cache is worth more than one kept for KV.  HYPER_KV_SLAB_VRAM_FIRST=0 caps KV at the
+                // per-runner floor and hands the rest to the expert cache; the default keeps the owner's rule
+                // (the whole context's KV when it fits).  It is one number, so one same-binary A/B decides it.
+                const char* kv_first_env = std::getenv("HYPER_KV_SLAB_VRAM_FIRST");
+                const bool vram_first = !(kv_first_env && kv_first_env[0] == '0');
+                const size_t cap = vram_first ? needed : std::min(needed, floor_bytes);
                 size_t slab = spare / 2;
                 if (slab < floor_bytes) slab = floor_bytes;
-                if (slab > needed) slab = needed;
+                if (slab > cap) slab = cap;
                 slab_bytes = slab;
                 std::fprintf(stderr,
                              "hyper: kv slab auto: %zu MiB for %d runner(s); the context needs %zu MiB, "

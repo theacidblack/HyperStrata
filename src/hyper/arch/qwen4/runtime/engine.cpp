@@ -298,6 +298,8 @@ Engine::~Engine() {
     vmm_free(stage_map_);
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
+    // The router doorbell's mapped pinned block (runtime/doorbell.cu); the streams above are already drained.
+    doorbell::destroy(doorbell_block_);
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1],
                     ev_hr_, ev_split_})

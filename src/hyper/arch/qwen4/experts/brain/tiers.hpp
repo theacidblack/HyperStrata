@@ -52,6 +52,12 @@ struct Weights {
     float ucb_c = 1.0f;          // UCB constant under the sqrt
     int probation = 256;         // written tokens a P prediction gets before its set is replaced
     int adapt_every = 256;       // tokens between adaptation passes
+    // HYPER_QWEN4_CACHE_DECAY: a second, faster score beside heat.  It is off by default, so every existing
+    // caller keeps the pre-decay behaviour bit for bit.  The half-life is 32 tokens: at 30-50 t/s that is
+    // 0.6-1.0 s, the scale at which a conversation's layer routing shifts, so the latest 32-token window holds
+    // about half the score and a discarded expert is forgotten instead of counting for the whole request.
+    bool decay = false;
+    float decay_half_life = 32.f;
 };
 
 /// One expert's verdict for one adaptation pass.
@@ -135,6 +141,15 @@ public:
     long long clock() const { return clock_; }
     const char* name() const { return "brain"; }
 
+    /// HYPER_QWEN4_CACHE_DECAY: the decayed usage score of one expert, 0 while the arm is off or the expert
+    /// was never routed.  It is bumped once a routed id in observe_layer() and decays by exp2(-rows/half_life)
+    /// in advance(), so it is current on the token that routes and never needs an end-of-request pass.
+    float decay_use(int layer, int expert) const;
+    /// The arm's on state and half-life in written tokens, for the caller's cadence arithmetic.
+    bool decay_on() const { return w_.decay; }
+    float decay_half_life() const { return w_.decay_half_life; }
+    void set_decay(bool on) { w_.decay = on; }
+
     /// The policy numbers this brain was built with (read-only).  The Conductor reads adapt_every from here.
     const Weights& weights() const { return w_; }
 
@@ -203,6 +218,7 @@ private:
     std::vector<int> pred_members_;          // n_layer * n_expert flat storage for every set
     std::vector<int> scratch_;               // n_layer * n_expert, the exploration sort buffer
     std::vector<float> prob_;                // n_layer * n_expert, the per-expert residency EWMA
+    std::vector<float> use_;                 // n_layer * n_expert, HYPER_QWEN4_CACHE_DECAY's decayed usage score
     std::vector<long long> in_flight_;       // n_layer * n_expert, an in-flight prefetch's expiry epoch, -1 = none
     std::vector<int> pred_hits_;             // hits seen by each layer's live prediction set
 

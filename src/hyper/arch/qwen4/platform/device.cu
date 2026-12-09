@@ -121,6 +121,18 @@ int device_cc(int ordinal) {
     return p.major * 10 + p.minor;
 }
 
+bool device_lane_facts(int ordinal, int& cc, int& smem_per_block_optin, int& multiprocessors) {
+    cudaDeviceProp p{};
+    if (ordinal < 0 || ordinal >= device_count() || cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    cc = p.major * 10 + p.minor;
+    smem_per_block_optin = (int) p.sharedMemPerBlockOptin;
+    multiprocessors = p.multiProcessorCount;
+    return true;
+}
+
 std::string gpu_arch_problem(int ordinal) {
     return cuda_arch_problem(ordinal);
 }

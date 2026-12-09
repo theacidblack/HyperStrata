@@ -6,6 +6,7 @@
 // included unchanged from the same tree.
 #include "kernels/iq/iq_kernels.hpp"
 #include "platform/sm75_series.hpp"
+#include "platform/device.hpp"
 #include "kernels/native/native_mmvq.hpp"
 #include "kernels/misc/gfx_arch.hpp"
 #include "kernels/misc/dp4a.hpp"
@@ -2998,9 +2999,11 @@ int exp_mode() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return kExpModeDefault;
     if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        // The card's capability comes from the platform resolver; which expert mode a lane runs stays a
+        // tuning gate here, and an unknown lane keeps the CUDA layout (kExpModeDefault).
+        const int cc = hyper::core::device_cc(dev);
+        if (cc < 0) return kExpModeDefault;
+        const int major = cc / 10, minor = cc % 10;
         const char* sm70 = std::getenv("HYPER_SM70_TABLE");   // PR 1401: Volta's mode 8 is opt-in until confirmed on a V100
         // Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise equal on the model's layers, the down
         // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); HYPER_SM60_TABLE=0 keeps the CUDA layout
@@ -3028,11 +3031,11 @@ int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
 int sm75_down_em(int em0, int64_t cap_groups) {
     if (em0 != 4 || g_exp_mode >= 0 || std::getenv("HYPER_EXP_MODE") != nullptr || cap_groups <= 30) return em0;
-    int dev = 0, major = 0, minor = 0;
+    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return em0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return hyper::is_sm75(major, minor) ? 0 : em0;
+    const int cc = hyper::core::device_cc(dev);
+    if (cc < 0) return em0;
+    return hyper::is_sm75(cc / 10, cc % 10) ? 0 : em0;
 }
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }

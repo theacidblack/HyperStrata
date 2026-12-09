@@ -22,9 +22,13 @@ namespace hyper::core {
 
 /// A kernel tier a lane either has or has not.
 enum class Feature : int {
-    flash = 0,     ///< flash attention for a prompt batch, q4_0/q8_0/fp16 (also the decode kernels' floor)
-    mma_fp16 = 1,  ///< fp16 tensor cores
-    mma_int8 = 2,  ///< int8 tensor cores
+    flash = 0,          ///< flash attention for a prompt batch, q4_0/q8_0/fp16 (also the decode kernels' floor)
+    mma_fp16 = 1,       ///< fp16 tensor cores
+    mma_int8 = 2,       ///< int8 tensor cores
+    gdn_mma = 3,        ///< the fitted GDN prefill schedule (whole-head / slice32); elsewhere gdn_single
+    argmax_rows = 4,    ///< the one-block per-token greedy argmax; sm_90+ has its own cluster kernel instead
+    nvfp4_halves = 5,   ///< the NVFP4 prompt tile decoded to fp16 halves (opt-in); elsewhere the LUT tiles
+    nvfp4_fp4 = 6,      ///< NVFP4 x NVFP4 on the FP4 tensor cores (opt-in); elsewhere int8 tiles
 };
 
 /// One supported lane, by the compute capability its kernels are built for.  A `false` feature has only the
@@ -34,22 +38,26 @@ struct LaneRules {
     bool flash;
     bool mma_fp16;
     bool mma_int8;
+    bool gdn_mma;
+    bool argmax_rows;
+    bool nvfp4_halves;
+    bool nvfp4_fp4;
 };
 
 /// The lanes this engine builds, from docs/GPU_LANES.md.  Kept in capability order; lane 121 (DGX Spark) is
 /// refused at load, so it has no tensor-core tier here.
 inline constexpr LaneRules kLaneRules[] = {
-    {60, false, false, false},   // Pascal
-    {61, false, false, false},   // Pascal consumer
-    {70, false, false, false},   // Volta
-    {75, false, true, false},    // Turing: fp16 tensor cores, no flash and no int8
-    {80, true, true, true},      // Ampere
-    {86, true, true, true},      // Ampere consumer
-    {89, true, true, true},      // Ada
-    {90, true, true, true},      // Hopper
-    {100, true, true, true},     // Blackwell
-    {103, true, true, true},     // Blackwell Ultra
-    {120, true, true, true},     // Blackwell consumer
+    {60, false, false, false, false, false, false, false},   // Pascal
+    {61, false, false, false, false, false, false, false},   // Pascal consumer
+    {70, false, false, false, false, false, false, false},   // Volta
+    {75, false, true, false, false, false, false, false},    // Turing: fp16 tensor cores, no flash and no int8
+    {80, true, true, true, false, true, false, false},       // Ampere
+    {86, true, true, true, true, true, true, false},         // Ampere consumer
+    {89, true, true, true, true, true, false, false},        // Ada
+    {90, true, true, true, false, false, false, false},      // Hopper
+    {100, true, true, true, false, false, false, false},     // Blackwell
+    {103, true, true, true, false, false, false, false},     // Blackwell Ultra
+    {120, true, true, true, true, false, false, true},       // Blackwell consumer
 };
 
 /// The KV formats every lane implements on the portable tier.  The store and the read are plain CUDA, so this
@@ -99,6 +107,10 @@ inline bool feature_on(Feature f, const LaneRules* lane, TierFlags flags) {
         case Feature::flash: return lane->flash;
         case Feature::mma_fp16: return lane->mma_fp16;
         case Feature::mma_int8: return lane->mma_int8;
+        case Feature::gdn_mma: return lane->gdn_mma;
+        case Feature::argmax_rows: return lane->argmax_rows;
+        case Feature::nvfp4_halves: return lane->nvfp4_halves;
+        case Feature::nvfp4_fp4: return lane->nvfp4_fp4;
     }
     return false;
 }

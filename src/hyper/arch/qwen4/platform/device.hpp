@@ -67,6 +67,12 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 // listing can name the lane of every card on the machine.
 int device_cc(int ordinal);
 
+// The three cudaDeviceProp facts a kernel-selection adapter needs, read once and without changing the
+// current device: the lane (86), the opt-in shared memory a block may take, and the SM count.  false
+// when the runtime cannot describe the card.  This is the one door for those reads; a kernel file asks
+// here instead of owning a cudaDeviceProp read of its own.
+bool device_lane_facts(int ordinal, int& cc, int& smem_per_block_optin, int& multiprocessors);
+
 // HYPER_PRIMARY_DEVICE (generate.cpp): the ordinal the engine's own session runs on; 0 = the runtime's first
 // visible device (upstream's behavior).  The Windows CUDA runtime enumerates the cards in a fixed order no
 // CUDA_VISIBLE_DEVICES list can change (it only filters), so a PC whose faster card comes second could not run

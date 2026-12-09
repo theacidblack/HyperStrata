@@ -2843,6 +2843,53 @@ if(HYPER_BUILD_TESTS)
   add_executable(qwen4_ple_test tests/core/qwen4_ple_test.cpp src/hyper/arch/qwen4/ple/qwen4_ple.cpp)
   target_include_directories(qwen4_ple_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   add_test(NAME qwen4_ple_test COMMAND qwen4_ple_test)
+  # D3: the PLE read split into issue()/collect() behind HYPER_QWEN4_PLE_SPLIT, with today's blocking
+  # gather as the fallback arm.  One token in flight per table, and both arms decode the same floats.
+  # Host only, synthetic 72-byte rows in the temp folder.  Links the four ple sources the reader needs.
+  add_executable(qwen4_ple_split_test tests/engines/qwen4/host/ple_split_test.cpp
+                                      src/hyper/arch/qwen4/ple/qwen4_ple.cpp
+                                      src/hyper/arch/qwen4/ple/reader/qwen4_ple_reader.cpp
+                                      src/hyper/arch/qwen4/ple/prefetch/qwen4_ple_prefetch.cpp
+                                      src/hyper/arch/qwen4/ple/block/qwen4_ple_block.cpp)
+  target_include_directories(qwen4_ple_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
+  add_test(NAME qwen4_ple_split_test COMMAND qwen4_ple_split_test)
+  # The router doorbell's bookkeeping and every arm it must turn down, host only: the flag parse, the
+  # publish/fallback predicates, the bounded wait and its give-up.  The device kernels need a card.
+  add_executable(doorbell_test tests/engines/qwen4/host/doorbell_test.cpp)
+  target_include_directories(doorbell_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME doorbell_test COMMAND doorbell_test)
+  # The Qwen4 tier registry is the only place a lane's optional kernel tier is written down, and
+  # gdn_mma_arch asks it instead of testing a captured architecture.  Host only: a synthetic lane feeds
+  # the resolver, so a lane this machine lacks is still covered.
+  add_executable(qwen4_lane_tier_test tests/engines/qwen4/host/qwen4_lane_tier_test.cpp
+                                      src/hyper/arch/qwen4/platform/gpu_lane.cpp)
+  target_include_directories(qwen4_lane_tier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME qwen4_lane_tier_test COMMAND qwen4_lane_tier_test)
+  # The MTP draft head scored on a bounded candidate row set instead of the whole vocabulary head:
+  # the builder's order, cap and minimum, the -INFINITY mask that makes an untouched row unsamplable,
+  # and the full-head fallback arms.  Host only.
+  add_executable(head_subset_test tests/engines/qwen4/host/head_subset_test.cpp)
+  target_include_directories(head_subset_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME head_subset_test COMMAND head_subset_test)
+  # The expert cache updated during generation: a 32-token decayed usage score, a re-rank cadence that never
+  # evicts an expert the near layers are about to read, and the arm off leaving the placement untouched.
+  add_executable(cache_decay_test tests/engines/qwen4/host/cache_decay_test.cpp
+                                   src/hyper/arch/qwen4/experts/brain/conductor.cpp
+                                   src/hyper/arch/qwen4/experts/brain/tiers.cpp
+                                   src/hyper/arch/qwen4/experts/brain/preload.cpp
+                                   src/hyper/arch/qwen4/experts/brain/activation.cpp)
+  target_include_directories(cache_decay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME cache_decay_test COMMAND cache_decay_test)
+  # The decode token's wait census: the waits that remain are written down, and a new one on the token path
+  # fails the test.  Also pins the reused scratch buffers and the load-time flag reads.  Source reading only.
+  add_executable(latency_census_test tests/engines/qwen4/host/latency_census_test.cpp)
+  target_include_directories(latency_census_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME latency_census_test COMMAND latency_census_test)
+  # The QSA selection doorbell's gate, bounded poll and give-up: a selection is read only after its event
+  # answered, and an unanswered one takes today's blocking wait instead of a stale row.  Host only.
+  add_executable(sel_doorbell_test tests/engines/qwen4/host/sel_doorbell_test.cpp)
+  target_include_directories(sel_doorbell_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME sel_doorbell_test COMMAND sel_doorbell_test)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties
@@ -2851,7 +2898,7 @@ if(HYPER_BUILD_TESTS)
   # Qwen4's sparse attention (attend_mask_q4) against attend() with an empty selection, and against doubles;
   # needs a card
   add_executable(qwen4_attend_mask_test tests/engines/qwen4/model/qwen4_attend_mask_test.cu src/hyper/arch/qwen4/attention/qwen4_attend_mask.cu
-                                       src/hyper/kernels.cu)
+                                       src/hyper/arch/qwen4/kernels/misc/kernels.cu)
   target_include_directories(qwen4_attend_mask_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                             ${_hyper_gpu_include_directories})

@@ -50,6 +50,7 @@ Brain::Brain(int n_layer, int n_expert, Weights w) {
     scratch_.assign(n, 0);
     pred_members_.assign(n, 0);
     prob_.assign(n, 0.f);
+    use_.assign(n, 0.f);
     in_flight_.assign(n, -1);
     seen_.reserve(n);
     layer_visits_.assign((std::size_t) n_layer_, 0);
@@ -82,6 +83,12 @@ float Brain::score_of(int layer, int expert) const {
     return score_slot(slot_[(std::size_t) index_of(layer, expert)], layer);
 }
 
+float Brain::decay_use(int layer, int expert) const {
+    if (!w_.decay) return 0.f;
+    if (layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) return 0.f;
+    return use_[(std::size_t) index_of(layer, expert)];
+}
+
 void Brain::observe(int layer, const int* ids, int n, int rows) {
     if (layer < 0 || layer >= n_layer_) return;
     advance(rows);
@@ -93,6 +100,12 @@ void Brain::advance(int rows) {
     if (rows > 0) {
         const float factor = std::exp2(-(float) rows / std::max(half_, 1.f));
         for (int idx : seen_) slot_[(std::size_t) idx].heat *= factor;
+        // The decay arm ages its own score at the half-life it was given, independent of the adaptive heat
+        // half-life: a fixed 32-token window is the point of the arm, so it must not inherit a 2,048-token half.
+        if (w_.decay) {
+            const float df = std::exp2(-(float) rows / std::max(w_.decay_half_life, 1.f));
+            for (int idx : seen_) use_[(std::size_t) idx] *= df;
+        }
         // 2. advance the written-token clock.
         clock_ += (long long) rows;
     }
@@ -132,6 +145,7 @@ void Brain::observe_layer(int layer, const int* ids, int n, int rows) {
             }
         }
         s.heat += 1.f;
+        if (w_.decay) use_[(std::size_t) idx] += 1.f;
         if (s.visits < 0x3fffffff) ++s.visits;
         s.last_hit = clock_;
         if (s.hit_since_pass < 255) ++s.hit_since_pass;

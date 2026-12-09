@@ -20,6 +20,7 @@
 #include "artifact/gguf_reader.hpp"
 #include "experts/expert_policy.hpp"
 #include "runtime/expert_prefetch.hpp"
+#include "runtime/doorbell.hpp"
 #include "kernels/mmq/mmq.hpp"
 #include "kernels/misc/kernels.hpp"
 #include "runtime/net_load/classes.hpp"
@@ -715,11 +716,15 @@ protected:
     /// reads a row's sequence even when the head is not batched; else null.  snap: for the first of a sequence's two
     /// rows, where every recurrent layer leaves the state after it (at its place in state_, as a window's snapshots),
     /// for keep_step() to go back to; else null.
+    /// Public: the decode path's reused row buffers (decode.cpp, graphs.cpp) live outside the class so a call makes
+    /// no heap allocation, and they must name this type.
+public:
     struct Row {
         int seq;
         int64_t pos;
         float* snap = nullptr;
     };
+protected:
     const Row* rows_of_ = nullptr;
     int n_rows_of_ = 0;
     /// p, a place in the bound sequence's recurrent state, at the same place in sequence s's.
@@ -1046,6 +1051,12 @@ protected:
     void* blas_ = nullptr; ///< cuBLAS on st_
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
+    // HYPER_QWEN4_DOORBELL=1: the router publishes its scores and the experts' input into mapped pinned memory and
+    // moe()'s fence reads them by polling the ready word instead of synchronising ev_.  Off, the copy2 + ev_ path
+    // runs unchanged.  See runtime/doorbell.hpp for the two references this takes its structure from.
+    doorbell::State doorbell_;
+    doorbell::Block doorbell_block_;
+    uint32_t doorbell_pending_ = 0;  ///< the published step moe()'s fence must read; 0: none published
     std::vector<void*> dev_allocs_, host_allocs_;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and

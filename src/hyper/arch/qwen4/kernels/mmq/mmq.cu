@@ -4,6 +4,8 @@
 
 #include "kernels/mmq/mmq_tile.hpp"
 
+#include "platform/gpu_tier.hpp"
+
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
@@ -44,7 +46,9 @@ bool nvfp4_fp4(int cc) {
         const char* v = std::getenv("HYPER_PREFILL_NVFP4");
         return v != nullptr && std::string(v) == "w4a4";
     }();
-    return asked && cc == GGML_CUDA_CC_BLACKWELL;
+    // `cc` is the ggml form (1200); the FP4 tensor-core row is the tier registry's nvfp4_fp4 (lane 120).
+    return asked && hyper::core::feature_on(hyper::core::Feature::nvfp4_fp4, hyper::core::lane_rules(cc / 10),
+                                            hyper::core::TierFlags{});
 }
 
 // The float each row of NVFP4's FP4 rows carries (quantize_mmq_fp4_cuda's scale) goes behind the blocks and the

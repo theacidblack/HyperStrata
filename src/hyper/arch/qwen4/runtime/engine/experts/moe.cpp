@@ -11,6 +11,7 @@
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
 #include "runtime/engine/experts/card_route.hpp"
+#include "runtime/engine/experts/cpu_post.hpp"
 #include "experts/qwen4_row_table.hpp"
 #include "experts/brain/heat_map.hpp"
 
@@ -77,6 +78,10 @@
 namespace hyper {
 
 static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
+
+// HYPER_QWEN4_CPU_POST is read once here, when the engine's code loads, so no token loop ever
+// calls getenv.  Off (the default) leaves the deferred post in its old place, byte for byte.
+[[maybe_unused]] const bool kCpuPostRead = cpu_post::enabled();
 
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
@@ -212,7 +217,29 @@ void Engine::moe_router(const Layer& L, int n) {
     // d layers from here" into a deadline.  Arm off: not written, because nothing reads it.
     if (schedule_on_) sched_layer_ = (int) (&L - layers_.data());
     router_scores(L, n);
-    copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+    // HYPER_QWEN4_DOORBELL=1: the router's scores and the experts' input go to mapped pinned memory and moe()'s
+    // fence polls one word instead of synchronising ev_.  Only a decode-sized, eager, non-read-ahead call publishes:
+    // a prompt batch does not fit the mapped block, a recorded launch would bake one step's `want`, and the
+    // read-ahead copy below is ordered by ev_ alone, so its layer keeps the event.  Everything else is copy2, as
+    // today.  Structure from Basalt decode/layer.cpp "THE DOORBELL"; the give-up arm is this engine's.
+    bool published = false;
+    if (doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_)) {
+        // A publication moe() never consumed (the layer routed on the card) is released here, before the next ring,
+        // so the device does not wait for a reader that will never come.
+        if (doorbell_pending_ != 0) {
+            *doorbell_block_.h_sense = doorbell_pending_;
+            *doorbell_block_.h_giveup = 0;
+            doorbell_.consumed = doorbell_pending_;
+            doorbell_pending_ = 0;
+        }
+        doorbell_.step += 1;
+        const uint32_t want = doorbell_.consumed;
+        *doorbell_block_.h_giveup = 0;
+        doorbell::publish_router(doorbell_block_, rl_, xn_, n, st_, want, doorbell_.step);
+        doorbell_pending_ = doorbell_.step;
+        published = true;
+    }
+    if (!published) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
     if (prefetch_k_ <= 0 || block_pass_ || n > 16) return;
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
@@ -236,8 +263,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const bool timed = moe_time_on();
     // kFamilies moe_pipeline: the CPU experts are posted here and joined in moe_add(), so this thread is free to
     // enqueue what comes next.  A window's halves take moe() on two threads at once and a prompt batch goes through
-    // moe_rows(); both keep the blocking path.
-    const bool pipe = moe_pipeline_ && !block_pass_ && first == nullptr && n <= kCpuRows && !(windowed_ && halves_);
+    // moe_rows(); both keep the blocking path.  HYPER_QWEN4_CPU_POST=1 asks for the post at the earliest point the
+    // layer's ids and rows exist (cpu_post.hpp); unset keeps the deferred point below.
+    const cpu_post::Plan post_plan = cpu_post::plan(moe_pipeline_, block_pass_, first != nullptr, n, kCpuRows,
+                                                    windowed_ && halves_, kCpuPostRead);
+    const bool pipe = post_plan.defer;
+    const bool early_post = post_plan.early;
     moe_pipeline_drain();   // the layer before's posted job, if a caller ever left one: no-op in the ordinary flow
     // HYPER_EXPERT_FLOOR: the call's first MoE layer opens the bound sequence's routing pass, so re-mark its
     // remembered set before any expert of this pass is chosen.  The floor has to hold on every MoE path, or a
@@ -269,17 +300,46 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const auto fence = [&]() {
         if (fenced) return;
         fenced = true;
-        if (router_spin) {
-            for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
-                if (spins < 20000ul) {
-                    _mm_pause();
-                } else {
-                    SwitchToThread();
-                }
+        // HYPER_QWEN4_DOORBELL=1: the router published its scores and the experts' input into the mapped block, so
+        // there is no copy on ev_ to wait for and no cudaEventSynchronize.  The host polls the device's ready word,
+        // bounded; a give-up (or a block that was never eligible) falls back to the event and a plain D2H copy, the
+        // exact bytes copy2 would have left.  Either way the consumed word is raised so the device may reuse the
+        // block.  See runtime/doorbell.hpp.
+        bool served = false;
+        if (doorbell_pending_ != 0) {
+            const uint32_t want = doorbell_pending_;
+            bool got = false;
+            if (doorbell::engaged(doorbell_, doorbell_block_, n))
+                got = doorbell::wait_ready(doorbell_block_.h_ready, want, doorbell::kSpinBound,
+                                           [] { hyper::platform::cpu_relax(); });
+            if (got && *doorbell_block_.h_giveup == 0) {
+                std::memcpy(h_rl_, doorbell_block_.h_rl, (size_t) n * n_expert_ * sizeof(float));
+                std::memcpy(h_x_, doorbell_block_.h_x, (size_t) n * n_embd_ * sizeof(float));
+            } else {
+                ++doorbell_.giveups;   // the bounded wait missed, or the device gave up: take the event arm
+                ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+                ck(cudaMemcpy(h_rl_, rl_, (size_t) n * n_expert_ * sizeof(float), cudaMemcpyDeviceToHost), "router");
+                ck(cudaMemcpy(h_x_, xn_, (size_t) n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost), "router");
             }
-            (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
-        } else {
-            ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+            *doorbell_block_.h_giveup = 0;
+            *doorbell_block_.h_sense = want;   // consumed: the device may ring the block again
+            doorbell_.consumed = want;
+            doorbell_pending_ = 0;
+            served = true;
+        }
+        if (!served) {
+            if (router_spin) {
+                for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
+                    if (spins < 20000ul) {
+                        _mm_pause();
+                    } else {
+                        SwitchToThread();
+                    }
+                }
+                (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+            } else {
+                ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+            }
         }
         // Measured from the top of moe(), not from this call, so the wait figure stays comparable between the
         // arm and its control: both report how long the host was stalled after the router's copy was enqueued.
@@ -355,6 +415,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         int32_t host_e[kCpuRows * kMaxUsed], host_k[kCpuRows * kMaxUsed];   // a host entry's expert and its place
         float host_rel[kCpuRows * kMaxUsed];   // and its weight's share of its token's experts' weight
         int n_host = 0, n_cached = 0;
+        // The post's late marks and the pool wait.  Declared here because the early arm builds
+        // them before the split lane; the off arm still builds them after the launches.
+        uint8_t late[kCpuRows * kMaxUsed];
+        bool any_late = false;
         for (int t = 0; t < m; ++t) {
             int ids[kMaxUsed];
             float w[kMaxUsed];
@@ -514,6 +578,67 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         stats_.gpu_experts += n_cached + n_split;
         stats_.cpu_experts += n_host;
+        // The post's inputs: the read-ahead queue for every routed expert whose bytes are still in
+        // flight, and the late marks that decide which products go last.  Nothing here reads a card
+        // result, so the early arm may build them before the split lane and the launches.
+        const auto prepare = [&]() -> std::function<void(const uint8_t*)> {
+            for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+            any_late = false;
+            for (int i = 0; i < n_host && pool_; ++i) {
+                const size_t v = pool_slot_of(il, host[i].gate);
+                late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
+                any_late = any_late || late[i];
+                // HYPER_MOE_TIME: the overlap book.  A host expert whose pool slot is already filled (state 0) was read
+                // ahead by an earlier layer's pool_ahead() or is still resident from an earlier token, so its bytes hid
+                // under card compute: an overlap_hit.  One whose slot is still being read (state 1/2), whether from the
+                // read-ahead or from pool_take()'s own fresh claim this layer, makes the pass wait: an overlap_miss.
+                if (timed && v != SIZE_MAX) {
+                    if (late[i]) g_overlap_miss.fetch_add(1, std::memory_order_relaxed);
+                    else g_overlap_hit.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            // A read that failed is made once more by one of the waiting threads, then through the mapping.  il is
+            // taken by value: the pipeline keeps this lambda past this call, and the parameter would be gone.
+            return std::function<void(const uint8_t*)>([&, il, timed](const uint8_t* gate) {
+                const size_t v = pool_slot_of(il, gate);
+                uint8_t st;
+                const bool timing = timed && pool_state_[v].load(std::memory_order_acquire) != 0;
+                const Clock::time_point w0 = timing ? Clock::now() : Clock::time_point{};
+                while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
+                    if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
+                        const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
+                        PoolRead r{e, (int32_t) v, false};
+                        pool_read(L, r);
+                        if (!r.ok) {
+                            uint8_t* p = pool_at(v);
+                            std::memcpy(p, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                            std::memcpy(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                            std::memcpy(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+                        }
+                        pool_state_[v].store(0, std::memory_order_release);
+                        break;
+                    }
+                    if (!pool_help()) std::this_thread::yield();
+                }
+                // HYPER_MOE_TIME: the wall a pass waited on this expert's bytes after it was needed: the exposed host
+                // read that the read-ahead was meant to hide.
+                if (timing)
+                    g_overlap_wait_us.fetch_add((long long) (ms_since(w0) * 1e3), std::memory_order_relaxed);
+            });
+        };
+        const auto do_post = [&](const std::function<void(const uint8_t*)>& wait, Clock::time_point start) {
+            // The job outlives this call: it owns copies of host[] and late[], and the wait lambda (which reads only
+            // engine state and the gate pointer it is handed).  h_x_ and cpu are not touched again before moe_add().
+            pipe_out_ = h_cpu_ + (size_t) at * e_row;
+            pipe_t0_ = start;
+            pipe_job_ = cpu_experts_post(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type,
+                                         n_embd_, n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, pipe_out_,
+                                         any_late ? late : nullptr, wait, 0.f, 0.f);
+        };
+        // HYPER_QWEN4_CPU_POST=1: the layer's ids and its input rows exist here, so the workers start
+        // while this thread still copies the split experts and hands the cached experts to the card.
+        std::function<void(const uint8_t*)> wait;
+        if (early_post && n_host > 0) do_post(prepare(), Clock::now());
         // The launches cost this thread more than they cost the card, so each one less counts.  The cached experts
         // go kSlots at a time, a launch a stage for all of them: gate and up, the activation, its quantization,
         // down.  Then one launch adds up to kSumRows of them into their tokens' rows, in the order they came.  A
@@ -667,70 +792,22 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             add_scaled(sum, n_split, n_embd_, st_);
         }
         t0 = Clock::now();
-        // In the pipeline the launches are handed to the card here, on this thread, before the CPU work is posted:
-        // everything on st_ is then in order, and the cached experts' kernels run beside the workers' products.
+        // In the deferred path the launches are handed to the card here, on this thread, before the CPU work is
+        // posted: everything on st_ is then in order, and the cached experts' kernels run beside the workers'
+        // products.  The early arm has already posted, ahead of the split lane.
         if (pipe && n_cached > 0) launch();
         const std::function<void()>* meanwhile =
             pipe ? nullptr : (n_cached > 0 || (first && at == 0) ? &launch : nullptr);
-        // The experts still being read (missed now, or read ahead and not there yet) are computed last, by
-        // cpu_experts(), and the others meanwhile: read before them, a call's reads held its whole CPU part up.
-        uint8_t late[kCpuRows * kMaxUsed];
-        bool any_late = false;
-        for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
-        for (int i = 0; i < n_host && pool_; ++i) {
-            const size_t v = pool_slot_of(il, host[i].gate);
-            late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
-            any_late = any_late || late[i];
-            // HYPER_MOE_TIME: the overlap book.  A host expert whose pool slot is already filled (state 0) was read
-            // ahead by an earlier layer's pool_ahead() or is still resident from an earlier token, so its bytes hid
-            // under card compute: an overlap_hit.  One whose slot is still being read (state 1/2), whether from the
-            // read-ahead or from pool_take()'s own fresh claim this layer, makes the pass wait: an overlap_miss.
-            if (timed && v != SIZE_MAX) {
-                if (late[i]) g_overlap_miss.fetch_add(1, std::memory_order_relaxed);
-                else g_overlap_hit.fetch_add(1, std::memory_order_relaxed);
+        if (!early_post) {
+            wait = prepare();
+            if (pipe) {
+                do_post(wait, t0);
+            } else {
+                cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
+                            n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, cpu, meanwhile,
+                            any_late ? late : nullptr, &wait, expert_situ_b_, expert_situ_lb_);
+                stats_.cpu_ms += ms_since(t0);
             }
-        }
-        // A read that failed is made once more by one of the waiting threads, then through the mapping.  il is
-        // taken by value: the pipeline keeps this lambda past this call, and the parameter would be gone.
-        const std::function<void(const uint8_t*)> wait = [&, il, timed](const uint8_t* gate) {
-            const size_t v = pool_slot_of(il, gate);
-            uint8_t st;
-            const bool timing = timed && pool_state_[v].load(std::memory_order_acquire) != 0;
-            const Clock::time_point w0 = timing ? Clock::now() : Clock::time_point{};
-            while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
-                if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
-                    const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
-                    PoolRead r{e, (int32_t) v, false};
-                    pool_read(L, r);
-                    if (!r.ok) {
-                        uint8_t* p = pool_at(v);
-                        std::memcpy(p, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                        std::memcpy(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-                        std::memcpy(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-                    }
-                    pool_state_[v].store(0, std::memory_order_release);
-                    break;
-                }
-                if (!pool_help()) std::this_thread::yield();
-            }
-            // HYPER_MOE_TIME: the wall a pass waited on this expert's bytes after it was needed: the exposed host
-            // read that the read-ahead was meant to hide.
-            if (timing)
-                g_overlap_wait_us.fetch_add((long long) (ms_since(w0) * 1e3), std::memory_order_relaxed);
-        };
-        if (pipe) {
-            // The job outlives this call: it owns copies of host[] and late[], and the wait lambda (which reads only
-            // engine state and the gate pointer it is handed).  h_x_ and cpu are not touched again before moe_add().
-            pipe_out_ = cpu;
-            pipe_t0_ = t0;
-            pipe_job_ = cpu_experts_post(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type,
-                                         n_embd_, n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, cpu,
-                                         any_late ? late : nullptr, wait, 0.f, 0.f);
-        } else {
-            cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
-                        n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, cpu, meanwhile,
-                        any_late ? late : nullptr, &wait, expert_situ_b_, expert_situ_lb_);
-            stats_.cpu_ms += ms_since(t0);
         }
         pool_reads_.clear();
     }

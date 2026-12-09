@@ -572,12 +572,18 @@ int run() {
     K.scales.resize(size_t(kRows) * (kWidth / 32));
     V.quants.resize(size_t(kRows) * (kWidth / 2));
     V.scales.resize(size_t(kRows) * (kWidth / 32));
+    // K and V block scales are drawn independently here, as a real cache's are: a value block's scale is
+    // its own, never the key block's.  The empty-selection case in dense_check() is the one the historical
+    // failure lived in (sparse vs dense with no selection, 0.03-0.06 against a 2e-2 room).  With the old
+    // near-equal 0.05 +- 0.001 patterns the two caches' scales differ by only ~4-20%, so decoding V with K's
+    // scales hid under that bound and this case guarded nothing.  Independent scales in [0.5, 1.5]/40 make the
+    // same swap a whole-value error, so the empty-selection comparison now fails loudly if it returns.
     std::mt19937 krng(31);
     for (size_t i = 0; i < K.quants.size(); ++i) K.quants[i] = (uint8_t) (krng() & 0xFFu);
-    for (size_t i = 0; i < K.scales.size(); ++i) K.scales[i] = __half_as_ushort(__float2half(0.05f + 0.001f * (float) (i % 7)));
+    for (size_t i = 0; i < K.scales.size(); ++i) K.scales[i] = __half_as_ushort(__float2half((float) (0.5 + uniform(krng)) / 40.f));
     std::mt19937 vrng(37);
     for (size_t i = 0; i < V.quants.size(); ++i) V.quants[i] = (uint8_t) (vrng() & 0xFFu);
-    for (size_t i = 0; i < V.scales.size(); ++i) V.scales[i] = __half_as_ushort(__float2half(0.05f + 0.001f * (float) (i % 11)));
+    for (size_t i = 0; i < V.scales.size(); ++i) V.scales[i] = __half_as_ushort(__float2half((float) (0.5 + uniform(vrng)) / 40.f));
 
     float* dq = upload(q);
     uint8_t* kq = upload(K.quants);

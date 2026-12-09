@@ -629,6 +629,10 @@ void PleTable::close() {
     impl_->fault_mode = 0;
     impl_->fault_pending = false;
     impl_->last_error.clear();
+    impl_->split_outstanding = false;
+    impl_->split_pending = false;
+    impl_->split_rows.clear();
+    impl_->split_decoded.clear();
 }
 
 bool PleTable::open(const std::string& path, const PleTableMeta& meta, size_t cache_bytes, std::string& err) {
@@ -675,6 +679,19 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     const char* fault_env = std::getenv("HYPER_QWEN4_PLE_FAULT");
     im.fault_mode = fault_env != nullptr && fault_env[0] == '2' ? 2 : (fault_env != nullptr && fault_env[0] == '1' ? 1 : 0);
     im.fault_pending = false;  // armed after the probe, so open's own read is never the injected batch
+    // D3: the split read is opt-in; unset keeps today's path exactly (issue() gathers, collect() copies out).
+    // The keep-alive is off by default (0); it is read once here, never on the read path.
+    const char* split_env = std::getenv("HYPER_QWEN4_PLE_SPLIT");
+    im.split_armed = split_env != nullptr && split_env[0] == '1';
+    im.split_outstanding = false;
+    im.split_pending = false;
+    im.split_rows.clear();
+    im.split_decoded.clear();
+    const char* ka_env = std::getenv("HYPER_PLE_KEEPALIVE_MS");
+    im.keepalive_ms = ka_env != nullptr ? std::atoi(ka_env) : 0;
+    if (im.keepalive_ms < 0) im.keepalive_ms = 0;
+    im.keepalive_ok = true;
+    im.keepalive_last = std::chrono::steady_clock::now();
     const char* mmap_env = std::getenv("HYPER_PLE_MMAP");
     // The constant decides unless the operator names one: mapped IS the default (kPleMmapDefault = true, in
     // ple/qwen4_ple.hpp), so unset means map; HYPER_PLE_MMAP=0 selects the positioned reads (the A/B control),
@@ -937,6 +954,27 @@ bool PleTable::ahead(const uint32_t* rows, int n) {
     }
     im.last_error.clear();
     return true;
+}
+
+// D3 keep-alive: one 4 KiB page of the table, read so an NVMe that has been idle does not spin down and
+// stall the next scattered read.  `issue()` calls it only after keepalive_ms with no PLE read, and only when
+// no batch is outstanding, so it can never clobber an in-flight positioned slot.  A failed read returns
+// false and the caller disables the arm; it never fails a token.
+bool PleTable::Impl::keepalive_read() {
+    if (!opened || file_size < kPlePageBytes) return false;
+    const int64_t first = meta.file_offset();
+    if (first < 0 || (uint64_t) first >= file_size) return false;
+    const uint64_t page = (uint64_t) first / (uint64_t) kPlePageBytes;
+    if (mapped) {
+        if (map_base == nullptr || page * (uint64_t) kPlePageBytes >= file_size) return false;
+        touch_page(page);   // the fault is the read; the page stays in the OS cache, never private RAM
+        return true;
+    }
+    uint64_t off = page * (uint64_t) kPlePageBytes;
+    if (off + kPlePageBytes > file_size) off = file_size - kPlePageBytes;
+    uint32_t len = (uint32_t) kPlePageBytes;
+    std::string err;
+    return read_batch(&off, &len, 1, err);
 }
 
 }  // namespace hyper::qwen4

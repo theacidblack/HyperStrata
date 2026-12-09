@@ -1002,6 +1002,12 @@ void Engine::load(const Options& o) {
     fill_expert_cache();
     std::fprintf(stderr, "hyper: load: expert cache in %.1f s\n", since());
     ensure_stage();
+    // HYPER_QWEN4_DOORBELL=1: arm the router doorbell once, here, after the shape is known and the streams exist.
+    // A card that cannot map host memory, or a failed allocation, leaves the flag off and copy2 + ev_ runs as it
+    // always did.  The flag is read once; no later path reads the environment again.
+    doorbell_.armed = doorbell::parse_armed(std::getenv("HYPER_QWEN4_DOORBELL"));
+    if (doorbell_.armed && !doorbell::create(doorbell_block_, doorbell::kMaxRows, n_expert_, n_embd_))
+        doorbell_.armed = false;
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
     // mapping the attention caches - finds what it expects.

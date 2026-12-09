@@ -23,6 +23,7 @@
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
+#include "platform/cpu_relax.hpp"
 #include "kernels/misc/kernels.hpp"
 #include "kernels/native/native_mmvq.hpp"
 
@@ -55,6 +56,101 @@ constexpr size_t kScoreFloats = size_t(16) << 20;
 // The indexer's score buffer: 16 MiB of floats, independent of the context, because the group size is derived
 // from each call's own block count and group * blocks never exceeds this.  File-local so no header changes.
 static constexpr int64_t kIdxScoreCap = 4ll << 20;
+
+// HYPER_QWEN4_SEL_ASYNC=1: the QSA selection the host tier reads comes down a mapped pinned block and the host
+// polls the event that follows it with a bound, instead of blocking the driver on the stream.  The selection is
+// small (a decode row is 2 KiB of block ids), so the block is sized once for the widest batched window and a
+// larger call keeps today's copy.  The event is the doorbell: it is answered only after the copy engine has
+// written this block, so a row is never read before the card has published it.  Structure from
+// runtime/doorbell.hpp, with the copy engine as the publisher because this file may carry no device kernel.
+constexpr int kSelRows = 16;                          // the widest batched head a decode step publishes rows for
+constexpr size_t kSelScoreFloats = size_t(1) << 20;   // 4 MiB of scores: a decode row's window fits, a chunk does not
+constexpr unsigned kSelSpinBound = 1u << 16;          // the router doorbell's own host budget
+
+struct SelDoorbell {
+    bool ok = false;
+    int rows = 0;
+    size_t score_floats = 0;
+    int32_t* h_sel = nullptr;
+    int32_t* d_sel = nullptr;
+    int32_t* h_tail = nullptr;
+    int32_t* d_tail = nullptr;
+    float* h_score = nullptr;
+    float* d_score = nullptr;
+    cudaEvent_t ev = nullptr;
+};
+
+bool sel_alloc(void** h, void** d, size_t bytes) {
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
+        cudaFreeHost(*h);
+        *h = nullptr;
+        *d = nullptr;
+        return false;
+    }
+    std::memset(*h, 0, bytes);
+    return true;
+}
+
+SelDoorbell& sel_doorbell() {
+    // One block a thread: a window's halves may run two callers at once, and each must own the rows it polls.
+    static thread_local SelDoorbell s = [] {
+        SelDoorbell b;
+        int can_map = 0;
+        if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0) != cudaSuccess || !can_map) return b;
+        b.rows = kSelRows;
+        b.score_floats = kSelScoreFloats;
+        const size_t sel = (size_t) b.rows * (size_t) qwen4::kQsaTopBlocks * sizeof(int32_t);
+        const size_t tail = (size_t) b.rows * 2 * sizeof(int32_t);
+        const size_t score = b.score_floats * sizeof(float);
+        if (!sel_alloc((void**) &b.h_sel, (void**) &b.d_sel, sel) ||
+            !sel_alloc((void**) &b.h_tail, (void**) &b.d_tail, tail) ||
+            !sel_alloc((void**) &b.h_score, (void**) &b.d_score, score) ||
+            cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess) {
+            if (b.h_sel) cudaFreeHost(b.h_sel);
+            if (b.h_tail) cudaFreeHost(b.h_tail);
+            if (b.h_score) cudaFreeHost(b.h_score);
+            if (b.ev) cudaEventDestroy(b.ev);
+            return SelDoorbell{};
+        }
+        b.ok = true;
+        std::fprintf(stderr, "hyper: qwen4exp: QSA selection doorbell armed (%d rows mapped)\n", b.rows);
+        return b;
+    }();
+    return s;
+}
+
+// Read once, on the first selection the host needs.  Unset, or any value but 1, leaves every launch, wait, byte
+// and result exactly as they were before the arm existed (the A/B control).
+inline bool sel_async_armed() {
+    static const bool armed = [] {
+        const char* v = std::getenv("HYPER_QWEN4_SEL_ASYNC");
+        return v != nullptr && std::atoi(v) == 1;
+    }();
+    return armed;
+}
+
+// True once the event has completed, bounded.  A miss is the caller's give-up: it takes today's blocking wait,
+// which both answers the copy and keeps the same bytes, so no unanswered selection ever reaches attention.
+inline bool sel_ready(cudaEvent_t ev) {
+    for (unsigned i = 0; i < kSelSpinBound; ++i) {
+        const cudaError_t e = cudaEventQuery(ev);
+        if (e == cudaSuccess) return true;
+        if (e != cudaErrorNotReady) return false;
+        hyper::platform::cpu_relax();
+    }
+    return cudaEventQuery(ev) == cudaSuccess;
+}
+
+// Say once, on the record, that a give-up ran today's wait: a silent fallback would hide a card that never
+// answers the doorbell.
+inline void sel_giveup_note() {
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "hyper: qwen4exp: QSA selection doorbell gave up; the blocking copy ran\n");
+    }
+}
 
 }  // namespace
 
@@ -237,13 +333,41 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             }
             idx_hsel_.resize((size_t) n * top);
             idx_htail_.resize((size_t) n * 2);
-            ck(cudaMemcpyAsync(idx_hsel_.data(), idx_sel_, (size_t) n * top * sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "qwen4 indexer selection to the host");
-            ck(cudaMemcpyAsync(idx_htail_.data(), idx_tail_, (size_t) n * 2 * sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "qwen4 indexer tail to the host");
-            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+            // HYPER_QWEN4_SEL_ASYNC=1: the call's selection lands in the mapped pinned block and the host polls
+            // the event that follows it, so the copies and their wait never enter the driver's blocking path.
+            // Unset, a batched window above the block, or a recorded launch (an event inside a capture is
+            // illegal) takes today's two copies and blocking wait, byte for byte; the block is not even allocated
+            // for an unarmed call.
+            SelDoorbell* sbp = nullptr;
+            if (sel_async_armed() && !recording_) {
+                SelDoorbell& sb = sel_doorbell();
+                if (sb.ok && n <= sb.rows) sbp = &sb;
+            }
+            if (sbp != nullptr) {
+                SelDoorbell& sb = *sbp;
+                ck(cudaMemcpyAsync(sb.h_sel, idx_sel_, (size_t) n * top * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "qwen4 indexer selection to the host");
+                ck(cudaMemcpyAsync(sb.h_tail, idx_tail_, (size_t) n * 2 * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "qwen4 indexer tail to the host");
+                ck(cudaEventRecord(sb.ev, cs(st_)), "qwen4 indexer selection doorbell");
+                if (!sel_ready(sb.ev)) {
+                    // Give-up: take today's wait.  It answers the copies above, so the same selection is used.
+                    sel_giveup_note();
+                    ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+                }
+                std::memcpy(idx_hsel_.data(), sb.h_sel, (size_t) n * top * sizeof(int32_t));
+                std::memcpy(idx_htail_.data(), sb.h_tail, (size_t) n * 2 * sizeof(int32_t));
+            } else {
+                ck(cudaMemcpyAsync(idx_hsel_.data(), idx_sel_, (size_t) n * top * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "qwen4 indexer selection to the host");
+                ck(cudaMemcpyAsync(idx_htail_.data(), idx_tail_, (size_t) n * 2 * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "qwen4 indexer tail to the host");
+                ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+            }
         } else if (!per_row) {
             // The host tier reads idx_hsel_ below: the card selector runs here and idx_run() copies its rows to
             // the host before this call returns (the CPU selector is the HYPER_QWEN4_QSA_SELECT=0 control arm).
@@ -825,15 +949,38 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
                "qwen4 indexer tail last");
             continue;
         }
-        ck(cudaMemcpyAsync(idx_hscore_.data(), idx_score_, (size_t) gm * (size_t) blocks_room * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)),
-           "qwen4 indexer scores");
-        ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer scores");
+        const size_t score_n = (size_t) gm * (size_t) blocks_room;
+        const float* hscore = idx_hscore_.data();
+        // HYPER_QWEN4_SEL_ASYNC=1: the scores land in the mapped pinned block and the host polls the event that
+        // follows them; the CPU selector then reads that block.  Unset, a window above the block, or a recorded
+        // launch keeps today's copy and blocking wait, byte for byte, without even allocating the block.  A
+        // give-up takes today's wait, so the selector never ranks a score the card has not published.
+        SelDoorbell* sbp = nullptr;
+        if (sel_async_armed() && !recording_) {
+            SelDoorbell& sb = sel_doorbell();
+            if (sb.ok && score_n <= sb.score_floats) sbp = &sb;
+        }
+        if (sbp != nullptr) {
+            SelDoorbell& sb = *sbp;
+            ck(cudaMemcpyAsync(sb.h_score, idx_score_, score_n * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer scores");
+            ck(cudaEventRecord(sb.ev, cs(st_)), "qwen4 indexer score doorbell");
+            if (!sel_ready(sb.ev)) {
+                sel_giveup_note();
+                ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer scores");
+            }
+            hscore = sb.h_score;
+        } else {
+            ck(cudaMemcpyAsync(idx_hscore_.data(), idx_score_, score_n * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "qwen4 indexer scores");
+            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer scores");
+        }
         for (int g = 0; g < gm; ++g) {
             const int64_t row_pos = pos + r + g;
             const int nc = (int) qwen4::qsa_complete_blocks(row_pos);
             qwen4::QsaSelection sel;
-            if (!qwen4::qsa_select(idx_hscore_.data() + (size_t) g * (size_t) blocks_room, nc, row_pos, &sel,
+            if (!qwen4::qsa_select(hscore + (size_t) g * (size_t) blocks_room, nc, row_pos, &sel,
                                    qwen4::kQsaRatio, qopt_.qsa_top_blocks))
                 throw std::runtime_error("qwen4exp: the indexer refused to select for position " +
                                          std::to_string(row_pos));
@@ -851,13 +998,42 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
     if (host_selection) {
         idx_hsel_.resize((size_t) n * (size_t) qwen4::kQsaTopBlocks);
         idx_htail_.resize((size_t) n * 2);
-        ck(cudaMemcpyAsync(idx_hsel_.data(), idx_sel_,
-                           (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
-           "qwen4 indexer selection to the host");
-        ck(cudaMemcpyAsync(idx_htail_.data(), idx_tail_, (size_t) n * 2 * sizeof(int32_t),
-                           cudaMemcpyDeviceToHost, cs(st_)),
-           "qwen4 indexer tail to the host");
-        ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+        // HYPER_QWEN4_SEL_ASYNC=1: the selection lands in the mapped pinned block and the host polls the event
+        // that follows it instead of blocking the driver.  Unset, a call above the block, or a recorded launch
+        // (an event inside a capture is illegal) keeps today's two copies and blocking wait, byte for byte, and
+        // allocates no block.
+        SelDoorbell* sbp = nullptr;
+        if (sel_async_armed() && !recording_) {
+            SelDoorbell& sb = sel_doorbell();
+            if (sb.ok && n <= sb.rows) sbp = &sb;
+        }
+        if (sbp != nullptr) {
+            SelDoorbell& sb = *sbp;
+            ck(cudaMemcpyAsync(sb.h_sel, idx_sel_,
+                               (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer selection to the host");
+            ck(cudaMemcpyAsync(sb.h_tail, idx_tail_, (size_t) n * 2 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "qwen4 indexer tail to the host");
+            ck(cudaEventRecord(sb.ev, cs(st_)), "qwen4 indexer selection doorbell");
+            if (!sel_ready(sb.ev)) {
+                // Give-up: take today's wait.  It answers the copies above, so the selection the host tier
+                // resolves is the same one, never a stale or half-written row.
+                sel_giveup_note();
+                ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+            }
+            std::memcpy(idx_hsel_.data(), sb.h_sel,
+                        (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t));
+            std::memcpy(idx_htail_.data(), sb.h_tail, (size_t) n * 2 * sizeof(int32_t));
+        } else {
+            ck(cudaMemcpyAsync(idx_hsel_.data(), idx_sel_,
+                               (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer selection to the host");
+            ck(cudaMemcpyAsync(idx_htail_.data(), idx_tail_, (size_t) n * 2 * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "qwen4 indexer tail to the host");
+            ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer selection to the host");
+        }
     }
     if (!device_select) {
         ck(cudaMemcpyAsync(idx_sel_, idx_hsel_.data(), (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t),

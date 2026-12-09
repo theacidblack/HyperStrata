@@ -315,6 +315,35 @@ public:
     /// cache and the row cache.  The cache policy and byte budget are unchanged either way.
     bool ahead(const uint32_t* rows, int n);
 
+    // ------------------------------------------------------------------------------- D3 split read
+    // structure from basalt (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp, the
+    // issue/collect split; src/ngram/ple_reader.cpp; src/models/qwen4exp/decode/layer.cpp:1608-1630, issue at
+    // the sampler and collect before layer 1).  The rows a token needs are 16 scattered reads that depend on
+    // the token, so the only window to hide them is the embedding and layer 0: issue when the token id is
+    // known, collect right before the block that consumes the rows.  Their table is 320,001,536 rows of 90
+    // bytes for a 160-wide head; ours is 160,003,584 rows of 72 bytes for a 128-wide head.  Shape only.
+
+    /// True when HYPER_QWEN4_PLE_SPLIT=1 selected the split at open.  Off, issue()/collect() still work: the
+    /// old blocking gather runs at issue() and collect() only copies the floats out, so a caller pays the same
+    /// read, in the same order, for the same bytes as today.
+    bool split_enabled() const;
+
+    /// ISSUE: submit the read for `rows` without waiting.  Mapped backing: a page-prefetch hint over the rows'
+    /// unique pages (PrefetchVirtualMemory / MADV_WILLNEED); nothing is copied and nothing becomes resident.
+    /// Positioned backing: ahead() submits the read batch and returns.  One token in flight per table: a second
+    /// issue() before collect() is refused with a named error in last_error() and by returning false.  With the
+    /// flag off the blocking gather runs here instead (today's path).
+    bool issue(const uint32_t* rows, int n);
+
+    /// COLLECT: wait for and copy out the decoded rows issue() was given, n*head_dim floats, head-slowest.
+    /// Mapped backing: copies from the OS file cache, so the wait the split removed is not paid again here.
+    /// Positioned backing: gather() reaps the submitted batch first.  Refused with a named error when no issue
+    /// is outstanding.  False on an I/O error, as gather().
+    bool collect(float* out);
+
+    /// The armed keep-alive interval in ms (0 = disabled).  Read for the test and the report only.
+    int keepalive_ms() const;
+
     /// Faults the pages of `rows` in now, `threads` at a time, on the mapped backing, without copying a byte
     /// and without putting a row in the cache: a prompt pass asks for the whole call's pages once so its
     /// chunks find them resident instead of paying a demand fault a page on this thread.  `threads` <= 1

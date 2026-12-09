@@ -134,7 +134,49 @@ void Qwen4::draft_step(int32_t token, int i) {
     hc_mix(mtp_x_, B.nextn_hc_norm, B.nextn_hc_down, B.nextn_hc_up, nullptr, xn_, 1);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, xn_, logits_, 1);
+    // The draft head over a candidate row set.  output.weight is 540 MB read in full a token, and every guess pays
+    // it again; a guess only has to propose, and the accepted token is still sampled by the full head in eval(), so
+    // scoring a bounded set of the conversation's own recent tokens cannot change the model's output distribution.
+    // The set is the PLE position ring's tokens for this sequence, newest first, plus the token this step feeds.
+    // HYPER_QWEN4_HEAD_SUBSET=1 arms it; unset keeps today's full head byte for byte.  A set below kHeadSubsetMin,
+    // a head the kernel cannot take (not Q8_0, a scaled view), or a vocabulary no larger than the cap all take the
+    // full head for that step.
+    constexpr uint32_t kQ8_0 = 8;
+    int32_t cand[qwen4::kHeadSubsetCap];
+    int n_cand = 0;
+    if (qwen4::head_subset_enabled() && head.type == kQ8_0 && head.scale == 1.0f && head.n_in % 32 == 0) {
+        // A ring slot is a real token only when its tag is its position; a stale slot is skipped.  A run without
+        // PLE has no ring, so it has no candidate set and takes the full head.
+        int32_t recent[kPleRingRows];
+        int n_recent = 0;
+        const int s = bound();
+        if (s >= 0 && (size_t) s < ple_ring_seq_.size()) {
+            const PleRing& R = ple_ring_seq_[(size_t) s];
+            if (R.tag.size() == (size_t) kPleRingRows) {
+                for (int k = 1; k <= kPleRingRows; ++k) {
+                    const int64_t p = pos - k;
+                    if (p < 0) break;
+                    const size_t slot = (size_t) (p % kPleRingRows);
+                    if (R.tag[slot] != p) continue;
+                    recent[n_recent++] = R.tok[slot];
+                }
+            }
+        }
+        n_cand = qwen4::head_subset_build(recent, n_recent, token, head.n_out, qwen4::kHeadSubsetCap, cand);
+    }
+    bool subset = qwen4::head_subset_ready(n_cand) && head.n_out > qwen4::kHeadSubsetCap;
+    if (subset) {
+        // The mask makes every row this step will not score -INFINITY, so an untouched row cannot win the sample;
+        // the subset kernel then writes only the candidate rows.  The row ids travel through mtp_cat_, which
+        // nextn.eh_proj finished with earlier in this step, so no new scratch is allocated a guess.
+        quant_xn(1);
+        ck(cudaMemcpyAsync(mtp_cat_, cand, (size_t) n_cand * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "qwen4 head subset rows");
+        qwen4::mtp_head_mask(logits_, head.n_out, st_);
+        subset = qwen4::mtp_head_subset(head.p, xq_, (const int32_t*) mtp_cat_, logits_, head.n_in, head.n_out, n_cand,
+                                        st_);
+    }
+    if (!subset) lin(head, xn_, logits_, 1);   // the full head, exactly as before the flag existed
     finish_logits(logits_, 1);
     // The block's four-stream state for the next guess of this round.
     ck(cudaMemcpyAsync(mtp_own_, mtp_x_, hce * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),

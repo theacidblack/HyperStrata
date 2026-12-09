@@ -7,7 +7,10 @@
 #include "qwen4_ple_impl.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "runtime/subsystem_log.hpp"
@@ -128,6 +131,106 @@ bool PleTable::gather(const uint32_t* rows, int n, float* out) {
             return false;
         }
     return true;
+}
+
+// --------------------------------------------------------------------------------------- D3 split read
+// The reference shape is basalt's ple_reader (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp:
+// the issue/collect split and the keep-alive comment; src/ngram/ple_reader.cpp: the worker and row cache; and
+// src/models/qwen4exp/decode/layer.cpp:1608-1630: ple_issue_token at the sampler output, ple_finish_token
+// before layer 1).  Our table is 160,003,584 rows of 72 bytes for a 128-wide head; theirs is 320,001,536 rows
+// of 90 bytes for a 160-wide head.  We take the structure, never a number: issue when the token id is known,
+// collect right before the block that reads the rows, one token in flight per table.
+bool PleTable::split_enabled() const { return impl_->split_armed; }
+
+int PleTable::keepalive_ms() const { return impl_->keepalive_ms; }
+
+bool PleTable::issue(const uint32_t* rows, int n) {
+    Impl& im = *impl_;
+    if (!im.opened) {
+        im.last_error = "qwen4 ple: split read: the table is not open";
+        return false;
+    }
+    if (im.split_outstanding) {
+        im.last_error =
+            "qwen4 ple: split read: a second issue() before collect() (one token in flight per table)";
+        return false;
+    }
+    if (n < 0 || (n > 0 && rows == nullptr)) {
+        im.last_error = "qwen4 ple: split read: the issue arguments are invalid";
+        return false;
+    }
+    // Keep-alive: no PLE read for keepalive_ms means read one page now, so an idle drive is spinning when the
+    // next scattered read lands.  Never on top of an outstanding ahead() batch (the slots are its own), and a
+    // failed read only disables this arm.  The issue below is itself a read, so the clock is refreshed after it.
+    if (im.keepalive_ms > 0 && im.keepalive_ok) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - im.keepalive_last >= std::chrono::milliseconds(im.keepalive_ms) && !im.ahead_inflight) {
+            if (!im.keepalive_read()) im.keepalive_ok = false;
+        }
+        im.keepalive_last = now;
+    }
+    im.split_outstanding = true;
+    im.split_pending = n > 0;
+    if (n == 0) {
+        im.last_error.clear();
+        return true;
+    }
+    im.split_rows.assign(rows, rows + n);
+    if (!im.split_armed) {
+        // Flag off: today's blocking path.  The gather runs here, in the same order and over the same bytes
+        // as the old call, and collect() only copies the decoded floats out; no caller sees a different read.
+        im.split_decoded.resize((size_t) n * (size_t) im.meta.head_dim);
+        if (!gather(rows, n, im.split_decoded.data())) {
+            im.split_outstanding = false;
+            im.split_pending = false;
+            return false;
+        }
+        im.last_error.clear();
+        return true;
+    }
+    if (im.mapped) {
+        // Read-only mapping: issue is a page-prefetch hint over the rows' unique pages.  The OS starts the
+        // reads; the pages stay in the file cache and are never copied into private RAM.  collect() memcpys.
+        im.prefetch_row_pages(rows, (size_t) n);
+    } else {
+        // Positioned path: submit the batch and return; collect() reaps it into the row cache first.
+        if (!ahead(rows, n)) {
+            im.split_outstanding = false;
+            im.split_pending = false;
+            return false;
+        }
+    }
+    im.last_error.clear();
+    return true;
+}
+
+bool PleTable::collect(float* out) {
+    Impl& im = *impl_;
+    if (!im.split_outstanding) {
+        im.last_error = "qwen4 ple: split read: collect() with no issue() outstanding";
+        return false;
+    }
+    im.split_outstanding = false;
+    if (!im.split_pending) {
+        im.split_pending = false;
+        im.last_error.clear();
+        return true;   // issue() was given an empty list: nothing was owed
+    }
+    im.split_pending = false;
+    if (out == nullptr) {
+        im.last_error = "qwen4 ple: split read: collect() needs a destination";
+        return false;
+    }
+    if (!im.split_armed) {
+        // The flag-off arm gathered at issue(); this is the same bytes, already decoded.
+        std::memcpy(out, im.split_decoded.data(),
+                    im.split_rows.size() * (size_t) im.meta.head_dim * sizeof(float));
+        im.last_error.clear();
+        return true;
+    }
+    // The rows were issued: mapped, this copies from the OS file cache with no device wait; positioned, the
+    // gather reaps the submitted batch first.  This is the wait the split moved off issue().
+    return gather(im.split_rows.data(), (int) im.split_rows.size(), out);
 }
 
 }  // namespace hyper::qwen4

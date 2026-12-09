@@ -29,6 +29,7 @@
 #include "kernels/iq/iq_kernels.hpp"
 #include "kernels/misc/gfx_arch.hpp"
 #include "platform/sm75_series.hpp"
+#include "platform/device.hpp"
 #include "kernels/misc/s26_tsum.cuh"
 #include "kernels/misc/slots.cuh"
 #if !defined(__HIPCC__)
@@ -1465,10 +1466,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 0 = the rest; per device
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && hyper::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
 #else
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6)
-            c = 2;
+        // The card's capability comes from the platform resolver; this file only maps it to a tuning class.
+        if (hyper::core::device_cc(dev) == 86) c = 2;
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -2821,11 +2820,10 @@ bool q2_0_warp_rows_on() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     if (on[dev] == 0) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        on[dev] = ok && hyper::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with HYPER_SM75_PERF=1
+        // The card's capability is the resolver's answer; the Turing gate itself stays HYPER_SM75_PERF's.
+        const int cc = hyper::core::device_cc(dev);
+        if (cc < 0) { (void) cudaGetLastError(); return false; }
+        on[dev] = hyper::sm75_default(cc / 10, cc % 10) ? 1 : -1;   // Turing only, with HYPER_SM75_PERF=1
     }
     return on[dev] > 0;
 }
@@ -3668,10 +3666,10 @@ int il_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
     if (cc[dev] == 0) {
-        int maj = 0, mnr = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
-        cc[dev] = maj * 10 + mnr;
+        // The card's capability comes from the platform resolver; every `cc` table below is keyed on it.
+        const int v = hyper::core::device_cc(dev);
+        if (v < 0) { (void) cudaGetLastError(); return 0; }
+        cc[dev] = v;
     }
     return cc[dev];
 }
@@ -3698,12 +3696,16 @@ bool il_arch_ok() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     if (ok[dev] == 0) {
-        int major = 0;
-        int minor = 0;
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                   (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) || (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
-                    (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
+        // The capability comes from the platform resolver.  Which interleaved table a lane carries stays a
+        // tuning gate here (each table was measured on that card); a lane outside it keeps native_mmvq's
+        // kernels, which is the correct fallback.
+        const int cc = hyper::core::device_cc(dev);
+        if (cc < 0) { (void) cudaGetLastError(); return false; }
+        const int major = cc / 10, minor = cc % 10;
+        ok[dev] = (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) ||
+                   (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
+                   (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))
+                      ? 1 : -1;
     }
     return ok[dev] > 0;
 }

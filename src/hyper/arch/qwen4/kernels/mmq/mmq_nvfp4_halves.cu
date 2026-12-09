@@ -27,6 +27,10 @@
 #include <stdexcept>
 #include <string>
 
+#include "platform/device.hpp"
+#include "platform/gpu_lane.hpp"
+#include "platform/gpu_tier.hpp"
+
 namespace hyper {
 namespace {
 
@@ -81,25 +85,13 @@ __device__ __forceinline__ void dq_nv4_256(const uint8_t* row, int64_t ibs, __ha
     }
 }
 
-int card_major() {
-    int dev = 0, v = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
-    return v;
-}
-
-int card_minor() {
-    int dev = 0, v = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return 0;
-    return v;
-}
-
 size_t card_shared() {
-    int dev = 0, v = 0;
+    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
-    return (size_t) v;
+    // The opt-in shared-memory ceiling is a lane fact the resolver already holds; asking it keeps the
+    // number in one table instead of a second driver read here.
+    const hyper::core::GpuLane* l = hyper::core::gpu_lane(hyper::core::device_cc(dev));
+    return l ? (size_t) l->smem_block : 0;
 }
 
 // shared memory a block takes: the weights (BN rows of WK + 8 halves) and the activations (BM rows of 128 + 8)
@@ -117,7 +109,10 @@ bool nvfp4_halves_on(int cc) {
         const char* v = std::getenv("HYPER_NVFP4_HALVES");
         return v != nullptr && std::string(v) == "1";
     }();
-    return asked && cc == 860;
+    // `cc` is the ggml form (major * 100 + minor * 10, so 860); the tier registry is keyed on the lane
+    // (86).  Lanes without the row keep the LUT tiles, which is the correct fallback, not a wrong answer.
+    return asked && hyper::core::feature_on(hyper::core::Feature::nvfp4_halves,
+                                            hyper::core::lane_rules(cc / 10), hyper::core::TierFlags{});
 }
 
 // This unit can multiply a [w_rows, w_cols] NVFP4 matrix on this card: rows of whole 128s, and whole 128- or
@@ -126,7 +121,6 @@ bool nvfp4_halves_takes(int cc, int64_t w_rows, int64_t w_cols) {
     if (!nvfp4_halves_on(cc)) return false;
     if (w_rows <= 0 || w_cols <= 0 || w_rows % kBN != 0 || w_cols % kXK != 0) return false;
     if (w_cols > 0x7fffffff) return false;
-    if (card_major() != 8 || card_minor() != 6) return false;
     return tile_bytes(w_cols % 256 == 0 ? 256 : 128) <= card_shared();
 }
 
@@ -288,12 +282,11 @@ void nvfp4_halves_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stri
                       int64_t ld_dst, void* stream) {
 #ifndef GGML_USE_HIP
     const int cc = [] {
-        int dev = 0, v = 0;
+        int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
-        int mn = 0;
-        if (cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return 0;
-        return 100 * v + 10 * mn;
+        // ggml's 10x form (860) from the resolver's lane (86), so nvfp4_halves_takes keeps one argument shape.
+        const int v = hyper::core::device_cc(dev);
+        return v < 0 ? 0 : v * 10;
     }();
     if (!nvfp4_halves_takes(cc, w_rows, w_cols))
         throw std::runtime_error("hyper prompts: no halves tile for NVFP4 [" + std::to_string(w_rows) + ", " +

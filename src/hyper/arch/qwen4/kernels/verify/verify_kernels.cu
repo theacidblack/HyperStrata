@@ -5,6 +5,8 @@
 #include "kernels/verify/verify_kernels.hpp"
 #include "model/geometry.hpp"
 #include "platform/emulate.hpp"
+#include "platform/device.hpp"
+#include "platform/gpu_tier.hpp"
 #include "kernels/misc/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "kernels/misc/dp4a.hpp"
 #include "kernels/misc/pdl.hpp"
@@ -959,12 +961,15 @@ bool argmax_rows_wanted() {
 #if defined(__HIPCC__)
     return false;
 #else
-    // sm_80 to sm_89: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
+    // The one-block greedy pick is the tier registry's argmax_rows row (lanes 80, 86, 89); the card is
+    // named by the platform resolver, never read here.  Other lanes keep their own argmax (sm_90+ has the
+    // cluster kernel), which is the correct fallback, not a slower copy of this one.
     static const bool want = [] {
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
-            return false;
-        return major == 8;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        const int cc = hyper::core::device_cc(dev);
+        return hyper::core::feature_on(hyper::core::Feature::argmax_rows, hyper::core::lane_rules(cc),
+                                       hyper::core::TierFlags{});
     }();
     return want && multi_block_head_ops();
 #endif
@@ -1584,10 +1589,11 @@ bool pdl_supported() {
     int s = state[dev].load(std::memory_order_relaxed);
     if (s == 0) {
         static const bool env_on = [] { const char* v = std::getenv("HYPER_DF_PDL"); return v != nullptr && std::atoi(v) != 0; }();   // opt-in until the A/B says otherwise
-        int major = 0;
         cudaFuncAttributes fa{};
-        const bool on = env_on && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        hyper::cc_major_of(major) >= 9 &&
+        // The card's capability is the resolver's answer, not a second driver read here; cc_major_of keeps
+        // HYPER_EMULATE_CC's agreement with the device code the JIT runs.
+        const int cc = hyper::core::device_cc(dev);
+        const bool on = env_on && cc >= 0 && hyper::cc_major_of(cc / 10) >= 9 &&
                         cudaFuncGetAttributes(&fa, gpu_stamp_kernel<true>) == cudaSuccess && fa.ptxVersion >= 90 &&
                         fa.binaryVersion >= 90;
         cudaGetLastError();

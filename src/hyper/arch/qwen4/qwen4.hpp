@@ -445,7 +445,7 @@ private:
 // The host KV tier is allowed: attn() selects each row on its own sequence, resolves its claims on that
 // sequence's row table at that row's position, and reads the row's slab through it, so a row never touches
 // the bound sequence's table.  m = 1 is exact: one row, its own sequence, no crossing.
-bool Qwen4::batch_heads() const {
+inline bool Qwen4::batch_heads() const {
     static const bool arm = [] {
         const char* v = std::getenv("HYPER_QWEN4_BATCH_HEADS");
         return v != nullptr && std::atoi(v) == 1;

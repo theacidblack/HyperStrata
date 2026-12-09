@@ -126,6 +126,27 @@ struct PleTable::Impl {
 
     void pf_stop();
 
+    // --- D3 issue()/collect(): the split read.  Structure only, taken from basalt
+    // (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp: the issue/collect split and the
+    // keep-alive comment; src/ngram/ple_reader.cpp: the worker and the row cache; and
+    // src/models/qwen4exp/decode/layer.cpp:1608-1630: issue at the sampler, collect before layer 1).
+    // Their table is 320,001,536 rows of 90 bytes for a 160-wide head; ours is 160,003,584 rows of 72 bytes
+    // for a 128-wide head.  We take the shape, never a number.  One token in flight per table: a second
+    // issue() before collect() is refused by name.
+    bool split_armed = false;        // HYPER_QWEN4_PLE_SPLIT=1, read once at open; off is today's path
+    bool split_outstanding = false;  // an issue() with no collect() yet
+    bool split_pending = false;      // that issue named a non-empty row list still owed to collect()
+    std::vector<uint32_t> split_rows;   // the rows issue() was handed
+    std::vector<float> split_decoded;   // the flag-off arm: issue() gathers here, collect() copies out
+    int keepalive_ms = 0;               // HYPER_PLE_KEEPALIVE_MS, 0 disabled (the default)
+    bool keepalive_ok = true;           // a failed keep-alive read disables itself, never the caller
+    std::chrono::steady_clock::time_point keepalive_last;  // last PLE read (issue or keep-alive)
+
+    /// One batched page prefetch over the unique pages `rows` name, mapped arm only (prefetch/).
+    void prefetch_row_pages(const uint32_t* rows, size_t n);
+    /// One 4 KiB page read so an idle drive does not spin down.  False means the arm disabled itself.
+    bool keepalive_read();
+
     // --- ahead(): pages already submitted, reaped by the next gather (or close)
     std::vector<uint32_t> ahead_rows;
     bool ahead_inflight = false;

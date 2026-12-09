@@ -148,6 +148,38 @@ int rows_band(const std::vector<int>& key) {
 // bands down is a sequence parked at a shorter position; it re-records on its next call.
 constexpr int kKeepBandsBelow = 1;
 
+// A whole pass and a step build the same key and row lists every call.  Reusing one buffer a thread keeps the
+// heap out of the token path; each is cleared before it is filled and a throwing call leaves it sized for the next.
+std::vector<int>& pass_key_scratch() {
+    static thread_local std::vector<int> v;
+    return v;
+}
+
+std::vector<int>& step_seqs_scratch() {
+    static thread_local std::vector<int> v;
+    return v;
+}
+
+std::vector<int32_t>& step_toks_scratch() {
+    static thread_local std::vector<int32_t> v;
+    return v;
+}
+
+std::vector<int64_t>& step_at_scratch() {
+    static thread_local std::vector<int64_t> v;
+    return v;
+}
+
+std::vector<float*>& step_snap_scratch() {
+    static thread_local std::vector<float*> v;
+    return v;
+}
+
+std::vector<Engine::Row>& step_rows_scratch() {
+    static thread_local std::vector<Engine::Row> v;
+    return v;
+}
+
 }  // namespace
 
 // The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 that
@@ -568,7 +600,9 @@ void Engine::run(const int32_t* tokens, int n) {
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
     if (whole) {
-        std::vector<int> key{block_pass_ ? -n : n};
+        std::vector<int>& key = pass_key_scratch();   // reused: the pass key is rebuilt every call
+        key.clear();
+        key.push_back(block_pass_ ? -n : n);
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         void*& pass = passes_[key];
         if (!pass)
@@ -622,10 +656,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // the rows: each sequence's token, then its guess when it has one.  rseq tags every row with the sequence it
     // belongs to, so a step may mix sequences and every per-row loop below binds the row's own sequence, never the
     // one the step started from.
-    std::vector<int> rseq;
-    std::vector<int32_t> rtok;
-    std::vector<int64_t> at;
-    std::vector<float*> rsnap;
+    std::vector<int>& rseq = step_seqs_scratch();   // reused across steps: one allocation, not one a step
+    std::vector<int32_t>& rtok = step_toks_scratch();
+    std::vector<int64_t>& at = step_at_scratch();
+    std::vector<float*>& rsnap = step_snap_scratch();
+    rseq.clear();
+    rtok.clear();
+    at.clear();
+    rsnap.clear();
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step: no such sequence, or one twice");
@@ -719,7 +757,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const bool card = R < kStageRows && card_moe(R);
     // each row's sequence, position and snapshot, for the architecture and the MoE floor: the MoE path needs the
     // row's sequence even when the head is not batched, so rows_of_ is published for the whole step.
-    std::vector<Row> rows;
+    std::vector<Row>& rows = step_rows_scratch();
+    rows.clear();
     for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], rsnap[(size_t) i]});
     struct Clear {
         const Row*& p;

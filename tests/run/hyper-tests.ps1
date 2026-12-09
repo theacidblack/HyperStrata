@@ -33,6 +33,8 @@ $compiled = @(
     "qwen4_shexp_test", "cpu_pin_list_test", "workers_pipeline_test", "qwen4_replay_test",
     "qwen4_activation_matrix_test", "qwen4_layer_complete_test", "qwen4_dense_chunk_test", "disk_page_io_test",
     "probe_test",
+    "qwen4_ple_split_test", "doorbell_test", "qwen4_lane_tier_test", "head_subset_test",
+    "cache_decay_test", "latency_census_test", "sel_doorbell_test",
     "qwen4_raw_store_test",
     "autotune_test",
     "fit_test",

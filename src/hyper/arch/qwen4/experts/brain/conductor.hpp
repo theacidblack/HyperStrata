@@ -101,6 +101,14 @@ public:
 
     void set_seed(unsigned long long seed);
 
+    /// HYPER_QWEN4_CACHE_DECAY: the conductor reads the flag once in its constructor and calls this.  On, the
+    /// brain keeps a 32-token decayed usage score and every `cadence` written tokens the conductor re-ranks one
+    /// near layer, emitting a Preload for its hottest absent expert and an Evict for its coldest resident of the
+    /// same layer, but only when the gain clears kDecayMargin and the resident is not in the upcoming read set.
+    /// A test calls it directly so it never depends on the process environment.
+    void set_cache_decay(bool on, int cadence_tokens = 32);
+    bool cache_decay_on() const { return decay_on_; }
+
     // The activation matrices (HYPER_QWEN4_ACTIVATION, on by default, read once in the constructor).  This is the
     // one place in the brain that sees every routed layer of every request, so the request fingerprint is built
     // here: one Signature and one push a pass, nothing a token, nothing allocated after construction.  Off, every
@@ -118,6 +126,9 @@ private:
     void update_live_depth(double layer_ms);
     void activation_observe(const Tick& t, int rows, int per_row);
     void activation_pass_end();
+    // One decay re-rank over the current layer and each view layer.  Returns how many actions it wrote; never
+    // removes an action already in `existing`, so the single-expert rule holds across both blocks.
+    int decay_round(const Tick& t, Action* out, int cap, const Action* existing, int n_existing) const;
 
     Brain brain_;
     std::vector<Action> scratch_;         // the output order, built in place
@@ -134,6 +145,10 @@ private:
     bool live_depth_init_ = false;       // first layer sets the depth to its lead bound
     double live_lead_ms_ = 0.25;         // per-layer time; the tick's layer_ms when it exposes one
     int reader_threads_ = 1;             // copy-lane reader threads (budget scale)
+    // HYPER_QWEN4_CACHE_DECAY's cadence.  Off by default; the constructor reads the flag once.
+    bool decay_on_ = false;
+    int decay_cadence_ = 32;
+    long long decay_tokens_ = 0;
     // Activation matrices.  hits_ is sized for one pass (n_layer * 16 rows * 8 routed), so the per-pass build
     // never grows it; the matrices reserve their own storage in their constructors.
     bool act_on_ = false;                // HYPER_QWEN4_ACTIVATION, read once

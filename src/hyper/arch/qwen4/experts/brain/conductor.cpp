@@ -45,6 +45,33 @@ bool same_key(const Action& a, const Action& b) {
     return a.layer == b.layer && a.expert == b.expert;
 }
 
+// HYPER_QWEN4_CACHE_DECAY: one half-life is the re-rank cadence.  At 32 tokens a swap sees a full window of
+// evidence (32 tokens x 8 routed experts = 256 hits a layer) yet a newly hot expert is placed within a second
+// of an answer; a shorter cadence would pay a copy for less evidence, a longer one leaves it cold for seconds.
+// A pending copy costs one expert's bytes; kDecayMargin makes the swap only when the hotter expert's decayed
+// score beats the resident's by the same 25 percent the ordinary rating uses.
+constexpr int kDecayCadence = 32;
+constexpr float kDecayMargin = 1.25f;
+
+// The experts the near layers are committed to read in this tick: the current layer's routed ids and every
+// view's candidate list.  A decay swap never names one of these as its victim.
+bool in_read_set(const Tick& t, int layer, int expert) {
+    if (t.layer == layer && t.ids) {
+        const int n = t.rows * t.per_row;
+        for (int i = 0; i < n; ++i)
+            if (t.ids[i] == expert) return true;
+    }
+    if (!t.views) return false;
+    for (int v = 0; v < t.n_views; ++v) {
+        const LayerView& vw = t.views[v];
+        if (vw.layer != layer || !vw.cand) continue;
+        const int n = vw.rows * vw.per_row;
+        for (int i = 0; i < n; ++i)
+            if (vw.cand[i] == expert) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 Conductor::Conductor(int n_layer, int n_expert) : Conductor(n_layer, n_expert, Weights{}) {}
@@ -55,6 +82,17 @@ Conductor::Conductor(int n_layer, int n_expert, const Weights& w) : brain_(n_lay
     // branch below is one bool test.  Unset or empty is on, the default.
     const char* v = std::getenv("HYPER_QWEN4_ACTIVATION");
     act_on_ = !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0));
+    // HYPER_QWEN4_CACHE_DECAY=1: read once, here, so a run's arm cannot change between tokens.  Unset leaves
+    // the decay score at zero and the conductor's output exactly as it was before this arm existed.
+    const char* d = std::getenv("HYPER_QWEN4_CACHE_DECAY");
+    if (d && d[0] == '1' && d[1] == '\0') set_cache_decay(true, kDecayCadence);
+}
+
+void Conductor::set_cache_decay(bool on, int cadence_tokens) {
+    decay_on_ = on;
+    decay_cadence_ = cadence_tokens > 0 ? cadence_tokens : kDecayCadence;
+    decay_tokens_ = 0;
+    brain_.set_decay(on);
 }
 
 void Conductor::init_buffers(int n_layer, int n_expert) {
@@ -93,7 +131,10 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
     if (group_start) {
         brain_.advance(rows);
         tokens_since_pass_ += (long long) rows;
+        if (decay_on_) decay_tokens_ += (long long) rows;
     }
+    const bool decay_due = decay_on_ && decay_tokens_ >= (long long) decay_cadence_;
+    if (decay_due) decay_tokens_ = 0;
     brain_.observe_layer(t.layer, t.ids, rows * per_row, rows);
     // The cheap per-step correction: O(routed) EWMA on this layer's routed experts plus the precision
     // window, then at most one depth decision.  It never sweeps the seen set and never allocates.
@@ -187,7 +228,75 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
 
     const int total = n_pre_ + n_evi_;
     for (int i = 0; i < total; ++i) out[i] = scratch_[(std::size_t) i];
+    // HYPER_QWEN4_CACHE_DECAY: at the cadence, one re-rank of the near layers on the decayed usage score, after
+    // the normal block and never on a key it already named.  Off, this is one bool test and the same output.
+    if (decay_due && out && room > total)
+        return total + decay_round(t, out + total, room - total, out, total);
     return total;
+}
+
+int Conductor::decay_round(const Tick& t, Action* out, int cap, const Action* existing, int n_existing) const {
+    if (!decay_on_ || !t.resident || !out || cap <= 0 || t.n_layer <= 0 || t.n_expert <= 0) return 0;
+    // The layers this tick can speak about: the one just routed and every lookahead view.  Bounded, so the
+    // score scan is O(near layers * experts) once a cadence, never per token.
+    int layers[6];
+    int n_layers = 0;
+    const auto add_layer = [&](int l) {
+        if (l < 0 || l >= t.n_layer) return;
+        for (int i = 0; i < n_layers; ++i)
+            if (layers[i] == l) return;
+        if (n_layers < 6) layers[n_layers++] = l;
+    };
+    add_layer(t.layer);
+    for (int v = 0; v < t.n_views && v < 5; ++v) add_layer(t.views[v].layer);
+
+    int n = 0;
+    for (int li = 0; li < n_layers && n + 2 <= cap; ++li) {
+        const int layer = layers[li];
+        const std::size_t base = (std::size_t) layer * (std::size_t) t.n_expert;
+        int hot = -1, cold = -1;
+        float hs = 0.f, cs = 0.f;
+        for (int e = 0; e < t.n_expert; ++e) {
+            // Guard: an expert the near layers are committed to read is neither a victim nor a reason to move.
+            if (in_read_set(t, layer, e)) continue;
+            const bool resident = t.resident[base + (std::size_t) e] != 0;
+            const float s = brain_.decay_use(layer, e);
+            if (!resident) {
+                if (s > hs) {
+                    hs = s;
+                    hot = e;
+                }
+            } else if (cold < 0 || s < cs) {
+                cs = s;
+                cold = e;
+            }
+        }
+        if (hot < 0 || cold < 0 || hot == cold) continue;
+        // The saving must beat the copy: the hotter expert's decayed score over the colder resident's by the
+        // same margin the rating path uses, so a swap is only made when it pays for the bytes it moves.
+        if (!(hs > cs * kDecayMargin)) continue;
+        Action a;
+        a.kind = ActKind::Preload;
+        a.layer = layer;
+        a.expert = hot;
+        a.value = hs;
+        a.distance = 1;
+        a.guessed = false;
+        Action b;
+        b.kind = ActKind::Evict;
+        b.layer = layer;
+        b.expert = cold;
+        b.value = cs;
+        b.distance = 1;
+        b.guessed = false;
+        bool dup = false;
+        for (int i = 0; i < n_existing && !dup; ++i) dup = same_key(existing[i], a) || same_key(existing[i], b);
+        for (int i = 0; i < n && !dup; ++i) dup = same_key(out[i], a) || same_key(out[i], b);
+        if (dup) continue;
+        out[n++] = a;   // the preload first, the evict it funds last: one swap a layer a cadence
+        out[n++] = b;
+    }
+    return n;
 }
 
 Brain& Conductor::brain() { return brain_; }

@@ -622,7 +622,7 @@ bool Engine::mind_card_vram() {
     // the eviction mid-decode.  With the confirmation the cache sits still through one squeeze and only gives
     // way when the squeeze is real and persistent.
     if (free < keep / 4) {
-        if (!squeeze_confirmed(squeeze_streak_, free, keep / 4)) return false;
+        if (!qwen4::squeeze_confirmed(squeeze_streak_, free, keep / 4)) return false;
         shrink_cache(size_t(keep - free) << 20);
         held_is_budget();
         return true;

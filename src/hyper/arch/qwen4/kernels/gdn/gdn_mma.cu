@@ -2,6 +2,7 @@
 // Original GDN MMA kernel: PR #29353. MIT; see the pinned llama.cpp source tree's ggml/LICENSE.
 #include "kernels/gdn/gdn_mma.cuh"
 #include "kernels/gdn/gdn_mma.hpp"
+#include "platform/device.hpp"
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -380,10 +381,10 @@ const DeviceInfo& device_info(int device) {
     static DeviceInfo info[GGML_CUDA_MAX_DEVICES];
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
     std::call_once(once[device], [device] {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void) cudaGetLastError(); return; }
-        info[device] = {prop.major, prop.minor, prop.multiProcessorCount,
-                        size_t(prop.sharedMemPerBlockOptin), true};
+        // The card facts come from the platform resolver, so this adapter owns no cudaDeviceProp read.
+        int cc = 0, smem = 0, sms = 0;
+        if (!hyper::core::device_lane_facts(device, cc, smem, sms)) return;
+        info[device] = {cc / 10, cc % 10, sms, size_t(smem), true};
     });
     return info[device];
 }

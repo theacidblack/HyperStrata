@@ -207,6 +207,24 @@ constexpr int kLiveEvery = 256;
 // age_ saturates here (it is a uint16_t).
 constexpr int kAgeCap = 60000;
 
+// The draft path runs again and again between two written tokens, and its rows and tokens are the same shape
+// every call.  A fresh vector a call is a heap allocation between two tokens; one buffer for the life of the
+// thread is not.  Each set is cleared before it is filled, and a call that throws leaves it sized for the next.
+std::vector<Engine::Row>& draft_rows_scratch() {
+    static thread_local std::vector<Engine::Row> v;
+    return v;
+}
+
+std::vector<int32_t>& draft_toks_scratch() {
+    static thread_local std::vector<int32_t> v;
+    return v;
+}
+
+std::vector<int>& draft_of_scratch() {
+    static thread_local std::vector<int> v;
+    return v;
+}
+
 // The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
 // and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
 class OnCard {
@@ -511,8 +529,10 @@ void Engine::keep_step(const int* kept) {
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
     // where it guessed from it.
-    std::vector<Row> rows;
-    std::vector<int32_t> toks;
+    std::vector<Row>& rows = draft_rows_scratch();   // reused, not allocated: see draft_rows_scratch()
+    std::vector<int32_t>& toks = draft_toks_scratch();
+    rows.clear();
+    toks.clear();
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
         if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
@@ -664,9 +684,12 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     const int home = bound_;
     const size_t e = (size_t) n_embd_;
     // a sequence with no room for its token and a guess after it gets no guess
-    std::vector<Row> rows;
-    std::vector<int32_t> toks;
-    std::vector<int> of;
+    std::vector<Row>& rows = draft_rows_scratch();   // reused across calls: one allocation, not one a call
+    std::vector<int32_t>& toks = draft_toks_scratch();
+    std::vector<int>& of = draft_of_scratch();
+    rows.clear();
+    toks.clear();
+    of.clear();
     for (int i = 0; i < n; ++i) {
         guesses[i] = -1;
         hold(seqs[i]);

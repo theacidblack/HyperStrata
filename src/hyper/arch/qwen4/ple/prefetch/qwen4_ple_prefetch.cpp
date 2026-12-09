@@ -383,6 +383,19 @@ void PleTable::Impl::prefetch_pages(size_t begin, size_t end) {
 #endif
 }
 
+// D3 issue(): the mapped arm's only work is one batched prefetch over the pages the token's rows name.  It is
+// a hint (PrefetchVirtualMemory / MADV_WILLNEED), never a copy: the pages stay in the OS file cache, are still
+// evictable, and collect() is what memcpys the rows out.  Never fails; a gather reads whatever this missed.
+void PleTable::Impl::prefetch_row_pages(const uint32_t* rows, size_t n) {
+    if (!mapped || map_base == nullptr || rows == nullptr || n == 0) return;
+    if (!prefetch) return;
+    std::vector<uint64_t> pages;
+    page_list(rows, n, pages);
+    if (pages.empty()) return;
+    std::vector<MemRange> ranges;
+    stats.prefetch_calls += (uint64_t) prefetch_page_list(map_base, pages.data(), pages.size(), ranges);
+}
+
 // ------------------------------------------------------------------------------------------- prefault API
 void PleTable::prefault(const uint32_t* rows, size_t n, int threads) {
     Impl& im = *impl_;

@@ -18,6 +18,9 @@
 #pragma once
 
 #include "qwen4_attend_flash.hpp"
+// The lane and its tier come from the platform resolver, never a cudaDeviceProp read here.
+#include "platform/device.hpp"
+#include "platform/gpu_tier.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -728,11 +731,14 @@ bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
     if (dim != kFlashDim || n_kv <= 0 || n_head != kFlashGroup * n_kv) return false;
     static const bool mma = [] {
         int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-        cudaGetLastError();
-        return major >= 8;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        // flash is true on sm_80 and up; an unlisted lane has no row and keeps the fp32 mask kernel.
+        return hyper::core::feature_on(hyper::core::Feature::flash,
+                                       hyper::core::lane_rules(hyper::core::device_cc_inline(dev)),
+                                       hyper::core::TierFlags{});
     }();
     return mma;
 }

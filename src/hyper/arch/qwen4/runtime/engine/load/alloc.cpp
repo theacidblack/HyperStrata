@@ -695,11 +695,9 @@ void Engine::alloc() {
         // and 1,000 tokens no slower.  Without the widening, 128 MiB read 6,000 tokens 20% slower.  ROCm keeps the old
         // default: it gives back VRAM only with its addresses (vmm_unmap()), and a read's widening is untested there.
         const bool widens = vmm_ && !split_;
-#ifdef HYPER_VMM_RELEASE_WITH_ADDRESSES
-        const bool lend = false;
-#else
+        // No build defines the ROCm VMM release switch (this tree is CUDA only), so that arm is removed
+        // rather than left behind a dead switch; the CUDA path keeps the widening it was written for.
         const bool lend = widens;
-#endif
         const int stage_mib = opt_.stage_mib > 0 ? opt_.stage_mib : lend ? 128 : 2048;
         const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib : opt_.stage_mib > 0 || !lend ? 0 : 2048;
         stage_bytes_ = std::max(std::min((size_t) stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);

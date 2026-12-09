@@ -2915,6 +2915,19 @@ if(HYPER_BUILD_TESTS)
   add_executable(launcher_defaults_test tests/engines/qwen4/host/launcher_defaults_test.cpp)
   target_include_directories(launcher_defaults_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
   add_test(NAME launcher_defaults_test COMMAND launcher_defaults_test)
+  # A small incremental read keeps the expert cache: no per-request phase swap below 8192 rows.
+  add_executable(phase_warm_test tests/engines/qwen4/host/phase_warm_test.cpp)
+  target_include_directories(phase_warm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME phase_warm_test COMMAND phase_warm_test)
+  # The deferred KV append: publish/consume order, the generation guard, and the full-ring/gap fallbacks.
+  add_executable(kv_append_ring_test tests/engines/qwen4/host/kv_append_ring_test.cpp)
+  target_include_directories(kv_append_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME kv_append_ring_test COMMAND kv_append_ring_test)
+  # No card read or AMD name outside platform/, every new tier row has a fallback, the dead macros are gone.
+  add_executable(portability_hygiene_test tests/engines/qwen4/host/portability_hygiene_test.cpp
+                                          src/hyper/arch/qwen4/platform/gpu_lane.cpp)
+  target_include_directories(portability_hygiene_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME portability_hygiene_test COMMAND portability_hygiene_test)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

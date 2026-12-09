@@ -17,6 +17,8 @@
 #if defined(HYPER_DEV_ENV_CUDA)
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+// The card's name and lane come from the platform resolver; this file owns no cudaDeviceProp read.
+#include "platform/device.hpp"
 #endif
 
 #if defined(_WIN32)
@@ -280,18 +282,19 @@ void gather_gpu(DevEnv& out) {
     if (cudaGetDeviceCount(&count) == cudaSuccess) {
         out.gpu_count = count;
         if (count > 0) {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-                out.gpu = prop.name;
+            // Name and lane come from the platform resolver; the report does not read the card itself.
+            std::string name, detail;
+            if (hyper::core::device_summary(0, name, detail)) out.gpu = name;
+            const int cc = hyper::core::device_cc(0);
+            if (cc > 0) {
                 char b[32];
-                std::snprintf(b, sizeof b, "%d.%d", prop.major, prop.minor);
+                std::snprintf(b, sizeof b, "%d.%d", cc / 10, cc % 10);
                 out.cc = b;
-                out.vram_total_mib = (long long) (prop.totalGlobalMem >> 20);
             }
             size_t free_bytes = 0, total_bytes = 0;
             if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
                 out.vram_free_mib = (long long) (free_bytes >> 20);
-                if (out.vram_total_mib < 0) out.vram_total_mib = (long long) (total_bytes >> 20);
+                out.vram_total_mib = (long long) (total_bytes >> 20);
             }
         }
     }

@@ -5,6 +5,9 @@
 #include "../qwen4_qsa.hpp"
 
 #include "kernels/misc/fwht.hpp"
+// The lane and its tier come from the platform resolver, never a captured cudaDeviceProp read here.
+#include "platform/device.hpp"
+#include "platform/gpu_tier.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -750,9 +753,11 @@ bool qsa_score_tc_arm() {
     return g_tc_env_on;
 }
 
-bool qsa_score_tc_allowed(QsaCacheFmt fmt, int cc_major) {
+bool qsa_score_tc_allowed(QsaCacheFmt fmt, int cc) {
     (void) fmt;   // every indexer format stages to fp16 the same way
-    return cc_major >= 80;
+    // qsa_tc is true only on sm_80 and up; an unknown or unlisted lane has no row and takes the control.
+    return hyper::core::feature_on(hyper::core::Feature::qsa_tc, hyper::core::lane_rules(cc),
+                                   hyper::core::TierFlags{});
 }
 
 void qsa_score_tc_force(int v) {
@@ -902,8 +907,7 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
     // ~1e-3 relative is the stated tolerance, not a silent reorder.  It is only taken for more than a decode
     // window on sm_80 or newer; otherwise this falls through to the control below with no cost.
     if (qsa_score_tc_arm()) {
-        int cc = 0;
-        if (cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) cc = 0;
+        const int cc = hyper::core::device_cc_inline(dev);   // -1 when the runtime cannot describe the card: no row, control
         if (rows > kQsaWindowRows && qsa_score_tc_allowed(fmt, cc)) {
             const int chunks = std::max(1, std::min(kQsaScoreChunks, (2 * g_score_sms + rows - 1) / rows));
             int chunk = (n_blocks + chunks - 1) / chunks;

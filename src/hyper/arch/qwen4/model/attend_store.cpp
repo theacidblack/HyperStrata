@@ -20,6 +20,7 @@
 #include "attention/qwen4_attend_mask.hpp"
 #include "attention/qwen4_attend_flash.hpp"
 #include "attention/qwen4_qsa.hpp"
+#include "cache/kv_host/append_ring.hpp"
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
@@ -40,6 +41,43 @@
 #include <vector>
 
 namespace hyper {
+
+namespace {
+
+// The deferred KV append ring, one per engine instance (a split run has one an instance).  The
+// bookkeeping lives in kv_host::AppendRing; this holds the card's rows, the pinned copy the host
+// appends from, and the event that marks that copy done.  It is opened once and never a token:
+// every buffer below is sized at the first store call and reused for the life of the engine.
+struct KvAppendRing {
+    kv_host::AppendRing ring;
+    int layers = 0;
+    int planes = 0;
+    int rows = 0;
+    size_t row_bytes[4] = {0, 0, 0, 0};
+    size_t off[4] = {0, 0, 0, 0};   // plane p's byte offset inside one layer's buffer
+    size_t layer_bytes = 0;
+    std::vector<uint8_t*> dev;      // layers: the card's ring rows
+    std::vector<uint8_t*> host;     // layers: pinned, where the deferred D2H lands
+    std::vector<cudaEvent_t> ev;    // layers: the D2H of the rows waiting to be appended
+    std::vector<uint8_t> recording; // layers: 1 while ev holds a recorded, unwaited copy
+    bool said_fallback = false;     // the fallback note is once a request
+    const void* owner = nullptr;
+};
+
+std::vector<KvAppendRing>& kv_append_rings() {
+    static std::vector<KvAppendRing> rings;
+    return rings;
+}
+
+// The ring this engine opened, or nullptr.  Allocation is the caller's (it needs the engine's
+// device and pinned allocators), so this only looks.
+KvAppendRing* kv_append_ring_find(const void* owner) {
+    for (KvAppendRing& r : kv_append_rings())
+        if (r.owner == owner) return &r;
+    return nullptr;
+}
+
+}  // namespace
 
 // The full attention block: per-head RMS norm of width 256, partial RoPE on 64, GQA 16/2, scale 1/16, and the
 // sigmoid of the interleaved per-head gate on the output.  Below 2051 positions QSA selects the whole causal
@@ -159,13 +197,191 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
 // block already holds a slab slot is copied back up.  A resident row's copy is a cache fill, never a write:
 // append never claims and never evicts.  Each append names the sequence that owns the rows it writes, so a
 // batched head whose rows belong to different sequences writes each row into its own arena; the signature
-// is unchanged because the rows arrive on Engine::rows_of_.  One helper so the async ring can later replace
-// the synchronous staging without touching the caller.
+// is unchanged because the rows arrive on Engine::rows_of_.
+//
+// The census this path answers: one decode token waited on this function's staging sync eleven times (one
+// an attention layer), each wait the token's own row: 576 bytes for q4_0 (kq 256, ks 32, vq 256, vs 32:
+// 2 * n_kv * head_dim / 2 plus 2 * n_kv * (head_dim / 32) * 2), 1088 for q8_0, 2048 for fp16.  The token
+// stood still until the host had read bytes the card had just written.  HYPER_QWEN4_KV_ASYNC (on by default)
+// leaves the rows in a bounded ring on the card, lets the attention read them there, and appends them to the
+// host arena one call later, when the copy has long completed.  =0 runs the blocking append below byte for
+// byte.
 void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
     const int ord = B.attn_ord;
     if (ord < 0 || ord >= kv_host_.layers())
         throw std::runtime_error("the host KV tier has no layer for this attention block");
     const int kv = n_kv_ * head_dim_;
+    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n;
+    const int seq = bound();
+
+    // Open the ring once.  A ring that cannot be opened (no VRAM, no pinned memory) prints once and
+    // leaves the blocking path below untouched: a run never fails because the ring is missing.
+    const auto ring_open = [&]() -> KvAppendRing* {
+        if (!kv_host::AppendRing::armed()) return nullptr;
+        if (KvAppendRing* have = kv_append_ring_find(this)) return have;
+        try {
+            const int rows = kv_host::kAppendRingRows;
+            const int layers = kv_host_.layers();
+            if (rows <= 0 || layers <= 0) return nullptr;
+            kv_append_rings().emplace_back();
+            KvAppendRing& r = kv_append_rings().back();
+            r.layers = layers;
+            r.planes = kv_planes_;
+            r.rows = rows;
+            size_t bytes = 0;
+            for (int p = 0; p < kv_planes_; ++p) {
+                r.row_bytes[p] = kv_plane_row_[p];
+                r.off[p] = bytes;
+                bytes += (size_t) rows * kv_plane_row_[p];
+            }
+            r.layer_bytes = bytes;
+            r.ring.open(layers, rows);
+            r.dev.assign((size_t) layers, nullptr);
+            r.host.assign((size_t) layers, nullptr);
+            r.ev.assign((size_t) layers, nullptr);
+            r.recording.assign((size_t) layers, 0);
+            for (int l = 0; l < layers; ++l) {
+                r.dev[(size_t) l] = (uint8_t*) dmalloc(bytes, "the deferred KV ring");
+                r.host[(size_t) l] = (uint8_t*) hmalloc(bytes, "pinned memory");
+                ck(cudaEventCreateWithFlags(&r.ev[(size_t) l], cudaEventDisableTiming),
+                   "the deferred KV ring");
+            }
+            r.owner = this;
+            return &r;
+        } catch (const std::exception& e) {
+            // Stick the failure to this engine: a ring that could not be opened is not retried a token.
+            // The entry stays (closed) so the next call finds it and takes the blocking append.
+            if (!kv_append_rings().empty()) {
+                KvAppendRing& r = kv_append_rings().back();
+                r.ring.close();
+                r.dev.clear();
+                r.host.clear();
+                r.ev.clear();
+                r.recording.clear();
+                r.owner = this;
+            }
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr,
+                             "hyper: qwen4exp: the deferred KV append is off (%s); the host tier appends on "
+                             "the token's path\n", e.what());
+            }
+            return nullptr;
+        }
+    };
+
+    // Append every row the ring still holds, from the pinned copy the card filled a call ago.  The
+    // wait is on an event, never on the stream: it answers the D2H of this layer's last call, which
+    // the card finished while the token in flight was computed, so it is not the token's own wait.
+    const auto ring_flush = [&](KvAppendRing& R, int layer) {
+        const int pend = R.ring.pending(layer);
+        if (pend <= 0) return;
+        if (R.recording[(size_t) layer]) {
+            ck(cudaEventSynchronize(R.ev[(size_t) layer]), "the deferred KV append");
+            R.recording[(size_t) layer] = 0;
+        }
+        kv_claims_.clear();
+        kv_claims_.reserve((size_t) pend);
+        for (int i = 0; i < pend; ++i) {
+            const int64_t p = R.ring.pending_pos(layer, i);
+            const int r = R.ring.pending_row(layer, i);
+            uint8_t* rp[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int pl = 0; pl < kv_planes_; ++pl)
+                rp[pl] = R.host[(size_t) layer] + R.off[pl] + (size_t) r * kv_plane_row_[pl];
+            if (!kv_host_.append(layer, p, 1, rp[0], kv_planes_ > 1 ? rp[1] : nullptr,
+                                 kv_planes_ > 2 ? rp[2] : nullptr, kv_planes_ > 3 ? rp[3] : nullptr,
+                                 kv_claims_, R.ring.seq(layer)))
+                throw std::runtime_error("the host KV tier refused to append a row at position " +
+                                         std::to_string(p));
+            for (const kv_host::Claim& c : kv_claims_) {
+                if (c.block * 4 + (c.slot & 3) != p)
+                    throw std::runtime_error("the host KV tier reported a slab row outside the appended row");
+                for (int pl = 0; pl < kv_planes_; ++pl) {
+                    const size_t rb = kv_plane_row_[pl];
+                    ck(cudaMemcpyAsync(kv_slab_[pl][(size_t) layer] + (size_t) c.slot * rb, rp[pl], rb,
+                                       cudaMemcpyHostToDevice, cs(st_)),
+                       "host KV slab");
+                }
+            }
+            kv_claims_.clear();
+            R.ring.consumed(layer, 1);
+        }
+        R.ring.reset(layer, R.ring.produced(layer));   // an empty window: the next run starts at row 0
+    };
+
+    // The card writes the call's rows into the ring.  Nothing is read back before the attention runs: a
+    // block that already holds a slab slot takes the row by a device copy now, and a block this call
+    // claims is filled from the ring by kv_place_block().
+    const auto ring_write = [&](KvAppendRing& R, int layer, int s, int64_t p, int rows, int vw) {
+        uint8_t* base = R.dev[(size_t) layer];
+        uint8_t* dd[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int pl = 0; pl < kv_planes_; ++pl) dd[pl] = base + R.off[pl];
+        if (opt_.kv_format == KvFmt::kQ4_0) {
+            store_q4(k_, dd[0], (uint16_t*) dd[1], kv, 0, rows, st_);
+            store_q4(v_, dd[2], (uint16_t*) dd[3], kv, 0, rows, st_, vw);
+        } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            store_q8(k_, (int8_t*) dd[0], (uint16_t*) dd[1], kv, 0, rows, st_);
+            store_q8(v_, (int8_t*) dd[2], (uint16_t*) dd[3], kv, 0, rows, st_, vw);
+        } else {
+            store_f16(k_, (uint16_t*) dd[0], kv, 0, rows, st_);
+            store_f16(v_, (uint16_t*) dd[1], kv, 0, rows, st_, vw);
+        }
+        // The page table, never a row-slot entry, says whether the block is resident: an eviction leaves
+        // row_slot stale, and writing this row into a slot another block now holds would corrupt it.  The
+        // table is the sequence's own (KvTier holds one a layer a sequence, built on its quota), so its
+        // row is the default sequence 0; the slab address adds this sequence's base below.
+        const kv_host::PageTable& pt = kv_host_.page_table(layer, s);
+        const int quota = kv_host_.slots_per_sequence();
+        for (int r = 0; r < rows; ++r) {
+            const int64_t rp = p + r;
+            const int loc = pt.slot_of((int) (rp / 4));
+            if (loc < 0) continue;
+            const size_t row_addr = (size_t) (s * quota + loc) * 4 + (size_t) (rp % 4);
+            for (int pl = 0; pl < kv_planes_; ++pl) {
+                const size_t rb = kv_plane_row_[pl];
+                ck(cudaMemcpyAsync(kv_slab_[pl][(size_t) layer] + row_addr * rb,
+                                   base + R.off[pl] + (size_t) r * rb, rb, cudaMemcpyDeviceToDevice,
+                                   cs(st_)),
+                   "host KV slab");
+            }
+        }
+        // The host copy the next call's append takes.  Queued, not waited: that is the wait this moves
+        // off the token, and it lands on the pinned buffer the host reads a token later.
+        if (R.recording[(size_t) layer]) {
+            ck(cudaEventSynchronize(R.ev[(size_t) layer]), "the deferred KV append");
+            R.recording[(size_t) layer] = 0;
+        }
+        for (int pl = 0; pl < kv_planes_; ++pl)
+            ck(cudaMemcpyAsync(R.host[(size_t) layer] + R.off[pl], base + R.off[pl],
+                               (size_t) rows * kv_plane_row_[pl], cudaMemcpyDeviceToHost, cs(st_)),
+               "host KV staging");
+        ck(cudaEventRecord(R.ev[(size_t) layer], cs(st_)), "the deferred KV append");
+        R.recording[(size_t) layer] = 1;
+        R.ring.publish(layer, s, p, rows);
+    };
+
+    KvAppendRing* R = ring_open();
+    if (R != nullptr) {
+        ring_flush(*R, ord);
+        if (pos == 0) R->said_fallback = false;   // the note is once a request
+        // A recorded launch is replayed for another token, and the ring's D2H and event are host work a
+        // capture cannot hold; the host tier already runs its attention layers eagerly (model/qwen4.cpp,
+        // "the host KV tier's resolve is host code"), so this only keeps a replay off the ring.
+        if (!recording_ && !per_row && R->ring.can_defer(ord, seq, pos, n)) {
+            ring_write(*R, ord, seq, pos, n, vrot);
+            return;
+        }
+        if (!R->said_fallback) {
+            R->said_fallback = true;
+            R->ring.note_fallback();
+            std::fprintf(stderr,
+                         "hyper: qwen4exp: the deferred KV append took the blocking store (%s; %d rows in "
+                         "the call, %d a layer)\n",
+                         n > R->rows ? "the ring is full" : "the run is not the ring's next one", n, R->rows);
+        }
+    }
+
     uint8_t* db = (uint8_t*) kv_stage_;
     uint8_t* hb = (uint8_t*) kv_stage_host_;
     uint8_t* d[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -197,7 +413,6 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
     // for its per-row store), and those rows may belong to different sequences and need not be contiguous, so
     // each is appended on its own at its own position; every other call, m = 1 included, appends one
     // contiguous run under the bound sequence, which is the store this tier has always had.
-    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n;
     if (per_row) {
         for (int r = 0; r < n; ++r) {
             // The pinned stage holds the call's rows in order, so row r's plane bytes are its own source.
@@ -223,9 +438,10 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
             }
             kv_claims_.clear();
         }
+        // The rows were appended at positions of their own, so the ring's window is not the next run's.
+        if (R != nullptr) R->ring.forget(ord);
         return;
     }
-    const int seq = bound();
     if (!kv_host_.append(ord, pos, n, h[0], kv_planes_ > 1 ? h[1] : nullptr,
                          kv_planes_ > 2 ? h[2] : nullptr, kv_planes_ > 3 ? h[3] : nullptr, kv_claims_, seq))
         throw std::runtime_error("the host KV tier refused to append rows at position " + std::to_string(pos));
@@ -241,6 +457,8 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
                "host KV slab");
         }
     }
+    // The arena now holds these rows: the ring's next window starts where this run ended.
+    if (R != nullptr) R->ring.sync(ord, seq, pos + n);
 }
 
 // Place one block into a slab slot: the whole block of every plane, from the host arena (the authority).
@@ -249,6 +467,10 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
 // contiguous slab range holds that slot.  Reading it back from the slot keeps a block in the arena of the
 // sequence that placed it, even when a batched head's row is not the bound sequence's; with one sequence the
 // quota is every slot, so the sequence is 0, the bound id, and today's copy is unchanged.
+//
+// The arena copy covers the rows the host has already appended.  A row still in the deferred ring has not
+// been appended, so it is copied from the ring over the arena's stale row: the block the attention reads is
+// the same bytes it would have read had the append already run (HYPER_QWEN4_KV_ASYNC).
 void Qwen4::kv_place_block(int ord, int block, int slot) {
     const int quota = kv_host_.slots_per_sequence();
     if (quota <= 0 || slot < 0 || slot >= kv_host_.slots_per_layer())
@@ -262,6 +484,20 @@ void Qwen4::kv_place_block(int ord, int block, int slot) {
         ck(cudaMemcpyAsync(kv_slab_[p][(size_t) ord] + (size_t) slot * bytes, src, bytes, cudaMemcpyHostToDevice,
                            cs(st_)),
            "host KV slab");
+    }
+    const KvAppendRing* R = kv_append_ring_find(this);
+    if (R == nullptr || !R->ring.on() || (size_t) ord >= R->dev.size()) return;
+    for (int r = 0; r < 4; ++r) {
+        const int64_t p = (int64_t) block * 4 + r;
+        const int idx = R->ring.row(ord, seq, p);
+        if (idx < 0) continue;   // appended: the arena copy above is this row
+        for (int pl = 0; pl < kv_planes_; ++pl) {
+            const size_t rb = kv_plane_row_[pl];
+            ck(cudaMemcpyAsync(kv_slab_[pl][(size_t) ord] + (size_t) slot * 4 * rb + (size_t) r * rb,
+                               R->dev[(size_t) ord] + R->off[pl] + (size_t) idx * rb, rb,
+                               cudaMemcpyDeviceToDevice, cs(st_)),
+               "host KV slab");
+        }
     }
 }
 

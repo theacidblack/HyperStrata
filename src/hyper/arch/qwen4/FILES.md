@@ -339,7 +339,6 @@ carry the named paths.
 | `fwht.hpp` | 64 |
 | `dp4a.hpp` | 47 |
 | `pdl.hpp` | 87 |
-| `gfx_arch.hpp` | 30 |
 | `q8_1_il.cuh` | 90 |
 | `q8_1_finite.hpp` | 26 |
 | `slots.cuh` | 18 |

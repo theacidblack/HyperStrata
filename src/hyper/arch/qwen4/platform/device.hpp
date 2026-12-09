@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
+
 namespace hyper::core {
 
 struct DeviceInfo {
@@ -66,6 +70,20 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 // cannot describe it.  Unlike device_info() this never throws for a card the binary has no code for, so a
 // listing can name the lane of every card on the machine.
 int device_cc(int ordinal);
+
+#if defined(__CUDACC__)
+// The same answer as device_cc(), inline for a kernel file or a card test that does not link
+// platform/device.cu.  -1 on a card the runtime cannot describe, so a call site still has its fallback.
+inline int device_cc_inline(int ordinal) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ordinal) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, ordinal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    return major * 10 + minor;
+}
+#endif
 
 // The three cudaDeviceProp facts a kernel-selection adapter needs, read once and without changing the
 // current device: the lane (86), the opt-in shared memory a block may take, and the SM count.  false

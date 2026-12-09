@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen4/runtime/engine/prompt.cpp - the prompt path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include "runtime/cli/defaults.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
 #include "runtime/net_load/report.hpp"
@@ -131,6 +132,17 @@ private:
 
 }  // namespace
 
+// HYPER_QWEN4_PHASE_WARM (default on): a read short enough to be an incremental prompt keeps the
+// expert cache it already has.  The phase swap exists for a fresh long prompt, whose staging wants
+// the card's room; on an incremental prompt it only pays to evict and refill.  The owner's log of
+// 2026-12-09 shows the cost is per request, not per token: 389 rows read in 4633 ms and 517 in
+// 5843 ms at 106k context, and 6,846 rows in 25,739 ms at 124k, against 16,384 fresh rows at 532
+// t/s.  The line sits between the largest incremental read logged (6,846 rows) and the fresh
+// prompt: at 8,192 rows a read is eight batches, half the fresh prompt, and its staging fits the
+// lend read() already makes, so the swap buys nothing while the eviction still costs seconds.
+// =0 restores the swap for every read of 2,048 rows or more, byte for byte.
+constexpr int kPhaseWarmRows = 8192;
+
 // --phase-swap: a prompt read hands the expert cache back to the card, and the answer takes it again.
 //
 // A read of several calls wants VRAM the cache holds: the staging buffer, the rows' growth, the launches.  The
@@ -139,7 +151,23 @@ private:
 // 177 MiB free and at ~1000 with 1.4 GiB (2026-11-28).  The swap is not a loss: the experts that leave are the
 // least used, and end_read() fills the cache again for the answer from the copy in RAM.
 void Engine::begin_prefill_phase(int n) {
-    if (opt_.phase_prefill_mib < 0 || phase_shrunk_ || freeze_experts_ || !exp_ || n < 2048) return;
+    static const bool warm_on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_PHASE_WARM");
+        return !v || !*v ? cli::kEnvPhaseWarmDefault : v[0] != '0';
+    }();
+    // A warm read below the line is skipped whole.  Decode that later needs the room still gets it:
+    // cover() calls shrink_cache() when the attention caches grow, at the first answer token.
+    const int swap_from = warm_on ? kPhaseWarmRows : 2048;
+    if (opt_.phase_prefill_mib < 0 || phase_shrunk_ || freeze_experts_ || !exp_ || n < swap_from) {
+        const bool warm_skip = opt_.phase_prefill_mib >= 0 && !phase_shrunk_ && !freeze_experts_ && exp_ &&
+                               n > 0 && n < swap_from;
+        if (warm_skip)
+            std::fprintf(stderr,
+                         "hyper: qwen4 phase swap skipped: %d rows below %d, cache stays %d experts, 0 MiB "
+                         "moved\n",
+                         n, swap_from, cached_);
+        return;
+    }
     OnCard here(device_, split_);
     // The read's staging buffer grows on the cache's loan (stage_read_mib), and that is not enough on its own: the
     // card is still full to the reserve, so the room the swap makes is what keeps the driver from paging.  Both.
@@ -149,9 +177,13 @@ void Engine::begin_prefill_phase(int n) {
     if (free >= opt_.phase_prefill_mib) return;
     try {
         ck(cudaStreamSynchronize(cs(st_)), "the prefill's shrink");
-        shrink_cache(size_t(opt_.phase_prefill_mib - free) << 20);
+        const size_t want = size_t(opt_.phase_prefill_mib - free) << 20;
+        const int had = cached_;
+        shrink_cache(want);
         held_is_budget();
         phase_shrunk_ = true;
+        std::fprintf(stderr, "hyper: qwen4 phase swap taken: %d rows, %d -> %d experts, %zu MiB moved\n", n, had,
+                     cached_, want >> 20);
     } catch (const std::exception&) {
         (void) cudaGetLastError();   // a read that could not make room runs as it did before the swap
     }

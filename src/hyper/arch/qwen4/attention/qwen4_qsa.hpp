@@ -402,9 +402,10 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
 // reorder.
 bool qsa_score_tc_arm();
 
-/// The gate for the tensor-core path: the two packed indexer formats (f16 forwards to the control) and sm_80 or
-/// newer.  Pure, so a test reads the same decision the engine takes.
-bool qsa_score_tc_allowed(QsaCacheFmt fmt, int cc_major);
+/// The gate for the tensor-core path: the two packed indexer formats (f16 forwards to the control) and the
+/// lane's qsa_tc tier (sm_80 or newer), looked up in platform/gpu_tier.hpp.  `cc` is the compute capability
+/// as an int (86 for 8.6), the form device_cc() returns.  Pure, so a test reads the same decision.
+bool qsa_score_tc_allowed(QsaCacheFmt fmt, int cc);
 
 /// Test hook: -1 follows HYPER_QWEN4_IDX_TC, 0 forces the control, 1 forces the gate.  The engine never calls it.
 void qsa_score_tc_force(int v);

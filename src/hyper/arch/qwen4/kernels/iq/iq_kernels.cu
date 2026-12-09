@@ -8,7 +8,6 @@
 #include "platform/sm75_series.hpp"
 #include "platform/device.hpp"
 #include "kernels/native/native_mmvq.hpp"
-#include "kernels/misc/gfx_arch.hpp"
 #include "kernels/misc/dp4a.hpp"
 #include "kernels/misc/q8_1_finite.hpp"
 #include "kernels/misc/s26_tsum.cuh"
@@ -3074,18 +3073,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5); HYPER_EXPERT_V2K=0 turns it off, =1 turns it on
     // elsewhere (not measured on other cards)
     static const bool v2k = [] {
+        // CUDA-only tree: the AMD gfx12 default and its header are gone, so unset stays off.
         const char* v = std::getenv("HYPER_EXPERT_V2K");
-        if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && !defined(HYPER_HIP_GFX906)
-        int dev = 0;
-        cudaDeviceProp p;
-        const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                         hyper::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-        (void) cudaGetLastError();
-        return g12;
-#else
-        return false;
-#endif
+        return v != nullptr && v[0] == '1';
     }();
     // A 2048-wide expert body (n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;

@@ -27,7 +27,6 @@
 #include "kernels/misc/dp4a.hpp"
 #include "kernels/misc/q8_1_finite.hpp"
 #include "kernels/iq/iq_kernels.hpp"
-#include "kernels/misc/gfx_arch.hpp"
 #include "platform/sm75_series.hpp"
 #include "platform/device.hpp"
 #include "kernels/misc/s26_tsum.cuh"
@@ -1461,14 +1460,10 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 0 = the rest; per device
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
     if (cls[dev] == 0) {
+        // CUDA-only tree: the card's capability comes from the platform resolver, and this file only maps it
+        // to a tuning class.  The AMD gfx12 branch and its header went with the HIP paths.
         int c = 0;
-#if defined(__HIPCC__)
-        cudaDeviceProp p;
-        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && hyper::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
-#else
-        // The card's capability comes from the platform resolver; this file only maps it to a tuning class.
         if (hyper::core::device_cc(dev) == 86) c = 2;
-#endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
     }

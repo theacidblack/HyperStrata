@@ -179,9 +179,13 @@ constexpr int kFmtF16 = 2;
 template <int FMT>
 __device__ __forceinline__ void flash_load_tile(int i, int n, int b, int64_t p, const void* kc, const uint16_t* ks,
                                                const void* vc, const uint16_t* vs, size_t krow, size_t srow,
-                                               size_t kstride, size_t sstride, half* sK, half* sV) {
+                                               size_t kstride, size_t sstride, half* sK, half* sV,
+                                               const int32_t* row_slot = nullptr) {
     constexpr int kD = kFlashDim;
     if (i < n) {
+        // The host KV tier: this position's bytes are at row_slot[p], not at p. -1 is an overflowed block,
+        // which the caller never takes this arm for (it reads that row from host instead).
+        if (row_slot != nullptr) p = row_slot[p];
         if constexpr (FMT == kFmtQ4) {
             const uint4 kraw = *reinterpret_cast<const uint4*>((const uint8_t*) kc + (size_t) p * krow + kstride +
                                                               (size_t) (16 * b));

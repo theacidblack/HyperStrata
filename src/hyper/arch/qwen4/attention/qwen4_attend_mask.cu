@@ -57,7 +57,8 @@ __global__ void attend_mask_kernel(const float* __restrict__ q, const void* __re
                                    const uint16_t* __restrict__ vs, int64_t pos, int rows, int n_head, int n_kv,
                                    float scale, const int32_t* __restrict__ sel_block, int sel_stride,
                                    const int32_t* __restrict__ sel_tail, float* __restrict__ out,
-                                   const long long* __restrict__ at_pos) {
+                                   const long long* __restrict__ at_pos,
+                                   const int32_t* __restrict__ row_slot = nullptr) {
     constexpr int kPer = D / 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -101,6 +102,9 @@ __global__ void attend_mask_kernel(const float* __restrict__ q, const void* __re
     for (int i = 0; i < kPer; ++i) acc[i] = 0.f;
 
     for (int64_t p; walk.next(p);) {
+        // The host KV tier: this position's bytes are at row_slot[p], not at p. -1 is an overflowed block,
+        // which the caller never takes this arm for (it reads that row from host instead).
+        if (row_slot != nullptr) p = row_slot[p];
         const size_t off = (size_t) p * krow + kstride;
         const void* kb = mask_row<FMT>(kc, off);
         const void* vb = mask_row<FMT>(vc, off);

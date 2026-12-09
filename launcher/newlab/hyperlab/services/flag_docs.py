@@ -142,6 +142,7 @@ FLAG_DOCS: dict[str, str] = {
     "HYPER_QWEN4_CACHE_FLOOR": "Never shrinks below the safe floor.",
     "HYPER_QWEN4_PHASE_WARM": "Keeps the cache on a small prompt.",
     "HYPER_QWEN4_KV_ASYNC": "Appends host KV through the ring.",
+    "HYPER_QWEN4_PREFILL_STAGE": "One expert plan before a chunk's copy.",
     "HYPER_QWEN4_ADAPT_WINDOW": "Live draft gear; 0 fixes window.",
     "HYPER_QWEN4_DRAFT_MAX": "Draft rows ceiling; never above 3.",
     "HYPER_SSM_A_SIGN": "Mamba A sign: normal/flipped.",
@@ -1021,6 +1022,15 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         why="on is the compiled default; the row writes 1 or 0.",
         row_set=True,
         choices={"on": "append through the ring.", "off": "the blocking append."},
+    ),
+    "HYPER_QWEN4_PREFILL_STAGE": _env(
+        "Builds the prompt chunk's whole-chunk expert plan once, before its "
+        "first copy; 0 asks layer by layer.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={"on": "plan the whole chunk once.", "off": "ask layer by layer."},
     ),
     "HYPER_QWEN4_DRAFT_MAX": _env(
         "Hard ceiling on draft rows; 4 or more is never proposed.",

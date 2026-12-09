@@ -59,6 +59,7 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
         "HYPER_QWEN4_CACHE_FLOOR",
         "HYPER_QWEN4_PHASE_WARM",
         "HYPER_QWEN4_KV_ASYNC",
+        "HYPER_QWEN4_PREFILL_STAGE",
         "HYPER_QWEN4_ADAPT_WINDOW",
         "HYPER_QWEN4_DRAFT_MAX",
     ),

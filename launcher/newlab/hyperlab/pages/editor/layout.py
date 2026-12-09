@@ -280,6 +280,7 @@ FLAG_LABELS: dict[str, str] = {
     "HYPER_QWEN4_CACHE_FLOOR": "cache floor",
     "HYPER_QWEN4_PHASE_WARM": "phase warm",
     "HYPER_QWEN4_KV_ASYNC": "KV async",
+    "HYPER_QWEN4_PREFILL_STAGE": "prefill stage",
     "HYPER_QWEN4_ADAPT_WINDOW": "adaptive window",
     "HYPER_QWEN4_DRAFT_MAX": "draft max",
 }

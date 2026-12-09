@@ -413,6 +413,10 @@ ENV_REGISTRY: tuple[Flag, ...] = (
        arches=("qwen4exp",), row_set=True,
        help="append host KV one call later through the ring instead of blocking the token "
             "(0 takes the blocking append)"),
+    _f("HYPER_QWEN4_PREFILL_STAGE", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="build the prompt chunk's whole-chunk expert plan once, before its first copy "
+            "(0 restores the per-layer ask)"),
     _f("HYPER_QWEN4_DRAFT_MAX", "number", "ENVIRONMENT", default="3", env=True,
        arches=("qwen4exp",), row_set=True, step=1, minimum=1, maximum=3,
        help="hard ceiling on draft rows; 4+ is never proposed"),

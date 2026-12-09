@@ -2284,7 +2284,14 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   # four-family tree is retired and its sources are gone. The hyper_<arch> libraries are defined
   # below; CMake resolves forward target links at generate time.
   add_executable(hyper src/hyper/shell/main.cpp
+    src/hyper/arch/qwen4/runtime/cli/defaults.cpp src/hyper/arch/qwen4/runtime/cli/defaults.hpp
     src/hyper/host/conversation_memory.cpp src/hyper/host/conversation_file.cpp)
+  # The launcher defaults are inline in defaults.hpp and compiled into the engine through args.cpp: the
+  # generated wrapper puts args.cpp in the engine's namespace, so a separate unit cannot hold the table.
+  # Both files are listed here so the target shows them, but neither is compiled on its own.
+  set_source_files_properties(
+    src/hyper/arch/qwen4/runtime/cli/defaults.cpp src/hyper/arch/qwen4/runtime/cli/defaults.hpp
+    PROPERTIES HEADER_FILE_ONLY TRUE)
   target_include_directories(hyper PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${_hyper_gpu_include_directories}

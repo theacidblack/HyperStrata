@@ -76,10 +76,11 @@ int main(int argc, char** argv) {
             // the binary with --help to learn which flags it may send; refusing here answered
             // with nothing, so it dropped every flag, --max-context among them, and the engine
             // then ran on its own defaults (context 8192).
-            bool help = false, version = false;
+            bool help = false, version = false, defaults = false;
             for (int i = 1; i < argc; ++i) {
                 if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) help = true;
                 else if (std::strcmp(argv[i], "--version") == 0) version = true;
+                else if (std::strcmp(argv[i], "--defaults") == 0) defaults = true;
             }
             if (help) {
                 char* one[3] = {argv[0], const_cast<char*>("--help"), nullptr};
@@ -94,6 +95,13 @@ int main(int argc, char** argv) {
             }
             if (version) {
                 char* one[3] = {argv[0], const_cast<char*>("--version"), nullptr};
+                return kUnits[3].entry(2, one);
+            }
+            // --defaults is the same shape: it asks the engine which flags and values this build
+            // expects, so a lab newer than the binary can launch it correctly.  Answered before an
+            // arch is chosen, or a lab probing a fresh binary has to guess one.
+            if (defaults) {
+                char* one[3] = {argv[0], const_cast<char*>("--defaults"), nullptr};
                 return kUnits[3].entry(2, one);
             }
             std::fprintf(stderr,

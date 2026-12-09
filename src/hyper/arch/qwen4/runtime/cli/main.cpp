@@ -350,6 +350,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: hyper --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --version              print hyper's version and the CUDA architectures it was built for, then exit\n"
+                 "  --defaults             print the run defaults this binary was built with, one row a line, then exit\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: one a physical\n"
                  "                         core the process may use; all of the quota in a container with a CPU\n"

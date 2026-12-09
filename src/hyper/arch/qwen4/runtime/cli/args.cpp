@@ -5,6 +5,7 @@
 // --help, and writes everything else into Args.  main() reads the environment after this returns,
 // so an env read that backs a flag keeps its place after the parse.
 #include "runtime/cli/cli.hpp"
+#include "runtime/cli/defaults.hpp"
 
 #include "platform/device.hpp"
 #include "kernels/misc/kernels.hpp"
@@ -86,6 +87,12 @@ int parse_args(int argc, char** argv, Args& out) {
         };
         if (a == "--version" || a == "-V") {
             std::printf("hyper %s\ncuda arch %s\n", HYPER_VERSION, hyper::core::compiled_gpu_archs());
+            return 0;
+        }
+        // --defaults: print the run defaults this binary was built with, one row a line, then exit.  A lab
+        // newer than the binary reads them here instead of its own tables, so an older engine still starts.
+        if (a == "--defaults") {
+            print_defaults();
             return 0;
         }
         // --warm: bring up the CUDA driver, the card's primary context and cuBLAS, then exit.  The lab runs it once at

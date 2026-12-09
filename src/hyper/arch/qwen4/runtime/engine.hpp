@@ -603,6 +603,10 @@ protected:
     virtual void layer_tail(Layer& L, int il, int n) = 0;
     /// The model's output for `rows` tokens from row `first` of the call, normed: what the output matrix takes.
     virtual void output_rows(int first, int rows, float* h) = 0;
+    /// The output projection of n rows: the vocabulary head's product.  The default is lin(), so every call site
+    /// reads exactly as before; an architecture whose head has a cheaper kernel for a few rows overrides it.  The
+    /// default lives here, not in engine.cpp, so a family can add a hook without editing the shared source.
+    virtual void output_lin(const Dev& w, const float* x, float* y, int n) { lin(w, x, y, n); }
     /// A token's experts and their weights from its scores at layer il's router.  `token` is the token the row is
     /// for, or -1 where it has none (a picture's row, the draft block).  tmp: 2 * n_expert_ floats of scratch.  A
     /// prompt batch's tokens are routed by several threads at once: it changes nothing of the engine's.

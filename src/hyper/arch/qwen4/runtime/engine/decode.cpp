@@ -623,7 +623,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, step_h_, wlogits_, n);
+    output_lin(head, step_h_, wlogits_, n);
     finish_logits(wlogits_, n);
     for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
 }
@@ -1005,7 +1005,7 @@ void Engine::draft_step(int32_t token, int i) {
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, own, logits_, 1);
+    output_lin(head, own, logits_, 1);
     finish_logits(logits_, 1);
 }
 
@@ -1035,7 +1035,7 @@ void Engine::guess_block(int32_t token) {
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);
-    lin(head, xn_, wlogits_, n - 1);
+    output_lin(head, xn_, wlogits_, n - 1);
     finish_logits(wlogits_, n - 1);
     for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");

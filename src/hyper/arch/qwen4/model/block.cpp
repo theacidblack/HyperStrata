@@ -267,6 +267,23 @@ void Qwen4::lin_head(const Dev& w, const float* x, float* y, int n, const void* 
     lin(w, x, y, n, xq);
 }
 
+// The vocabulary head's product: the largest read a token makes (151k weight rows).  At a decode call the tiled
+// launch reads each Q8_0 block once for the whole window instead of once a row, which is the same tile the layer
+// head already runs, so the head takes it too when it can.  The tile needs the rows' Q8_1 image, which lin() would
+// build on its own anyway, so this quantises once here and hands it over; above the tile's eight rows, or for a
+// weight the tile does not take, lin() is the path and the bytes are the base's.  n = 1 stays on the tile: the
+// one-column tile is recorded as reproducing native_mmvq's sum exactly (block.cpp, lin_head), so the token is the
+// same bit for bit.  HYPER_QWEN4_HEAD_TILE=0 is the control: this takes lin() and issues no extra launch.
+void Qwen4::output_lin(const Dev& w, const float* x, float* y, int n) {
+    if (n >= 1 && n <= 8 && head_tile_rows() != 0 && w.scale == 1.0f && w.type == kTypeQ8_0 &&
+        w.n_in == n_embd_ && kernels::native_mmvq_splitk() <= 1) {
+        kernels::native_quantize_q8_1(x, xq_, n_embd_ * n, 1, st_);
+        lin_head(w, x, y, n, xq_);
+        return;
+    }
+    lin(w, x, y, n);
+}
+
 
 // A layer from its input to its router's copy.  Two hyper-connection modules replace the attention and FFN
 // norms: read the four streams to the branch input, run the branch, add b*h back to every stream, then the

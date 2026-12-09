@@ -806,7 +806,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         next_->step(seqs, tokens, n);
     } else {
         output_rows(0, R, xn_);
-        lin(output_, xn_, wlogits_, R);
+        output_lin(output_, xn_, wlogits_, R);
         finish_logits(wlogits_, R);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) R * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                            cs(st_)),

@@ -130,6 +130,9 @@ protected:
     /// must never replay in another.  A gated delta net's key is 0, as before.
     int head_key(int il, int n) const override;
     void output_rows(int first, int rows, float* h) override;
+    /// The vocabulary head: at up to eight rows it takes the tiled Q8_0 launch the layer head uses, on the rows'
+    /// own Q8_1 image built here; every other row count is the base's lin().
+    void output_lin(const Dev& w, const float* x, float* y, int n) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     /// The prompt batch's route on the card, the same rule route() runs on the host: a softmax over all 256
     /// experts, the top 8, renormalised, ties to the lower expert.  moe_card() needs this override or it refuses

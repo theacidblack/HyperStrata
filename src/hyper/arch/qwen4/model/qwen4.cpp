@@ -57,7 +57,10 @@ Qwen4::~Qwen4() { qwen4::qsa_select_workspace_destroy(&idx_ws_); }
 
 namespace {
 // The host KV tier's row table is read by the attention kernels on the card, so it is page-locked and
-// device-mapped.  A pageable heap table is not a device address: the kernel faults on it.
+// device-mapped.  A pageable heap table is not a device address: the kernel faults on it.  The tier's
+// arenas - the whole context's KV, 6.19 GiB at 1M - take the same allocator for a different reason:
+// pageable memory that large is what the OS pages out under pressure, so a long run would stall on
+// page faults.  A refused pin returns nullptr and the arena falls back to pageable memory.
 void* qwen4_host_alloc(std::size_t bytes) {
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped) != cudaSuccess) return nullptr;
@@ -269,7 +272,10 @@ void Qwen4::alloc_caches() {
         if (!kv_host_.on()) {
             // The attention kernels read the row table on the card, so it must be page-locked and mapped.
             // Installed once, before the tier allocates its tables; a plain heap table faults the kernel.
+            // The arenas take the same pair: their bytes are the context's authoritative KV, sized in
+            // GiB, and the arena falls back to pageable memory itself if the pin is refused.
             kv_host::set_row_slot_alloc({&qwen4_host_alloc, &qwen4_host_release});
+            kv_host::set_arena_alloc({&qwen4_host_alloc, &qwen4_host_release});
             kv_host::Config c;
             c.max_blocks = (opt_.max_context + 3) / 4;
             c.planes = kv_planes_;
@@ -309,10 +315,27 @@ void Qwen4::alloc_caches() {
             kv_stage_bytes_ = (size_t) read_rows_ * slot_row;
             if (kv_stage_ == nullptr) kv_stage_ = dmalloc(kv_stage_bytes_, "the host KV staging buffer");
             if (kv_stage_host_ == nullptr) kv_stage_host_ = hmalloc(kv_stage_bytes_, "pinned memory");
-            std::fprintf(stderr, "hyper: qwen4exp: host KV tier: %.1f MiB pinned host, %.1f MiB VRAM slab "
+            // The arenas were given the page-locked allocator above, but a pin can be refused: out of
+            // locked memory, or a size the OS will not lock.  The arena falls back to pageable memory so
+            // the run still starts, and this report must say which one the run actually got - the old
+            // line claimed pinned unconditionally, which was untrue on the fallback and on a host build.
+            size_t kv_pageable = 0;
+            for (int s = 0; s < c.max_sequences; ++s)
+                for (int l = 0; l < n_attn_; ++l)
+                    for (int p = 0; p < kv_planes_; ++p) {
+                        const kv_host::Arena& a = kv_host_.arena(l, p, s);
+                        if (a.blocks() > 0 && !a.pinned()) kv_pageable += a.bytes();
+                    }
+            if (kv_pageable != 0)
+                std::fprintf(stderr,
+                             "hyper: qwen4exp: host KV tier: %.1f MiB could not be page-locked and is pageable; "
+                             "raise the locked-memory limit (Linux ulimit -l, Windows Lock pages in memory) to "
+                             "keep it resident\n",
+                             kv_pageable / 1048576.0);
+            std::fprintf(stderr, "hyper: qwen4exp: host KV tier: %.1f MiB %s host, %.1f MiB VRAM slab "
                                  "(%d slots a layer, %d blocks)\n",
-                         kv_host_.host_bytes() / 1048576.0, kv_host_.vram_bytes() / 1048576.0,
-                         kv_host_.slots_per_layer(), c.max_blocks);
+                         kv_host_.host_bytes() / 1048576.0, kv_pageable == 0 ? "pinned" : "pageable",
+                         kv_host_.vram_bytes() / 1048576.0, kv_host_.slots_per_layer(), c.max_blocks);
         }
     }
     // Every GDN call passes a snapshot bit, even outside a window: with bits 0 the kernels take another path

@@ -1,9 +1,16 @@
 // src/hyper/arch/qwen4/cache/kv_host/arena.hpp - the host KV tier's authoritative bytes.
 //
 // The page table (page_table.hpp) says WHERE a block lives; it never holds a byte.  This is the
-// other half: one pinned-sized host buffer holding one fixed-size block per logical KV block,
+// other half: one page-aligned host buffer holding one fixed-size block per logical KV block,
 // laid out [block][bytes_per_block].  A block is written here first and read from here; the VRAM
 // slab is only a cache of it.
+//
+// The buffer is the authoritative KV of a whole context (6.19 GiB at 1M), so it wants page-locked
+// memory: paged memory of that size is what the OS evicts under pressure, and a long-context run
+// then stalls on page faults.  The class cannot decide that itself - it is host code, and CUDA
+// policy belongs to the engine - so it takes an allocator through ArenaAlloc exactly as the row
+// table takes one through RowSlotAlloc.  With the hook unset, or when the pin is refused, the
+// buffer is pageable and still correct; it just costs page faults instead of failing a load.
 //
 // One arena is one layer's KV (the caller makes one per layer) or the whole KV - the class stays
 // generic: N blocks of bytes_per_block.  The bytes_per_block is the caller's to size; q4_0 at
@@ -26,13 +33,36 @@
 namespace hyper {
 namespace kv_host {
 
+// The engine installs a page-locked allocator here at load, the same discipline as the row table's
+// RowSlotAlloc: the host tier never hardcodes cudaHostAlloc, and a host-only build (the test) leaves
+// it unset and gets the plain heap.  Install it once, before the first Arena is built.  The release
+// hook is stored with each block, so a later install cannot free a block with the wrong call.
+// A refused pin (nullptr from alloc) is not fatal: the arena falls back to pageable memory.
+struct ArenaAlloc {
+    void* (*alloc)(std::size_t bytes) = nullptr;
+    void (*release)(void* p) = nullptr;
+};
+void set_arena_alloc(ArenaAlloc alloc);
+
 class Arena {
 public:
     // blocks: how many logical KV blocks the arena holds (<= 0 makes an empty arena).
     // bytes_per_block: the byte size of one block, as the caller sizes it (0 makes an empty arena).
-    // All memory is taken here and never again; the vector is over-allocated by up to one page so
-    // base_ can be page aligned.
+    // All memory is taken here and never again; the buffer is over-allocated by up to one page so
+    // base_ can be page aligned, on the pinned path and on the pageable path alike.
     Arena(int blocks, size_t bytes_per_block);
+
+    ~Arena();
+    Arena(const Arena&) = delete;
+    Arena& operator=(const Arena&) = delete;
+    // Movable because KvTier holds a vector of arenas; a moved-from arena is empty.
+    Arena(Arena&& o) noexcept;
+    Arena& operator=(Arena&& o) noexcept;
+
+    // True when the backing bytes are page-locked (the engine's allocator supplied them).  False for
+    // an empty arena and for a pageable fallback, which is why the engine reports the fallback by
+    // name rather than assuming the hook always succeeds.
+    bool pinned() const;
 
     int blocks() const;
     size_t bytes_per_block() const;
@@ -60,13 +90,19 @@ public:
     // A block onto itself is a no-op success.  false when either id is out of range.
     bool copy_block(int from, int to);
 
-    // Page-aligned base pointer into raw_, for a pinned lock or a map, or nullptr on an empty arena.
+    // Page-aligned base pointer into the backing store, for a pinned lock or a map, or nullptr on
+    // an empty arena.
     void* aligned_base() const;
     size_t aligned_bytes() const;  // the aligned span's byte length: always >= bytes()
 
 private:
-    std::vector<uint8_t> raw_;  // over-allocated by up to one page for alignment
+    void close();
+
+    std::vector<uint8_t> raw_;  // pageable owner; over-allocated by up to one page for alignment
+    void* pinned_raw_ = nullptr;  // page-locked owner from ArenaAlloc, when the pin succeeded
+    void (*release_)(void*) = nullptr;  // the ArenaAlloc release that owns pinned_raw_
     uint8_t* base_ = nullptr;
+    bool pinned_ = false;
     int blocks_ = 0;
     size_t bpb_ = 0;
 };

@@ -325,8 +325,8 @@ That line is the only source for a speed number on this project.
 
 ## Limits
 
-- Only CUDA is supported and tested. The build is always native: `HYPER_PORTABLE` is forced off,
-  and the binary holds code for the CUDA architectures you name.
+- Only CUDA is supported and tested. The build is always native, and the binary holds code for the
+  CUDA architectures you name. There is no portable build and no switch for one.
 - One card by default. `--layer-split` spreads the layers across the CUDA devices the process
   sees.
 - Core pinning works on Windows and Linux. On Linux the engine reads the NUMA node and the

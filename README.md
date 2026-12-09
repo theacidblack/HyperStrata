@@ -242,8 +242,8 @@ card and 32 GB of RAM, where a 35B or 40B mixture-of-experts model does not fit 
 stream from system RAM.
 
 Every build is native to the PC that runs it. The CPU code uses this machine's instruction set,
-and the binary holds CUDA code only for the architectures you name. There is no portable build:
-the old `HYPER_PORTABLE` switch is forced off, and passing it does nothing.
+and the binary holds CUDA code only for the architectures you name. There is no portable build and
+no switch for one.
 
 The Build page also carries four CPU floors: `avx512`, `avx2`, `avx` and `none`. The default is
 auto, which is native to this PC. A floor names a different CPU, and the build targets the oldest

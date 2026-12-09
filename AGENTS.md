@@ -33,13 +33,13 @@ that arch rather than to a feature you saw once.
 - Keep the context at 131072 unless the user asks for another value. The lab offers presets up to
   262144, but 131072 is the working context.
 - Use the GGUF files in [docs/MODELS.md](docs/MODELS.md). Do not add IQ-only files.
-- The default build is native to this PC, and `HYPER_PORTABLE` is forced off in CMake; passing it
-  has no effect. A CPU floor names a different CPU, and that binary must not be run on this PC if
+- The default build is native to this PC, and there is no portable build and no switch for one.
+  A CPU floor names a different CPU, and that binary must not be run on this PC if
   the floor is above it. **Owner order 2026-12-09: no portable build, ever, in any form.** A portable
   binary costs real speed, and every machine this project runs on is built for itself. Do not add a
-  portable option, a portable default, a portable document section, or a "shippable binary" path;
-  do not re-enable `GGML_CPU_ALL_VARIANTS` either. If a build must run elsewhere, that machine
-  builds it.
+  portable option, a portable default, a portable document section, or a "shippable binary" path.
+  Runtime CPU variant dispatch (`GGML_CPU_ALL_VARIANTS`) is wanted and is a different thing: it keeps
+  the native build and picks the machine's own instruction set at run time.
 - Do not add a Metal, SYCL or HIP backend. This tree is CUDA only.
 - Do not write local paths, model files, logs or build output into the repository.
 - Ask before you start a server on a port that another program uses.

@@ -19,10 +19,8 @@ if(MSVC)
 endif()
 
 # Every build is native to the PC that runs it: the CPU code takes this machine's instruction set and the engine
-# carries code only for the CUDA architectures it was configured with.  A portable build is never shipped, so this
-# switch is forced OFF: an old script may still pass -DHYPER_PORTABLE=ON, and it has no effect.
-set(HYPER_PORTABLE OFF CACHE BOOL "always OFF: every build is native to this PC" FORCE)
-mark_as_advanced(HYPER_PORTABLE)
+# carries code only for the CUDA architectures it was configured with.  There is no portable build and no switch
+# for one; a machine that needs a binary builds it.
 # The CPU instruction floor, for a build made for another PC or for a CPU this host's probe reads wrong.  ggml-cpu,
 # which then computes every CPU expert row, is built for this floor instead of the build host's instruction set:
 #   avx512  x86-64-v4: AVX-512F/CD/BW/DQ/VL (Intel Skylake-X 2017+, AMD Zen 4 2022+)

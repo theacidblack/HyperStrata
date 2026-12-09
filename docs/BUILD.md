@@ -162,8 +162,8 @@ To build by hand:
 ## 6. Keep the build native
 
 A build is native to the PC: it uses the CPU instructions this PC has and the CUDA architecture
-you name. Other cards are covered by the architecture list, never by a portable build. The
-portable switch is forced off in `CMakeLists.txt`; passing `-DHYPER_PORTABLE=ON` has no effect.
+you name. Other cards are covered by the architecture list, never by a portable build. There is no
+portable build and no switch for one.
 
 `GGML_NATIVE=ON` lets the compiler use the CPU's own instruction set. It is the setting the lab
 uses by default (`cpu isa   auto`).

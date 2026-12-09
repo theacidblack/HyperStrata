@@ -6,8 +6,7 @@
 #         [-DHYPER_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native]
 #   cmake --build build-vision --target hyper-vision
 #
-# The encoder is always native to the PC that builds it.  A portable build is never shipped, so the old
-# HYPER_PORTABLE switch is forced OFF and an old script that still passes it has no effect.
+# The encoder is always native to the PC that builds it.  There is no portable build and no switch for one.
 cmake_minimum_required(VERSION 3.21)
 project(hyper_vision C CXX)
 
@@ -20,8 +19,6 @@ if(NOT EXISTS "${LLAMA_DIR}/CMakeLists.txt")
     "(the default '${LLAMA_DIR}' is not in this tree).")
 endif()
 option(HYPER_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)
-set(HYPER_PORTABLE OFF CACHE BOOL "always OFF: every build is native to this PC" FORCE)
-mark_as_advanced(HYPER_PORTABLE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)

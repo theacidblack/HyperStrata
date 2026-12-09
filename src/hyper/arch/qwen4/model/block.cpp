@@ -42,6 +42,12 @@
 
 namespace hyper {
 
+// The multi-token half of the head tile (kernels/misc/kernels.cu, q8_0_head_tile_tokens): ROWS weight rows a
+// block over up to eight token images, the weight block read once for all of them.  Declared here rather than
+// in kernels.hpp because this arm has one caller; the header is outside this change.
+bool q8_0_head_tile_tokens(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int rows, int tokens,
+                           void* stream);
+
 namespace {
 
 using qwen4::Profile;
@@ -49,9 +55,10 @@ using qwen4::Stage;
 
 constexpr uint32_t kTypeQ8_0 = 8;   // ggml's Q8_0, the type of every dense projection of the layer head
 
-// The layer head's Q8_0 GEMVs at a one-column decode call: 8 output rows a block, the activation block read once
-// and used eight times (kernels/misc/kernels.cu, q8_0_head_tile).  Every output is the one-row kernel's to the bit.
-// HYPER_QWEN4_HEAD_TILE is the A/B arm: unset or 1 = 8 rows, 4 = 4 rows, 0 = the old launch, exactly.
+// The layer head's Q8_0 GEMVs at a decode call: 8 output rows a block, the activation block read once and used
+// eight times (kernels/misc/kernels.cu, q8_0_head_tile; q8_0_head_tile_tokens for a 2..8-row window).  Every
+// output is the one-row kernel's to the bit.  HYPER_QWEN4_HEAD_TILE is the A/B arm: unset or 1 = 8 rows, 4 = 4
+// rows, 0 = the old launch, exactly.
 int head_tile_rows() {
     static const int rows = [] {
         const char* v = std::getenv("HYPER_QWEN4_HEAD_TILE");
@@ -237,18 +244,26 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
 
 void Qwen4::quant_xn(int n) { kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_); }
 
-// A layer-head product at a one-column decode call: the tiled launch when the weight is Q8_0 and the caller already
-// holds the row's Q8_1 image, else lin() unchanged.  Eight weight rows a block (four with HYPER_QWEN4_HEAD_TILE=4),
-// the activation block read once for all of them, and every output the one-row kernel's to the bit
-// (kernels/misc/kernels.cu, q8_0_head_tile).  Three reasons a call keeps the old path: a window of 2..8 columns
-// already amortises the activation in native_mmvq's multi-column kernel, a product whose activation is only in
-// floats (the GDN's wo, the shared expert's down product) has no image to reuse here, and an armed
-// HYPER_QWEN4_SPLITK is the older split-K experiment, which must be measured on its own rather than shadowed.
+// A layer-head product at a decode call: the tiled launch when the weight is Q8_0 and the caller already holds the
+// rows' Q8_1 image, else lin() unchanged.  Eight weight rows a block (four with HYPER_QWEN4_HEAD_TILE=4), the
+// activation block read once for all of them, and every output the one-row kernel's to the bit
+// (kernels/misc/kernels.cu, q8_0_head_tile).  At 2..8 token rows the token image is the only thing that changes:
+// q8_0_head_tile_tokens walks all of them in the same block and reads each weight block once for the window, so
+// the weights are not the 2.2 KiB-a-block one-row read native_mmvq still runs a decode window at.  Amortising the
+// activation was never the missing piece; the work a block was.  Two reasons a call keeps the old path: a product
+// whose activation is only in floats (the GDN's wo, the shared expert's down product) has no image to reuse here,
+// and an armed HYPER_QWEN4_SPLITK is the older split-K experiment, which must be measured on its own rather than
+// shadowed.  HYPER_QWEN4_HEAD_TILE=0 is the A/B arm and keeps every row count on the old path.
 void Qwen4::lin_head(const Dev& w, const float* x, float* y, int n, const void* xq) {
     const int rows = head_tile_rows();
-    if (rows != 0 && n == 1 && xq != nullptr && w.scale == 1.0f && w.type == kTypeQ8_0 &&
-        kernels::native_mmvq_splitk() <= 1 && q8_0_head_tile(w.p, xq, y, w.n_in, w.n_out, rows, st_))
-        return;
+    if (rows != 0 && n >= 1 && n <= 8 && xq != nullptr && w.scale == 1.0f && w.type == kTypeQ8_0 &&
+        kernels::native_mmvq_splitk() <= 1) {
+        if (n == 1) {
+            if (q8_0_head_tile(w.p, xq, y, w.n_in, w.n_out, rows, st_)) return;
+        } else if (q8_0_head_tile_tokens(w.p, xq, y, w.n_in, w.n_out, rows, n, st_)) {
+            return;
+        }
+    }
     lin(w, x, y, n, xq);
 }
 

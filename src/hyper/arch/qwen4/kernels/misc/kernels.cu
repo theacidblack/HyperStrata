@@ -3158,4 +3158,112 @@ bool q8_0_head_tile(const void* weights, const void* x_q8_1, float* y, int n_in,
     return false;
 }
 
+// ============================ the same tile over a few tokens, weights read once ============================
+//
+// The one-column tile above was held to a one-row call because a multi-column call "already amortises the
+// activation" in native_mmvq.  That amortises 36 B a block; it does not change the shape that costs the time:
+// native_mmvq's one-row-per-block kernel reads 34 x (n_in / 32) = 2.2 KiB of weights a block at 2048 wide, so a
+// thread holds ~17 B and the block's whole read is one DRAM latency deep.  At a decode window that kernel still
+// runs one output row a block (the same 55 GB/s the census measured), and every token pays the whole matrix.
+//
+// This kernel keeps ROWS output rows a block AND walks TOKENS activation rows inside the same block, so the
+// weight block is loaded once and used for every token.  A block now reads ROWS * n_in / 32 * 34 B of weights
+// plus TOKENS * n_in / 32 * 36 B of activation (35 KiB at 2048 wide, 143 KiB at 8192 wide, eight rows and eight
+// tokens) instead of 2.2 KiB, which is the latency the shape was missing.  The traffic is the matrix once a
+// launch, not once a token: the multi-column native_mmvq path also reads it once, so this adds no bytes, only
+// work a block.
+//
+// Every (row, token) sum keeps the one-column tile's thread-to-block mapping, kbx stride, two dp4a a block,
+// cross-warp partial order and warp tree.  The tokens do not interact, and native_mmvq's multi-column kernel is
+// pinned to the single-column kernel's bits (native_mmvq.cu, "every column bitwise equal"), so every output is
+// the current launch's to the bit - no arithmetic moves, only where the same terms are read.
+namespace {
+
+template<int ROWS>
+__launch_bounds__(kHeadWarps * WARP, 3)
+__global__ void q8_0_head_tile_tokens_kernel(const HeadQ80Block* __restrict__ w, const HeadQ81Block* __restrict__ x,
+                                             float* __restrict__ y, int n_in, int n_out, int tokens) {
+    constexpr int kMaxTokens = 8;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int bpr = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    float tmp[kMaxTokens][ROWS] = {};
+    for (int kbx = tid / 4; kbx < bpr; kbx += kHeadBpi) {
+        float d1[kMaxTokens];
+        int u0[kMaxTokens], u1[kMaxTokens];
+#pragma unroll
+        for (int t = 0; t < kMaxTokens; ++t) {
+            if (t < tokens) {
+                const HeadQ81Block* xb = x + std::size_t(t) * bpr + kbx;   // one token's block: one read
+                d1[t] = __low2float(xb->ds);
+                u0[t] = head_int2(xb->qs, kqs);
+                u1[t] = head_int2(xb->qs, kqs + 1);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const HeadQ80Block* wr = w + std::size_t(row0 + i) * bpr + kbx;
+                const int w0 = head_int2(wr->qs, kqs);
+                const int w1 = head_int2(wr->qs, kqs + 1);
+                const float wd = (float) wr->d;
+#pragma unroll
+                for (int t = 0; t < kMaxTokens; ++t) {
+                    if (t < tokens) {
+                        int sumi = HYPER_DP4A(w0, u0[t], 0);
+                        sumi = HYPER_DP4A(w1, u1[t], sumi);
+                        tmp[t][i] += wd * d1[t] * (float) sumi;   // the one-column tile's expression and order
+                    }
+                }
+            }
+        }
+    }
+    __shared__ float partial[kHeadWarps - 1][kMaxTokens][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int t = 0; t < kMaxTokens; ++t)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][t][i][threadIdx.x] = tmp[t][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+        if (t < tokens) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                float s = tmp[t][i];
+#pragma unroll
+                for (int l = 0; l < kHeadWarps - 1; ++l) s += partial[l][t][i][threadIdx.x];
+                s = warp_sum(s);
+                if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(t) * n_out + row0 + i] = s;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool q8_0_head_tile_tokens(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int rows, int tokens,
+                           void* stream) {
+    if (!weights || !x_q8_1 || !y || !stream || n_in <= 0 || n_out <= 0 || n_in % 32 != 0 || tokens < 2 ||
+        tokens > 8)
+        return false;
+    const auto* w = static_cast<const HeadQ80Block*>(weights);
+    const auto* xq = static_cast<const HeadQ81Block*>(x_q8_1);
+    const dim3 threads(WARP, kHeadWarps);
+    if (rows == 8) {
+        q8_0_head_tile_tokens_kernel<8><<<unsigned((n_out + 7) / 8), threads, 0, cs(stream)>>>(w, xq, y, n_in, n_out,
+                                                                                               tokens);
+        return true;
+    }
+    if (rows == 4) {
+        q8_0_head_tile_tokens_kernel<4><<<unsigned((n_out + 3) / 4), threads, 0, cs(stream)>>>(w, xq, y, n_in, n_out,
+                                                                                               tokens);
+        return true;
+    }
+    return false;
+}
+
 }  // namespace hyper

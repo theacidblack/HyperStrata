@@ -28,6 +28,7 @@ from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
 from hyperlab.services import build_config, cpu_topology
+from hyperlab.services import release_check, repo_update, update
 from hyperlab.services.server import get_service
 from hyperlab.tokens import palette
 from .editor import PathsEditor, SearchPrompt, SourcePrompt
@@ -37,7 +38,7 @@ from .panels.lab import ops
 from .panels.lab.panel import LabPanel
 from .panels.maintenance.panel import MaintenancePanel
 from .panels.paths.panel import PathsPanel
-from .report import KvRow
+from .report import KvRow, Section
 from .store import PATH_KEYS, SettingsStore, clamp_tick
 from .strip import CategoryStrip
 
@@ -50,7 +51,87 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
     ("files", "Files"),
     ("performance", "Performance"),
     ("maintenance", "Maintenance"),
+    ("update", "Update"),
 )
+
+
+class UpdateSection(Section):
+    """UPDATE group: the check button, the kept engines and a repository pull.
+
+    Nothing here runs by itself.  The engine rows are a local read of the kept
+    store, which never creates its root; the network is reached only when the
+    page's actions are pressed.  An engine row that is not current is an
+    action: Enter on it makes that build the one the lab launches.
+    """
+
+    def __init__(self, entries: list | None = None) -> None:
+        super().__init__("Update", category="update")
+        self._entries = list(entries or ())
+
+    def compose(self) -> ComposeResult:
+        yield from self.header()
+        with Vertical(id="settings-engines"):
+            rows = self.engine_rows()
+            if rows:
+                yield from rows
+            else:
+                yield Static("no kept engines yet", classes="note", markup=False)
+        yield KvRow(
+            "check update",
+            "check for update",
+            value_id="settings-update-check",
+            kind="action",
+            note="asks the public releases only when pressed",
+        )
+        yield KvRow(
+            "download",
+            "download and update",
+            value_id="settings-update-download",
+            kind="action",
+            note="offered after a newer release, asks first, never installs",
+        )
+        yield KvRow(
+            "pull rebuild",
+            "pull and rebuild",
+            value_id="settings-update-pull",
+            kind="action",
+            note="fast-forwards this clone; refuses a dirty tree or no upstream",
+        )
+        yield Static("", id="settings-update-note", classes="note", markup=False)
+
+    def engine_rows(self) -> list[KvRow]:
+        """One row per kept engine, already newest first from the store."""
+        rows: list[KvRow] = []
+        for entry in self._entries:
+            when = f"built {entry.built}" if entry.built else "build date unknown"
+            note = when if entry.current else f"{when}; enter: use this engine"
+            rows.append(
+                KvRow(
+                    str(entry.version),
+                    f"{entry.lane} - {'current' if entry.current else 'kept'}",
+                    value_id=f"settings-update-engine-{entry.id}",
+                    kind="info" if entry.current else "action",
+                    note=note,
+                )
+            )
+        return rows
+
+    def set_entries(self, entries: list | None) -> None:
+        """Replace the list after a use or a reload, keeping the rows live."""
+        self._entries = list(entries or ())
+        try:
+            holder = self.query_one("#settings-engines", Vertical)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        try:
+            holder.remove_children()
+            rows = self.engine_rows()
+            if rows:
+                holder.mount(*rows)
+            else:
+                holder.mount(Static("no kept engines yet", classes="note", markup=False))
+        except Exception:  # noqa: BLE001 - a list that cannot paint is not a failure
+            pass
 
 
 class SettingsPage(LabPage):
@@ -101,17 +182,31 @@ class SettingsPage(LabPage):
         launcher: str | None = None,
         is_running=None,  # noqa: ANN001 - a callable in tests
         running_model=None,  # noqa: ANN001 - a callable returning (name, pid)
+        update_fetch=None,  # noqa: ANN001 - a fake for release_check.check
+        update_fetch_bytes=None,  # noqa: ANN001 - a fake for release_check.download
+        repo_runner=None,  # noqa: ANN001 - a fake for repo_update git calls
+        engine_store=None,  # noqa: ANN001 - a real or fake EngineStore
+        running_version=None,  # noqa: ANN001 - a callable in tests
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.store = store or SettingsStore()
         self.running_check = is_running or (lambda: get_service().is_alive())
         self.running_model = running_model or self._service_model
+        self.update_fetch = update_fetch
+        self.update_fetch_bytes = update_fetch_bytes
+        self.repo_runner = repo_runner
+        self._engine_store = engine_store
+        self._running_version = running_version
+        self._update_busy = False
+        self._download_busy = False
+        self._last_check = None
         self.updater = EngineUpdater(self.store.paths(), is_running=self.running_check)
         self.lab_panel = LabPanel(self.store, path_value=path_value, bin_dir=shim_bin)
         self.pathyper_panel = PathsPanel(self.store)
         self.cpu_panel = CpuPanel(self.store, topology=topology or cpu_topology.read_topology())
         self.maintenance_panel = MaintenancePanel()
+        self.update_section = UpdateSection(self.kept_engines())
         # One home per truth: the engine binary is Build's, the model library
         # is Models'.  Their panels are not built here, so their rows cannot
         # receive a key while nothing is mounted to show the change.
@@ -120,6 +215,7 @@ class SettingsPage(LabPage):
             self.pathyper_panel,
             self.cpu_panel,
             self.maintenance_panel,
+            self.update_section,
         )
         self.shim_bin = shim_bin
         self.path_value = path_value
@@ -147,6 +243,7 @@ class SettingsPage(LabPage):
             yield self.pathyper_panel
             yield self.cpu_panel
             yield self.maintenance_panel
+            yield self.update_section
 
     @property
     def status(self) -> str:
@@ -162,6 +259,8 @@ class SettingsPage(LabPage):
         # base.tcss gives every page one scroll context.  This page scrolls its
         # body instead, so the head stays put; the shell paints the scroll
         # state in its one status row.
+        # Mount does no update work: the release check, the download, the pull
+        # and the engine switch run only when a row or key asks for them.
         self.styles.overflow_y = "hidden"
         self.styles.overflow_x = "hidden"
         if self.strip is not None:
@@ -176,6 +275,10 @@ class SettingsPage(LabPage):
                 panel.reload()
             except Exception:  # noqa: BLE001 - a panel that is not mounted yet
                 continue
+        try:
+            self.update_section.set_entries(self.kept_engines())
+        except Exception:  # noqa: BLE001 - a list that cannot paint is not a failure
+            pass
         self.apply_filter()
         try:
             self.query_one("#settings-note", Static).update(self.last_message)
@@ -445,6 +548,16 @@ class SettingsPage(LabPage):
         if row_id == "settings-lab-defaults":
             self.action_restore_defaults()
             return None
+        if row_id == "settings-update-check":
+            self.action_check_update()
+            return None
+        if row_id == "settings-update-download":
+            self.action_download_update()
+            return None
+        if row_id == "settings-update-pull":
+            return self.pull_repo()
+        if row_id.startswith("settings-update-engine-"):
+            return self.use_engine(row_id[len("settings-update-engine-") :])
         if row_id == "settings-reset-data":
             self.action_reset_lab()
             return None
@@ -828,6 +941,217 @@ class SettingsPage(LabPage):
 
     def backups(self):
         return self.updater.backups()
+
+    # --- update and rollback -------------------------------------------
+    def kept_store(self) -> update.EngineStore:
+        """The kept-engine store: the lab home, or the one a test injected."""
+        if self._engine_store is not None:
+            return self._engine_store
+        return update.EngineStore(self.store.paths().lab_home)
+
+    def kept_engines(self) -> list:
+        """Every kept engine, newest first; a missing root reads as empty."""
+        try:
+            return self.kept_store().entries()
+        except Exception:  # noqa: BLE001 - an unreadable list is an empty list
+            return []
+
+    def running_version(self) -> str:
+        """The version of the engine the lab would launch, from its own data."""
+        if self._running_version is not None:
+            try:
+                return str(self._running_version() or "")
+            except Exception:  # noqa: BLE001 - a missing version is not a crash
+                return ""
+        try:
+            return str(catalog.load_build(self.store.paths()).version or "")
+        except Exception:  # noqa: BLE001 - a missing version is not a crash
+            return ""
+
+    def _app_running(self) -> bool:
+        try:
+            return bool(self.app is not None and self.app.is_running)
+        except Exception:  # noqa: BLE001 - a page with no app asks no worker
+            return False
+
+    def _work_off_thread(self, name: str, work, done) -> bool:  # noqa: ANN001
+        """Run one blocking call in a worker; False when no app can host it."""
+        if not self._app_running():
+            return False
+
+        def run() -> None:
+            try:
+                value = work()
+            except Exception as exc:  # noqa: BLE001 - the done callback names it
+                value = exc
+            try:
+                self.app.call_from_thread(done, value)
+            except Exception:  # noqa: BLE001 - the app may be closing
+                pass
+
+        try:
+            self.run_worker(run, thread=True, exclusive=True, group=name, name=name)
+        except Exception:  # noqa: BLE001 - a worker needs a running app
+            return False
+        return True
+
+    def action_check_update(self) -> None:
+        """The button: one release check, and nothing else."""
+        self.check_update()
+
+    def check_update(self) -> ActionResult | None:
+        """Compare the newest release with the running version, once."""
+        if self._update_busy:
+            return self._announce(
+                ActionResult(True, "the update check is already running")
+            )
+        self._update_busy = True
+        self._announce(ActionResult(True, "checking the public releases..."))
+        if not self._work_off_thread("update-check", self._run_check, self._check_done):
+            self._check_done(self._run_check())
+        return None
+
+    def _run_check(self) -> release_check.CheckResult:
+        try:
+            return release_check.check(self.running_version(), self.update_fetch)
+        except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
+            return release_check.CheckResult(
+                "unavailable", None, "", f"update check unavailable: {exc}"
+            )
+
+    def _check_done(self, result) -> None:  # noqa: ANN001 - a CheckResult
+        self._update_busy = False
+        self.finish_check(result)
+
+    def finish_check(self, result) -> ActionResult:  # noqa: ANN001 - a CheckResult
+        """Keep the answer and print its one line; newer also names the next step."""
+        self._last_check = result
+        message = str(result.message or "")
+        if result.state == "newer":
+            message += "; press download and update to fetch it"
+        return self._record(
+            ActionResult(result.state != "unavailable", message, data=result)
+        )
+
+    def action_download_update(self) -> None:
+        """Ask, then fetch the newer release; nothing is built or installed."""
+        release = getattr(self._last_check, "release", None)
+        if release is None or getattr(self._last_check, "state", "") != "newer":
+            self._announce(
+                ActionResult(
+                    False,
+                    "press check for update first; there is no newer release to download",
+                )
+            )
+            return
+        self._push_later(
+            Dialog(
+                f"Download {release.version}?",
+                "It fetches the release archive into the lab's updates folder. "
+                "It does not build, install or replace the running engine; the "
+                "build and install follow from the Build tab.",
+                confirm="Download",
+                cancel="Keep",
+            ),
+            self._download_answer,
+        )
+
+    def _download_answer(self, answer: bool | None) -> None:
+        if answer:
+            self.download_update()
+
+    def download_update(self) -> ActionResult | None:
+        release = getattr(self._last_check, "release", None)
+        if release is None:
+            return self._announce(
+                ActionResult(False, "press check for update first; there is no release to download")
+            )
+        if self._download_busy:
+            return self._announce(
+                ActionResult(True, "the download is already running")
+            )
+        self._download_busy = True
+        self._announce(ActionResult(True, f"downloading {release.asset_name}..."))
+        target = Path(self.store.paths().lab_home) / "updates"
+        if not self._work_off_thread(
+            "update-download",
+            lambda: self._fetch_release(release, target),
+            self._download_done,
+        ):
+            return self._download_done(self._fetch_release(release, target))
+        return None
+
+    def _fetch_release(self, release, target):  # noqa: ANN001 - a CheckResult release
+        try:
+            return release_check.download(release, target, self.update_fetch_bytes)
+        except release_check.ReleaseError as exc:
+            return exc
+        except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
+            return release_check.ReleaseError(f"the download failed: {exc}")
+
+    def _download_done(self, value) -> ActionResult:  # noqa: ANN001
+        self._download_busy = False
+        if isinstance(value, Exception):
+            return self._record(ActionResult(False, str(value)))
+        saved = Path(value)
+        return self._record(
+            ActionResult(
+                True,
+                f"downloaded {saved.name} to {saved.parent}; open the Build tab "
+                "and press Enter to build the new engine",
+            )
+        )
+
+    def action_use_engine(self, entry_id: str) -> ActionResult:
+        return self.use_engine(entry_id)
+
+    def use_engine(self, entry_id: str) -> ActionResult:
+        """Point the lab at one kept engine and show the list again."""
+        try:
+            entry = self.kept_store().use(entry_id)
+        except update.UpdateError as exc:
+            return self._record(ActionResult(False, str(exc)))
+        except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
+            return self._record(
+                ActionResult(False, f"the engine was not changed: {exc}")
+            )
+        return self._record(
+            ActionResult(
+                True,
+                f"the lab will launch {entry.version} {entry.lane}; "
+                "restart the server to use it",
+            )
+        )
+
+    def action_pull_rebuild(self) -> ActionResult:
+        return self.pull_repo()
+
+    def pull_repo(self) -> ActionResult:
+        """Fast-forward this clone, or say exactly why it cannot be pulled."""
+        root = Path(self.store.paths().dev_root)
+        state = repo_update.inspect_repo(root, self.repo_runner)
+        if not state.is_repo:
+            return self._record(ActionResult(False, state.reason))
+        behind = (
+            "upstream unknown" if state.behind is None else f"{state.behind} behind"
+        )
+        summary = (
+            f"{state.branch or 'no branch'}, {behind}, "
+            f"{'dirty' if state.dirty else 'clean'}"
+        )
+        try:
+            result = repo_update.pull(root, self.repo_runner)
+        except repo_update.RepoError as exc:
+            return self._record(ActionResult(False, f"{summary}; {exc}"))
+        except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
+            return self._record(ActionResult(False, f"{summary}; the pull failed: {exc}"))
+        return self._record(
+            ActionResult(
+                True,
+                f"{summary}; {result.message()}; open the Build tab and press "
+                "Enter to build the new engine",
+            )
+        )
 
     # --- behaviour keys --------------------------------------------------
     def action_tick(self) -> ActionResult:

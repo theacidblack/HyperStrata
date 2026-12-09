@@ -197,7 +197,7 @@ Session::Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, c
                ? std::min<int>(e.max_window(), hyper::spec::DraftPolicy::kMaxT)
                : 1),
       look(s.ngram && s.ngram_match > 0 && s.ngram_guesses != 0 && most > 1),
-      mtp_guesses(s.mtp_guesses < 0 ? 4 : s.mtp_guesses),   // auto: seeded at 4, then the gearbox follows the rate
+      mtp_guesses(s.mtp_guesses < 0 ? hyper::spec::kGearCeil : s.mtp_guesses),   // auto: the gearbox's ceiling, not 4
       ngram_guesses(s.ngram_guesses < 0 ? 4 : s.ngram_guesses),   // -1 (auto) starts at 4, then follows the accept rate
       repeats(std::max(s.ngram_match, 3), 64, (size_t) e.max_context() + 4096),
       policy(most),

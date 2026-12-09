@@ -2932,6 +2932,15 @@ if(HYPER_BUILD_TESTS)
   add_executable(stage_chunk_plan_test tests/engines/qwen4/host/stage_chunk_plan_test.cpp)
   target_include_directories(stage_chunk_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
   add_test(NAME stage_chunk_plan_test COMMAND stage_chunk_plan_test)
+  # The crash guards (a ring row must be a kept position of the live window, the verify window never
+  # reads a guess that was not written), the read's staging room against the cache floor, and the
+  # CPU expert sum's two buffers.
+  hyper_add_suite_test(kv_ring_guard_test tests/engines/qwen4/host/kv_ring_guard_test.cpp src/hyper/arch/qwen4/drafter/draft_policy.cpp)
+  target_include_directories(kv_ring_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(prefill_room_test tests/engines/qwen4/host/prefill_room_test.cpp)
+  target_include_directories(prefill_room_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_pipe_test tests/engines/qwen4/host/cpu_pipe_test.cpp)
+  target_include_directories(cpu_pipe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

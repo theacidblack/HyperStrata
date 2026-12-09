@@ -148,6 +148,9 @@ void Engine::widen_stage() {
     stage_cut_ = 0;
     if (exp_ && free_b < want + quarter) {
         const size_t had = arena_.mapped;
+        // read_active_ is set before this call, so HYPER_QWEN4_PREFILL_ROOM lets the floor stand aside
+        // for the read's own lend (cache_size.cpp, shrink_cache()).  The cut is given back by
+        // narrow_stage() and the floor is restored before decode (prompt.cpp, end_prefill_phase()).
         shrink_cache(want + quarter - free_b);
         held_is_budget();
         stage_cut_ = had - arena_.mapped;

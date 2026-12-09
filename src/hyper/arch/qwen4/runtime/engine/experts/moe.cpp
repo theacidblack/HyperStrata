@@ -83,6 +83,22 @@ static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the sh
 // calls getenv.  Off (the default) leaves the deferred post in its old place, byte for byte.
 [[maybe_unused]] const bool kCpuPostRead = cpu_post::enabled();
 
+// HYPER_QWEN4_CPU_PIPE is read once too.  On, a posted job writes one of two pinned host sums, alternating the
+// job; moe_add() then copies the layer before's slot while the next layer's workers fill the other one.  Off,
+// every job writes h_cpu_ as it always did, and the sums are the same bytes.
+[[maybe_unused]] const bool kCpuPipeRead = cpu_pipe::enabled();
+
+// The second host sum a piped job may write.  Slot 0 is the engine's h_cpu_ row, slot 1 this buffer.  It is the
+// thread's, because an engine's layers run on one thread and a split card has a thread of its own; it lives as
+// long as the process, and hmalloc() registers it with the engine that made it.
+struct CpuPipeSums {
+    float* second = nullptr;   ///< slot 1's buffer; slot 0 is h_cpu_ itself
+    size_t rows = 0;           ///< the rows it holds
+    int slot = 0;              ///< the slot the last posted job wrote
+    cudaEvent_t ev[2] = {nullptr, nullptr};   ///< what each slot's last copy has done: a slot is not written twice
+};
+static thread_local CpuPipeSums g_pipe_sums;
+
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
@@ -629,7 +645,35 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const auto do_post = [&](const std::function<void(const uint8_t*)>& wait, Clock::time_point start) {
             // The job outlives this call: it owns copies of host[] and late[], and the wait lambda (which reads only
             // engine state and the gate pointer it is handed).  h_x_ and cpu are not touched again before moe_add().
-            pipe_out_ = h_cpu_ + (size_t) at * e_row;
+            // HYPER_QWEN4_CPU_PIPE: the sum goes to a slot of its own, so the copy moe_add() queued for the layer
+            // before (still reading its own slot) never meets this job's writes.  One buffer would have the next
+            // layer's workers overwrite a cudaMemcpyAsync's source while the DMA engine reads it.
+            float* out = h_cpu_ + (size_t) at * e_row;
+            if (kCpuPipeRead) {
+                if (g_pipe_sums.rows < (size_t) n) {
+                    if (g_pipe_sums.second) hfree(g_pipe_sums.second);
+                    g_pipe_sums.second = (float*) hmalloc((size_t) n * e_row * sizeof(float), "pinned memory");
+                    g_pipe_sums.rows = (size_t) n;
+                }
+                const int slot = cpu_pipe::next_slot(g_pipe_sums.slot);
+                // The device may still be behind the copy this slot's last job fed: writing its rows now would hand
+                // the DMA engine bytes from another layer.  The event is the copy's, so the wait is the copy's own
+                // short read of 73 KiB, and usually already satisfied.
+                if (!g_pipe_sums.ev[slot]) {
+                    ck(cudaEventCreateWithFlags(&g_pipe_sums.ev[slot], cudaEventDisableTiming), "cpu experts sum");
+                } else {
+                    const cudaError_t copied = cudaEventQuery((cudaEvent_t) g_pipe_sums.ev[slot]);
+                    if (copied == cudaErrorNotReady) {
+                        (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
+                        ck(cudaEventSynchronize((cudaEvent_t) g_pipe_sums.ev[slot]), "cpu experts sum");
+                    } else {
+                        ck(copied, "cpu experts sum");
+                    }
+                }
+                g_pipe_sums.slot = slot;
+                out = cpu_pipe::pick(slot, h_cpu_, g_pipe_sums.second) + (size_t) at * e_row;
+            }
+            pipe_out_ = out;
             pipe_t0_ = start;
             pipe_job_ = cpu_experts_post(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type,
                                          n_embd_, n_ff_exp_, h_x_ + (size_t) at * e_row, limit, gelu_, pipe_out_,
@@ -820,13 +864,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 }
 
 // The CPU's experts of n tokens into the routed experts' sum, joined first when moe() posted them.  The join is the
-// deferred one: it sits at the point the buffer is consumed, so the axpy never reads h_cpu_ while the workers write
-// it.  The CPU work therefore overlaps whatever the engine does between moe() returning and this call, and the
-// token's own layer cannot start before the sum is in fo_ anyway.
+// deferred one: it sits at the point the buffer is consumed, so the axpy never reads the job's slot while the
+// workers write it.  That point is here and not one layer on, because layer_tail() of this same layer is what
+// consumes fo_ (hc_combine(r_, fo_, ...)), so the sum must be on st_ before that launch is queued.  What the pipe
+// arm can defer is the buffer's reuse: moe()'s next post takes the other slot, and the slot's copy event is waited
+// on before that buffer is written again, so a cudaMemcpyAsync never reads rows a worker is writing.
 void Engine::moe_add(int n) {
     const float* src = h_cpu_;
+    int copied_slot = -1;
     if (pipe_job_ != 0) {
         src = pipe_out_;
+        copied_slot = g_pipe_sums.slot;
         cpu_experts_join(*workers_, pipe_job_);
         pipe_job_ = 0;
         pipe_out_ = nullptr;
@@ -838,6 +886,10 @@ void Engine::moe_add(int n) {
         ck(cudaMemcpyAsync(d_cpu_, src, (size_t) n * (size_t) n_embd_ * sizeof(float), cudaMemcpyHostToDevice,
                            cs(st_)),
            "cpu experts");
+        // The copy is the only reader of that slot once the job is joined; the event says when it is done, so the
+        // pipe's next post may not write the rows under it (moe() waits on it before reusing the slot).
+        if (kCpuPipeRead && copied_slot >= 0 && g_pipe_sums.ev[copied_slot])
+            ck(cudaEventRecord((cudaEvent_t) g_pipe_sums.ev[copied_slot], cs(st_)), "cpu experts sum");
         src = d_cpu_;
     }
     axpy(src, 1.f, fo_, n * n_embd_, true, st_);

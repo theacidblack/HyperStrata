@@ -423,6 +423,7 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
                 return guesses.end(in, n, ms_since(round), engine.took_record());
             };
             hyper::spec::DraftPolicy::Pick use;
+            int n_d = 0;   // the guess slots the block actually wrote this round
             if (spec_fixed) {
                 // the widest proposal the repeat made, else the block's full window: no time comparison
                 use.lookup = k > 0;
@@ -432,7 +433,6 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             }
             const Clock::time_point draft_t0 = dev_log ? Clock::now() : Clock::time_point{};
             if (ask) {
-                int n_d = 0;
                 for (int32_t from = t; n_d < block_window - 1 && guesses.wants(n_d); from = d[n_d++]) {
                     float p = 0.f;
                     const Clock::time_point asked_at = Clock::now();
@@ -444,6 +444,15 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
                 }
                 if (!spec_fixed) use = policy.choose(1 + n_d, k, match);
             }
+            // The verify window is only what this round actually wrote: the block's guesses (n_d) or
+            // the lookup's (k), and never wider than the gear that proposed them.  A slot past the
+            // guesses is uninitialised stack, and a window wider than the gear gets no row from the
+            // block; clamping here keeps both out of the KV store instead of verifying them.
+            const int wrote = use.lookup ? k : n_d;
+            const int gear = use.lookup ? ngram_window : block_window;
+            const int cap = std::min(gear, wrote + 1);
+            if (use.t > cap) use.t = cap;
+            if (use.t < 1) use.t = 1;
             if (dev_log) r.draft_ms += ms_since(draft_t0);
             if (use.t == 1) {
                 engine.eval(&t, 1, true);

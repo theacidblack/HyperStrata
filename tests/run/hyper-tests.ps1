@@ -37,6 +37,7 @@ $compiled = @(
     "cache_decay_test", "latency_census_test", "sel_doorbell_test", "ple_latency_test", "output_lin_draft_test",
     "mtp_gear_test", "keepwarm_test", "launcher_defaults_test", "phase_warm_test",
     "kv_append_ring_test", "portability_hygiene_test", "stage_chunk_plan_test",
+    "kv_ring_guard_test", "prefill_room_test", "cpu_pipe_test",
     "qwen4_raw_store_test",
     "autotune_test",
     "fit_test",

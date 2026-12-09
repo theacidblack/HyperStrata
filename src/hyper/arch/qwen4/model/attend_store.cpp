@@ -21,6 +21,7 @@
 #include "attention/qwen4_attend_flash.hpp"
 #include "attention/qwen4_qsa.hpp"
 #include "cache/kv_host/append_ring.hpp"
+#include "runtime/cli/defaults.hpp"
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
@@ -75,6 +76,20 @@ KvAppendRing* kv_append_ring_find(const void* owner) {
     for (KvAppendRing& r : kv_append_rings())
         if (r.owner == owner) return &r;
     return nullptr;
+}
+
+// HYPER_QWEN4_RING_GUARD: the validity guard on the deferred ring's flush.  On unless an explicit
+// off word, because the guard is the default path; =0 restores the unchecked append it replaced,
+// byte for byte, so a bisect can tell the guard from the corruption it fixes.  Read once: a store
+// call must not read the environment, and the arm cannot change under a run.  The compiled default
+// is the one the CLI prints, so --defaults and this file cannot drift.
+bool ring_guard_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_RING_GUARD");
+        if (v == nullptr || *v == '\0') return cli::kEnvRingGuardDefault;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
+    }();
+    return on;
 }
 
 }  // namespace
@@ -283,12 +298,10 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
         }
         kv_claims_.clear();
         kv_claims_.reserve((size_t) pend);
-        for (int i = 0; i < pend; ++i) {
-            const int64_t p = R.ring.pending_pos(layer, i);
-            const int r = R.ring.pending_row(layer, i);
+        const auto append_one = [&](int64_t p, int idx) {
             uint8_t* rp[4] = {nullptr, nullptr, nullptr, nullptr};
             for (int pl = 0; pl < kv_planes_; ++pl)
-                rp[pl] = R.host[(size_t) layer] + R.off[pl] + (size_t) r * kv_plane_row_[pl];
+                rp[pl] = R.host[(size_t) layer] + R.off[pl] + (size_t) idx * kv_plane_row_[pl];
             if (!kv_host_.append(layer, p, 1, rp[0], kv_planes_ > 1 ? rp[1] : nullptr,
                                  kv_planes_ > 2 ? rp[2] : nullptr, kv_planes_ > 3 ? rp[3] : nullptr,
                                  kv_claims_, R.ring.seq(layer)))
@@ -305,7 +318,31 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
                 }
             }
             kv_claims_.clear();
-            R.ring.consumed(layer, 1);
+        };
+        if (ring_guard_enabled()) {
+            // The guard, and why.  A gear downgrade rolls the window back: rows the card wrote for
+            // positions the round rejected are still pending, and appending one puts a rejected
+            // position in the arena and a slab slot, which the next store's can_defer() then trips
+            // over.  A pending row is appended only when it is this window's live slot (row(), the
+            // ring's own position and generation check) and a kept position (before this call's
+            // pos); anything else is dropped, and the re-base below moves the generation on so a
+            // stale slot can never be read or appended again.
+            const int64_t first = R.ring.pending_pos(layer, 0);
+            for (int i = 0; i < pend; ++i) {
+                const int64_t p = first + i;
+                const int idx = R.ring.row(layer, R.ring.seq(layer), p);
+                if (idx < 0 || p >= pos) continue;
+                append_one(p, idx);
+            }
+            R.ring.consumed(layer, pend);
+        } else {
+            // HYPER_QWEN4_RING_GUARD=0: today's unchecked append, byte for byte.
+            for (int i = 0; i < pend; ++i) {
+                const int64_t p = R.ring.pending_pos(layer, i);
+                const int r = R.ring.pending_row(layer, i);
+                append_one(p, r);
+                R.ring.consumed(layer, 1);
+            }
         }
         R.ring.reset(layer, R.ring.produced(layer));   // an empty window: the next run starts at row 0
     };

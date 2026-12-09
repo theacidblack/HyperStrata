@@ -17,6 +17,7 @@
 #include "attention/qwen4_qsa.hpp"
 #include "drafter/guesses.hpp"
 #include "drafter/qwen4_mtp.hpp"
+#include "experts/cpu_experts.hpp"
 #include "ple/qwen4_ple.hpp"
 #include "runtime/doorbell.hpp"
 #include "runtime/engine/experts/cpu_post.hpp"
@@ -76,6 +77,8 @@ inline constexpr bool kEnvPleLatencyDefault = true;    // ple/reader/qwen4_ple_r
 inline constexpr bool kEnvCacheFloorDefault = true;    // experts/cache_size.cpp: only HYPER_QWEN4_CACHE_FLOOR=0 turns it off
 inline constexpr bool kEnvAdaptWindowDefault = true;   // engine/decode.cpp: only 0/off/no turns the gear off
 inline constexpr bool kEnvPhaseWarmDefault = true;     // engine/prompt.cpp: only HYPER_QWEN4_PHASE_WARM=0 restores the swap
+inline constexpr bool kEnvPrefillRoomDefault = true;   // experts/vram_hysteresis.hpp: only HYPER_QWEN4_PREFILL_ROOM=0 caps the read at the floor
+inline constexpr bool kEnvRingGuardDefault = true;     // model/attend_store.cpp: only HYPER_QWEN4_RING_GUARD=0 appends an unkept row
 inline constexpr bool kEnvPrefillStageDefault = true;  // engine/stage.cpp: only HYPER_QWEN4_PREFILL_STAGE=0 asks layer by layer
 inline constexpr int kEnvDraftMaxDefault = 3;          // engine/decode.cpp: unset, empty or not 1..3 keeps 3
 inline constexpr bool kEnvPleMmapDefault = qwen4::kPleMmapDefault;  // ple/qwen4_ple.hpp: mapping is the default
@@ -106,6 +109,9 @@ inline std::string default_sel_async(const Args&) { return default_on_off(kEnvSe
 inline std::string default_cpu_post(const Args&) {
     return default_on_off(hyper::cpu_post::parse_armed(nullptr));
 }
+inline std::string default_cpu_pipe(const Args&) {
+    return default_on_off(hyper::cpu_pipe::parse_armed(nullptr));
+}
 inline std::string default_cache_decay(const Args&) { return default_on_off(kEnvCacheDecayDefault); }
 inline std::string default_head_subset(const Args&) {
     return default_on_off(hyper::qwen4::head_subset_on(nullptr));
@@ -118,6 +124,8 @@ inline std::string default_keepwarm(const Args&) {
 inline std::string default_cache_floor(const Args&) { return default_on_off(kEnvCacheFloorDefault); }
 inline std::string default_adapt_window(const Args&) { return default_on_off(kEnvAdaptWindowDefault); }
 inline std::string default_phase_warm(const Args&) { return default_on_off(kEnvPhaseWarmDefault); }
+inline std::string default_prefill_room(const Args&) { return default_on_off(kEnvPrefillRoomDefault); }
+inline std::string default_ring_guard(const Args&) { return default_on_off(kEnvRingGuardDefault); }
 inline std::string default_kv_async(const Args&) { return default_on_off(kv_host::AppendRing::parse_armed(nullptr)); }
 inline std::string default_prefill_stage(const Args&) { return default_on_off(kEnvPrefillStageDefault); }
 
@@ -162,6 +170,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"doorbell", default_doorbell, "environment arm: HYPER_QWEN4_DOORBELL=0 keeps the copy2 + ev_ path (default on)"},
         {"sel-async", default_sel_async, "environment arm: HYPER_QWEN4_SEL_ASYNC=0 blocks on the QSA selection (default on)"},
         {"cpu-post", default_cpu_post, "environment arm: HYPER_QWEN4_CPU_POST=0 posts CPU experts late (default on)"},
+        {"cpu-pipe", default_cpu_pipe, "environment arm: HYPER_QWEN4_CPU_PIPE=0 keeps one host sum buffer (default on)"},
         {"cache-decay", default_cache_decay, "environment arm: HYPER_QWEN4_CACHE_DECAY=0 leaves the use score flat (default on)"},
         {"head-subset", default_head_subset, "environment arm: HYPER_QWEN4_HEAD_SUBSET=0 scores the full head (default on)"},
         {"ple-split", default_ple_split, "environment arm: HYPER_QWEN4_PLE_SPLIT=0 gathers in one call (default on)"},
@@ -170,6 +179,8 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"cache-floor", default_cache_floor, "environment arm: HYPER_QWEN4_CACHE_FLOOR=0 drops the cache floor (default on)"},
         {"adapt-window", default_adapt_window, "environment arm: HYPER_QWEN4_ADAPT_WINDOW=0 fixes the draft window (default on)"},
         {"phase-warm", default_phase_warm, "environment arm: HYPER_QWEN4_PHASE_WARM=0 swaps the cache out for every read (default on)"},
+        {"prefill-room", default_prefill_room, "environment arm: HYPER_QWEN4_PREFILL_ROOM=0 caps a phase swap and the read's lend at the floor (default on)"},
+        {"ring-guard", default_ring_guard, "environment arm: HYPER_QWEN4_RING_GUARD=0 appends a pending KV row without the kept-position and generation test (default on)"},
         {"kv-async", default_kv_async, "environment arm: HYPER_QWEN4_KV_ASYNC=0 blocks on the host KV append (default on)"},
         {"prefill-stage", default_prefill_stage, "environment arm: HYPER_QWEN4_PREFILL_STAGE=0 plans each layer's experts as it runs (default on)"},
     };

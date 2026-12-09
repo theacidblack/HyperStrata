@@ -251,7 +251,14 @@ void Engine::shrink_cache(size_t bytes) {
     // loan may not take the cache below 1536 slots.  HYPER_QWEN4_CACHE_FLOOR=0 restores the old
     // decision byte for byte; it is read once.  The record is the owner's 2026-12-09 run: 1950..1965
     // slots decoded at 36..43 t/s, 1005 slots at 2.4 t/s.
-    const bool floor_on = cache_floor_on();
+    //
+    // HYPER_QWEN4_PREFILL_ROOM: the floor is a decode-time guarantee, but the phase swap and the read's
+    // staging lend borrow the same room for a few seconds and give it back at end_read().  Refusing
+    // them starves the read instead of protecting decode: 44 MiB free under a 192 MiB reserve refused
+    // the wide staging buffer and every prompt slice (measured 961 -> 650 t/s).  During the read the
+    // floor stands aside; prompt.cpp re-applies it before the first answer token.
+    const bool floor_on = qwen4::floor_applies(cache_floor_on(), qwen4::prefill_room_on(),
+                                               read_active_ || phase_shrunk_);
     const size_t asked = bytes;
     bytes = qwen4::cache_shrink_bytes(bytes, arena_.mapped, cached_, floor_on);
     if (floor_on && bytes < asked) {

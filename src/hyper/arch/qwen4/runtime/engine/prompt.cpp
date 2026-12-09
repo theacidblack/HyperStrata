@@ -13,6 +13,7 @@
 #include "experts/moe_group.hpp"
 #include "experts/qwen4_row_table.hpp"
 #include "experts/brain/heat_map.hpp"
+#include "runtime/engine/experts/vram_hysteresis.hpp"
 
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq/mmq.hpp"
@@ -179,12 +180,15 @@ void Engine::begin_prefill_phase(int n) {
         ck(cudaStreamSynchronize(cs(st_)), "the prefill's shrink");
         const size_t want = size_t(opt_.phase_prefill_mib - free) << 20;
         const int had = cached_;
+        // The floor stands aside for the read (HYPER_QWEN4_PREFILL_ROOM, cache_size.cpp): mark the
+        // phase before the shrink so shrink_cache() lets the swap take the room it asks for.
+        phase_shrunk_ = true;
         shrink_cache(want);
         held_is_budget();
-        phase_shrunk_ = true;
         std::fprintf(stderr, "hyper: qwen4 phase swap taken: %d rows, %d -> %d experts, %zu MiB moved\n", n, had,
                      cached_, want >> 20);
     } catch (const std::exception&) {
+        phase_shrunk_ = false;   // the shrink did not happen: no floor was lent, no end-of-read restore owed
         (void) cudaGetLastError();   // a read that could not make room runs as it did before the swap
     }
 }
@@ -208,6 +212,20 @@ void Engine::grow_after_read() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     const int64_t free = (int64_t) (free_b >> 20);
+    // A read that skipped the phase swap still lent its staging buffer the cache's room, and
+    // read_active_ let the floor stand aside for it (HYPER_QWEN4_PREFILL_ROOM).  The floor is applied
+    // again here, before decode resumes, even when the cache has no room to grow past it afterwards.
+    if (qwen4::prefill_room_on() && exp_ && !freeze_experts_ && cached_ > 0) {
+        const size_t owed = qwen4::floor_restore_bytes(arena_.mapped, cached_);
+        const int64_t floor_room = free - std::max<int64_t>(reserve_mib_, 128);
+        if (owed > 0 && floor_room > 0) {
+            try {
+                grow_cache(std::min(owed, size_t(floor_room) << 20), true);
+            } catch (const std::exception&) {
+                (void) cudaGetLastError();   // the answer runs with the experts that are there
+            }
+        }
+    }
     const int64_t keep = std::max<int64_t>(reserve_mib_, 128);
     if (free <= keep + 64) return;
     try {
@@ -222,6 +240,26 @@ void Engine::end_prefill_phase() {
     // phase_decode_mib early return, so the placement happens on a card that has no room left to grow.
     if (workload_changed_) grow_cache(0);
     phase_shrunk_ = false;
+    // HYPER_QWEN4_PREFILL_ROOM: the read borrowed the cache's room only for its own length (the phase swap
+    // and the staging lend).  The floor that protects decode is applied again here, before the first answer
+    // token, so a decode never starts below the 1536 slots the 2026-12-09 run showed it needs.  With the
+    // flag off nothing was lent, so nothing is owed and today's path is unchanged.
+    if (qwen4::prefill_room_on() && exp_ && vmm_ && !freeze_experts_ && cached_ > 0) {
+        const size_t owed = qwen4::floor_restore_bytes(arena_.mapped, cached_);
+        if (owed > 0) {
+            OnCard floor_card(device_, split_);
+            size_t free_b = 0, total_b = 0;
+            ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+            const int64_t room = (int64_t) (free_b >> 20) - reserve_mib_;
+            if (room > 0) {
+                try {
+                    grow_cache(std::min(owed, size_t(room) << 20), true);
+                } catch (const std::exception&) {
+                    (void) cudaGetLastError();   // the answer runs with the experts that are there
+                }
+            }
+        }
+    }
     if (opt_.phase_decode_mib < 0 || freeze_experts_ || !exp_) return;
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;

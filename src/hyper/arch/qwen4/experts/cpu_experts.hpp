@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -17,6 +19,33 @@
 #include <vector>
 
 namespace hyper {
+
+/// HYPER_QWEN4_CPU_PIPE: a posted CPU experts job writes into one of two pinned host sums, the slot alternating
+/// a posted job.  moe_add() enqueues its cudaMemcpyAsync from the layer before's slot while the next layer's
+/// workers are already filling the other one, so the copy never reads bytes a worker is writing.  On is the
+/// compiled default; =0/off/no keeps the single h_cpu_ buffer and the same sums, byte for byte.
+namespace cpu_pipe {
+
+inline bool parse_armed(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') return true;
+    return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
+}
+
+/// Read once for the process: the layer loop reads this bool, never the environment.
+inline bool enabled() noexcept {
+    static const bool on = parse_armed(std::getenv("HYPER_QWEN4_CPU_PIPE"));
+    return on;
+}
+
+/// The slot the job after `previous` writes.  Two slots, alternating: the buffer just copied is not this one.
+inline int next_slot(int previous) noexcept { return previous == 0 ? 1 : 0; }
+
+/// The host sum a slot stands for.  Slot 0 is the engine's own h_cpu_; slot 1 is the pipe's second buffer,
+/// made on first use.  Distinct buffers or nothing is gained, so a missing one keeps slot 0.
+inline float* pick(int slot, float* first, float* second) noexcept { return slot != 0 && second ? second : first; }
+
+}  // namespace cpu_pipe
+
 
 /// Runs fn(0..n-1) on the workers and the calling thread, and returns when all of them are done.  A call from
 /// inside fn does its work on the thread it is on.

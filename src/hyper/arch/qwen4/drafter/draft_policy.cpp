@@ -67,7 +67,16 @@ double DraftPolicy::mtp_tokens(int t) const {
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
-    if (lookup_k <= 0) return p;
+    // The verify window is never wider than the guesses this round can write: the block's window
+    // (t_mtp) when the block is taken, the lookup proposal (lookup_k) when the lookup is.  A size
+    // past them would verify rows that were never produced, so every return goes through here; the
+    // engine clamps again against the gear it actually proposed (session.hpp).
+    const auto finish = [&](Pick q) {
+        const int avail = q.lookup ? lookup_k + 1 : std::max(1, t_mtp);
+        q.t = std::clamp(q.t, 1, std::min(max_t_, avail));
+        return q;
+    };
+    if (lookup_k <= 0) return finish(p);
     const double base = mtp_tokens(p.t) / cost_ms(p.t);
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
@@ -84,14 +93,14 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
         p.t = best_t;
         // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
         if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
-        return p;
+        return finish(p);
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
     if (t_full > p.t && (cost_n_[t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
-        return p;
+        return finish(p);
     }
     // The rate itself has the same trap, and without a size's excuse: it is learned from this bucket's windows, and a
     // bucket whose first windows missed never gets another look, so a run that began on prose keeps the wide window
@@ -101,7 +110,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
         p.lookup = true;
         p.t = p.t + 1;
     }
-    return p;
+    return finish(p);
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {

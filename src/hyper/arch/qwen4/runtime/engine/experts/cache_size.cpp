@@ -659,6 +659,153 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
     refresh_scores();
     refresh_partners();
+    // HYPER_CACHE_ON_PROMPT (default on; =0 is the control arm): fold_read() has just put the prompt's own routing
+    // into recent_ (and the policy's own counts through observe()), so the cache can be re-ranked to this turn before
+    // the first answer token instead of waiting for follow()'s 64-written-token cadence to climb there from the
+    // load-time set.  It is placement only: the same rating (expert_rating()/residency_score()), the same protections
+    // and the same swap_ upload path as the adaptive rerank, so a swap here is a swap follow() would make, only
+    // sooner.  No prefill arithmetic, no kernel and no read changes.  Armed once a completed read by workload_changed_.
+    {
+        static const bool prompt_arm = [] {
+            const char* v = std::getenv("HYPER_CACHE_ON_PROMPT");
+            return !(v && v[0] == '0');
+        }();
+        static bool said = false;
+        const bool after_fold = !later && workload_changed_;
+        if (after_fold) {
+            // A rerank is not a growth: an expert that comes in takes a resident's slot, so it rides an upload slot
+            // the cache already has.  The count is bounded to the free upload slots and kPromptSwapMax, and no swap
+            // waits on the host here, so a 17k read cannot turn into a stall.
+            constexpr int kPromptSwapMax = 64;
+            constexpr double kPromptMargin = 1.25;   // follow()'s kRatingMargin (decode.cpp): the dead band
+            constexpr double kPromptGuard = 1.15;    // follow()'s kRatingGuard on a layer's top-10% workhorse
+            int moved = 0;
+            if (prompt_arm && n_swap_ > 0) {
+                int free_slots = 0;
+                for (int j = 0; j < n_swap_; ++j) free_slots += swap_[(size_t) j].at.load() == Swap::kFree;
+                const int most = std::min(free_slots, kPromptSwapMax);
+                const size_t ne = (size_t) n_expert_;
+                if (most > 0) {
+                    in_.assign((size_t) n_trade_ * (size_t) most, Pick{});
+                    out_.assign((size_t) n_trade_ * (size_t) most, Pick{});
+                    const auto put = [most](Pick* list, const Pick& p, bool (*before)(const Pick&, const Pick&)) {
+                        if (list[most - 1].il >= 0 && !before(p, list[most - 1])) return;
+                        size_t at = (size_t) most - 1;
+                        for (; at > 0 && (list[at - 1].il < 0 || before(p, list[at - 1])); --at) list[at] = list[at - 1];
+                        list[at] = p;
+                    };
+                    const auto more = [](const Pick& a, const Pick& b) {
+                        return a.rating != b.rating ? a.rating > b.rating
+                                                    : (a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior);
+                    };
+                    const auto less = [](const Pick& a, const Pick& b) {
+                        return a.rating != b.rating ? a.rating < b.rating
+                                                    : (a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior);
+                    };
+                    const auto less_dens = [](const Pick& a, const Pick& b) {
+                        if (a.dens != b.dens) return a.dens < b.dens;
+                        return a.rating != b.rating ? a.rating < b.rating
+                                                    : (a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior);
+                    };
+                    bool (*const out_before)(const Pick&, const Pick&) = policy_ ? +less_dens : +less;
+                    if (policy_) best_il_.assign(layers_.size(), 0.f);
+                    for (int il = 0; il < (int) layers_.size(); ++il) {
+                        const Layer& L = layers_[(size_t) il];
+                        if (L.trade < 0) continue;
+                        Pick* ins = in_.data() + (size_t) L.trade * (size_t) most;
+                        Pick* outs = out_.data() + (size_t) L.trade * (size_t) most;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const size_t i = (size_t) il * ne + (size_t) e;
+                            const float r = recent_[i];
+                            const int64_t p = prior_.empty() ? 0 : prior_[i];
+                            const double rv = expert_rating(il, i);
+                            if (policy_) best_il_[(size_t) il] = std::max(best_il_[(size_t) il], (float) rv);
+                            if (L.slot[(size_t) e])
+                                put(outs, {il, e, r, p, rv,
+                                           policy_ ? policy_->residency_score(i, (float) L.slot_bytes) : 0.f},
+                                    out_before);
+                            else if (r > 0.f && !coming_[i])
+                                put(ins, {il, e, r, p, rv}, more);
+                        }
+                    }
+                    trade_at_.assign((size_t) n_trade_, 0);
+                    for (; moved < most;) {
+                        int best = -1;
+                        double gain = 0.0;
+                        for (int c = 0; c < n_trade_; ++c) {
+                            const size_t k = (size_t) c * (size_t) most + trade_at_[(size_t) c];
+                            const Pick& pi = in_[k];
+                            const Pick& po = out_[k];
+                            if (pi.il < 0 || po.il < 0 || pi.rating <= 0.0) continue;
+                            // The floor every admission had: one or two picks do not evict a workhorse.
+                            if (pi.recent < kSwapMin) continue;
+                            const size_t xi = (size_t) pi.il * ne + (size_t) pi.e;
+                            const size_t xo = (size_t) po.il * ne + (size_t) po.e;
+                            if (policy_) {
+                                // The adaptive rule decides, exactly as follow(): value per byte, tier, copy cost.
+                                if (!policy_->swap_wins(xi, (float) layers_[(size_t) pi.il].slot_bytes, xo,
+                                                        (float) layers_[(size_t) po.il].slot_bytes,
+                                                        best_il_[(size_t) po.il], n_swap_)) continue;
+                                if (policy_->is_protected(xo)) continue;
+                            } else {
+                                double need = kPromptMargin;
+                                if ((size_t) po.il < used_thresh_.size() &&
+                                    used_raw(po.il, xo) > used_thresh_[(size_t) po.il])
+                                    need *= kPromptGuard;
+                                if (pi.rating < need * po.rating) continue;
+                            }
+                            if (best < 0 || pi.rating - po.rating > gain) {
+                                best = c;
+                                gain = pi.rating - po.rating;
+                            }
+                        }
+                        if (best < 0) break;
+                        const size_t k = (size_t) best * (size_t) most + trade_at_[(size_t) best]++;
+                        const Pick from = in_[k], give = out_[k];
+                        Swap* s = nullptr;
+                        for (int j = 0; j < n_swap_ && !s; ++j)
+                            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+                        if (!s) break;   // no free upload slot: the rest wait for follow()
+                        uint8_t*& given = layers_[(size_t) give.il].slot[(size_t) give.e];
+                        s->il = from.il;
+                        s->e = from.e;
+                        s->slot = given;
+                        given = nullptr;
+                        staged_il_ = -1;
+                        const size_t xi = (size_t) from.il * ne + (size_t) from.e;
+                        const size_t xo = (size_t) give.il * ne + (size_t) give.e;
+                        coming_[xi] = 1;
+                        s->from = -1;          // read from the mapping (or the pool) by the follower: no host wait
+                        s->adds = false;
+                        s->mapped = !pool_ || (!kept_.empty() && kept_[xi]);
+                        s->takes = -1;
+                        s->gets = -1;
+                        s->pin = -1;
+                        s->ahead = false;      // a re-rank is evidence, not a prediction
+                        if (policy_) policy_->note_evicted(xo);
+                        if (pool_ && !kept_.empty() && kept_[xi]) {   // the CPU keeps the one that goes out
+                            kept_[xi] = 0;
+                            kept_[xo] = 1;
+                            s->takes = (int64_t) xo;
+                        }
+                        s->at.store(Swap::kAsked);
+                        ++moved;
+                    }
+                    if (moved > 0) {
+                        sched_plan_swaps();
+                        { std::lock_guard<std::mutex> l(swap_m_); }
+                        swap_cv_.notify_one();
+                    }
+                }
+            }
+            workload_changed_ = false;   // one one-shot a read; the next fold arms it again
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "hyper: qwen4 prompt cache: %s, %d pair(s) re-ranked after the read\n",
+                             prompt_arm ? "on" : "off (HYPER_CACHE_ON_PROMPT=0)", moved);
+            }
+        }
+    }
     struct Cand {
         int il, e;
         double value;

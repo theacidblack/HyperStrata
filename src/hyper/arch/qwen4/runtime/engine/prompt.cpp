@@ -162,6 +162,10 @@ void Engine::begin_prefill_phase(int n) {
 // the reserve goes to the cache, and the CPU's share of the answer falls with it: the dashboard showed 6.9 GB during
 // a read and 6.0 GB during the answer, with 2 GB of the card doing nothing and a 47% expert hit.
 void Engine::grow_after_read() {
+    // The read has been folded; re-rank the residents to its routing before the first answer token.  grow_cache(0)
+    // asks no new VRAM: the pairs ride the swap slots the cache already has, so this runs even on a card with no room
+    // to grow.  HYPER_CACHE_ON_PROMPT=0 is the control arm inside grow_cache().
+    if (workload_changed_) grow_cache(0);
     if (!exp_ || freeze_experts_) return;
     // A cache in one allocation cannot grow in place, and rebuilding it here (resize_card_cache) threw away the
     // experts the live conversation had earned and refilled from the stored profile: the hit rate fell and the CPU
@@ -181,7 +185,11 @@ void Engine::grow_after_read() {
     }
 }
 
-void Engine::end_prefill_phase() {    phase_shrunk_ = false;
+void Engine::end_prefill_phase() {
+    // As grow_after_read(): the read is folded here too, so the residents are re-ranked to it first.  Before the
+    // phase_decode_mib early return, so the placement happens on a card that has no room left to grow.
+    if (workload_changed_) grow_cache(0);
+    phase_shrunk_ = false;
     if (opt_.phase_decode_mib < 0 || freeze_experts_ || !exp_) return;
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;

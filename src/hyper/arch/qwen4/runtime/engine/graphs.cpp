@@ -743,7 +743,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 ~Eager() { r = was; }
             } eager{recording_, recording_};
             recording_ = true;
+            // One sequence's rows are its token and its guess: gdn() takes one snapshot base for a whole call, so
+            // point it at the first row's slot (keep_step() restores it when the guess is wrong).  Rows of several
+            // sequences carry their own snap through Row and gdn() writes each of them itself.
+            bool one_seq = true;
+            for (int i = 1; i < R; ++i)
+                if (rseq[(size_t) i] != rseq[0]) one_seq = false;
+            snap_at_ = one_seq ? rsnap[0] : nullptr;
+            snap_bits_ = snap_at_ ? 1u : 0u;
             layer_head(L, il, R);
+            snap_bits_ = 0;
         } else {
             // One row at a time, each with its own sequence bound: the head's attention rows, recurrent state and
             // recorded launch belong to that sequence (heads is parked and taken with it), so a step's rows from

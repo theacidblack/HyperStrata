@@ -41,11 +41,9 @@
 // at once (block_attend()); the MoE, the nextn.hc_head mixer and the logits still run a row at a time in
 // draft_step().
 //
-// Deferred by name:
-//   the engine's end-to-end batched guess - draft_rows_of() feeds the single-stream nextn input, and batch_heads()
-//   refuses the arm while --batch-mtp is on, so --batch-mtp is accepted but batches no guess yet. The GDN trunk now
-//   leaves each step row's recurrent snapshot (rows_snaps()) for keep_step() to undo a rejected guess.
-//   HYPER_QWEN4_BATCH_HEADS=1 (default off) batches step()'s head rows for concurrent decode; see batch_heads().
+// A batched guess (HYPER_QWEN4_BATCH_HEADS=1, default off) batches step()'s head rows for concurrent decode.
+// --batch-mtp runs through it: draft_rows_of() feeds block 40's rows per sequence, and the GDN trunk leaves each
+// step row's recurrent snapshot (rows_snaps()) for keep_step() to undo a rejected guess.  See batch_heads().
 #pragma once
 
 #include "runtime/engine.hpp"
@@ -436,9 +434,9 @@ private:
 //   batch_heads() takes no arguments, so it cannot see whether a call's rows cross sequences; every step of
 //   a concurrent decode does.  The arm therefore stays off while the table is on (HYPER_QWEN4_PLE=0 is the
 //   control run for the A/B) rather than answer from another sequence's n-gram history.
-// - no batch-MTP drafter: batch_heads() feeds steps_guesses(), and the draft block is not proven on the one
-//   call yet (a separate change owns that).
 // - no active decode profile window: its stages describe one call, so the arm keeps that report's per-row path.
+// --batch-mtp is allowed: block_attend() binds each draft row's own sequence, and step() leaves every row's own
+//   recurrent snapshot (Row::snap), so a batched guess writes and reads only its own sequence.
 // The host KV tier is allowed: attn() selects each row on its own sequence, resolves its claims on that
 // sequence's row table at that row's position, and reads the row's slab through it, so a row never touches
 // the bound sequence's table.  m = 1 is exact: one row, its own sequence, no crossing.
@@ -448,7 +446,6 @@ bool Qwen4::batch_heads() const {
         return v != nullptr && std::atoi(v) == 1;
     }();
     if (!arm || qsa_mode_ != 2) return false;
-    if (opt_.batch_mtp && draft_) return false;
     if (ple_on_) return false;
     if (qwen4::Profile::get().decode_armed()) return false;
     for (const Block& b : blocks_)

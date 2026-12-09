@@ -179,7 +179,30 @@ void Engine::experts_act(const float* gu, float* h, int n_ff, int rows, float li
     else swiglu_clamp_rows(gu, h, n_ff, rows, limit, st_, es);
 }
 
-bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= kStageRows; }
+namespace {
+// HYPER_QWEN4_MMQ_ROWS=<n>: the owner's control arm for the batched MMQ path at a small row count.  kStageRows
+// (32) is a legacy threshold, not a tile limit: it came from the prompt path, and a decode step carries at most
+// Options::batch + 1 rows, so it never took MMQ and nobody knows whether MMQ wins there.  Set to 2 or more, the
+// gate is also admitted at n >= that value, with every other condition batched() checks unchanged; unset keeps
+// today's gate exactly, and n == 1 stays on the per-row path.  No row buffer here breaks below 32: the scratch,
+// the row table, the q8_1 images and d_ids_/d_wts_ are all sized by rows_ (>= kStageRows), and the MMQ tile pads
+// any row count, so the arm serves n from 2 up to rows_.  It is inert unless the load set L.mmq and mmq_
+// (prompt_batch >= kStageRows).  A value past kStageRows changes nothing: n >= 32 already passed.
+bool mmq_small_rows(int n) {
+    static const int rows = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MMQ_ROWS");
+        if (v == nullptr) return 0;
+        char* end = nullptr;
+        const long r = std::strtol(v, &end, 10);
+        return end != v && r >= 2 && r <= 4096 ? (int) r : 0;
+    }();
+    return rows >= 2 && n >= rows;
+}
+}  // namespace
+
+bool Engine::batched(const Layer& L, int n) const {
+    return mmq_ && L.mmq && (n >= kStageRows || mmq_small_rows(n));
+}
 
 int Engine::card_rows() const { return block_guess_ ? std::max(kSumRows, opt_.window * n_used_) : kSumRows; }
 

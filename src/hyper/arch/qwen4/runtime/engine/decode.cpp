@@ -608,6 +608,8 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     } clear{rows_of_};
     rows_of_ = rows;
     n_rows_of_ = n;
+    // The rows may belong to different sequences: block_attend() binds each row's own sequence and position
+    // when they cross, so one sequence's guess never writes into another's caches at the first row's place.
     block_attend(rows[0].pos, n);
     rows_of_ = nullptr;
     if (!out) return;

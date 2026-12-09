@@ -145,20 +145,56 @@ void Qwen4::draft_step(int32_t token, int i) {
 // the block's input rows (mtp_input() leaves one hc * n_embd four-stream residual a row): hc_mix reads them to the
 // branch input, attn() attends the block's own KV and indexer caches at pos .. pos+n-1, and hc_combine writes the
 // branch back into mtp_x_.  attn() applies the same rule here as for a trunk attention layer, so block 40 stays
-// dense below the QSA budget and sparse above it.  The MoE, the nextn.hc_head mixer and the logits stay a row at
-// a time in draft_step(): the engine's batch draft hook is still the single-stream nextn path, so a batched guess
-// is not wired end to end yet.
+// dense below the QSA budget and sparse above it.  When the rows belong to different sequences, the call runs
+// a row at a time with that row's sequence bound and its own position, so no two sequences' draft rows collide;
+// one sequence (or one row) keeps the single batched call.  The MoE, the nextn.hc_head mixer and the logits
+// stay a row at a time in draft_step(): the engine's batch draft hook is still the single-stream nextn path,
+// so a batched guess is not wired end to end yet.
 void Qwen4::block_attend(int64_t pos, int n) {
     if (n <= 0) return;
     if (mtp_x_ == nullptr)
         throw std::logic_error("qwen4exp: block_attend was called without the drafter's scratch (--no-draft?)");
     Block& B = blocks_[(size_t) n_layer_];
     const int hc = shape_.hc, e = n_embd_;
-    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_);
-    mtp_dense_ = true;
-    attn(B, pos, n);
-    mtp_dense_ = false;
-    qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
+    // A step's draft rows may belong to different sequences (Engine::rows_of_): one bound call at rows[0].pos
+    // would write every row's KV and indexer entry into the one sequence the engine holds and read one
+    // sequence's prefix, so two sequences' guesses collide.  When the rows cross sequences, run block 40 once a
+    // row with that row's sequence bound and its own position, so each row's attention rows land in its own
+    // sequence and its branch output comes back to its own row of mtp_x_.  One sequence, one row keeps the
+    // single call below, byte for byte.
+    bool cross = false;
+    if (rows_of_ != nullptr && n_rows_of_ == n && n > 1) {
+        for (int r = 1; r < n; ++r)
+            if (rows_of_[r].seq != rows_of_[0].seq) {
+                cross = true;
+                break;
+            }
+    }
+    if (!cross) {
+        hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_);
+        mtp_dense_ = true;
+        attn(B, pos, n);
+        mtp_dense_ = false;
+        qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
+        return;
+    }
+    const size_t hce = (size_t) hc * (size_t) e;
+    const int home = bound();
+    for (int r = 0; r < n; ++r) {
+        // Bind this row's sequence: attn() then stores the row's KV and indexer key in that sequence at its
+        // own position and reads that sequence's prefix, exactly as the single-row draft does for one.
+        hold(rows_of_[r].seq);
+        float* const row = mtp_x_ + (size_t) r * hce;
+        hc_mix(row, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, 1, xq_);
+        mtp_dense_ = true;
+        attn(B, rows_of_[r].pos, 1);
+        mtp_dense_ = false;
+        // Fold the row's branch output back into its own mtp_x_ row before the next row binds its sequence.
+        qwen4::hc_combine(row, ao_, hc_b_attn_, hc, e, 1, st_);
+    }
+    // Leave the sequence the call found bound, so the caller's remaining rows (embedding, MoE, head) still
+    // run against the buffers it staged them in.
+    hold(home);
 }
 
 }  // namespace hyper

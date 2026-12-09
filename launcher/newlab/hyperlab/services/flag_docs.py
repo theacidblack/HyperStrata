@@ -143,6 +143,9 @@ FLAG_DOCS: dict[str, str] = {
     "HYPER_QWEN4_PHASE_WARM": "Keeps the cache on a small prompt.",
     "HYPER_QWEN4_KV_ASYNC": "Appends host KV through the ring.",
     "HYPER_QWEN4_PREFILL_STAGE": "One expert plan before a chunk's copy.",
+    "HYPER_QWEN4_PREFILL_ROOM": "Prefill swing and staging lend take their room.",
+    "HYPER_QWEN4_CPU_PIPE": "CPU expert sum uses two host buffers.",
+    "HYPER_QWEN4_RING_GUARD": "Deferred KV row appends only if kept.",
     "HYPER_QWEN4_ADAPT_WINDOW": "Live draft gear; 0 fixes window.",
     "HYPER_QWEN4_DRAFT_MAX": "Draft rows ceiling; never above 3.",
     "HYPER_SSM_A_SIGN": "Mamba A sign: normal/flipped.",
@@ -1031,6 +1034,44 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         why="on is the compiled default; the row writes 1 or 0.",
         row_set=True,
         choices={"on": "plan the whole chunk once.", "off": "ask layer by layer."},
+    ),
+    "HYPER_QWEN4_PREFILL_ROOM": _env(
+        "A prefill phase swap and the read's staging lend may take the room "
+        "they ask for instead of being capped at the 1536-slot cache floor; "
+        "the floor is re-applied when the read ends.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "take the room asked for; re-apply the floor at read end.",
+            "off": "cap it at the 1536-slot floor.",
+        },
+    ),
+    "HYPER_QWEN4_CPU_PIPE": _env(
+        "The CPU expert sum uses two host buffers, so a GPU copy of one "
+        "layer's sum and the next layer's worker writes never touch the same "
+        "bytes.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "two buffers; the copy and the writes never share bytes.",
+            "off": "keep one buffer.",
+        },
+    ),
+    "HYPER_QWEN4_RING_GUARD": _env(
+        "A deferred KV ring row is appended only if it is a kept position of "
+        "the live window generation; a stale or unkept row is dropped.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "append only a kept row; drop a stale or unkept one.",
+            "off": "restore the unchecked append.",
+        },
     ),
     "HYPER_QWEN4_DRAFT_MAX": _env(
         "Hard ceiling on draft rows; 4 or more is never proposed.",

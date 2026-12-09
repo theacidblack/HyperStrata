@@ -417,6 +417,19 @@ ENV_REGISTRY: tuple[Flag, ...] = (
        arches=("qwen4exp",), row_set=True,
        help="build the prompt chunk's whole-chunk expert plan once, before its first copy "
             "(0 restores the per-layer ask)"),
+    _f("HYPER_QWEN4_PREFILL_ROOM", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="a prefill phase swap and the read's staging lend may take the room they ask for "
+            "instead of being capped at the 1536-slot cache floor; the floor is re-applied when "
+            "the read ends (0 caps it at the floor)"),
+    _f("HYPER_QWEN4_CPU_PIPE", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="the CPU expert sum uses two host buffers, so a GPU copy of one layer's sum and the "
+            "next layer's worker writes never touch the same bytes (0 keeps one buffer)"),
+    _f("HYPER_QWEN4_RING_GUARD", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="a deferred KV ring row is appended only if it is a kept position of the live window "
+            "generation; a stale or unkept row is dropped (0 restores the unchecked append)"),
     _f("HYPER_QWEN4_DRAFT_MAX", "number", "ENVIRONMENT", default="3", env=True,
        arches=("qwen4exp",), row_set=True, step=1, minimum=1, maximum=3,
        help="hard ceiling on draft rows; 4+ is never proposed"),

@@ -477,6 +477,9 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
             "HYPER_QWEN4_PHASE_WARM",
             "HYPER_QWEN4_KV_ASYNC",
             "HYPER_QWEN4_PREFILL_STAGE",
+            "HYPER_QWEN4_PREFILL_ROOM",
+            "HYPER_QWEN4_CPU_PIPE",
+            "HYPER_QWEN4_RING_GUARD",
             "HYPER_QWEN4_ADAPT_WINDOW",
         ):
             out.setdefault(env_name, "on")

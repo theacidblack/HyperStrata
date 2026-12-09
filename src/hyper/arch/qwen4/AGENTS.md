@@ -318,6 +318,7 @@ Update these in the same session as the change:
 | a measured number, or its loss | `BENCH.md` |
 | a model shape, a tensor, a quant map, a per-token byte or FLOP total | `MODEL.md` |
 | structure, a moved file, a new module | `ARCHITECTURE.md`, `MODEL.md`, `docs/models/qwen4.md` |
+| a new flag, environment arm or default | `--help` in `runtime/cli/main.cpp`, the row in `runtime/cli/defaults.hpp`, and the owner requirement in `../AGENTS.md` |
 | a rule in this page | `AGENTS.md` section 8, 9 or 11 |
 
 A promise in a doc that the code does not keep is a defect, not a doc bug. `SUPPORT.md`

@@ -285,6 +285,17 @@ file and nothing downstream changes.
   end-to-end update, download, pull or engine switch through a live lab exists. PENDING.
 - The release check has no recorded run against the live public repository. PENDING.
 
+### What an update keeps
+
+The editor reads the selected engine's own `--help` and `--defaults`; it never trusts a table of
+its own for a flag's name, value or range. That is why an older build still shows its real keys
+after a newer lab is installed.
+
+On an update the common values are carried over: context, KV format, quantization, vision, threads,
+model path and the rest of the run basics. Special and speed arms are reset to the new binary's
+defaults, and a value the new binary no longer names is dropped. Anything a build does not print
+does not survive the switch.
+
 ## The task surface
 
 The old lab had one task screen for every long job. The new lab keeps the same idea in two places:

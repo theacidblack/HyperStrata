@@ -101,6 +101,26 @@ Flint. They are not four models running through one shared model layer.
     defect. Each arch may carry its own device lanes, quant paths and batch shapes.
 11. A speed claim needs the engine's own clock, the same prompt, and one variable per run.
 
+## Help and defaults (owner order 2026-12-09)
+
+Every engine answers for itself, because up to three built engines are kept and the user may roll one
+back. A newer lab must be able to show an older binary's own truth, so the binary is the source:
+
+- `<engine> --help` prints every flag the engine accepts and every environment variable it reads,
+  each with its default, its range or allowed values where it has one, and one line of meaning. A
+  flag or an environment arm the binary reads but does not print is a defect.
+- `<engine> --defaults` prints one row per setting: the key, the value this build uses with no
+  flags, and what it sets. Every value comes from the parser's own default or the compiled
+  constant, never a literal that can drift from the code.
+- The launcher reads `--help` and `--defaults` from the selected binary. It does not keep its own
+  copy of a value, a range or a name. A table in the lab is a cache of what the binary printed,
+  refreshed from it.
+- On an engine update the launcher preserves the user's common values (context, KV format, quant,
+  vision, threads, model path) and resets special and speed arms to the new binary's defaults. A
+  value the new binary no longer names is dropped, not carried by hope.
+- A new arm ships in the same change: the parser, the `--help` line, the `--defaults` row, its
+  test, and the launcher row that reads it.
+
 ## Tests
 
 12. Each arch keeps its own tests under `tests/engines/<arch>/`. A test that pins one arch's trait

@@ -20,7 +20,7 @@
 #include <algorithm>
 
 #include "artifact/gguf_split.hpp"
-#include "core/geometry.hpp"
+#include "model/geometry.hpp"
 #include "platform/utf8_path.hpp"
 
 #ifdef _WIN32

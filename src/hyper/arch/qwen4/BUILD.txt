@@ -2,16 +2,46 @@
 # wrappers are generated. One path per line, relative to this folder.
 # Comments and blank lines are ignored. tools/make_unity.py reads this file.
 #
-# 37 compiled sources: 18 C++ and 19 CUDA. This is the authoritative list;
+# 101 compiled sources: 78 C++ and 23 CUDA. This is the authoritative list;
 # the parent builds through the generated wrappers in src/hyper/shell/gen/qwen4/.
 
 # cpp
-runtime/main.cpp
+runtime/cli/main.cpp
+runtime/cli/serve.cpp
+runtime/cli/session.cpp
+runtime/cli/args.cpp
+runtime/cli/env.cpp
 runtime/engine.cpp
+runtime/engine/load.cpp
+runtime/engine/load/profile.cpp
+runtime/engine/load/alloc.cpp
+runtime/engine/load/weights.cpp
+runtime/engine/load/experts_fill.cpp
+runtime/engine/prompt.cpp
+runtime/engine/decode.cpp
+runtime/engine/experts.cpp
+runtime/engine/experts/moe.cpp
+runtime/engine/experts/rows.cpp
+runtime/engine/experts/pool.cpp
+runtime/engine/experts/cache_size.cpp
+runtime/engine/experts/residency.cpp
+runtime/engine/stage.cpp
+runtime/engine/kv.cpp
+runtime/engine/graphs.cpp
 model/qwen4.cpp
+model/loader.cpp
+model/block.cpp
+model/attend_store.cpp
+model/attend.cpp
+model/mtp.cpp
 ple/qwen4_ple.cpp
+ple/reader/qwen4_ple_reader.cpp
+ple/prefetch/qwen4_ple_prefetch.cpp
+ple/block/qwen4_ple_block.cpp
 model/qwen4_profile.cpp
 attention/qwen4_qsa.cpp
+attention/qsa/tier.cpp
+attention/qsa/raw_store.cpp
 runtime/dev_log.cpp
 runtime/dev_env.cpp
 runtime/dev_steps.cpp
@@ -19,12 +49,37 @@ runtime/net_load/classes.cpp
 runtime/net_load/report.cpp
 runtime/net_load/policy.cpp
 runtime/net_load/schedule.cpp
+runtime/net_load/balancer.cpp
+runtime/net_load/arbiter.cpp
+runtime/net_load/batch.cpp
+runtime/net_load/traffic.cpp
+runtime/net_load/solver.cpp
+runtime/net_load/probe.cpp
+runtime/net_load/fit.cpp
+runtime/net_load/autotune.cpp
 experts/cpu_experts.cpp
 experts/brain/heat_map.cpp
 experts/brain/tiers.cpp
 experts/brain/preload.cpp
 experts/brain/conductor.cpp
+experts/brain/activation.cpp
+experts/policy/value.cpp
+experts/policy/admit.cpp
+experts/policy/evict.cpp
+experts/policy/predictors.cpp
 cache/spill.cpp
+cache/kv_host/page_table.cpp
+cache/kv_host/arena.cpp
+cache/kv_host/kv_tier.cpp
+cache/kv_host/prefix.cpp
+cache/kv_host/lru.cpp
+cache/kv_host/draft_ring.cpp
+cache/kv_host/park_store.cpp
+cache/disk/expert_file.cpp
+cache/disk/park.cpp
+cache/disk/page_io.cpp
+cache/disk/queue.cpp
+cache/disk/bounce.cpp
 vision/vision.cpp
 platform/gpu_lane.cpp
 platform/memory.cpp
@@ -32,22 +87,26 @@ drafter/draft_policy.cpp
 drafter/suffix_drafter.cpp
 
 # cu
-kernels/kernels.cu
-kernels/fwht.cu
-kernels/gdn_mma.cu
+kernels/misc/kernels.cu
+kernels/misc/fwht.cu
+kernels/gdn/gdn_mma.cu
 hyper_connections/qwen4_hc.cu
 hyper_connections/qwen4_hc2.cu
 drafter/qwen4_mtp.cu
 experts/qwen4_shexp.cu
 ple/qwen4_ple_block.cu
-attention/qwen4_qsa.cu
+attention/qsa/pool.cu
+attention/qsa/score.cu
+attention/qsa/select.cu
+attention/qsa/cache.cu
 attention/qwen4_attend_mask.cu
 attention/qwen4_attend_flash.cu
 gdn/qwen4_gdn.cu
-kernels/mmq.cu
-kernels/mmq_nvfp4.cu
-kernels/mmq_nvfp4_halves.cu
-kernels/native_mmvq.cu
-kernels/iq_kernels.cu
-kernels/verify_kernels.cu
+kernels/mmq/mmq.cu
+kernels/mmq/mmq_nvfp4.cu
+kernels/mmq/mmq_nvfp4_halves.cu
+kernels/native/native_mmvq.cu
+kernels/iq/iq_kernels.cu
+kernels/verify/verify_kernels.cu
 platform/device.cu
+cache/kv_host/gather.cu

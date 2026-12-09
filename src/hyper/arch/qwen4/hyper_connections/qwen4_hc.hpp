@@ -74,13 +74,16 @@ void hc_combine(float* r, const float* h, const float* b, int hc, int e, int row
 /// product's output element keeps its own walk, so lo, b and h0 are the one-block read's answers too.  down_q8 is
 /// lr_stored x (hc*e) values, up_q8 is (hc*e) x lr values, both Q8_0 blocks (32 values: one fp16 scale then 32
 /// int8 codes, 34 bytes).  lr = lr_stored - hc.  lo is scratch of lr floats a row (the SiLU of the rank rows, the
-/// up GEMV's input) and must be non-null.  b may be null (the final mixer).  rows <= 0, a shape whose d = hc*e or
-/// lr is not whole Q8_0 blocks, or a null lo is a no-op.  The launches tile their output rows instead of putting
-/// the whole read on one block: the down product is one warp an output row and eight rows a block, the folded
-/// mean one thread an output channel and 128 channels a block.
+/// up GEMV's input) and must be non-null.  b may be null (the final mixer).  h0_q8, when non-null, receives h0's
+/// Q8_1 image in the same launch as the gated mean and the separate native_quantize_q8_1 is skipped: the bytes
+/// are hc_mean_q8_kernel's (the same quantizer, the same flat rows*e layout), so the branch product reads exactly
+/// what the ordinary path's quantize would leave.  e must be a whole 32-blocks for that image, else this is a
+/// no-op.  rows <= 0, a shape whose d = hc*e or lr is not whole Q8_0 blocks, or a null lo is a no-op.  The
+/// launches tile their output rows instead of putting the whole read on one block: the down product is one warp
+/// an output row and eight rows a block, the folded mean one thread an output channel and 128 channels a block.
 void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
-                   float* lo, float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps,
-                   void* stream);
+                   float* lo, float* b, float* h0, void* h0_q8, int hc, int e, int lr_stored, int rows,
+                   float eps, void* stream);
 
 /// The tiling hc_read_fused launches with, exposed so a host test can hold the geometry without a card: warps
 /// (output rows) a down block serves and output channels a folded-mean block serves, and the block counts.
@@ -142,6 +145,10 @@ constexpr bool hc_read_fused_q8(int rows) { return rows > 0 && rows <= kHcFastRo
 /// (norm+image, down, pre+image, up, mean+image); the chain is seven (norm, quantize, down, pre, quantize, up,
 /// mean).  With hc_fast_enabled() off the decode window also takes the chain; this names the default arm.  A
 /// prompt with no MMQ (gpu experts off) is not this plan: its products fall to native_mmvq, a launch an 8 rows.
+/// NOTE: the hc_read_fused arm (HYPER_QWEN4_HC_FUSED, see qwen4_hc.hpp) issues three launches a read
+/// (norm, down+epilogues, up+mean+h0 image), two fewer than this five-launch fast path.  This constant still
+/// names the fast path because that arm stays the default until the fused read wins its same-binary A/B; the
+/// host plan flips with the arm when it lands (qwen4_prefill_rules_test pins the values below).
 constexpr int hc_read_launches(int rows) { return rows <= 0 ? 0 : (hc_read_fused_q8(rows) ? 5 : 7); }
 
 /// The launches one block's hyper-connection path issues: the attention read, the MoE read, and the write-back
@@ -152,12 +159,21 @@ constexpr int hc_block_launches(int rows) {
 }
 
 bool hc_fast_enabled();
+/// The fused read's arm, read once.  OPT IN: HYPER_QWEN4_HC_FUSED=1 takes hc_read_fused when the shape is
+/// served (both weights Q8_0, down_inject n_out == lr + hc, up n_out == hc*e, n <= kHcFastRows).  Unset or 0
+/// keeps the five calls exactly (hc_norm_q8, down lin, hc_pre_q8, up lin, hc_mean_q8) until it wins an A/B.
+/// It is a separate flag from HYPER_HC_FUSED, which arms the older three-launch read without h0's image (and so
+/// cannot serve a call that hands its branch input to a product).
+bool hc_read_fused_enabled();
 bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int hc, int e, int rows, float eps,
                 void* stream);
 bool hc_pre_q8(const float* u, float* lo, float* b, void* lo_q8, int hc, int lr, int stride, int rows,
                void* stream);
 
-#ifndef __CUDACC__
+// Host-only references (the numeric tests call them).  Gate on the device pass, not on __CUDACC__: nvcc defines
+// __CUDACC__ in its host pass too, so a `.cu` host test could not see these.  __CUDA_ARCH__ is set only in the
+// device pass, so a plain C++ build and nvcc's host pass both keep them, and the device pass skips them.
+#if !defined(__CUDA_ARCH__)
 /// A host reference of one module over explicit arrays, for the numeric test.  Not used by the engine.
 /// Layouts: x, gamma, xh are [hc, e]; down is [lr, hc*e]; up is [hc*e, lr]; inject is [hc, hc*e].
 inline void hc_mix_ref(const float* x, const float* gamma, const float* down, const float* up,

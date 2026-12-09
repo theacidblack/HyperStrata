@@ -1,5 +1,5 @@
-// src/core/device.cu - P2.S1: the CUDA side of the runtime core.
-#include "core/device.hpp"
+// platform/device.cu - P2.S1: the CUDA side of the runtime core.
+#include "platform/device.hpp"
 
 #include "hyper_build_arch.h"
 

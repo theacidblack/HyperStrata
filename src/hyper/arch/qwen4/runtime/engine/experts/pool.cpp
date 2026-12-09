@@ -1,0 +1,845 @@
+// src/hyper/arch/qwen4/runtime/engine/experts/pool.cpp - the host expert pool, the prefetch and the brain of the Qwen4 engine, split out of experts.cpp.
+#include "runtime/engine.hpp"
+#include "runtime/draft_sync.hpp"
+#include "runtime/env_policy.hpp"
+#include "runtime/net_load/report.hpp"
+#include "runtime/halves_policy.hpp"
+#include "runtime/read_policy.hpp"
+#include "runtime/router_ahead.hpp"
+#include "runtime/net_load/policy.hpp"
+#include "experts/stage_copy.hpp"
+#include "experts/stage_plan.hpp"
+#include "experts/moe_group.hpp"
+#include "experts/qwen4_row_table.hpp"
+#include "experts/brain/heat_map.hpp"
+
+#include "vision/vision_registry.hpp"
+#include "kernels/mmq/mmq.hpp"
+#include "qwen4.hpp"
+#include "model/qwen4_profile.hpp"
+#include "runtime/runtime.hpp"
+#include "kernels/misc/kernels.hpp"
+#include "runtime/batch_rows.hpp"
+#include "runtime/family_split.hpp"
+#include "runtime/hold_quota.hpp"
+#include "runtime/tail_policy.hpp"
+#include "runtime/window_budget.hpp"
+#include "kernels/native/native_mmvq.hpp"
+#include "platform/memory.hpp"
+#include "platform/utf8_path.hpp"
+
+#include "ggml.h"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <platform/cpu_relax.hpp>
+#include <mutex>
+#include <new>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#ifdef __linux__
+#include <sched.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <immintrin.h>
+#include <psapi.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
+#endif
+
+namespace hyper {
+
+static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
+
+namespace {
+
+// A byte of every page of a span of the mapped files, read: its pages come into this process.
+void touch_pages(const uint8_t* p, size_t n);
+
+// A byte of every page of a span of the mapped files, read: its pages come into this process.
+void touch_pages(const uint8_t* p, size_t n) {
+    volatile uint8_t seen = 0;
+    for (size_t at = 0; at < n; at += 4096) seen = (uint8_t) (seen + p[at]);
+    if (n > 0) seen = (uint8_t) (seen + p[n - 1]);   // its last page, when it starts in one
+}
+
+// The whole pages of a span of the mapped files leave this process's memory, for what the card has a copy of and
+// the CPU does not read.  The file cache keeps them (the standby list on Windows, the page cache on Linux): the
+// machine counts them as available and takes them for whatever needs memory, and a read that comes after finds
+// them there without the disk.  After a 32K prompt on the laptop the engine held all 15.9 GiB of the file,
+// 4.2 GiB of it dense weights and experts the card had; with those dropped, the 11.7 GiB of experts the CPU reads.
+size_t page_bytes() {
+    static const size_t page = [] {
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return (size_t) si.dwPageSize;
+#else
+        return (size_t) sysconf(_SC_PAGESIZE);
+#endif
+    }();
+    return page;
+}
+
+void drop_pages(const uint8_t* p, size_t n) {
+    const size_t page = page_bytes();
+    const uintptr_t a = ((uintptr_t) p + page - 1) / page * page, b = ((uintptr_t) p + n) / page * page;
+    if (!p || b <= a) return;
+#ifdef _WIN32
+    VirtualUnlock((void*) a, b - a);   // pages that are not locked leave the working set (and it returns FALSE)
+#else
+    madvise((void*) a, b - a, MADV_DONTNEED);   // a private mapping that is never written reads the file again
+#endif
+}
+
+// Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
+// an expert's two in one tensor), and their downs.
+template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
+    const size_t n = (size_t) (e1 - e0);
+    f(L.exp_gate + (size_t) e0 * L.gu_stride, n * L.gu_stride);
+    if (L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
+    f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
+}
+}  // namespace
+
+// The slots grow_cache() left to the follower that it has not asked for yet, filled here: the cache is about to
+// be cut or sized again, and an empty slot of it is lost to both.
+void Engine::fill_now() {
+    for (const Refill& r : refill_) {
+        Layer& L = layers_[(size_t) r.il];
+        const size_t e = (size_t) r.e;
+        h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+        h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+        h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+        L.slot[e] = r.slot;
+        if (!age_.empty()) age_[(size_t) r.il * n_expert_ + e] = 0;
+        coming_[(size_t) r.il * n_expert_ + e] = 0;
+        ++cached_;
+    }
+    refill_.clear();
+}
+
+// What a layer copies to the staging buffer ahead of its routing: the experts outside the cache, the most used
+// first, as many as the buffer holds.  Worked out when the layer runs: the cache changes (follow()).
+void Engine::plan_ahead(Layer& L, int il) {
+    L.ahead.clear();
+    for (int e = 0; e < n_expert_; ++e)
+        if (!L.slot[(size_t) e]) L.ahead.push_back(e);
+    if (!prior_.empty()) {
+        const int64_t* used = prior_.data() + (size_t) il * n_expert_;
+        std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+    }
+    L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / (L.gu_step + L.d_bytes)));
+}
+
+// A layer's uncached experts, copied into the staging buffer while its attention runs, instead of after it.  moe_rows()
+// spawns the same fill after the attention, where it can only overlap the router; here it overlaps the attention,
+// which is most of the layer's other work.  The buffer is free at the top of a layer because the layer before recorded
+// ev_free_ once its last staged round was read, so no second device buffer and no more VRAM are needed.  A layer-major
+// read's calls go through a layer one after the other, so after the first call the buffer already holds the set and
+// nothing is copied.  moe_rows() finds the set there and keeps it; st_ waits on ev_ahead_ before the launch that reads
+// it because the copy ran on up_.  This moves no bytes between families; it moves when they travel.
+void Engine::prefetch_moe_layer(int il, int n) {
+    if (il < 0 || il >= (int) layers_.size() || !mmq_) return;
+    // The grouped read drives its own lookahead (stage_read_*); a second copy here would overwrite the layer's
+    // own slice before moe_rows() reads it.  Outside that read, this is the single-buffer prefetch it always was.
+    if (read_lookahead_) return;
+    Layer& L = layers_[(size_t) il];
+    if (!L.moe || !batched(L, n)) return;
+    if (!(opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_))) return;
+    if (all_cached() || stage_th_.joinable()) return;
+    plan_ahead(L, il);
+    if (L.ahead.empty()) return;
+    if (staged_il_ == il && staged_ == L.ahead) return;   // the call before left this very set in the buffer
+    if (!stagers_)   // its own pool: the router keeps workers_
+        stagers_ = std::make_unique<Workers>(stage_ab_ ? stage_fill_threads(workers_ ? workers_->threads() : 8) : 4);
+    stage_ids_.assign(L.ahead.begin(), L.ahead.end());
+    const int il_now = il;
+    const int slot_now = stage_set_;
+    stage_th_ = std::thread([this, il_now, slot_now] {
+        cudaSetDevice(device_);
+        const Layer& L2 = layers_[(size_t) il_now];
+        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
+        stage(L2, stage_ids_.data(), (int) stage_ids_.size(), up_, true);
+        ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+        // a slice's own event, so moe_rows() can order its read without looking at which path staged it
+        if (slot_now >= 0 && slot_now < (int) ev_slot_.size())
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) slot_now], cs(up_)), "expert staging");
+        staged_ = stage_ids_;
+        staged_il_ = il_now;
+    });
+}
+
+// R04: the trace's stall, at the request boundary.  Each pair of events was recorded back to back around one wait,
+// so their elapsed time is what the main stream waited there.  A request with more waits than there are pairs keeps
+// the last pair per slot: the number is a floor, printed as such.
+void Engine::prefetch_collect_stall() {
+    if (!prefetch_trace_ || prefetch_slots_ == 0) return;
+    double total = 0.0;
+    for (int t = 0; t < kPrefetchTimePairs; ++t) {
+        if (!prefetch_w_used_[t]) continue;
+        prefetch_w_used_[t] = false;
+        ck(cudaEventSynchronize((cudaEvent_t) prefetch_w1_[t]), "expert prefetch");
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, (cudaEvent_t) prefetch_w0_[t], (cudaEvent_t) prefetch_w1_[t]),
+           "expert prefetch");
+        total += (double) ms;
+    }
+    // The book is the follower's too: its counter add is under the same lock as acquire()/release().
+    std::lock_guard<std::mutex> l(swap_m_);
+    prefetch_book_.add_stall_ms(total);
+}
+
+// HYPER_PREFETCH=1, read once: with no RAM pool, moe_router() also scores the next MoE layer's router and
+// prefetch_ahead() reads that layer's likeliest experts through the file cache. Unset or not 1: none of it runs,
+// and the decode path is what it was.
+bool Engine::prefetch_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_PREFETCH");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// HYPER_BRAIN=1: one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
+// (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the
+// engine's real state: this layer's routed ids, the one lookahead view this engine predicts, the engine's own
+// residency, and the timing the engine measured (one slot's H2D at copy_ms_per_byte_, route_ms_ for a layer).  The
+// conductor's actions run in its fixed order - Preloads value-descending through pool_claim(), then Evicts
+// value-ascending through brain_evict() - and in no other order.
+void Engine::brain_prefetch(int il, int n, size_t part) {
+    if (!brain_on_ || !conductor_ || !pool_ || block_pass_ || n <= 0 || n > 16) return;
+    if (n_used_ <= 0 || n_used_ > kMaxUsed) return;
+    const size_t ne = (size_t) n_expert_;
+    const int per_row = n_used_;
+    float* const tmp = route_tmp_.data();
+    int ids[16 * kMaxUsed];
+    float wtmp[16 * kMaxUsed];
+    // This layer's routed ids, by the rule the row loop below spells out, from the scores already on the host.  The
+    // same call the row loop makes, so the brain observes exactly the routing the layer is about to compute.
+    for (int r = 0; r < n; ++r)
+        route(il, h_rl_ + (size_t) r * ne, tok_ ? tok_[r] : -1, ids + (size_t) r * per_row,
+              wtmp + (size_t) r * per_row, tmp);
+    // The view: the next MoE layer's router, scored on this layer's input by moe_router(), with the weights route()
+    // gives as the planner's score (non-negative, summed per row and capped there, which is what plan_preloads()
+    // expects).  part is the ev stream moe() is on, the same one moe_router() wrote.
+    hyper::expert_brain::LayerView view;
+    int n_views = 0;
+    int j = il + 1;
+    while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+    if (j < n_layer_) {
+        int* const cand = brain_cand_.data();
+        float* const score = brain_score_.data();
+        for (int r = 0; r < n; ++r)
+            route(j, h_ahead_ + part * 16 * ne + (size_t) r * ne, -1, cand + (size_t) r * per_row,
+                  score + (size_t) r * per_row, tmp);
+        view.layer = j;
+        view.distance = 1;
+        view.cand = cand;
+        view.score = score;
+        view.rows = n;
+        view.per_row = per_row;
+        view.experts = n_expert_;
+        ++n_views;
+    }
+    brain_fill_resident(il);
+    if (n_views > 0) {
+        brain_fill_resident(j);
+        view.resident = brain_resident_.data() + (size_t) j * ne;
+    }
+    hyper::expert_brain::Tick t;
+    t.layer = il;
+    t.rows = n;
+    t.ids = ids;
+    t.per_row = per_row;
+    t.views = n_views > 0 ? &view : nullptr;
+    t.n_views = n_views;
+    t.resident = brain_resident_.data();
+    // One expert's H2D at the rate load() measured, else the conductor's documented estimate; one layer's compute
+    // from the staging path's own clock, else its estimate.  Both are engine numbers or named estimates, never a
+    // second source, and the arm-off path never reads either.
+    size_t slot_bytes = 0;
+    for (const Layer& M : layers_) if (M.moe) { slot_bytes = M.gu2() + M.d_bytes; break; }
+    t.copy_ms = (slot_bytes && copy_ms_per_byte_ > 0.0) ? (double) slot_bytes * copy_ms_per_byte_ : 0.146;
+    t.layer_ms = route_ms_ > 0.0 ? route_ms_ : 0.250;
+    t.n_expert = n_expert_;
+    t.n_layer = n_layer_;
+    constexpr int kActs = 64;
+    hyper::expert_brain::Action acts[kActs];
+    int cap = prefetch_k_ * n;   // the work the stock top-k did: k experts of each row
+    if (cap > kActs) cap = kActs;
+    const int na = conductor_->step(t, acts, cap);
+    for (int i = 0; i < na; ++i) {
+        const hyper::expert_brain::Action& a = acts[i];
+        if (a.layer < 0 || a.layer >= n_layer_ || a.expert < 0 || a.expert >= n_expert_) continue;
+        if (a.kind == hyper::expert_brain::ActKind::Preload) (void) pool_claim(a.layer, (size_t) a.expert);
+        else brain_evict(a.layer, a.expert);
+    }
+    // HYPER_BRAIN_TRACE=1: one line a decision point, never a token.  Unset (the default) the branch is one bool.
+    static const bool trace = [] {
+        const char* v = std::getenv("HYPER_BRAIN_TRACE");
+        return v && v[0] != '0';
+    }();
+    if (trace)
+        std::fprintf(stderr, "brain: tick L%d rows %d views %d depth %d pre %d ev %d\n", il, n, n_views,
+                     conductor_->last_depth(), conductor_->last_preloads(), conductor_->last_evicts());
+}
+
+// The engine's own residency as the brain reads it, one byte an expert.  layers_[].slot is the card, kept_ the RAM
+// working set, pool_of_ the pool's slots: exactly the three facts pool_claim() tests, so a Preload the planner
+// believes is missing is one the loader agrees is missing, and a hint can never disagree with the loader.  It is
+// rewritten from those arrays at each decision point and never stored back: one residency truth, viewed here.
+void Engine::brain_fill_resident(int layer) {
+    const Layer& L = layers_[(size_t) layer];
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    unsigned char* const row = brain_resident_.data() + base;
+    for (int e = 0; e < n_expert_; ++e) {
+        const size_t x = base + (size_t) e;
+        row[e] = (L.slot[(size_t) e] || (!kept_.empty() && kept_[x]) || (pool_ && pool_of_[x] >= 0)) ? 1u : 0u;
+    }
+}
+
+// One Evict action, on the tier this engine can shrink one expert at a time: a pool slot is released for another
+// expert, a kept RAM expert leaves the working set, and the expert's pages go as trim()'s go.  A card slot is left
+// alone: this engine has no standalone evict of a VRAM slot - it changes hands only when the follower's trade gives
+// it to another expert - so evicting a resident card expert is a no-op here, never a hole written into d_slots_.
+void Engine::brain_evict(int layer, int expert) {
+    const Layer& L = layers_[(size_t) layer];
+    if (L.slot[(size_t) expert]) return;   // the card's: the follower's trade owns it, not this path
+    const size_t x = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (pool_) {
+        const int32_t v = pool_of_[x];
+        if (v >= 0) {
+            // A slot being read or copied cannot be handed on; the brain's intent waits for the next tick.
+            if (pool_state_[(size_t) v].load(std::memory_order_acquire) != 0 || pool_pin_[(size_t) v]) return;
+            if (pool_prot_[(size_t) v]) {
+                pool_prot_[(size_t) v] = 0;
+                --pool_sizes_[pool_size_of_[(size_t) layer]].nprot;
+            }
+            pool_of_[x] = -1;
+            pool_who_[(size_t) v] = -1;
+            pool_ref_[(size_t) v] = 0;
+        }
+    }
+    if (!kept_.empty()) kept_[x] = 0;
+    expert_bytes(L, expert, expert + 1, drop_pages);
+}
+
+// Layer j's likeliest prefetch_k_ experts of each of n tokens, as moe_router() guessed them before ev_: those the CPU
+// would read from the files get a slot now, and pool_threads_ read them while this layer is computed, every token's
+// best guess first, then every token's second, and so on.  A slot read ahead is held through the calls up to its
+// layer's (a window's halves are a call each): held for the next call alone, it could go to the other half's misses
+// before its own half came to it.  It is on trial: one its layer does not use goes when the clock comes to it.
+void Engine::pool_ahead(int j, int n, size_t part, int k) {
+    const size_t ne = (size_t) n_expert_;
+    k = std::min(k, 16);
+    n = std::min(n, 16);
+    int32_t top[16][16];
+    int m[16];
+    for (int r = 0; r < n; ++r) {
+        // the k best in one pass: a sort of all of them was a fifth of a millisecond a token on the laptop
+        const float* g = h_ahead_ + part * 16 * ne + (size_t) r * ne;
+        int32_t* t = top[r];
+        float best[16];
+        m[r] = 0;
+        for (int e = 0; e < (int) ne; ++e) {
+            const float s = g[e];
+            if (m[r] == k && s <= best[k - 1]) continue;
+            int at = m[r] < k ? m[r]++ : k - 1;
+            for (; at > 0 && best[at - 1] < s; --at) best[at] = best[at - 1], t[at] = t[at - 1];
+            best[at] = s;
+            t[at] = e;
+        }
+    }
+    if (!schedule_on_) {   // arm off: the loop this function always ran
+        for (int q = 0; q < k; ++q)
+            for (int r = 0; r < n; ++r) {
+                if (q >= m[r]) continue;
+                // no slot to spare: what was queued is still read
+                if (pool_claim(j, (size_t) top[r][q]) == Claim::NoSlot) return;
+            }
+        return;
+    }
+    // HYPER_SCHEDULE=1: this call's candidates are one window.  They are predictions for layer j, so Warm: a
+    // copy that misses its layer is still issued (the CPU reads it then), and only the ones the plan places
+    // are claimed.  Nothing is claimed before the plan, so a transfer the plan leaves out moves no pool state.
+    sched_.reset();
+    const Layer& L = layers_[(size_t) j];
+    const double now = sched_now_ms();
+    const double deadline = hyper::net_load::deadline_of(now, j - sched_layer_, sched_layer_ms_);
+    const unsigned long long bytes = (unsigned long long) (L.gu_bytes + L.u_bytes + L.d_bytes);
+    for (int q = 0; q < k; ++q)
+        for (int r = 0; r < n; ++r) {
+            if (q >= m[r]) continue;
+            const size_t e = (size_t) top[r][q], x = (size_t) j * ne + e;
+            if (L.slot[e] || kept_[x] || pool_of_[x] >= 0) continue;   // resident or held: no byte to plan
+            // kCapacity is 4096 and this window is at most 16 * 16, so add() cannot refuse one here.
+            sched_add((int) e, hyper::net_load::TransferClass::Warm, bytes, deadline, now);
+        }
+    sched_.plan(now);
+    for (int a = 0; a < sched_.size(); ++a) {
+        if (!sched_.at(a).issued) continue;   // dropped is impossible for Warm; kept for the invariant's sake
+        if (pool_claim(j, (size_t) sched_.at(a).id) == Claim::NoSlot) break;
+    }
+    sched_close();
+}
+
+// One (layer, expert) through the same claim path pool_ahead() takes, so the conductor's Preload actions and the
+// stock top-k share one loader and the swap machinery never learns of a second one.  A resident, kept or already
+// claimed expert is a no-op; a size whose slots are all held is reported.  pool_ahead() stops on it; the conductor
+// goes on to its next action, because a different layer is a different size class with slots of its own.
+Engine::Claim Engine::pool_claim(int j, size_t e) {
+    const Layer& L = layers_[(size_t) j];
+    const size_t ne = (size_t) n_expert_;
+    const size_t x = (size_t) j * ne + e;
+    if (L.slot[e] || kept_[x] || pool_of_[x] >= 0) return Claim::Skipped;
+    const size_t v = pool_victim(j);
+    if (v == SIZE_MAX) return Claim::NoSlot;
+    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+    pool_who_[v] = (int64_t) x;
+    pool_of_[x] = (int32_t) v;
+    pool_tick_[v] = pool_now_ + 4;
+    pool_queue(L, e, (int32_t) v, false);
+    return Claim::Claimed;
+}
+
+// Layer j's likeliest experts of each of n tokens, read through the file cache while this layer is computed, so
+// that the CPU's read of them finds their pages warm. The top k are the ones moe_router() scored for this layer.
+// Only the experts the CPU would read are taken: not the card's, not one the pages of which are locked in RAM
+// (--lock-experts), and not one that is held already. The job is bounded in experts and in bytes, and one is out
+// at a time: a newer job replaces the one not started.
+void Engine::prefetch_ahead(int j, int n, size_t part, int k) {
+    if (!pre_ready_ || pool_ || pre_warmed_.empty()) return;
+    // An expert is marked read ahead only once its job has started: the thread adds that job's experts here, and
+    // this thread makes them the map's.  A replaced job never marks its experts, so they may be chosen again.
+    {
+        std::lock_guard<std::mutex> l(pre_m_);
+        for (const size_t x : pre_done_)
+            if (x < pre_warmed_.size()) pre_warmed_[x] = 1;
+        pre_done_.clear();
+    }
+    const Layer& L = layers_[(size_t) j];
+    const size_t ne = (size_t) n_expert_;
+    k = std::min(k, 16);
+    n = std::min(n, 16);
+    int32_t top[16][16];
+    int m[16];
+    for (int r = 0; r < n; ++r) {
+        // the k best in one pass, as pool_ahead() takes them
+        const float* g = h_ahead_ + part * 16 * ne + (size_t) r * ne;
+        int32_t* t = top[r];
+        float best[16];
+        m[r] = 0;
+        for (int e = 0; e < (int) ne; ++e) {
+            const float s = g[e];
+            if (m[r] == k && s <= best[k - 1]) continue;
+            int at = m[r] < k ? m[r]++ : k - 1;
+            for (; at > 0 && best[at - 1] < s; --at) best[at] = best[at - 1], t[at] = t[at - 1];
+            best[at] = s;
+            t[at] = e;
+        }
+    }
+    constexpr size_t kMost = 6;                      // experts one job reads
+    constexpr size_t kMostBytes = size_t(16) << 20;  // and their bytes
+    std::vector<std::pair<const uint8_t*, size_t>> job;
+    std::vector<size_t> warm;
+    size_t bytes = 0, experts = 0;
+    for (int q = 0; q < k && experts < kMost; ++q)
+        for (int r = 0; r < n && experts < kMost; ++r) {
+            if (q >= m[r]) continue;
+            const size_t e = (size_t) top[r][q], x = (size_t) j * ne + e;
+            if (L.slot[e] || pre_warmed_[x]) continue;
+            if (!kept_.empty() && kept_[x]) continue;     // held: its pages are this process's already
+            if (!locked_.empty() && locked_[x]) continue;  // --lock-experts: locked in RAM, so read no more
+            const size_t add = L.gu_bytes + L.u_bytes + L.d_bytes;
+            if (bytes + add > kMostBytes) {
+                experts = kMost;   // as large as one job goes
+                break;
+            }
+            bytes += add;
+            ++experts;
+            warm.push_back(x);
+            job.emplace_back(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            job.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
+            job.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
+        }
+    if (job.empty()) return;
+    // HYPER_SCHEDULE=1: these are file-page warms, the cheapest class there is - a page that arrives late was
+    // never going to stall the token, and the CPU's own read takes the file.  One window over this job: the
+    // planner drops any read whose bytes cannot arrive before its layer, and the job it hands the thread holds
+    // only the ones it placed.  The three spans an expert was pushed as are rebuilt in the same order.
+    if (schedule_on_ && !warm.empty()) {
+        sched_.reset();
+        const double now = sched_now_ms();
+        const double deadline = hyper::net_load::deadline_of(now, j - sched_layer_, sched_layer_ms_);
+        const unsigned long long bytes = (unsigned long long) (L.gu_bytes + L.u_bytes + L.d_bytes);
+        for (size_t i = 0; i < warm.size(); ++i)
+            sched_add((int) i, hyper::net_load::TransferClass::Guess, bytes, deadline, now);
+        sched_.plan(now);
+        std::vector<std::pair<const uint8_t*, size_t>> kept_job;
+        std::vector<size_t> kept_warm;
+        for (size_t i = 0; i < warm.size(); ++i) {
+            if (!sched_.at((int) i).issued) continue;   // dropped: the pages stay cold and that is free
+            const size_t e = warm[i] % ne;
+            kept_warm.push_back(warm[i]);
+            kept_job.emplace_back(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            kept_job.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
+            kept_job.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
+        }
+        job.swap(kept_job);
+        warm.swap(kept_warm);
+        sched_close();
+    }
+    if (job.empty()) return;
+    {
+        std::lock_guard<std::mutex> l(pre_m_);
+        if (pre_quit_) return;
+        // the job not started yet gives way to this one, and its experts are not marked: they were never read
+        pre_job_.swap(job);
+        pre_job_warm_.swap(warm);
+        pre_have_ = true;
+    }
+    pre_cv_.notify_one();
+}
+
+// pre_thread_: one read of the spans prefetch_ahead() named, through read_file(), and then it waits for the next.
+// The experts of a job it has started are handed back to prefetch_ahead()'s thread to mark, so the map is written
+// by one thread only. The buffer and the file handles are the thread's and go when it does. Nothing is reported:
+// a read that fails leaves the pages as they were, and the CPU's own read of the expert then takes the file.
+void Engine::prefetch_loop() {
+    constexpr size_t kBuf = size_t(4) << 20;
+    std::vector<uint8_t> buf(kBuf);
+    std::vector<std::pair<const uint8_t*, size_t>> job;
+    std::vector<size_t> warm;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> l(pre_m_);
+            pre_cv_.wait(l, [&] { return pre_quit_ || pre_have_; });
+            if (pre_quit_) return;
+            job.swap(pre_job_);
+            warm.swap(pre_job_warm_);
+            pre_have_ = false;
+            warm.clear();
+        }
+        for (const auto& s : job)
+            for (size_t at = 0; at < s.second; at += kBuf)
+                if (!read_file(buf.data(), s.first + at, std::min(kBuf, s.second - at))) break;
+        {
+            // Only now that the reads have run is a job's experts marked read ahead: one taken and not yet read is
+            // not warm.  A replaced job never reaches here, so its experts may be chosen again.
+            std::lock_guard<std::mutex> l(pre_m_);
+            pre_done_.insert(pre_done_.end(), warm.begin(), warm.end());
+        }
+        warm.clear();
+        job.clear();
+    }
+}
+
+int Engine::first_moe_layer() const {
+    int il = 0;
+    while (il < n_layer_ && !layers_[(size_t) il].moe) ++il;
+    return il;
+}
+
+// After the load: the slots take the experts the profile has used most of those outside kept_ and the card, read
+// on every CPU thread, so that the first answer finds them.
+void Engine::pool_fill() {
+    const size_t ne = (size_t) n_expert_;
+    std::vector<std::pair<int64_t, size_t>> cands;
+    for (size_t il = 0; il < layers_.size(); ++il)
+        if (layers_[il].moe)
+            for (size_t e = 0; e < ne; ++e)
+                if (!layers_[il].slot[e] && !kept_[il * ne + e])
+                    cands.push_back({prior_.empty() ? 0 : prior_[il * ne + e], il * ne + e});
+    std::sort(cands.rbegin(), cands.rend());
+    struct Fill {
+        size_t x;
+        PoolRead r;
+    };
+    std::vector<Fill> fills;
+    std::vector<size_t> next;   // by size: the next slot to fill
+    for (const PoolSize& z : pool_sizes_) next.push_back(z.first);
+    for (const auto& cand : cands) {
+        const size_t x = cand.second, c = pool_size_of_[x / ne], k = next[c];
+        PoolSize& z = pool_sizes_[c];
+        if (k == z.first + z.n) continue;
+        ++next[c];
+        if (pool_who_[k] >= 0) pool_of_[(size_t) pool_who_[k]] = -1;
+        pool_who_[k] = (int64_t) x;
+        pool_of_[x] = (int32_t) k;
+        pool_prot_[k] = k - z.first < z.prot_max;   // the profile's most used start held
+        fills.push_back({x, {x % ne, (int32_t) k, false}});
+    }
+    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    for (const Fill& f : fills)
+        if (!f.r.ok) {
+            pool_of_[f.x] = -1;
+            pool_who_[(size_t) f.r.s] = -1;
+            pool_prot_[(size_t) f.r.s] = 0;
+        }
+    for (PoolSize& z : pool_sizes_)
+        z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
+                                      pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
+}
+
+// After a prompt of 4,096 tokens or more, at the answer's first call: the held part of each size of slot (prot_max)
+// takes the experts the prompt used most, read on every CPU thread; the slots of experts it used less give way.
+// The answer to a new document routes to its experts, not to the last answer's: after a 32K prompt the slots
+// missed 4.5 experts a token, and waiting for them was the CPU's whole extra time.
+void Engine::pool_reseed() {
+    prompt_rows_ = 0;
+    const size_t ne = (size_t) n_expert_;
+    std::vector<std::pair<float, size_t>> cands;
+    for (size_t il = 0; il < layers_.size(); ++il)
+        if (layers_[il].moe)
+            for (size_t e = 0; e < ne; ++e)
+                if (!layers_[il].slot[e] && !kept_[il * ne + e] && prompt_use_[il * ne + e] > 0.f)
+                    cands.push_back({prompt_use_[il * ne + e], il * ne + e});
+    std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+    size_t held = 0;
+    for (const PoolSize& z : pool_sizes_) held += z.prot_max;
+    const size_t want = std::min(cands.size(), held);
+    std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t) want, cands.end(), std::greater<>());
+    std::vector<uint8_t> wanted(layers_.size() * ne, 0);
+    for (size_t k = 0; k < want; ++k) wanted[cands[k].second] = 1;
+    // by size: the slots that may take them, the last one first, and how many more may be held
+    std::vector<std::vector<size_t>> free(pool_sizes_.size());
+    std::vector<size_t> room;
+    for (size_t c = 0; c < pool_sizes_.size(); ++c) {
+        const PoolSize& z = pool_sizes_[c];
+        room.push_back(z.prot_max);
+        for (size_t v = z.first + z.n; v-- > z.first;)
+            if (!pool_pin_[v] && pool_state_[v].load(std::memory_order_acquire) != 1 &&
+                (pool_who_[v] < 0 || !wanted[(size_t) pool_who_[v]]))
+                free[c].push_back(v);
+    }
+    struct Fill {
+        size_t x;
+        PoolRead r;
+    };
+    std::vector<Fill> fills;
+    for (size_t k = 0; k < want; ++k) {
+        const size_t x = cands[k].second, c = pool_size_of_[x / ne];
+        if (room[c] == 0) continue;
+        --room[c];
+        if (pool_of_[x] >= 0) {
+            pool_prot_[(size_t) pool_of_[x]] = 1;
+            continue;
+        }
+        if (free[c].empty()) continue;
+        const size_t v = free[c].back();
+        free[c].pop_back();
+        if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+        pool_who_[v] = (int64_t) x;
+        pool_of_[x] = (int32_t) v;
+        pool_prot_[v] = 1;
+        pool_tick_[v] = pool_ref_[v] = 0;
+        fills.push_back({x, {x % ne, (int32_t) v, false}});
+    }
+    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    for (const Fill& f : fills)
+        if (!f.r.ok) {
+            pool_of_[f.x] = -1;
+            pool_who_[(size_t) f.r.s] = -1;
+            pool_prot_[(size_t) f.r.s] = 0;
+        }
+    for (PoolSize& z : pool_sizes_)
+        z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
+                                      pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
+}
+
+uint8_t* Engine::pool_at(size_t v) const {
+    size_t c = 0;
+    while (v >= pool_sizes_[c].first + pool_sizes_[c].n) ++c;
+    return pool_.get() + pool_sizes_[c].at + (v - pool_sizes_[c].first) * pool_sizes_[c].bytes;
+}
+
+// The slot of layer il's size that p is in, or SIZE_MAX: p is in the mapping.
+size_t Engine::pool_slot_of(int il, const uint8_t* p) const {
+    const PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+    const uintptr_t a = (uintptr_t) pool_.get() + z.at, q = (uintptr_t) p;
+    if (q < a || q >= a + z.n * z.bytes) return SIZE_MAX;
+    return z.first + (size_t) (q - a) / z.bytes;
+}
+
+// The slot of layer il's size that the next expert takes: the hand of that size's clock goes past those this call or
+// the next one holds, that are being read or that an upload copies, and past the held ones (pool_prot_), clearing
+// the mark of those used since it last came by and putting the others back on trial while too many are held.  It
+// takes the first trial slot.  A search of every slot for the least lately used one was a few million comparisons a
+// step on the thread that computes the CPU's experts.  SIZE_MAX: none after three rounds.
+size_t Engine::pool_victim(int il) {
+    PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+    for (size_t k = 0; k < 3 * z.n; ++k) {
+        const size_t v = z.first + z.hand++ % z.n;
+        if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)
+            continue;
+        if (pool_prot_[v]) {
+            if (pool_ref_[v]) {
+                pool_ref_[v] = 0;
+            } else if (z.nprot > z.prot_max) {
+                pool_prot_[v] = 0;
+                --z.nprot;
+            }
+            continue;
+        }
+        return v;
+    }
+    return SIZE_MAX;
+}
+
+void Engine::pool_run(const PoolJob& job) {
+    if (job.s < 0) {   // the pages of an expert that changed places in kept_ (follow_loop()): read in, or let go
+        if (job.s == kTouch) touch_pages(job.src, job.n);
+        else drop_pages(job.src, job.n);
+        return;
+    }
+    const size_t v = (size_t) job.s;
+    if (!read_file(job.dst, job.src, job.n)) pool_failed_[v].store(1, std::memory_order_relaxed);
+    if (pool_pending_[v].fetch_sub(1, std::memory_order_acq_rel) == 1)   // its last piece
+        pool_state_[v].store(pool_failed_[v].load(std::memory_order_relaxed) ? 2 : 0, std::memory_order_release);
+}
+
+// A read thread without a job spins 2 ms before it sleeps: an answer queues reads every layer, a fraction of a
+// millisecond apart.
+void Engine::pool_loop() {
+    for (;;) {
+        const Clock::time_point t0 = Clock::now();
+        while (pool_n_.load(std::memory_order_acquire) == 0 && Clock::now() - t0 < std::chrono::milliseconds(2))
+            hyper::platform::cpu_relax();
+        PoolJob job;
+        {
+            std::unique_lock<std::mutex> l(pool_m_);
+            pool_cv_.wait(l, [&] { return pool_quit_ || !pool_jobs_.empty() || !pool_pages_.empty(); });
+            if (pool_quit_) return;
+            std::deque<PoolJob>& q = pool_jobs_.empty() ? pool_pages_ : pool_jobs_;
+            job = q.front();
+            q.pop_front();
+            pool_n_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        pool_run(job);
+    }
+}
+
+// A thread that waits for a read takes the first piece queued (those of the reads a call waits for are first);
+// false when none is.  Spinning, the CPU's threads left a call's few late experts to the read threads alone.
+bool Engine::pool_help() {
+    PoolJob job;
+    {
+        std::lock_guard<std::mutex> l(pool_m_);
+        if (pool_jobs_.empty()) return false;
+        job = pool_jobs_.front();
+        pool_jobs_.pop_front();
+        pool_n_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    pool_run(job);
+    return true;
+}
+
+// Expert e of L into slot s by the read threads, in pieces of 256 KiB: ahead of what is queued with `first`, for a
+// call that is about to compute it.  The threads that wait for it share its pieces; in pieces of 64 KiB a piece took
+// 89 to 109 us on the laptop while the others read (one of 256 KiB 143 to 154), and the call waited longer.
+void Engine::pool_queue(const Layer& L, size_t e, int32_t s, bool first) {
+    constexpr int kMost = 64;
+    uint8_t* p = pool_at((size_t) s);
+    const std::pair<uint8_t*, const uint8_t*> part[3] = {{p, L.exp_gate + e * L.gu_stride},
+                                                         {p + L.gu_bytes, L.exp_up + e * L.u_stride},
+                                                         {p + L.gu2(), L.exp_down + e * L.d_bytes}};
+    const size_t bytes[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
+    // pieces of the larger experts grow so that each matrix takes at most a third of jobs
+    const size_t most = (std::max({bytes[0], bytes[1], bytes[2]}) + kMost / 3 - 1) / (kMost / 3);
+    const size_t piece = std::max(size_t(256) << 10, (most + 4095) / 4096 * 4096);
+    PoolJob jobs[kMost];
+    int n = 0;
+    for (int k = 0; k < 3; ++k)
+        for (size_t at = 0; at < bytes[k]; at += piece)
+            jobs[n++] = {part[k].first + at, part[k].second + at, std::min(piece, bytes[k] - at), s};
+    pool_failed_[(size_t) s].store(0, std::memory_order_relaxed);
+    pool_pending_[(size_t) s].store(n, std::memory_order_relaxed);
+    pool_state_[(size_t) s].store(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> l(pool_m_);
+        if (first) pool_jobs_.insert(pool_jobs_.begin(), jobs, jobs + n);
+        else pool_jobs_.insert(pool_jobs_.end(), jobs, jobs + n);
+        pool_n_.fetch_add(n, std::memory_order_release);
+    }
+    pool_cv_.notify_all();
+}
+
+// One token's router scores with Options::cache_bias added to the ones of the experts in VRAM.
+const float* Engine::biased(const Layer& L, const float* scores) {
+    for (int e = 0; e < n_expert_; ++e) bias_rl_[(size_t) e] = scores[e] + (L.slot[(size_t) e] ? opt_.cache_bias : 0.f);
+    return bias_rl_.data();
+}
+
+// The call's experts from pool_'s slots.  One not there takes the slot pool_victim() gives and goes on
+// pool_reads_, which moe() hands the read threads ahead of everything else.
+void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
+    const size_t ne = (size_t) n_expert_;
+    ++pool_now_;
+    pool_reads_.clear();
+    for (int i = 0; i < n; ++i) {
+        const size_t e = (size_t) (host[i].gate - L.exp_gate) / L.gu_stride;
+        if (kept_[(size_t) il * ne + e]) continue;   // through the mapping
+        int32_t& s = pool_of_[(size_t) il * ne + e];
+        if (s >= 0 && !pool_prot_[(size_t) s]) {   // used after it was read: held
+            pool_prot_[(size_t) s] = 1;
+            ++pool_sizes_[pool_size_of_[(size_t) il]].nprot;
+        }
+        if (s < 0) {
+            const size_t v = pool_victim(il);
+            if (v == SIZE_MAX) continue;   // every slot held by this call or the next: the mapping, then
+            if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+            pool_who_[v] = (int64_t) ((size_t) il * ne + e);
+            s = (int32_t) v;
+            pool_reads_.push_back({e, s, false});
+        }
+        pool_tick_[(size_t) s] = pool_now_;
+        pool_ref_[(size_t) s] = 1;
+        uint8_t* p = pool_at((size_t) s);
+        host[i].gate = p;
+        host[i].up = p + L.gu_bytes;
+        host[i].down = p + L.gu2();
+    }
+}
+
+// Expert e of layer il's bytes in its pool_ slot, or nullptr: none, or still being read.
+const uint8_t* Engine::pool_has(int il, int e) const {
+    const int32_t v = pool_ ? pool_of_[(size_t) il * n_expert_ + (size_t) e] : -1;
+    if (v < 0 || pool_state_[(size_t) v].load(std::memory_order_acquire) != 0) return nullptr;
+    return pool_at((size_t) v);
+}
+
+void Engine::pool_read(const Layer& L, PoolRead& r) {
+    uint8_t* p = pool_at((size_t) r.s);
+    r.ok = read_file(p, L.exp_gate + r.e * L.gu_stride, L.gu_bytes) &&
+           read_file(p + L.gu_bytes, L.exp_up + r.e * L.u_stride, L.u_bytes) &&
+           read_file(p + L.gu2(), L.exp_down + r.e * L.d_bytes, L.d_bytes);
+}
+
+}  // namespace hyper

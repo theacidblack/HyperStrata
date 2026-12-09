@@ -8,9 +8,11 @@
 #pragma once
 
 #include "artifact/gguf_reader.hpp"
+#include "ple/qwen4_ple.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,8 @@ struct Qwen4Shape {
     int idx_key = 0;              ///< 128 indexer key width
     int idx_top_k = 0;            ///< 2048 context tokens the indexer selects
     int ple_head_dim = 0;         ///< 128, embedding_length_per_layer_input
+    int ple_type = 0;             ///< the PLE tensor's own GGML type id, read from its GGUF record
+    int64_t ple_row_bytes = 0;    ///< one row's stride in bytes, from ple_type and the tensor's row width
     int ple_ngram = 0;            ///< 3
     int ple_heads_per_ngram = 0;  ///< 8
     int ple_conv = 0;             ///< 4
@@ -158,6 +162,17 @@ NextnPlan plan_nextn(Has has, const std::string& block, bool draft_required, con
     }
     p.draft = true;
     return p;
+}
+
+/// Reads the PLE table's own type and row width from its GGUF tensor record, so the row stride comes from
+/// THIS tensor and never from the trunk's quant type.  A file whose trunk is Q4_K and whose
+/// per_layer_token_embd.weight is Q8_0 gets the Q8_0 stride (136 bytes for 128 values), not the trunk's.
+/// A type with no row decoder leaves ple_row_bytes 0, and PleTable::open() refuses it by type id and tensor
+/// name.  ne0 is the row width; ne1 is the row count, which the reader takes from the same record.
+inline void read_qwen4_ple_tensor(const hyper::TensorInfo& tensor, Qwen4Shape& s) {
+    s.ple_type = (int) tensor.type;
+    const int64_t row_width = tensor.shape.empty() ? 0 : (int64_t) tensor.shape[0];
+    s.ple_row_bytes = row_width > 0 ? qwen4::ple_row_bytes_for((int) tensor.type, row_width) : 0;
 }
 
 namespace qwen4_detail {
@@ -614,6 +629,219 @@ inline void route_experts(const float* logits, int n_expert, int n_used, int* id
     }
     const float denom = sum > kMinWeightSum ? sum : kMinWeightSum;
     for (int k = 0; k < n_used; ++k) w[k] /= denom;
+}
+
+// ------------------------------------------------------------------------------------------ resident estimate
+// What a loaded file costs before the engine decides whether it fits.  Header-only and GPU-free so the loader
+// and the geometry test share one arithmetic.  The loader can print estimate_line() once at load and refuse with
+// check_resident_fit().message when the file cannot fit; a file that fits is never refused, whatever its size.
+
+/// The GGML type id of a full-precision weight (BF16, 30).  F32 (0) and F16 (1) also take the host
+/// gemv/gemm path, but only BF16 is a type a published Qwen4 set ships as, so the estimate names it.
+constexpr uint32_t kGgmlTypeBf16 = 30;
+
+/// One tensor's name, its payload byte count and its GGUF type id: the three facts the estimate reads.
+/// `type` is defaulted so a caller that only lists names and bytes (a test fixture) still compiles; the
+/// loader always passes the real id, because the BF16 terms and the named refusal both read it.
+struct TensorBytes {
+    std::string name;
+    uint64_t bytes = 0;
+    uint32_t type = 0;
+};
+
+/// Whether a tensor is read through the model's read-only file mapping instead of being uploaded to the card:
+/// exactly the token embedding table.  runtime/engine/load.cpp keeps it in the file ("the token table stays in
+/// the file, a row a token, and embed() reads a row in whatever type it has") and holds only the mapping pointer
+/// (`tok_embd_ = gg_->data(*te)`, load.cpp:706-716); runtime.hpp's data() resolves to
+/// `file->tensor_data(t)`, the mmapped bytes (gguf_reader.hpp:455).  The PLE table is not this: it is opened by
+/// PleTable on its own streamed path.  A mapped tensor costs file bytes, not card bytes.
+inline bool mapped_tensor(const std::string& name) { return name == "token_embd.weight"; }
+
+/// Whether a tensor is held on the card for the whole run.  Three classes are not.  A routed expert stack lives
+/// in the bounded expert cache (only some slots are resident); per_layer_token_embd.weight is streamed from disk
+/// by its own reader; and token_embd.weight is read out of the file's mapping (mapped_tensor()).  Everything else
+/// (the head, dense block weights, the shared expert, the MTP block) is resident.  The test uses this to prove an
+/// expert, the PLE table or the token table never inflates the resident number.
+inline bool resident_tensor(const std::string& name) {
+    if (mapped_tensor(name)) return false;
+    if (name == "per_layer_token_embd.weight") return false;
+    if (name.find("ffn_gate_exps") != std::string::npos) return false;
+    if (name.find("ffn_up_exps") != std::string::npos) return false;
+    if (name.find("ffn_down_exps") != std::string::npos) return false;
+    // Some files pack gate and up into one tensor (load.cpp prefers this form), and its name carries neither
+    // "ffn_gate_exps" nor "ffn_up_exps": without this line the whole expert payload counted as resident.
+    if (name.find("ffn_gate_up_exps") != std::string::npos) return false;
+    return true;
+}
+
+/// q4_0 packs 32 values into 18 bytes (one f16 scale and 16 bytes of nibbles).
+inline uint64_t q4_0_row_bytes(int64_t values) {
+    return values > 0 ? (uint64_t) ((values + 31) / 32) * 18 : 0;
+}
+
+/// One sequence's KV at the run context, q4_0.  The engine's own allocator (model/qwen4.cpp) sizes a cache with
+/// n_kv*head_dim/2 quant bytes and n_kv*(head_dim/32) f16 scales, for K and for V: 576 bytes a token a block at
+/// the reference shape.  The indexer cache adds one raw key a token and a pooled key every compress ratio, which
+/// is 72 + 18 bytes a token a block.  q4_0 is the default and the target.
+inline uint64_t kv_bytes_per_token(const Qwen4Shape& s, int n_attn) {
+    if (n_attn <= 0) return 0;
+    const uint64_t per_layer = 2ull * q4_0_row_bytes((int64_t) s.n_kv * (int64_t) s.head_dim);
+    const uint64_t indexer = q4_0_row_bytes(s.idx_key) + q4_0_row_bytes(s.idx_key) / 4;
+    return (per_layer + indexer) * (uint64_t) n_attn;
+}
+
+/// The card-side state one sequence keeps beside the weights: each gated delta net block's state (one float a
+/// ssm_rank x state x state cell) and its convolution history, plus one attention score row a block.  It is
+/// arithmetic from the shape, not a measurement; a larger window scratch is the loader's reserve, not this.
+inline uint64_t scratch_bytes(const Qwen4Shape& s) {
+    const uint64_t per_gdn = ((uint64_t) s.ssm_rank * (uint64_t) s.ssm_state * (uint64_t) s.ssm_state +
+                              3ull * (uint64_t) s.ssm_inner) * sizeof(float);
+    const uint64_t attn_row = (uint64_t) s.n_head * (uint64_t) s.head_dim * sizeof(float);
+    const uint64_t rec = (uint64_t) (s.n_recurrent > 0 ? s.n_recurrent : 0);
+    const uint64_t attn = (uint64_t) (s.n_attn > 0 ? s.n_attn : 0);
+    return per_gdn * rec + attn_row * attn;
+}
+
+/// The estimate for one loaded file at one run context.
+struct ResidentEstimate {
+    uint64_t file_bytes = 0;      ///< every shard on disk, header and padding included
+    uint64_t total_bytes = 0;     ///< every tensor's payload, padding excluded
+    uint64_t resident_bytes = 0;  ///< the weights that must be on the card for the run
+    uint64_t mapped_bytes = 0;    ///< read through the file's mapping (the token table), never uploaded
+    uint64_t kv_bytes = 0;        ///< one sequence's KV at the run context, q4_0
+    uint64_t scratch_bytes = 0;   ///< one sequence's card-side state
+    /// Resident weights that are BF16 (GGUF type 30), of which full-precision Qwen4 sets are made.  They are
+    /// inside resident_bytes; this term names them because BF16 is read by the host gemv/gemm path, not by the
+    /// packed MMQ kernels, so a reader can see how much of the card holds a type those kernels do not take.
+    uint64_t bf16_bytes = 0;
+    /// The BF16 expert stacks (gate/up/down), which are not card-resident: the grouped expert MMQ row has no BF16
+    /// case, so they are read host-side (experts/cpu_experts.cpp, the documented full-precision fallback).  A BF16
+    /// set's 100-plus GiB lives in this term, on the host, not in resident_bytes.
+    uint64_t bf16_expert_bytes = 0;
+    /// Non-empty: a tensor the estimate cannot size.  The loader refuses by this line instead of counting a
+    /// zero-byte row (tensor_payload_bytes() returns 0 for an unknown type, an un-whole row or an overflow, and a
+    /// sum that silently skips it would under-report the file).  This is the named refusal, not a crash or a zero.
+    std::string refusal;
+    /// The free VRAM the engine needs before it can serve one sequence.  mapped_bytes is a file cost and is
+    /// deliberately not in it.
+    uint64_t required_bytes() const { return resident_bytes + kv_bytes + scratch_bytes; }
+};
+
+/// Estimate from a list of tensors and the shape already read from the same file.  `context` is the run context
+/// the caller will serve, not the file's declared maximum.  `file_bytes` is the sum of the shards' sizes.
+/// A tensor is counted once: mapped (the token table) into mapped_bytes, resident into resident_bytes, and the
+/// expert stacks and the PLE table into neither.  total_bytes is every tensor's payload.
+inline ResidentEstimate estimate_resident(const std::vector<TensorBytes>& tensors, const Qwen4Shape& s,
+                                          int64_t context, uint64_t file_bytes) {
+    ResidentEstimate e;
+    e.file_bytes = file_bytes;
+    for (const TensorBytes& t : tensors) {
+        if (t.bytes == 0) {
+            // A zero payload is not a small tensor: the reader could not size it.  Name it once and let the
+            // loader refuse; a silent zero would report a file smaller than it is and load past the gap.
+            if (e.refusal.empty())
+                e.refusal = "hyper: qwen4: tensor " + t.name + " has no readable row geometry (GGUF type " +
+                            std::to_string(t.type) + "); the resident estimate refuses it rather than counting it "
+                            "as zero bytes";
+            continue;
+        }
+        e.total_bytes += t.bytes;
+        if (mapped_tensor(t.name)) {
+            e.mapped_bytes += t.bytes;
+        } else if (resident_tensor(t.name)) {
+            e.resident_bytes += t.bytes;
+            if (t.type == kGgmlTypeBf16) e.bf16_bytes += t.bytes;
+        } else if (t.type == kGgmlTypeBf16 && t.name != "per_layer_token_embd.weight") {
+            // The remaining non-resident class is the routed expert stacks; in BF16 they have no grouped MMQ row
+            // and run host-side, so this is the term the estimate reports for a full-precision set.
+            e.bf16_expert_bytes += t.bytes;
+        }
+    }
+    const uint64_t ctx = context > 0 ? (uint64_t) context : 0;
+    e.kv_bytes = kv_bytes_per_token(s, s.n_attn) * ctx;
+    e.scratch_bytes = scratch_bytes(s);
+    return e;
+}
+
+/// Estimate straight from an opened model (the reader's GgufModel: shards, tensors, file sizes).  A single-shard
+/// file opened as a whole model is the one-shard case of the same loop.
+template <class Model>
+inline ResidentEstimate estimate_resident(const Model& model, const Qwen4Shape& s, int64_t context) {
+    std::vector<TensorBytes> tensors;
+    uint64_t file_bytes = 0;
+    for (size_t i = 0; i < model.size(); ++i) {
+        const auto& shard = model.shard(i);
+        file_bytes += shard.file_size();
+        for (const auto& t : shard.tensors()) tensors.push_back({t.name, hyper::tensor_payload_bytes(t), t.type});
+    }
+    return estimate_resident(tensors, s, context, file_bytes);
+}
+
+/// Bytes to whole MiB, floored for a size and rounded up for a shortfall (a shortfall of 1 byte is still 1 MiB
+/// on the refusal line, never 0).
+inline uint64_t estimate_mib(uint64_t bytes) { return bytes / (1024ull * 1024ull); }
+inline uint64_t estimate_mib_ceil(uint64_t bytes) { return (bytes + 1024ull * 1024ull - 1) / (1024ull * 1024ull); }
+
+/// The one line printed at load, in the shape the workspace expects.  The mapped term is a file cost: it sits
+/// beside the total, not inside it, so a reader can see how much of the file never reaches the card.  A BF16
+/// set gets one more clause, because its weight mass is on the host path and its expert stacks are not resident;
+/// a quant file prints exactly the line it printed before (the clause is omitted when both BF16 terms are zero).
+inline std::string estimate_line(const ResidentEstimate& e) {
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "hyper: qwen4exp: resident estimate: %llu MiB weights + %llu MiB KV + %llu MiB scratch = "
+                  "%llu MiB (%llu MiB mapped from file); file %llu MiB",
+                  (unsigned long long) estimate_mib(e.resident_bytes),
+                  (unsigned long long) estimate_mib(e.kv_bytes),
+                  (unsigned long long) estimate_mib(e.scratch_bytes),
+                  (unsigned long long) estimate_mib(e.required_bytes()),
+                  (unsigned long long) estimate_mib(e.mapped_bytes),
+                  (unsigned long long) estimate_mib(e.file_bytes));
+    std::string out(buf);
+    if (e.bf16_bytes != 0 || e.bf16_expert_bytes != 0) {
+        char tail[220];
+        std::snprintf(tail, sizeof tail,
+                      "; BF16 %llu MiB resident on the host gemv path, %llu MiB of BF16 expert stacks read host-side "
+                      "(not card-resident)",
+                      (unsigned long long) estimate_mib(e.bf16_bytes),
+                      (unsigned long long) estimate_mib(e.bf16_expert_bytes));
+        out += tail;
+    }
+    return out;
+}
+
+/// The verdict on one estimate.  `refuse` false means the file loads.  `vram_free_bytes` is what the card reports
+/// free at load and `margin_bytes` is the reserve the run keeps, so a 24 GB card loads every file that fits in
+/// 24 GB minus its own margin.  A full-precision file is never refused by name; the check scales with the card.
+struct ResidentFit {
+    bool refuse = false;
+    uint64_t shortfall_bytes = 0;
+    std::string message;
+};
+
+inline ResidentFit check_resident_fit(const ResidentEstimate& e, uint64_t vram_free_bytes, uint64_t margin_bytes) {
+    ResidentFit f;
+    const uint64_t room = vram_free_bytes > margin_bytes ? vram_free_bytes - margin_bytes : 0;
+    const uint64_t need = e.required_bytes();
+    if (need <= room) return f;
+    f.refuse = true;
+    f.shortfall_bytes = need - room;
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "hyper: qwen4exp: this file needs %llu MiB of VRAM for one sequence (%llu weights + %llu KV + "
+                  "%llu scratch), the card has %llu MiB free and the run keeps a %llu MiB margin, so it is %llu MiB "
+                  "short; there is no smaller path that keeps the model - run a card that fits or a smaller quant, "
+                  "or use --allow-oversize (text only, no flag exists yet) to load it anyway. --vram-reserve-mib 0 is "
+                  "not the escape: the weights themselves do not fit",
+                  (unsigned long long) estimate_mib_ceil(need),
+                  (unsigned long long) estimate_mib(e.resident_bytes),
+                  (unsigned long long) estimate_mib(e.kv_bytes),
+                  (unsigned long long) estimate_mib(e.scratch_bytes),
+                  (unsigned long long) estimate_mib(vram_free_bytes),
+                  (unsigned long long) estimate_mib(margin_bytes),
+                  (unsigned long long) estimate_mib_ceil(f.shortfall_bytes));
+    f.message = buf;
+    return f;
 }
 
 }  // namespace qwen4

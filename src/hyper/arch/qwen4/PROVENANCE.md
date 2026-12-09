@@ -11,15 +11,15 @@ reaches this engine only through `attention/qwen4_attend_flash.cuh`, below.
 
 | file | upstream | commit | our changes |
 | --- | --- | --- | --- |
-| `kernels/native_mmvq.cu` | `ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}` and `ggml/src/ggml-common.h` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | the native quantized matvec for this engine's lanes; MIT notice kept in the file banner. |
-| `kernels/iq_kernels.cu` | `ggml/src/ggml-cuda/{vecdotq.cuh,dequantize.cuh,quantize.cu}` | the pinned commit named in the file; no SHA in the banner | the `vec_dot_*_q8_1` dot products, the dequantizers and the q8_1 quantizer, transcribed; block structs and codebook grids from the same tree's `ggml-common.h`. |
-| `kernels/verify_kernels.cu` | the single-token originals of the same tree (`fused_gdn.cu`, `elementwise.cu`) | the same pinned commit | the verify window's per-token arithmetic, same operation order, so a window reproduces plain decode bit for bit. |
-| `kernels/mmq.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257...` | host facade and tile dispatch. The template instantiations are compiled from the pinned checkout, not copied. |
-| `kernels/mmq_nvfp4.cu` | llama.cpp NVFP4 tiles | `3cf03257...` | W4A8 tile selection. |
-| `kernels/mmq_nvfp4_halves.cu` | upstream `mmq_own.cu` `gemm_iq_f16_grouped_kernel` (WG_BM 64, WG_BN 128) | not recorded in-file | NVFP4 as fp16 tensor-core halves. Two local changes: three comment lines and the `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES` env name. **Attribution debt: no licence line and no commit in the file.** |
-| `kernels/gdn_mma.cu`, `kernels/gdn_mma.cuh`, `kernels/gdn_mma_helpers.cuh` | llama.cpp GDN MMA kernel, PR #29353 | `7182ef71e6d5dd0c8ea76486fac134fcd25025d4` | the copy now lives here, not in `src/kernels/cuda/`; the banner names the commit and the licence. |
+| `kernels/native/native_mmvq.cu` | `ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}` and `ggml/src/ggml-common.h` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | the native quantized matvec for this engine's lanes; MIT notice kept in the file banner. |
+| `kernels/iq/iq_kernels.cu` | `ggml/src/ggml-cuda/{vecdotq.cuh,dequantize.cuh,quantize.cu}` | the pinned commit named in the file; no SHA in the banner | the `vec_dot_*_q8_1` dot products, the dequantizers and the q8_1 quantizer, transcribed; block structs and codebook grids from the same tree's `ggml-common.h`. |
+| `kernels/verify/verify_kernels.cu` | the single-token originals of the same tree (`fused_gdn.cu`, `elementwise.cu`) | the same pinned commit | the verify window's per-token arithmetic, same operation order, so a window reproduces plain decode bit for bit. |
+| `kernels/mmq/mmq.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257...` | host facade and tile dispatch. The template instantiations are compiled from the pinned checkout, not copied. |
+| `kernels/mmq/mmq_nvfp4.cu` | llama.cpp NVFP4 tiles | `3cf03257...` | W4A8 tile selection. |
+| `kernels/mmq/mmq_nvfp4_halves.cu` | upstream `mmq_own.cu` `gemm_iq_f16_grouped_kernel` (WG_BM 64, WG_BN 128) | not recorded in-file | NVFP4 as fp16 tensor-core halves. Two local changes: three comment lines and the `INKLING2_NVFP4_HALVES` to `HYPER_NVFP4_HALVES` env name. **Attribution debt: no licence line and no commit in the file.** |
+| `kernels/gdn/gdn_mma.cu`, `kernels/gdn/gdn_mma.cuh`, `kernels/gdn/gdn_mma_helpers.cuh` | llama.cpp GDN MMA kernel, PR #29353 | `7182ef71e6d5dd0c8ea76486fac134fcd25025d4` | the copy now lives here, not in `src/kernels/cuda/`; the banner names the commit and the licence. |
 | `attention/qwen4_attend_flash.cuh` | merge arithmetic from `fattn_mma.cuh` and `fattn-common.cuh` | `3cf03257...` | QSA attention over q4_0/q8_0/fp16 KV, plus the split arm. The file names the source but carries no licence line. |
-| `kernels/kernels.cu`, `kernels/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | written here, with the ggml reference named in the file banner. |
+| `kernels/misc/kernels.cu`, `kernels/misc/fwht.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | written here, with the ggml reference named in the file banner. |
 
 The GDN MMA family was inherited through the shared kernel surface
 (`src/kernels/cuda/gdn_mma.*`). This engine now carries its own copy, and nothing
@@ -39,16 +39,31 @@ here includes that shared path.
 `runtime/main_cli_env.hpp`, `platform/cpu_relax.hpp`, `platform/utf8_path.hpp`,
 and the `artifact/` reader.
 
+Written here, split out of the files above with no upstream text: the command
+line under `runtime/cli/` (main, serve, session, args, env); the engine host's
+split under `runtime/engine/`; the model's path split under `model/` (loader,
+attend, attend_store, block, mtp); the AUTO memory and transfer modules under
+`runtime/net_load/`; the QSA device bodies under `attention/qsa/`; the adaptive
+expert-cache policy under
+`experts/policy/`; the tiered expert brain under `experts/brain/`; the PLE
+reader, block and prefetch split under `ple/reader/`, `ple/block/` and
+`ple/prefetch/`; the host KV tier under `cache/kv_host/`; and the cold stores
+under `cache/disk/`.
+
 Some of these are copied from the old flat `src/hyper` tree and still carry a
-`// src/hyper/<name>` banner: `runtime/engine.cpp/.hpp`, `runtime/main.cpp`,
+`// src/hyper/<name>` banner: `runtime/engine.cpp/.hpp`, `runtime/cli/main.cpp`,
 `experts/cpu_experts.*`, `cache/spill.*`, `vision/vision.*`, `runtime/dev_*`,
 `experts/expert_hint.hpp`, `cache/conversations.hpp`, `drafter/guesses.hpp`,
 `experts/stage_*`, the `*_policy.hpp` files, `runtime/cpu_pin_list.hpp`,
 `runtime/main_cli_env.hpp`, `runtime/runtime.hpp`, `runtime/subsystem_log.hpp`.
 
-`runtime/engine.cpp` is 8,892 lines and `runtime/main.cpp` 2,757; they are the
-largest inherited surface in the engine and the first P2 rewrite target. The
-banner stays until rewritten.
+`runtime/engine.cpp` was 9,435 lines; it is now the 527-line engine core, and the
+paths it carried are in `runtime/engine/{load,prompt,decode,experts,stage,kv,graphs}.cpp`,
+with `experts.cpp` and `load.cpp` split again into `runtime/engine/experts/` and
+`runtime/engine/load/`. All of them are compiled sources in `BUILD.txt`. The command
+line is `runtime/cli/main.cpp` (900 lines), with the serve loop and the session beside
+it. They are the largest inherited surface in the engine and the first P2 rewrite
+target. The banner stays until rewritten.
 
 ## Qwen4-only surface
 
@@ -80,11 +95,11 @@ makes this folder one engine.
 
 Their registry rows, vision rows and CLI wiring went with them: `engine.cpp`
 holds one `Family` value (`kQwen4`) and one family row, `vision_registry.hpp`
-holds only the `qwen4exp` row, and `main.cpp` opens as a Qwen4 engine.
+holds only the `qwen4exp` row, and `runtime/cli/main.cpp` opens as a Qwen4 engine.
 
 ## Cross-engine note
 
-`kernels/mmq_nvfp4_halves.cu` still carries one inherited name: the
+`kernels/mmq/mmq_nvfp4_halves.cu` still carries one inherited name: the
 `INKLING2_NVFP4_HALVES` environment variable was renamed to
 `HYPER_NVFP4_HALVES` here. The note exists because the rename is the only trace
 of the Inkling 2 engine in this folder's source, and a reader who greps for the

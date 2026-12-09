@@ -16,7 +16,11 @@
 #include "conductor.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace hyper::expert_brain {
 namespace {
@@ -47,6 +51,10 @@ Conductor::Conductor(int n_layer, int n_expert) : Conductor(n_layer, n_expert, W
 
 Conductor::Conductor(int n_layer, int n_expert, const Weights& w) : brain_(n_layer, n_expert, w) {
     init_buffers(n_layer, n_expert);
+    // HYPER_QWEN4_ACTIVATION=0 is the control arm: nothing is built, nothing is printed, and every activation
+    // branch below is one bool test.  Unset or empty is on, the default.
+    const char* v = std::getenv("HYPER_QWEN4_ACTIVATION");
+    act_on_ = !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0));
 }
 
 void Conductor::init_buffers(int n_layer, int n_expert) {
@@ -58,6 +66,9 @@ void Conductor::init_buffers(int n_layer, int n_expert) {
     evicts_.assign(n, Action{});
     picks_.assign(n, Pick{});
     decs_.assign(n, Decision{});
+    // One pass at the engine's widest call: every layer, 16 rows, kMaxUsed 8 routed ids a row.  Sized here so the
+    // per-pass build_signature() writes into storage that already exists.
+    hits_.assign((std::size_t) (nl > 0 ? nl : 1) * 16u * 8u, RoutedHit{});
 }
 
 void Conductor::set_layer_cadence(int layers_per_token, int adapt_every_tokens) {
@@ -84,12 +95,27 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
         tokens_since_pass_ += (long long) rows;
     }
     brain_.observe_layer(t.layer, t.ids, rows * per_row, rows);
+    // The cheap per-step correction: O(routed) EWMA on this layer's routed experts plus the precision
+    // window, then at most one depth decision.  It never sweeps the seen set and never allocates.
+    brain_.correct_layer(t.layer, t.ids, rows * per_row, t.resident);
+    update_live_depth(t.layer_ms);
+    if (act_on_) activation_observe(t, rows, per_row);
     if (++obs_in_group_ >= layers_per_token_) obs_in_group_ = 0;
     const bool group_done = obs_in_group_ == 0;
 
-    // 2. Depth from the hardware plan, clamped to the views the caller actually gave us.
+    // 2. Depth from the hardware plan, clamped to the views the caller actually gave us.  A request whose
+    //    fingerprint matches one the brain already measured starts at the depth that request needed, clamped to
+    //    the measured limit the planner itself honours (1..4).
     const int n_views = t.n_views > 0 ? t.n_views : 0;
     int depth = preload_depth(t.copy_ms, t.layer_ms);
+    if (act_on_) {
+        // The pass that just ended was the request's first: its fingerprint now names the depth to start at.
+        if (group_done) activation_pass_end();
+        if (seed_pending_) {
+            seed_pending_ = false;
+            if (seed_depth_ > 0) depth = seed_depth_;
+        }
+    }
     if (n_views > 0 && depth > n_views) depth = n_views;
     if (n_views <= 0) depth = 0;
     depth_ = depth;
@@ -168,10 +194,111 @@ Brain& Conductor::brain() { return brain_; }
 
 int Conductor::last_depth() const { return depth_; }
 
+int Conductor::live_depth() const { return live_depth_; }
+
+// The depth controller: the lead time sets the bound (how many 0.25 ms layers fit), the rolling precision
+// moves the live depth inside it with hysteresis.  At most one move a layer.
+void Conductor::update_live_depth(double layer_ms) {
+    if (layer_ms > 0.0) live_lead_ms_ = layer_ms;
+    const double lead = live_lead_ms_ > 0.0 ? live_lead_ms_ : 0.25;
+    int bound = (int) std::floor(lead / 0.25);
+    if (bound < 1) bound = 1;
+    if (bound > 4) bound = 4;
+    if (!live_depth_init_) {
+        live_depth_ = bound;
+        live_depth_init_ = true;
+        return;
+    }
+    // The lead bound is a ceiling, not a target: a shorter lead trims the depth in one step.
+    if (live_depth_ > bound) {
+        live_depth_ = bound;
+        return;
+    }
+    const float prec = brain_.precision();
+    if (prec < 0.5f) {
+        if (live_depth_ > 1) --live_depth_;
+    } else if (prec > 0.8f && live_depth_ < bound) {
+        ++live_depth_;
+    }
+}
+
+// One preload is 0.25 ms of copy; lead_ms * threads is the copy service this layer can spend; the
+// predicted mass says how many preloads are actually worth it.  Pure arithmetic, no I/O.
+int Conductor::budget() const {
+    const double lead = live_lead_ms_ > 0.0 ? live_lead_ms_ : 0.25;
+    const int threads = reader_threads_ > 0 ? reader_threads_ : 1;
+    const double slots = (lead * (double) threads) / 0.25;
+    int b = slots > 0.0 ? (int) std::floor(slots) : 0;
+    const float mass = brain_.predicted_sum();
+    const int want = mass > 0.f ? (int) std::ceil(mass) : 0;
+    if (b > want) b = want;
+    return b < 0 ? 0 : b;
+}
+
+void Conductor::set_reader_threads(int threads) { reader_threads_ = threads > 0 ? threads : 1; }
+
 int Conductor::last_preloads() const { return n_pre_; }
 
 int Conductor::last_evicts() const { return n_evi_; }
 
 void Conductor::set_seed(unsigned long long seed) { brain_.set_seed(seed); }
+
+// This layer's routed hits into the pass buffer.  One write a hit; the fingerprint itself is built once, when the
+// pass ends.  The weight is the router weight the caller could not supply (Tick carries ids only), so every hit
+// enters at 1 and the rank decay inside build_signature() supplies the ordering.
+void Conductor::activation_observe(const Tick& t, int rows, int per_row) {
+    if (!t.ids || rows <= 0 || per_row <= 0) return;
+    const std::size_t cap = hits_.size();
+    const int n = rows * per_row;
+    for (int i = 0; i < n && (std::size_t) n_hits_ < cap; ++i) {
+        RoutedHit& h = hits_[(std::size_t) n_hits_++];
+        h.layer = t.layer;
+        h.expert = t.ids[i];
+        h.weight = 1.f;
+    }
+}
+
+// Once a pass: build the request's fingerprint from the routed experts of every layer it saw, push it into the
+// iteration matrix, and report a repeat on the engine's own request line.  The matrices cannot change an answer:
+// the only thing a detection moves is the draft window (Engine::propose_window), never a logit.
+void Conductor::activation_pass_end() {
+    last_sig_ = build_signature(hits_.data(), n_hits_);
+    n_hits_ = 0;
+    iters_.push(last_sig_);
+    ++pass_of_request_;
+    loop_risk_ = iters_.repeat_score();
+    if (!loop_cut_ && iters_.is_loop()) {
+        loop_cut_ = true;   // one guess a pass for the rest of this request, never a different answer
+        std::fprintf(stderr, "hyper: qwen4 loop risk %.2f\n", loop_risk_);
+    }
+    // The request's first pass names what a similar request cost: start the next pass at that depth.  Nothing is
+    // remembered until the request ends, so the matrix only ever holds finished requests.
+    if (pass_of_request_ == 1) {
+        const Outcome* o = reqs_.expect(last_sig_);
+        if (o && o->depth > 0) {
+            seed_depth_ = o->depth < 1 ? 1 : (o->depth > 4 ? 4 : o->depth);
+            seed_pending_ = true;
+        }
+    }
+}
+
+void Conductor::activation_request_end(float hit_rate, int depth) {
+    if (!act_on_) return;
+    if (last_sig_.norm() > 0.f) {
+        Outcome o;
+        o.hit_rate = hit_rate > 0.f ? hit_rate : 0.f;
+        o.decode_tps = 0.f;   // the conductor is not given the clock; a zero is "unknown", not a measurement
+        o.depth = depth < 0 ? 0 : (depth > 4 ? 4 : depth);
+        reqs_.remember(last_sig_, o);
+    }
+    iters_.clear();
+    n_hits_ = 0;
+    pass_of_request_ = 0;
+    seed_depth_ = 0;
+    seed_pending_ = false;
+    loop_cut_ = false;
+    loop_risk_ = 0.f;
+    last_sig_ = Signature{};
+}
 
 }  // namespace hyper::expert_brain

@@ -24,6 +24,12 @@ constexpr float kGapAlpha = 0.20f;
 constexpr float kGapPerHalf = 4.f;
 constexpr float kHalfStep = 0.25f;
 
+// The per-step correction's own numbers.  The probability EWMA is bounded (a is 1/64, so one hit moves it
+// by at most 1/64) and the precision window decays 1/16 a layer, about sixteen layers of memory: fast
+// enough to follow a conversation, cheap enough to run every layer.
+constexpr float kProbAlpha = 1.0f / 64.0f;
+constexpr float kPrecDecay = 1.0f / 16.0f;
+
 // std::clamp is undefined when lo > hi, so the bounds are ordered before they are used.  A non-positive floor
 // falls back to 1 token, below which every decay factor would be zero.
 float clamp_half(float v, const Weights& w) {
@@ -43,11 +49,14 @@ Brain::Brain(int n_layer, int n_expert, Weights w) {
     slot_.assign(n, Slot{});
     scratch_.assign(n, 0);
     pred_members_.assign(n, 0);
+    prob_.assign(n, 0.f);
+    in_flight_.assign(n, -1);
     seen_.reserve(n);
     layer_visits_.assign((std::size_t) n_layer_, 0);
     pred_n_.assign((std::size_t) n_layer_, 0);
     pred_at_.assign((std::size_t) n_layer_, 0);
     pred_live_.assign((std::size_t) n_layer_, 0);
+    pred_hits_.assign((std::size_t) n_layer_, 0);
     half_ = clamp_half(256.f, w_);
 }
 
@@ -126,7 +135,48 @@ void Brain::observe_layer(int layer, const int* ids, int n, int rows) {
         if (s.visits < 0x3fffffff) ++s.visits;
         s.last_hit = clock_;
         if (s.hit_since_pass < 255) ++s.hit_since_pass;
+        // The tiered arm scores a live prediction set by how many of its members were hit before its window
+        // ends: a set that scores under half its expected hits is replaced as a whole in adapt().
+        if (enabled_ && s.tier == Sub::Predict && pred_live_[(std::size_t) layer]) {
+            if (pred_hits_[(std::size_t) layer] < 0x3fffffff) ++pred_hits_[(std::size_t) layer];
+        }
     }
+}
+
+int Brain::correct_layer(int layer, const int* ids, int n, const unsigned char* resident) {
+    last_touched_ = 0;
+    predicted_sum_ = 0.f;
+    int hits = 0;
+    int touched = 0;
+    float sum = 0.f;
+    if (layer >= 0 && layer < n_layer_ && n > 0) {
+        const int base = layer * n_expert_;
+        for (int k = 0; k < n; ++k) {
+            const int e = ids ? ids[k] : -1;
+            if (e < 0 || e >= n_expert_) continue;
+            const float hit = (resident && resident[base + e]) ? 1.f : 0.f;
+            float& p = prob_[(std::size_t) (base + e)];
+            p += kProbAlpha * (hit - p);   // (1-a)*p + a*hit, one multiply-add, bounded in [0,1]
+            sum += p;
+            hits += (int) hit;
+            ++touched;
+        }
+    }
+    // The precision window: decay once a layer, then add this layer's counts.  O(1), no sweep.
+    prec_hit_ = prec_hit_ * (1.f - kPrecDecay) + (float) hits;
+    prec_pred_ = prec_pred_ * (1.f - kPrecDecay) + (float) touched;
+    predicted_sum_ = sum;
+    last_touched_ = touched;
+    return touched;
+}
+
+float Brain::prob_of(int layer, int expert) const {
+    if (layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) return 0.f;
+    return prob_[(std::size_t) index_of(layer, expert)];
+}
+
+float Brain::precision() const {
+    return prec_pred_ > 0.f ? prec_hit_ / prec_pred_ : 0.f;
 }
 
 void Brain::predict(int layer, const int* ids, int n) {
@@ -168,9 +218,11 @@ void Brain::predict(int layer, const int* ids, int n) {
     pred_n_[(std::size_t) layer] = count;
     pred_at_[(std::size_t) layer] = clock_;
     pred_live_[(std::size_t) layer] = count > 0 ? 1 : 0;
+    pred_hits_[(std::size_t) layer] = 0;
 }
 
 int Brain::adapt(Decision* out, int out_cap) {
+    if (enabled_) return adapt_enabled(out, out_cap);
     int written = 0;
     const long long window = w_.probation > 0 ? (long long) w_.probation : 1;
     auto emit = [&](int layer, int expert, Sub tier, float score, bool load, bool evict, bool explore) {
@@ -332,6 +384,230 @@ int Brain::adapt(Decision* out, int out_cap) {
     }
 
     return written;
+}
+
+// The tiered arm: the C/W/B/P ladder of task T103-T110.  Off by default; adapt() only reaches this when the
+// caller turned the arm on, so the pre-tier policy above stays bit for bit what the conductor already runs.
+int Brain::adapt_enabled(Decision* out, int out_cap) {
+    int written = 0;
+    const long long window = w_.probation > 0 ? (long long) w_.probation : 1;
+    auto emit = [&](int layer, int expert, Sub tier, float score, bool load, bool evict, bool explore) {
+        if (written >= out_cap) return;
+        Decision& d = out[written++];
+        d.layer = layer;
+        d.expert = expert;
+        d.tier = tier;
+        d.score = score;
+        d.load = load;
+        d.evict = evict;
+        d.explore = explore;
+    };
+
+    // Whole-set replacement first (T106): an expired prediction set that scored under half its expected hits
+    // (one hit a member) is dropped as a whole, even the members that were hit, rather than entry by entry.
+    for (int layer = 0; layer < n_layer_; ++layer) {
+        if (!pred_live_[(std::size_t) layer]) continue;
+        if (clock_ - pred_at_[(std::size_t) layer] < window) continue;
+        const int expected = pred_n_[(std::size_t) layer];
+        const int base = layer * n_expert_;
+        if (expected > 0 && (long long) pred_hits_[(std::size_t) layer] * 2 < (long long) expected) {
+            for (int k = 0; k < expected; ++k) {
+                const int e = pred_members_[(std::size_t) (base + k)];
+                Slot& o = slot_[(std::size_t) (base + e)];
+                if (o.tier == Sub::Predict) {
+                    o.tier = Sub::Out;
+                    o.buffer_hits = 0;
+                    o.above_hi = 0;
+                    o.hit_since_pass = 0;
+                }
+                emit(layer, e, Sub::Out, score_slot(o, layer), false, true, false);
+            }
+        }
+        pred_live_[(std::size_t) layer] = 0;
+        pred_n_[(std::size_t) layer] = 0;
+    }
+
+    // The ladder: a hit promotes one level; a miss (a full window with no hit) demotes one level, floored at
+    // B (Buffer), which stays the backup tier.  An in-flight prefetch is never demoted or evicted (T108).
+    for (int idx : seen_) {
+        Slot& s = slot_[(std::size_t) idx];
+        s.dirty = 0;
+        const int layer = idx / (n_expert_ > 0 ? n_expert_ : 1);
+        const int expert = n_expert_ > 0 ? idx % n_expert_ : 0;
+        const Sub before = s.tier;
+        const float score = score_slot(s, layer);
+        const bool flying = in_flight(layer, expert, clock_);
+        const int h = (int) s.hit_since_pass;
+        const bool expired = s.last_hit >= 0 && clock_ - s.last_hit >= window;
+        bool load = false;
+        bool evict = false;
+
+        if (s.tier == Sub::Predict) {
+            if (h > 0) {
+                s.tier = Sub::Buffer;
+                s.buffer_hits = 1;
+                s.above_hi = 0;
+                load = true;
+            } else if (s.predict_at >= 0 && clock_ - s.predict_at >= window) {
+                s.tier = Sub::Out;   // P is transient; its promise window ended with no hit
+                s.buffer_hits = 0;
+                s.above_hi = 0;
+            }
+        } else if (s.tier == Sub::Out) {
+            if (h > 0) {
+                s.tier = Sub::Buffer;
+                s.buffer_hits = 1;
+                s.above_hi = 0;
+                load = true;
+            }
+        } else if (s.tier == Sub::Buffer) {
+            if (h > 0) {
+                s.tier = Sub::Working;   // promote one level
+                s.above_hi = 0;
+                load = true;
+            } else if (!flying && expired) {
+                evict = true;            // floored at B: the backup stays, the residency drops
+            } else if (!flying && score < w_.c_lo) {
+                evict = true;
+            }
+        } else if (s.tier == Sub::Working) {
+            if (h > 0) {
+                s.tier = Sub::Corpus;    // promote one level
+                load = true;
+            } else if (!flying && expired) {
+                s.tier = Sub::Buffer;    // demote one level
+                s.buffer_hits = 0;
+                s.above_hi = 0;
+                evict = true;
+            } else if (!flying && score < w_.c_lo) {
+                evict = true;
+            }
+        } else if (s.tier == Sub::Corpus) {
+            if (h == 0) {
+                if (!flying && expired) {
+                    s.tier = Sub::Working;   // demote one level
+                    s.above_hi = 0;
+                    evict = true;
+                } else if (!flying && score < w_.c_lo) {
+                    evict = true;
+                }
+            }
+        }
+
+        s.hit_since_pass = 0;
+        if (before != s.tier || load || evict) {
+            s.dirty = 1;
+            emit(layer, expert, s.tier, score, load, evict, false);
+        }
+    }
+
+    // UCB exploration: the same deterministic arm as the pre-tier path, its share explicit at 5 percent by
+    // default and its tie-break drawn from the stored seed.  In-flight entries are never re-proposed.
+    int nc = 0;
+    for (int idx : seen_) {
+        Slot& s = slot_[(std::size_t) idx];
+        if (s.dirty || (s.tier != Sub::Out && s.tier != Sub::Predict)) continue;
+        const int layer = idx / (n_expert_ > 0 ? n_expert_ : 1);
+        const int expert = n_expert_ > 0 ? idx % n_expert_ : 0;
+        if (in_flight(layer, expert, clock_)) continue;
+        scratch_[(std::size_t) nc++] = idx;
+    }
+    if (nc > 0 && w_.explore_share > 0.f) {
+        const double share = (double) w_.explore_share * (double) nc;
+        int explore_n = (int) std::floor(share);
+        if (explore_n > nc) explore_n = nc;
+        if (explore_n > 0) {
+            seed_ = seed_ * 6364136223846793005ull + 1442695040888963407ull;
+            const float ln_n = total_visits_ > 1 ? std::log((float) total_visits_) : 0.f;
+            auto tie_of = [&](int idx) -> unsigned long long {
+                unsigned long long z = (unsigned long long) (unsigned int) idx + seed_;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                return z ^ (z >> 31);
+            };
+            auto ucb_of = [&](int idx) -> float {
+                const Slot& s = slot_[(std::size_t) idx];
+                const int layer = idx / (n_expert_ > 0 ? n_expert_ : 1);
+                const float base = score_slot(s, layer);
+                const float n_visits = s.visits > 0 ? (float) s.visits : 1.f;
+                return base + w_.ucb_c * std::sqrt(ln_n / n_visits);
+            };
+            std::sort(scratch_.begin(), scratch_.begin() + nc, [&](int a, int b) {
+                const float ua = ucb_of(a);
+                const float ub = ucb_of(b);
+                if (ua != ub) return ua > ub;
+                const unsigned long long ta = tie_of(a);
+                const unsigned long long tb = tie_of(b);
+                if (ta != tb) return ta < tb;
+                return a < b;
+            });
+            for (int k = 0; k < explore_n; ++k) {
+                const int idx = scratch_[(std::size_t) k];
+                Slot& s = slot_[(std::size_t) idx];
+                const int layer = idx / (n_expert_ > 0 ? n_expert_ : 1);
+                const int expert = n_expert_ > 0 ? idx % n_expert_ : 0;
+                s.tier = Sub::Predict;
+                s.predict_at = clock_;
+                s.buffer_hits = 0;
+                s.above_hi = 0;
+                emit(layer, expert, Sub::Predict, score_slot(s, layer), true, false, true);
+            }
+        }
+    }
+
+    return written;
+}
+
+long long Brain::mark_in_flight(int layer, int expert, long long until_epoch) {
+    if (layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) return -1;
+    const std::size_t idx = (std::size_t) index_of(layer, expert);
+    in_flight_[idx] = until_epoch;
+    return until_epoch;
+}
+
+bool Brain::in_flight(int layer, int expert, long long now) const {
+    if (!enabled_) return false;
+    if (layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) return false;
+    const long long until = in_flight_[(std::size_t) index_of(layer, expert)];
+    return until >= 0 && now < until;
+}
+
+int Brain::priority_of(int layer, int expert) const {
+    if (!enabled_) return 0;
+    if (layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) return 0;
+    if (in_flight(layer, expert, clock_)) return 5;   // an in-flight prefetch outranks C
+    switch (slot_[(std::size_t) index_of(layer, expert)].tier) {
+        case Sub::Corpus: return 4;
+        case Sub::Working: return 3;
+        case Sub::Buffer: return 2;
+        case Sub::Predict: return 1;
+        default: return 0;
+    }
+}
+
+float Brain::layer_bias(int layer) const {
+    if (!enabled_ || n_layer_ <= 1) return 0.f;
+    if (layer < 0) layer = 0;
+    if (layer >= n_layer_) layer = n_layer_ - 1;
+    // +half at the first layer (keep resident) down to -half at the last (prefer prefetch), monotone.
+    const float t = (float) layer / (float) (n_layer_ - 1);
+    return 0.5f * (1.f - 2.f * t);
+}
+
+int Brain::replay(const std::vector<ObservedRow>& rows) {
+    if (!enabled_) return 0;
+    std::vector<Decision> buf;
+    const std::size_t n = (std::size_t) n_layer_ * (std::size_t) n_expert_;
+    buf.assign(n, Decision{});
+    int applied = 0;
+    for (const ObservedRow& r : rows) {
+        if (!r.predict.empty()) predict(r.layer, r.predict.data(), (int) r.predict.size());
+        const int* ids = r.ids.empty() ? nullptr : r.ids.data();
+        observe(r.layer, ids, (int) r.ids.size(), r.rows);
+        if (r.adapt) adapt(buf.data(), (int) buf.size());
+        ++applied;
+    }
+    return applied;
 }
 
 }  // namespace hyper::expert_brain

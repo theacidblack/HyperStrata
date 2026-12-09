@@ -1,0 +1,891 @@
+// src/hyper/arch/qwen4/runtime/engine/prompt.cpp - the prompt path of the Qwen4 engine, split out of engine.cpp.
+#include "runtime/engine.hpp"
+#include "runtime/draft_sync.hpp"
+#include "runtime/env_policy.hpp"
+#include "runtime/net_load/report.hpp"
+#include "runtime/halves_policy.hpp"
+#include "runtime/read_policy.hpp"
+#include "runtime/router_ahead.hpp"
+#include "runtime/net_load/policy.hpp"
+#include "experts/stage_copy.hpp"
+#include "experts/stage_plan.hpp"
+#include "experts/moe_group.hpp"
+#include "experts/qwen4_row_table.hpp"
+#include "experts/brain/heat_map.hpp"
+
+#include "vision/vision_registry.hpp"
+#include "kernels/mmq/mmq.hpp"
+#include "qwen4.hpp"
+#include "model/qwen4_profile.hpp"
+#include "runtime/runtime.hpp"
+#include "kernels/misc/kernels.hpp"
+#include "runtime/batch_rows.hpp"
+#include "runtime/family_split.hpp"
+#include "runtime/hold_quota.hpp"
+#include "runtime/tail_policy.hpp"
+#include "runtime/window_budget.hpp"
+#include "kernels/native/native_mmvq.hpp"
+#include "platform/memory.hpp"
+#include "platform/utf8_path.hpp"
+
+#include "ggml.h"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <platform/cpu_relax.hpp>
+#include <mutex>
+#include <new>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#ifdef __linux__
+#include <sched.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <immintrin.h>
+#include <psapi.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
+#endif
+
+namespace hyper {
+
+static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
+
+namespace {
+
+size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
+
+// The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
+// and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
+class OnCard {
+public:
+    OnCard(int device, bool split) : split_(split) {
+        if (!split_) return;
+        cudaGetDevice(&was_);
+        cudaSetDevice(device);   // a failure shows in the calls that follow
+    }
+    ~OnCard() {
+        if (split_) cudaSetDevice(was_);
+    }
+    OnCard(const OnCard&) = delete;
+    OnCard& operator=(const OnCard&) = delete;
+
+private:
+    bool split_;
+    int was_ = 0;
+};
+
+// Work on a thread of its own, whose exception wait() throws.  Going out of scope it waits and drops the exception.
+class Behind {
+public:
+    Behind() = default;
+    Behind(const Behind&) = delete;
+    Behind& operator=(const Behind&) = delete;
+    ~Behind() {
+        if (th_.joinable()) th_.join();
+    }
+    void go(std::function<void()> work) {
+        th_ = std::thread([this, work = std::move(work)] {
+            try {
+                work();
+            } catch (...) {
+                err_ = std::current_exception();
+            }
+        });
+    }
+    void wait() {
+        if (th_.joinable()) th_.join();
+        if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+    }
+
+private:
+    std::thread th_;
+    std::exception_ptr err_;
+};
+
+}  // namespace
+
+// --phase-swap: a prompt read hands the expert cache back to the card, and the answer takes it again.
+//
+// A read of several calls wants VRAM the cache holds: the staging buffer, the rows' growth, the launches.  The
+// cache keeps its least used experts on a card that is full to its reserve, and every one of them is a page the
+// driver may take to system RAM, which costs more than the experts are worth: 15,500 tokens read at 464 t/s with
+// 177 MiB free and at ~1000 with 1.4 GiB (2026-11-28).  The swap is not a loss: the experts that leave are the
+// least used, and end_read() fills the cache again for the answer from the copy in RAM.
+void Engine::begin_prefill_phase(int n) {
+    if (opt_.phase_prefill_mib < 0 || phase_shrunk_ || freeze_experts_ || !exp_ || n < 2048) return;
+    OnCard here(device_, split_);
+    // The read's staging buffer grows on the cache's loan (stage_read_mib), and that is not enough on its own: the
+    // card is still full to the reserve, so the room the swap makes is what keeps the driver from paging.  Both.
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const int64_t free = (int64_t) (free_b >> 20);
+    if (free >= opt_.phase_prefill_mib) return;
+    try {
+        ck(cudaStreamSynchronize(cs(st_)), "the prefill's shrink");
+        shrink_cache(size_t(opt_.phase_prefill_mib - free) << 20);
+        held_is_budget();
+        phase_shrunk_ = true;
+    } catch (const std::exception&) {
+        (void) cudaGetLastError();   // a read that could not make room runs as it did before the swap
+    }
+}
+
+// The answer's share of the card.  A read's staging buffer and its prompt rows are gone by the time the answer
+// starts (narrow_stage(), the rows trimmed), so the experts the read pushed out can come back.  Everything free but
+// the reserve goes to the cache, and the CPU's share of the answer falls with it: the dashboard showed 6.9 GB during
+// a read and 6.0 GB during the answer, with 2 GB of the card doing nothing and a 47% expert hit.
+void Engine::grow_after_read() {
+    if (!exp_ || freeze_experts_) return;
+    // A cache in one allocation cannot grow in place, and rebuilding it here (resize_card_cache) threw away the
+    // experts the live conversation had earned and refilled from the stored profile: the hit rate fell and the CPU
+    // took the work, for 300 MB of VRAM.  Growth between requests is mind_vram()'s job; a read does not touch the
+    // cache, so the policy is exactly what it was before this hook existed.
+    if (!vmm_) return;
+    OnCard here(device_, split_);
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const int64_t free = (int64_t) (free_b >> 20);
+    const int64_t keep = std::max<int64_t>(reserve_mib_, 128);
+    if (free <= keep + 64) return;
+    try {
+        grow_cache(size_t(free - keep) << 20);
+    } catch (const std::exception&) {
+        (void) cudaGetLastError();   // the answer runs with the experts that are there
+    }
+}
+
+void Engine::end_prefill_phase() {    phase_shrunk_ = false;
+    if (opt_.phase_decode_mib < 0 || freeze_experts_ || !exp_) return;
+    OnCard here(device_, split_);
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const int64_t free = (int64_t) (free_b >> 20);
+    if (free <= opt_.phase_decode_mib) return;
+    try {
+        grow_cache(size_t(free - opt_.phase_decode_mib) << 20);
+    } catch (const std::exception&) {
+        (void) cudaGetLastError();   // the answer runs with the experts that are there
+    }
+}
+
+// Phase 2: a completed read's routed experts, folded as if its n tokens had been written.  recent_ decays over the
+// read first, then the counts go on top; then follow(0) takes the arrivals the read's own uploads left.  Never called
+// while the read runs, so no slot moves inside its layer loop (the 3% the old note measured).
+// The grouped read feeds the policy here, once; the non-grouped branch feeds it through moe()/moe_card(), so no read is counted twice.
+void Engine::fold_read(int64_t n) {
+    read_active_ = false;
+    if (!read_use_.empty()) {
+        if (policy_) policy_->advance(n);
+        const float keep = std::exp2(-(float) n / (float) swap_half_);
+        const size_t m = std::min(read_use_.size(), recent_.size());
+        for (size_t i = 0; i < m; ++i) {
+            const uint32_t c = read_use_[i];
+            recent_[i] = recent_[i] * keep + (float) c;
+            read_use_[i] = 0;
+            if (policy_ && c) policy_->observe(i, (int) c);
+        }
+        if (read_use_.size() > m) std::fill(read_use_.begin(), read_use_.end(), 0u);
+    }
+    if (n >= 1024) {                 // a prompt of a batch or more: the workload is new
+        workload_changed_ = true;
+        if (policy_) policy_->note_workload_shift();
+    }
+    if (n_swap_ > 0) follow(0);
+}
+
+// HYPER_CARD_ROUTING: the routed experts moe_card() copied back, folded at the call boundary once.  The stream sync
+// at the top of run()/step() has already ordered every copy, so nothing waits here.  One observe per (layer, place,
+// row).  The call that produced the copy already moved the clock through follow(n); moving it again here would count
+// the same tokens twice.
+void Engine::fold_card_ids() {
+    if (!policy_ || card_pending_ <= 0 || !h_card_ids_) return;
+    const int rows = card_pending_;
+    card_pending_ = 0;
+    const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+    const size_t nl = std::min(layers_.size(), (size_t) n_layer_);
+    for (size_t il = 0; il < nl; ++il) {
+        if (!layers_[il].moe) continue;
+        for (int row = 0; row < rows; ++row)
+            for (int k = 0; k < n_used_; ++k) {
+                const int32_t e = h_card_ids_[il * cap + (size_t) row * (size_t) n_used_ + (size_t) k];
+                if (e < 0 || e >= n_expert_) continue;
+                policy_->observe(il * (size_t) n_expert_ + (size_t) e);
+            }
+    }
+}
+
+void Engine::embed(int32_t token, float* dst) const {
+    const uint8_t* row = tok_embd_ + (size_t) token * tok_row_;
+    if (tok_type_ == kTypeF32) std::memcpy(dst, row, (size_t) n_embd_ * sizeof(float));
+    else ggml_get_type_traits((ggml_type) tok_type_)->to_float(row, dst, n_embd_);
+}
+
+void Engine::images(const Image* im, int n) {
+    if (n <= 0 || !im) {   // an empty list: no pointer arithmetic on a null one
+        images_.clear();
+        ++images_set_;
+        if (next_) next_->images(im, n);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        const Image& a = im[i];
+        if (a.n < 1 || a.nx < 1 || a.n % a.nx != 0 || !a.rows || a.at < (i ? im[i - 1].at + im[i - 1].n : 0))
+            throw std::logic_error("images: a picture's rows are not a grid, or the pictures are out of order");
+    }
+    images_.assign(im, im + n);
+    ++images_set_;
+    if (next_) next_->images(im, n);   // positions and masks depend on where the pictures are
+}
+
+const Image* Engine::image_at(int64_t row) const {
+    for (const Image& im : images_)
+        if (row >= im.at && row < im.at + im.n) return &im;
+    return nullptr;
+}
+
+// What the model reads at a row of the sequence: a picture's row there, else the token's embedding.  True for a
+// picture's row, which goes in as the encoder made it (llama.cpp scales token embeddings only).
+bool Engine::input(int32_t token, int64_t row, float* dst) const {
+    if (const Image* im = image_at(row)) {
+        std::memcpy(dst, im->rows + (size_t) (row - im->at) * n_embd_, (size_t) n_embd_ * sizeof(float));
+        return true;
+    }
+    if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+    embed(token, dst);
+    return false;
+}
+
+// A prompt's tokens in the calls eval() would get, max_rows() at a time.  With experts outside the cache, each
+// call copies every layer's through the staging buffer, which is most of what reading a prompt takes.  So the
+// calls go through a layer one after the other before any goes on to the next, and the second one finds the
+// layer's experts where the first one's copy left them (moe_rows()).  A call's tokens meet what they met in a
+// call of their own, in the same order, so the result is eval()'s.  But a call under stage_ahead tokens takes
+// those experts too, which on its own it would not, and its sums are split as a larger call's.  A read of fewer
+// than stage_ahead tokens is the calls themselves: the copy of every layer's experts took a second, where its
+// calls copy the experts they route to.
+//
+// A long layer's progress, as a fraction of the layer read() is on.  Scaling both numbers of the turn call keeps
+// the layer's base share (k/turns) and adds the part within it, so the caller's done/of arithmetic needs no change.
+bool Engine::read_tick(int part, int of_part) {
+    if (read_turn_ == nullptr || *read_turn_ == nullptr || of_part <= 0) return true;
+    return (*read_turn_)(read_turn_k_ * of_part + part, read_turn_of_ * of_part);
+}
+
+// All a call needs kept from one layer to the next is its rows of the residual.  r_ holds two calls' rows.  With
+// more calls, a call's rows go to host memory when the card is done with them and come back before the call's
+// turn at the next layer, in the half of r_ the call two before it has left: both copies are on a stream of
+// their own, beside the card's work on the call between.
+//
+// A checkpoint inside the read (a mark) is taken a layer at a time: when a layer has run the tokens before it,
+// the layer's state is what save_state() would find there, and it is copied before the next call changes it.
+bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
+                  const std::function<bool(int, int)>* turn) {
+    if (n < 1 || n > read_rows_) throw std::logic_error("read takes 1 to max_read() tokens");
+    // A picture's row is read here only for a family that builds every row's positions for the whole read
+    // (reads_picture_rows(), read_axes()). HYPER_READ_PICTURES=0 is the rollback: it answers no for every family,
+    // and the prompt keeps to eval() a call. Unset, or any other value, leaves the family's answer.
+    if (!takes_picture_rows())
+        for (const Image& im : images_)
+            if (im.at < pos_ + n && im.at + im.n > pos_)
+                throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
+    for (int k = 0; k < n_marks; ++k)
+        if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
+            throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
+
+    read_active_ = false;   // a read that threw before its end leaves no counting on
+    // the calls: up to max_rows() tokens each, and none across a mark
+    calls_.clear();
+    for (int at = 0, k = 0; at < n;) {
+        const int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
+        const bool ends = k < n_marks && at + m == marks[k].at;
+        calls_.push_back({at, m, ends ? k : -1});
+        at += m;
+        k += ends;
+    }
+    const int n_calls = (int) calls_.size();
+    OnCard here(device_, split_);
+    cover(pos_ + n);
+    begin_prefill_phase(n);   // --phase-swap: the cache gives the card back for a long prompt
+    read_axes(pos_, n);   // a picture's rows: their rotary positions, once for the whole read
+    read_ids(tokens, n);  // a streamed table's pages: queued once, for the span the batches will walk
+    // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
+    // turns as its share of the model's layers: [lo_, to).
+    const std::function<bool(int, int)>* asked = turn;
+    std::function<bool(int, int)> share;
+    const auto share_to = [&](int to) {
+        if (!asked || (lo_ == 0 && to == n_layer_)) return asked;   // all of them
+        share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
+        return (const std::function<bool(int, int)>*) &share;
+    };
+    // A family that carries rows from one layer run to the next (carry_rows() > 0) takes a group of calls through
+    // each run, in as many groups as the rows fit; the group's calls each keep their own carried rows.  A family
+    // without carries, or not read by layer, takes the eval path as before: reads_by_layer() is true and carry_rows()
+    // is 0 for them, so this is exactly today's !reads_by_layer().
+    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead ||
+        !(reads_by_layer() && (carry_rows() == 0 || (!next_ && (!block_layer_ || !draft_))))) {
+        turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
+        // On several cards the next one takes a call on a thread of its own, while this one runs the call after
+        // it.  Each card runs the calls as eval() does, in the same order.
+        Behind behind;
+        for (int c = 0; c < n_calls; ++c) {
+            const Call& call = calls_[(size_t) c];
+            if (next_) {
+                run(tokens + call.at, call.m);
+                behind.wait();
+                hand_on(pos_, call.m, pass_rows(call.m));
+                behind.go([this, t = tokens + call.at, m = call.m] { next_->eval(t, m, false); });
+                pos_ += call.m;
+                stats_.tokens += call.m;
+            } else {
+                eval(tokens + call.at, call.m, false);
+            }
+            if (call.mark >= 0 && marks[call.mark].state) {
+                behind.wait();
+                save_state(marks[call.mark].state);
+            }
+            if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
+                behind.wait();
+                return false;
+            }
+        }
+        behind.wait();
+        return true;
+    }
+    // Phase 2: this path walks the layers itself and moves no slot inside them, so the experts its tokens route to are
+    // counted into read_use_ (moe_rows()) and folded into recent_ once, at the read's end.  The prompt therefore
+    // becomes evidence of the workload without the 3% a move during the read cost.
+    read_active_ = n_swap_ > 0;
+    if (read_active_) {
+        const size_t ne_all = layers_.size() * (size_t) n_expert_;
+        if (read_use_.size() != ne_all) read_use_.assign(ne_all, 0u);
+        else std::fill(read_use_.begin(), read_use_.end(), 0u);
+    }
+    widen_stage();
+    // A grouped read of a looped model keeps one staging slice a physical layer, so its second and third applications
+    // find its experts staged (stage_layer()/stage_layers()).  Slice 0 is the buffer widen_stage() grew; the rest are
+    // mapped now, as many as the card has room for, and freed at the read's end.  A family with no keys allocates
+    // nothing and keeps stage_set_ = -1, i.e. the single buffer it had.
+    const size_t stage_held = stage_bytes_;
+    // a slice holds a whole layer's experts: the widened buffer's size, not the narrow one, so its ahead list is all
+    // of the layer's uncached experts and one round serves the layer's three applications
+    const size_t slice = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : std::max<size_t>(grain_, 4096));
+    const size_t cache_before = arena_.mapped;
+    size_t stage_lent = 0;   // VRAM the expert cache lent the slices, given back at the read's end
+    size_t stage_lent_arena = 0;   // VRAM the expert cache lent the group arena, given back at the read's end
+    float* stage_arena = nullptr;  // a read's group arena: g calls' parts, freed at the read's end
+    int stage_group_size = 0;      // the calls in one group of a read, as the info line reports it
+    size_t stage_one_expert = 0;   // the largest expert's bytes across the model's layers, for the info line
+    int stage_group_cap = 0;       // the staging buffer's cap on a group, as the info line reports it
+    const char* stage_group_cap_why = "not computed";  // what set that cap
+    bool stage_group_short = false;  // the arena could not hold every call, even after the cache lent it VRAM
+    bool stage_group_shrank = false; // the arena ended below what free VRAM alone held: must not happen
+    stage_kept_ = stage_recopy_ = stage_copies_ = 0;
+    stage_moved_ = 0;
+    stage_seen_.assign(layers_.size(), 0);
+    stage_calls_ = stage_groups_ = 0;
+    // the groups path is the only one that sets up (and restores) the staging slices, so decide before them
+    const char* const host_residual = std::getenv("HYPER_PREFILL_HOST_RESIDUAL");
+    const bool forced_host = host_residual != nullptr && host_residual[0] != '0';
+    const bool grouped_read = prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host);
+    if (grouped_read && stage_layers() > 1 && slice > 0) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
+        const int want = stage_layers() - 1;
+        const auto take = [&](size_t freeb) {
+            while ((int) stage_more_.size() < want &&
+                   freeb > keep + slice * ((size_t) stage_more_.size() + 1)) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, slice) != cudaSuccess) {
+                    cudaGetLastError();
+                    return;
+                }
+                stage_more_.push_back((uint8_t*) p);
+            }
+        };
+        take(free_b);
+        // The lookahead is bounded by the free VRAM the card already has: the extra slice is never borrowed from
+        // the expert cache, so making room for it can evict no more of the cache than the single widened buffer
+        // already did.  A card with no free slice keeps one slice and the read's sequential staging.
+        if (!stage_more_.empty()) {
+            stage_set_il_.assign(stage_more_.size() + 1, -1);
+            stage_set_ahead_.assign(stage_more_.size() + 1, {});
+            staged_il_ = -1;
+            stage_events_make((int) stage_more_.size() + 1);
+            read_lookahead_ = true;
+            if (const char* v = std::getenv("HYPER_STAGE_LOOKAHEAD")) {
+                // the same-binary control arm: 0 keeps today's sequential staging on a card that has the slices
+                if (std::atoi(v) == 0) read_lookahead_ = false;
+            }
+        }
+    }
+    const auto stage_restore = [&] {
+        static const bool info = [] {
+            const char* v = std::getenv("HYPER_STAGE_INFO");
+            return v && v[0] == '1';
+        }();
+        // the read's copy, then its slice events, before the slices themselves go
+        stage_read_join();
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+        stage_events_free();
+        read_lookahead_ = false;
+        stage_set_ = -1;
+        stage_at_ = nullptr;
+        if (!stage_more_.empty()) {
+            ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+            for (uint8_t* p : stage_more_) cudaFree(p);
+            stage_more_.clear();
+            stage_bytes_ = stage_held;
+        }
+        if (stage_arena) {   // the group arena goes after the stream's last use of it
+            ck(cudaStreamSynchronize(cs(st_)), "the group arena");
+            cudaFree(stage_arena);
+            stage_arena = nullptr;
+        }
+        const size_t lent_slices = stage_lent, lent_arena = stage_lent_arena;
+        if (stage_lent > 0) {   // the cache takes back what it lent; grow_cache() refills it from the most used
+            grow_cache(stage_lent, true);
+            stage_lent = 0;
+        }
+        if (stage_lent_arena > 0) {
+            grow_cache(stage_lent_arena, true);
+            stage_lent_arena = 0;
+        }
+        if (info) {
+            const size_t lent_total = (lent_slices + lent_arena) >> 20;
+            char note[160] = "";
+            if (stage_group_short)
+                std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
+                              ", VRAM short: the group could not take every call");
+            if (stage_group_shrank)   // the borrow must never end with more groups than free VRAM alone held
+                std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note),
+                              ", more groups than free VRAM held (must not happen)");
+            char line[640];
+            const int len = std::snprintf(
+                line, sizeof line,
+                "hyper: %s stage: calls %d, groups %d, group size %d, cap %d (%s), lent %zu MiB, "
+                "slices %d, copies %d, re-copied %d, stage %zu/%zu MiB, layer experts %d x %zu B, picks %zu, "
+                "bytes %zu MiB, cache before/after %zu/%zu MiB%s",
+                family_log_ && *family_log_ ? family_log_ : "engine",
+                stage_calls_, stage_groups_, stage_group_size, stage_group_cap, stage_group_cap_why, lent_total,
+                (int) (stage_set_il_.empty() ? 1 : stage_set_il_.size()), stage_copies_, stage_recopy_,
+                stage_bytes_ >> 20, stage_wide_ >> 20, n_expert_, stage_one_expert,
+                (size_t) stage_group_size * (size_t) rows_ * (size_t) n_used_, stage_moved_ >> 20,
+                cache_before >> 20, arena_.mapped >> 20, note);
+            if (len > 0) {
+                std::fprintf(stderr, "%s\n", line);
+                static const char* const log_path = std::getenv("HYPER_STAGE_LOG");
+                if (log_path && log_path[0]) {
+                    if (FILE* f = std::fopen(log_path, "a")) {
+                        std::fwrite(line, 1, (size_t) len, f);
+                        std::fputc('\n', f);
+                        std::fclose(f);
+                    }
+                }
+            }
+        }
+        stage_set_il_.clear();
+        stage_set_ahead_.clear();
+    };
+    turn = share_to(hi_);
+    if (pos_ + n > opt_.max_context) {
+        stage_restore();   // nothing ran: give back the slices and their events
+        throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    }
+
+    // ---- a family that carries rows between layer runs: any number of calls in a group ----
+    // A group is as many calls as its parts fit in VRAM, each call a part of r_'s size (its token rows then its
+    // carry_rows() row each).  Every group runs all the visits for its calls, so a call's carried rows never leave
+    // its part: the group boundary needs no handoff, only the layer state and caches, which are the sequence's.  The
+    // staging slices set up above are kept for the whole read, so a physical layer's experts are staged once even
+    // across groups.  A multi-stream family with more calls than the two-call ring holds takes the same path: its
+    // four-stream residual would otherwise cross PCIe twice every layer (32.2 GB for a 12k read).  The control arm
+    // HYPER_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
+    // carry_rows() == 0 keep the read they had.
+    if (grouped_read) {
+        ck(cudaStreamSynchronize(cs(st_)), "read");
+        if (n_swap_ > 0) follow(0);
+        const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
+        const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row +
+                            (size_t) carry_rows() * rows_ * e_row;
+        const size_t row_bytes = part * sizeof(float);
+        const float scale = embed_scale();
+        float* const r0 = r_;
+        const int64_t pos0 = pos_;
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
+        int g = n_calls;
+        if (free_b > keep) g = std::min(g, std::max(1, (int) ((free_b - keep) / row_bytes)));
+        const int g_free = g;   // what free VRAM alone holds, and the floor the borrow must never fall below
+        // What the staging buffer holds sets the group's ceiling: one layer's distinct experts, from stage_wide_ and
+        // the largest expert.  A group of g calls routes g * rows_ * n_used_ picks over n_expert_ experts, whose
+        // expected distinct count is the occupancy estimate below.  The largest g that still fits is the cap.
+        for (int il = 0; il < n_layer_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe) stage_one_expert = std::max(stage_one_expert, L.gu_step + L.d_bytes);
+        }
+        const size_t cap_experts = stage_one_expert > 0 ? stage_wide_ / stage_one_expert : (size_t) n_expert_;
+        int cap = n_calls;
+        stage_group_cap_why = "the staging buffer holds the layer";
+        if (n_used_ > 0 && rows_ > 0 && cap_experts < (size_t) n_expert_) {
+            const double E = (double) n_expert_, per_call = (double) rows_ * n_used_;
+            cap = 1;
+            for (int gg = n_calls; gg >= 1; --gg) {
+                const double picks = per_call * (double) gg;
+                if (E * (1.0 - std::pow(1.0 - 1.0 / E, picks)) <= (double) cap_experts) {
+                    cap = gg;
+                    break;
+                }
+            }
+            stage_group_cap_why = "the staging buffer's capacity";
+        }
+        // The read stages a layer's experts once a group, so the number of groups is what the pass costs: at
+        // 17,011 tokens one group staged 19 GiB, two 38 GiB, three 57 GiB, and the read's time follows the bytes
+        // (measured, 2026-11-28).  So a pass takes the fewest groups the card can hold: the widest even split of
+        // the calls that free VRAM plus the cache's loan can take.  The split must stay even: 17 calls in groups
+        // of 8 were 8, 8 and 1, and that last group copied every layer again for 1,024 tokens.  The eight-call
+        // default this replaces was measured against a one-group read under the old reserve, where WDDM paged
+        // device memory and every arm above two groups lost; with the reserve fixed the bytes decide.
+        stage_group_cap_why = "the fewest groups the card holds";
+        if (const char* v = std::getenv("HYPER_STAGE_GROUP_MAX")) {
+            const int forced = std::atoi(v);
+            if (forced > 0) {   // a test's hard cap on a group, the A/B control arm
+                cap = std::min(cap, std::max(1, forced));
+                stage_group_cap_why = "HYPER_STAGE_GROUP_MAX";
+            }
+        }
+        // Free VRAM alone falls short of one group of every call: the expert cache lends the difference, as it lends
+        // the staging slices above.  Its least used experts go, with a floor of a quarter of the cache as it is now
+        // (and 768 MiB), and it lends at most 60% of itself in one read.  The lend goes back at the read's end.
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t arena_have = free_b > keep ? free_b - keep : 0;
+        const size_t cache_now = arena_.mapped;
+        const size_t cache_floor = std::max(cache_now / 4, (size_t) 768 << 20);
+        const size_t lend_cap = cache_now > cache_floor ? std::min(cache_now - cache_floor, cache_now / 5 * 3) : 0;
+        const int widest = std::max(1, std::min(std::min(std::max(1, cap), n_calls),
+                                                (int) std::min<size_t>((arena_have + lend_cap) / row_bytes,
+                                                                       (size_t) n_calls)));
+        int groups = (n_calls + widest - 1) / widest;   // the fewest groups a group of `widest` calls gives
+        g = (n_calls + groups - 1) / groups;            // and the even split for that many
+        stage_group_cap = widest;
+        const size_t arena_need = (size_t) g * row_bytes;
+        if (arena_need > arena_have && arena_.mapped > 0) {
+            const size_t lend = std::min(arena_need - arena_have, lend_cap);
+            if (lend > 0) {
+                const size_t had = arena_.mapped;
+                shrink_cache(lend);
+                stage_lent_arena = had - arena_.mapped;
+            }
+        }
+        while (g > 1) {
+            if (cudaMalloc(&stage_arena, (size_t) g * row_bytes) == cudaSuccess) break;
+            cudaGetLastError();
+            g = (g + 1) / 2;
+        }
+        if (!stage_arena) g = 1;   // one call a group, in r_'s own part
+        groups = (n_calls + g - 1) / g;
+        g = (n_calls + groups - 1) / groups;   // the even split again, after any halving
+        stage_group_shrank = groups > (n_calls + g_free - 1) / g_free;   // the borrow must not end with more groups
+        stage_group_size = g;
+        // more than one group: the arena could not take every call, so the info line says VRAM was short
+        stage_group_short = groups > 1;
+        stage_calls_ = n_calls;
+        stage_groups_ = groups;
+        const int runs = visits(), turns = runs + (draft_ && block_layer_ ? 1 : 0), steps = groups * turns;
+        shared_ahead_ = true;
+        // One line a group: the tokens it read, the calls it took, and the wall time the group's whole layer pass
+        // took, so a chunk's cost and ms a token can be compared across arms without a profiler.  HYPER_QWEN4_
+        // PREFILL_LOG=1 turns it on; the default path reads one bool a read and nothing a group.
+        static const bool prefill_log = [] {
+            const char* v = std::getenv("HYPER_QWEN4_PREFILL_LOG");
+            return v != nullptr && v[0] == '1';
+        }();
+        try {
+            int step = 0;
+            for (int c0 = 0; c0 < n_calls; c0 += g) {
+                const int c1 = std::min(n_calls, c0 + g);
+                const auto group_t0 = std::chrono::steady_clock::now();
+                // the group restarts the layers: queue the first layer's copy now, and join it at the first turn
+                if (read_lookahead_) stage_read_start(lo_, calls_[(size_t) c0].m);
+                for (int c = c0; c < c1; ++c) {   // the group's rows, token rows only
+                    const Call& call = calls_[(size_t) c];
+                    float* dst = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
+                    if (pass_) {
+                        for (int t = 0; t < call.m; ++t)
+                            std::memcpy(h_r_ + (size_t) t * r_row,
+                                        pass_ + (size_t) (pos0 + call.at + t) * r_row, r_bytes);
+                    } else {
+                        for (int t = 0; t < call.m; ++t) {
+                            float* r = h_r_ + (size_t) t * r_row;
+                            if (!input(tokens[call.at + t], pos0 + call.at + t, r) && scale != 1.f)
+                                for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
+                            for (int h = 1; h < streams(); ++h)
+                                std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+                        }
+                    }
+                    ck(cudaMemcpyAsync(dst, h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+                    ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+                }
+                for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {
+                    visit_ = k;
+                    if (turn && step > 0 && !(*turn)(step, steps)) {
+                        ck(cudaStreamSynchronize(cs(st_)), "read");
+                        shared_ahead_ = false;
+                        r_ = r0;
+                        carry_at(nullptr);
+                        stage_restore();
+                        pos_ = pos0;
+                        return false;
+                    }
+                    // the slice of the staging area this application of its physical layer uses
+                    if (!stage_more_.empty()) {
+                        const int key = stage_layer(il);
+                        stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
+                        stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
+                    }
+                    // Join this layer's copy (it ran under the layer before) and ask for the next layer's now,
+                    // so its copy runs under this one.  A draft turn runs no layer of its own, so it is not queued.
+                    if (read_lookahead_)
+                        stage_read_next(il, k + 1 < runs ? next_layer(il) : -1, calls_[(size_t) c0].m);
+                    for (int c = c0; c < c1; ++c) {
+                        const Call& call = calls_[(size_t) c];
+                        float* rows = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
+                        r_ = rows;
+                        // the call's carried rows start after its token rows, above any row a token kernel reads
+                        if (carry_rows() > 0) carry_at(rows + (size_t) rows_ * r_row);
+                        pos_ = pos0 + call.at;
+                        tok_ = tokens + call.at;
+                        if (k < runs) {
+                            read_turn_ = turn; read_turn_k_ = k; read_turn_of_ = turns;
+                            layer(il, call.m);
+                            read_turn_ = nullptr;
+                        } else {
+                            output_rows(0, call.m, hn_ + n_embd_);
+                            draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0,
+                                       call.m);
+                            ++read_draft_calls_;
+                        }
+                        if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                            ck(cudaStreamSynchronize(cs(st_)), "read");
+                            const int64_t pos = pos_ + call.m;
+                            if (k < runs) save_layer(il, pos, state);
+                            if (k == turns - 1) {   // what no turn is for: a layer behind the model's, the last output
+                                for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, state);
+                                save_last(state);
+                            }
+                        }
+                    }
+                    ++step;
+                }
+                if (prefill_log) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - group_t0).count();
+                    int rows_g = 0;
+                    for (int c = c0; c < c1; ++c) rows_g += calls_[(size_t) c].m;
+                    std::fprintf(stderr,
+                                 "hyper: qwen4 prefill chunk: rows %d, calls %d, groups %d, %.1f ms, %.3f ms a "
+                                 "token, attn launches %d (sparse: one an attention layer, dense: ceil(rows/%d))\n",
+                                 rows_g, c1 - c0, groups, ms, rows_g > 0 ? ms / (double) rows_g : 0.0, c1 - c0, 512);
+                }
+            }
+            ck(cudaStreamSynchronize(cs(st_)), "read");
+        } catch (...) {
+            shared_ahead_ = false;
+            read_active_ = false;
+            r_ = r0;
+            carry_at(nullptr);
+            stage_restore();
+            pos_ = pos0;
+            throw;
+        }
+        shared_ahead_ = false;
+        r_ = r0;
+        carry_at(nullptr);
+        stage_restore();
+        pos_ = pos0 + n;
+        stats_.tokens += n;
+        fold_read(n);
+        return true;
+    }
+
+    ck(cudaStreamSynchronize(cs(st_)), "read");
+    if (n_swap_ > 0) follow(0);
+    const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
+    // a call's rows of r_, then its carry_rows() rows (a family that carries rows between layer runs)
+    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row +
+                        (size_t) carry_rows() * rows_ * e_row;
+    const float scale = embed_scale();
+    float* const r0 = r_;
+    const int64_t pos0 = pos_;
+    const bool host = n_calls > 2;
+    if (host && h_res_rows_ < n) {   // for this read's tokens and some more, so that a longer one seldom asks again
+        hfree(h_res_);
+        h_res_ = nullptr;
+        h_res_rows_ = std::min(read_rows_, (n + 4095) / 4096 * 4096);
+        h_res_ = (float*) hmalloc((size_t) h_res_rows_ * r_bytes, "pinned memory");
+    }
+    const auto home = [&](int c) { return h_res_ + (size_t) calls_[(size_t) c].at * r_row; };
+    const auto half = [&](int c) { return r0 + (size_t) (host ? c % 2 : c) * part; };
+    // call c's rows back into its half of r_, behind whatever the stream has there of the half's last call
+    const auto fetch = [&](int c) {
+        ck(cudaMemcpyAsync(half(c), home(c), (size_t) calls_[(size_t) c].m * r_bytes, cudaMemcpyHostToDevice,
+                           cs(rs_)),
+           "read");
+        ck(cudaEventRecord((cudaEvent_t) ev_in_[c % 2], cs(rs_)), "read");
+    };
+    for (int c = 0; c < n_calls; ++c) {
+        const Call& call = calls_[(size_t) c];
+        float* rows = host ? home(c) : h_r_;
+        if (pass_)
+            std::memcpy(rows, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
+        for (int t = 0; t < call.m && !pass_; ++t) {
+            float* r = rows + (size_t) t * r_row;
+            if (!input(tokens[call.at + t], pos0 + call.at + t, r) && scale != 1.f)
+                for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
+            for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+        }
+        if (host) continue;
+        ck(cudaMemcpyAsync(half(c), h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+        ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+    }
+    if (host) {
+        fetch(0);
+        fetch(1);
+    }
+    // a turn for each layer run, and one for the model's output, which the draft block keeps a row of
+    const int runs = visits();
+    const int turns = runs + (draft_ && block_layer_ ? 1 : 0);
+    shared_ahead_ = true;
+    try {
+        for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {
+            visit_ = k;
+            // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
+            // their state and the others have not: the sequence cannot go on from here, nor from where it was.
+            if (turn && k > 0 && !(*turn)(k, turns)) {
+                if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+                ck(cudaStreamSynchronize(cs(st_)), "read");
+                shared_ahead_ = false;
+                r_ = r0;
+                carry_at(nullptr);
+                stage_restore();
+                pos_ = pos0;
+                return false;
+            }
+            // the slice of the staging area this application of its physical layer uses: one a key while the card
+            // has room, never a slice two overlapping layers would need at once
+            if (!stage_more_.empty()) {
+                const int key = stage_layer(il);
+                stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
+                stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
+            }
+            for (int c = 0; c < n_calls; ++c) {
+                const Call& call = calls_[(size_t) c];
+                r_ = half(c);
+                // the call's carried rows start after its token rows, above any row a token kernel reads
+                if (carry_rows() > 0) carry_at(half(c) + (size_t) rows_ * r_row);
+                pos_ = pos0 + call.at;
+                tok_ = tokens + call.at;
+                if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
+                if (k < runs) {
+                    read_turn_ = turn; read_turn_k_ = k; read_turn_of_ = turns;
+                    layer(il, call.m);
+                    read_turn_ = nullptr;
+                } else {
+                    output_rows(0, call.m, hn_ + n_embd_);
+                    draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
+                    ++read_draft_calls_;
+                }
+                if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                    ck(cudaStreamSynchronize(cs(st_)), "read");
+                    const int64_t pos = pos_ + call.m;
+                    if (k < runs) save_layer(il, pos, state);
+                    if (k == turns - 1) {   // what no turn is for: a layer behind the model's, the last output
+                        for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, state);
+                        save_last(state);
+                    }
+                }
+                // The card's work on the next call starts now.  This call's rows leave beside it, unless this was
+                // the last turn, and the half is the next call's that uses it: the one two on, or the one with
+                // this half at the next turn.  After the last turn the next card reads them.
+                const bool last = k == turns - 1, out = last && next_;
+                if (!host || (last && c + 2 >= n_calls && !out)) continue;
+                ck(cudaEventRecord((cudaEvent_t) ev_out_[c % 2], cs(st_)), "read");
+                ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_out_[c % 2], 0), "read");
+                if (!last || out)
+                    ck(cudaMemcpyAsync(home(c), half(c), (size_t) call.m * r_bytes, cudaMemcpyDeviceToHost,
+                                       cs(rs_)),
+                       "read");
+                if (!last || c + 2 < n_calls) fetch(c + 2 < n_calls ? c + 2 : c % 2);
+            }
+        }
+        if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+        if (next_ && !host) {   // the rows are in r_, a call's in each half
+            float* h = pass_rows(n);
+            for (int c = 0; c < n_calls; ++c)
+                ck(cudaMemcpyAsync(h + (size_t) calls_[(size_t) c].at * r_row, half(c), calls_[(size_t) c].m * r_bytes,
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "the next card");
+            ck(cudaStreamSynchronize(cs(st_)), "the next card");
+        }
+    } catch (...) {
+        if (host) cudaStreamSynchronize(cs(rs_));
+        shared_ahead_ = false;
+        read_active_ = false;
+        r_ = r0;
+        carry_at(nullptr);
+        stage_restore();
+        pos_ = pos0;
+        throw;
+    }
+    shared_ahead_ = false;
+    r_ = r0;
+    carry_at(nullptr);
+    stage_restore();
+    pos_ = pos0;
+    if (next_) {
+        next_->pass_ = host ? h_res_ : h_pass_;
+        next_->pass_at_ = pos0;
+        std::vector<Mark> on(marks, marks + n_marks);   // the next card's part of each state is after this one's
+        for (Mark& m : on)
+            if (m.state) m.state += card_state_bytes();
+        if (!next_->read(tokens, n, on.data(), n_marks, asked)) {
+            read_active_ = false;   // a cancelled read is not folded
+            return false;
+        }
+    }
+    pos_ = pos0 + n;
+    stats_.tokens += n;
+    if (policy_ && cache_gen_ >= 2 && pred_context_) policy_->context_accept(tokens, n);
+    fold_read(n);
+    return true;
+}
+
+}  // namespace hyper

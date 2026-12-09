@@ -2,7 +2,7 @@
 //
 // This engine runs one model (`qwen4exp`) and reads its shape through model/qwen4_layout.hpp, so the
 // only value left is Unknown: there is no architecture table here and no family name in it.  The tag
-// stays because core/geometry.hpp carries it in ModelGeometry, and kernels/verify_kernels.cu
+// stays because model/geometry.hpp carries it in ModelGeometry, and kernels/verify_kernels.cu
 // compiles that header.
 #pragma once
 

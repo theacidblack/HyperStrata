@@ -68,4 +68,18 @@ void gdn_fused_generic(const float* proj, float* past, const float* conv_w, cons
 bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const void* xq, float* beta_out,
                             float* alpha_out, int rows, int n_in, int n_head, void* stream);
 
+/// HYPER_QWEN4_GDN_SLOTS, read once (unset or non-zero: on, 0: off), so an A/B can run both arms in one binary.
+bool gdn_slots_on();
+
+/// The step's two input products, `attn_qkv_gate` (n_qkv rows, into qkv_out) and `ssm_a`'s gate (n_z rows, into
+/// z_out), over the same token image in ONE launch.  The several-matrix form gdn_project_beta_alpha uses cannot
+/// take them: it carries one n_out for all of its slots and 12288 != 4096.  This is the layer head's own one-row
+/// tiling (kernels/misc/kernels.cu, q8_0_head_tile) over both matrices - blockIdx.x below the qkv block count is
+/// q|k|v, the rest is z - and every output row is the head tile's, and so native_mmvq's one-row kernel's, to the
+/// bit.  One row only: at rows > 1 each launch is native_mmvq's multi-column kernel, which has no two-width form.
+/// False, with nothing launched, when the arm is off, the type is not Q8_0, rows != 1, or a pointer/shape is
+/// outside the tiling; the caller then runs its two launches unchanged.
+bool gdn_project_qkv_z(int type, const void* wqkv, const void* wz, const void* xq, float* qkv_out, float* z_out,
+                       int rows, int n_in, int n_qkv, int n_z, void* stream);
+
 }  // namespace hyper::qwen4

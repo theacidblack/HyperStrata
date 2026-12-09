@@ -6,6 +6,29 @@ for the internals, [FILES.md](FILES.md) for what each file is, and
 
 Line numbers below are this folder's own files; they move with the code.
 
+## Compatibility resolver
+
+This engine has one compatibility resolver, split by role:
+
+- `platform/gpu_lane.cpp` with `core/gpu_lane.hpp`: the lane table `kLanes` and
+  `gpu_lane(cc)`; one row a compute capability, with its `windows` flag and every
+  capability bit it has.
+- `core/gpu_tier.hpp`: the variant registry `kLaneRules`, one rule a lane, mapping a
+  lane to the kernel tier it may run and its portable fallback.
+- `platform/device.cu`: the `cudaDeviceProp` read, the driver and toolkit report, and
+  the architecture refusals.
+
+The inputs are the card's compute capability, its `cudaDeviceProp`, the toolkit and
+driver, and the lane's `windows` flag. The OS split itself is compile time, `_WIN32`
+against `__linux__`. Subsystems ask the resolver; they never read the card.
+
+Every kernel, cache policy, KV format, graph path and staging path this engine adds
+must have an optimized variant for each architecture that needs one and a correct
+fallback for every other supported lane and for both Windows and Linux. No code here
+may assume the owner's lane (sm_86) or Windows; a hardcoded architecture check outside
+`platform/` and `core/gpu_*` is a defect. A region that cannot run on a lane is refused
+by name through the resolver, never skipped silently.
+
 ## What this container owns
 
 Flint 40B-A2.5B, GGUF arch string `flint`.

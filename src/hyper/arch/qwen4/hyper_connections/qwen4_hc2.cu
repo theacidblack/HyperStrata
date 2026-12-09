@@ -34,11 +34,9 @@ constexpr int kHc2Q8BlockValues = 32;
 constexpr int kHc2BlocksPerRow = kHc2E / kHc2Q8BlockValues;          // Q8_1 / Q8_0 blocks in one stream
 constexpr int kHc2LrBlocks = kHc2Lr / kHc2Q8BlockValues;             // blocks in lo / one up row
 constexpr int kHc2QsBytes = kHc2Hc * kHc2BlocksPerRow * kHcQ8_1Bytes;
-// Two teams of 128 threads a block, each team one down row at a time.  More groups buy SM fill at decode
-// and pay a repeated activation read (each group recomputes the norm for its row); 64 groups (128 teams, so
-// about two rows a team) fills the card's SMs for a single row and repeats a 32 KiB activation read 64 times
-// against the 2.1 MiB of down weights it drives.
-constexpr int kHc2GroupsA = 64;
+// One CTA for every 256 columns of the stream, read side; the second pass uses the same shape.
+constexpr int kHc2GroupsA = kHc2E / 256;
+constexpr int kHc2ChanB = 128;
 
 // ---------------------------------------------------------------- the Q8_0 dot, native_mmvq's exact order
 //

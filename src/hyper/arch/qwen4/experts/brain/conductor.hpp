@@ -24,6 +24,7 @@
 
 #include <vector>
 
+#include "activation.hpp"
 #include "preload.hpp"
 #include "tiers.hpp"
 
@@ -87,12 +88,36 @@ public:
 
     Brain& brain();                       // the tier machine (for tests and stats)
     int last_depth() const;               // the depth this tick used
+    int live_depth() const;               // the live tracker's depth this layer (1..4)
     int last_preloads() const;
     int last_evicts() const;
+
+    /// How many preloads are worth issuing this layer: the copy service the lead time and the reader
+    /// threads offer (one preload is 0.25 ms), capped by the predicted probability mass.  Pure arithmetic.
+    int budget() const;
+
+    /// Reader threads the copy lane runs; scales the budget.  A non-positive value is read as 1.
+    void set_reader_threads(int threads);
+
     void set_seed(unsigned long long seed);
+
+    // The activation matrices (HYPER_QWEN4_ACTIVATION, on by default, read once in the constructor).  This is the
+    // one place in the brain that sees every routed layer of every request, so the request fingerprint is built
+    // here: one Signature and one push a pass, nothing a token, nothing allocated after construction.  Off, every
+    // one of these is a bool test and no buffer is filled, no line is printed.
+    bool activation() const { return act_on_; }
+    const Signature& request_signature() const { return last_sig_; }   // the newest pass's fingerprint
+    float loop_risk() const { return loop_risk_; }                     // newest repeat score, 0 with the arm off
+    bool loop_cut() const { return loop_cut_; }                        // the request repeats: one guess is enough
+    /// The request ended: remember its fingerprint and what it ran at, then reset the per-request state.  `hit_rate`
+    /// is 0 when unknown; `depth` is the preload depth the request settled on (0 = unknown).
+    void activation_request_end(float hit_rate, int depth);
 
 private:
     void init_buffers(int n_layer, int n_expert);
+    void update_live_depth(double layer_ms);
+    void activation_observe(const Tick& t, int rows, int per_row);
+    void activation_pass_end();
 
     Brain brain_;
     std::vector<Action> scratch_;         // the output order, built in place
@@ -105,6 +130,23 @@ private:
     int obs_in_group_ = 0;                // observations recorded in the group being filled
     int adapt_every_tokens_ = 1;          // tokens between adapt() passes (1 = one pass a token)
     long long tokens_since_pass_ = 0;     // written tokens since the last pass
+    int live_depth_ = 1;                 // the live tracker's depth, bounded by the lead time
+    bool live_depth_init_ = false;       // first layer sets the depth to its lead bound
+    double live_lead_ms_ = 0.25;         // per-layer time; the tick's layer_ms when it exposes one
+    int reader_threads_ = 1;             // copy-lane reader threads (budget scale)
+    // Activation matrices.  hits_ is sized for one pass (n_layer * 16 rows * 8 routed), so the per-pass build
+    // never grows it; the matrices reserve their own storage in their constructors.
+    bool act_on_ = false;                // HYPER_QWEN4_ACTIVATION, read once
+    std::vector<RoutedHit> hits_;        // this pass's routed hits, oldest layer first
+    int n_hits_ = 0;
+    int pass_of_request_ = 0;            // passes completed in the request being served
+    int seed_depth_ = 0;                 // the depth a similar request needed, applied to the next pass
+    bool seed_pending_ = false;
+    bool loop_cut_ = false;              // set the pass a loop is detected, cleared at the request end
+    float loop_risk_ = 0.f;
+    Signature last_sig_{};
+    IterationMatrix iters_;              // this request's signatures
+    RequestMatrix reqs_;                 // every finished request, with its outcome
 };
 
 }  // namespace hyper::expert_brain

@@ -17,6 +17,14 @@ std::string mib(unsigned long long bytes) {
     return std::to_string(bytes / kMib);
 }
 
+// Copy/saved milliseconds print as whole integers: the counters carry a double,
+// but the report stays a deterministic, locale-free integer so two machines
+// print the same line.
+std::string whole_ms(double ms) {
+    if (ms <= 0.0) return std::string("0");
+    return std::to_string(static_cast<unsigned long long>(ms));
+}
+
 // A tier's cap is the sum of the caps of its classes; no cap prints "0".
 unsigned long long cap_of(const Table& table, Tier tier) {
     unsigned long long sum = 0;
@@ -49,32 +57,25 @@ unsigned long long pinned_bytes(const Table& table) {
     return sum;
 }
 
-std::string bit(bool set) {
-    return set ? std::string("1") : std::string("0");
-}
-
 std::string class_line(const Class& c) {
-    std::string out = tier_name(c.tier);
+    std::string out = class_name(c.id);
     out += ' ';
-    out += class_name(c.id);
-    out += " bytes=";
+    out += tier_name(c.tier);
+    out += ' ';
     out += mib(c.bytes);
-    out += " floor=";
-    out += mib(c.floor);
-    out += " cap=";
+    out += '/';
     out += mib(c.cap);
-    out += " hits=";
+    out += "MiB hits=";
     out += std::to_string(c.stats.hits);
     out += " misses=";
     out += std::to_string(c.stats.misses);
-    out += " evictions=";
-    out += std::to_string(c.stats.evictions);
-    out += " preloads=";
-    out += std::to_string(c.stats.preloads);
-    out += " inuse=";
-    out += bit(c.in_use);
-    out += " reclaim=";
-    out += bit(c.reclaimable);
+    out += " copy_ms=";
+    out += whole_ms(c.stats.copy_ms);
+    out += " saved_ms=";
+    out += whole_ms(c.stats.saved_ms);
+    out += " pinned=";
+    out += mib(c.pinned_bytes);
+    out += "MiB";
     return out;
 }
 
@@ -136,6 +137,70 @@ std::string Report::detail(const Table& table) const {
     out += mib(table.bytes_of(Tier::Nvme));
     out += " all=";
     out += mib(table.bytes_of(Tier::Vram) + table.bytes_of(Tier::Ram) + table.bytes_of(Tier::Nvme));
+    return out;
+}
+
+std::string Report::counters(const Table& table) const {
+    unsigned long long hits = 0, misses = 0, pinned = 0;
+    double copy_ms = 0.0, saved_ms = 0.0;
+    const int n = table.n < Table::kMax ? table.n : Table::kMax;
+    for (int i = 0; i < n; ++i) {
+        const Class& c = table.entries[i];
+        hits += c.stats.hits;
+        misses += c.stats.misses;
+        copy_ms += c.stats.copy_ms;
+        saved_ms += c.stats.saved_ms;
+        pinned += c.pinned_bytes;
+    }
+    std::string out = "NETLOAD counters hits=";
+    out += std::to_string(hits);
+    out += " misses=";
+    out += std::to_string(misses);
+    out += " copy_ms=";
+    out += whole_ms(copy_ms);
+    out += " saved_ms=";
+    out += whole_ms(saved_ms);
+    out += " pinned=";
+    out += mib(pinned);
+    out += "MiB";
+    return out;
+}
+
+std::string Report::request_tail(const Table& table) const {
+    std::string out = " vram=";
+    out += mib(table.bytes_of(Tier::Vram));
+    out += "MiB ram=";
+    out += mib(table.bytes_of(Tier::Ram));
+    out += "MiB nvme=";
+    out += mib(table.bytes_of(Tier::Nvme));
+    out += "MiB top=";
+
+    // The three largest non-zero classes, largest first.  A fixed three-slot scan: at most
+    // kMax rows and no allocation order leak, so two runs on the same table print the same
+    // line.  Ties keep the earlier row, which is the order the census filled.
+    const Class* best[3] = {nullptr, nullptr, nullptr};
+    const int n = table.n < Table::kMax ? table.n : Table::kMax;
+    for (int i = 0; i < n; ++i) {
+        const Class& c = table.entries[i];
+        if (c.bytes == 0) continue;
+        for (int slot = 0; slot < 3; ++slot) {
+            if (best[slot] == nullptr || c.bytes > best[slot]->bytes) {
+                for (int move = 2; move > slot; --move) best[move] = best[move - 1];
+                best[slot] = &c;
+                break;
+            }
+        }
+    }
+
+    bool any = false;
+    for (int slot = 0; slot < 3 && best[slot] != nullptr; ++slot) {
+        if (any) out += ',';
+        out += class_name(best[slot]->id);
+        out += ':';
+        out += mib(best[slot]->bytes);
+        any = true;
+    }
+    if (!any) out += '-';
     return out;
 }
 

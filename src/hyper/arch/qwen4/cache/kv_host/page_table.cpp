@@ -11,11 +11,13 @@
 namespace hyper {
 namespace kv_host {
 
-PageTable::PageTable(int slots, int max_blocks)
+PageTable::PageTable(int slots, int max_blocks, int seqs)
     : slots_(slots < 1 ? 1 : slots),
       max_blocks_(max_blocks < 1 ? 1 : max_blocks),
+      seqs_(seqs < 1 ? 1 : seqs),
       occupied_(0),
-      block_(static_cast<std::size_t>(max_blocks < 1 ? 1 : max_blocks)),
+      block_(static_cast<std::size_t>(max_blocks < 1 ? 1 : max_blocks) *
+             static_cast<std::size_t>(seqs < 1 ? 1 : seqs)),
       slot_(static_cast<std::size_t>(slots < 1 ? 1 : slots)),
       in_use_(static_cast<std::size_t>(slots < 1 ? 1 : slots), 0),
       hits_(0),
@@ -28,7 +30,7 @@ PageTable::PageTable(int slots, int max_blocks)
       begun_(false) {}
 
 void PageTable::reset() {
-    for (int b = 0; b < max_blocks_; ++b) block_[b] = BlockState{};
+    for (std::size_t b = 0; b < block_.size(); ++b) block_[b] = BlockState{};
     for (int s = 0; s < slots_; ++s) {
         slot_[s] = Slot{};
         in_use_[s] = 0;
@@ -40,7 +42,7 @@ void PageTable::reset() {
     begun_ = false;
 }
 
-int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch) {
+int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch, int seq) {
     if (begun_ && began_epoch_ == epoch) return hits_;  // idempotent: the call was already scored
     begun_ = true;
     began_epoch_ = epoch;
@@ -49,6 +51,10 @@ int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch) {
     for (int s = 0; s < slots_; ++s) in_use_[s] = 0;
 
     if (!blocks || n <= 0) return 0;
+
+    // A sequence outside the table cannot be resident: every block is a miss, never an out-of-bounds
+    // write.  This is a refused shape, not a normal path.
+    const bool seq_ok = seq >= 0 && seq < seqs_;
 
     for (int k = 0; k < n; ++k) {
         const int block = blocks[k];
@@ -62,12 +68,12 @@ int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch) {
         }
         if (duplicate) continue;
 
-        if (block < 0 || block >= max_blocks_) {
+        if (block < 0 || block >= max_blocks_ || !seq_ok) {
             ++misses_;  // an id outside the table cannot be resident
             continue;
         }
 
-        BlockState& st = block_[block];
+        BlockState& st = block_[at(block, seq)];
         st.epoch = epoch;
         ++st.visits;
 
@@ -90,13 +96,13 @@ int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch) {
     return hits_;
 }
 
-int PageTable::claim(int block, unsigned long long epoch) {
-    if (block < 0 || block >= max_blocks_) {
+int PageTable::claim(int block, unsigned long long epoch, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) {
         ++overflow_;  // refused: never a wrong answer
         return -1;
     }
 
-    BlockState& st = block_[block];
+    BlockState& st = block_[at(block, seq)];
     if (st.slot >= 0) {  // already holds a slot; refresh and pin, no eviction
         st.epoch = epoch;
         slot_[st.slot].epoch = epoch;
@@ -108,6 +114,7 @@ int PageTable::claim(int block, unsigned long long epoch) {
     for (int i = 0; i < slots_; ++i) {
         if (slot_[i].block < 0) {
             slot_[i].block = block;
+            slot_[i].seq = seq;
             slot_[i].epoch = epoch;
             slot_[i].ref = true;
             in_use_[i] = 1;
@@ -125,16 +132,20 @@ int PageTable::claim(int block, unsigned long long epoch) {
     }
 
     // Evict the victim's block: it loses its VRAM copy.  A Vram block falls back to Ram (its host
-    // bytes still exist); a block already at Ram/Nvme keeps that tier.
+    // bytes still exist); a block already at Ram/Nvme keeps that tier.  The victim's state is the row
+    // of its own (sequence, block), so a slot handed over from sequence t to sequence s demotes t's
+    // block, never s's.
     const int old = slot_[v].block;
-    if (old >= 0 && old < max_blocks_) {
-        BlockState& ost = block_[old];
+    const int old_seq = slot_[v].seq;
+    if (old >= 0 && old < max_blocks_ && old_seq >= 0 && old_seq < seqs_) {
+        BlockState& ost = block_[at(old, old_seq)];
         ost.slot = -1;
         if (ost.res == Res::Vram) ost.res = Res::Ram;
     }
     ++evictions_;
 
     slot_[v].block = block;
+    slot_[v].seq = seq;
     slot_[v].epoch = epoch;
     slot_[v].ref = true;
     in_use_[v] = 1;
@@ -143,9 +154,9 @@ int PageTable::claim(int block, unsigned long long epoch) {
     return v;  // Res is unchanged: the caller copies, then sets Res::Vram
 }
 
-void PageTable::mark_in_use(int block) {
-    if (block < 0 || block >= max_blocks_) return;
-    const int s = block_[block].slot;
+void PageTable::mark_in_use(int block, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return;
+    const int s = block_[at(block, seq)].slot;
     if (s < 0) return;
     in_use_[s] = 1;
     slot_[s].ref = true;
@@ -164,14 +175,15 @@ void PageTable::end_call() {
     begun_ = false;
 }
 
-Res PageTable::residence(int block) const {
-    if (block < 0 || block >= max_blocks_) return Res::Missing;
-    return block_[block].res;
+Res PageTable::residence(int block, int seq) const {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return Res::Missing;
+    return block_[at(block, seq)].res;
 }
 
-void PageTable::set_residence(int block, Res r) {
-    if (block < 0 || block >= max_blocks_) return;  // out of range: no-op, never an out-of-bounds write
-    BlockState& st = block_[block];
+void PageTable::set_residence(int block, Res r, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_)
+        return;  // out of range: no-op, never an out-of-bounds write
+    BlockState& st = block_[at(block, seq)];
     // A block demoted off VRAM cannot keep a slot; free it so the two views stay in step.
     if (r != Res::Vram && st.slot >= 0) {
         const int s = st.slot;
@@ -183,13 +195,14 @@ void PageTable::set_residence(int block, Res r) {
     st.res = r;
 }
 
-bool PageTable::resident(int block) const {
-    return block >= 0 && block < max_blocks_ && block_[block].slot >= 0;
+bool PageTable::resident(int block, int seq) const {
+    return block >= 0 && block < max_blocks_ && seq >= 0 && seq < seqs_ &&
+           block_[at(block, seq)].slot >= 0;
 }
 
-int PageTable::slot_of(int block) const {
-    if (block < 0 || block >= max_blocks_) return -1;
-    return block_[block].slot;
+int PageTable::slot_of(int block, int seq) const {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return -1;
+    return block_[at(block, seq)].slot;
 }
 
 int PageTable::block_at(int slot) const {
@@ -205,8 +218,11 @@ int PageTable::evictions() const { return evictions_; }
 int PageTable::overflow() const { return overflow_; }
 int PageTable::slots() const { return slots_; }
 int PageTable::max_blocks() const { return max_blocks_; }
+int PageTable::seqs() const { return seqs_; }
 int PageTable::occupied() const { return occupied_; }
 
+// Global oldest (epoch, slot): not partitioned by sequence, so a hot sequence can evict a cold one's
+// blocks.  Named, not changed: per-sequence fairness needs a slab quota per sequence (page_table.hpp).
 int PageTable::victim() const {
     int best = -1;
     unsigned long long best_epoch = 0;

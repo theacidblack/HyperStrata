@@ -18,13 +18,14 @@
 #include "experts/brain/conductor.hpp"
 #include "experts/expert_hint.hpp"
 #include "artifact/gguf_reader.hpp"
-#include "core/expert_policy.hpp"
-#include "core/expert_prefetch.hpp"
-#include "kernels/mmq.hpp"
-#include "kernels/kernels.hpp"
+#include "experts/expert_policy.hpp"
+#include "runtime/expert_prefetch.hpp"
+#include "kernels/mmq/mmq.hpp"
+#include "kernels/misc/kernels.hpp"
 #include "runtime/net_load/classes.hpp"
 #include "runtime/net_load/schedule.hpp"
 #include "runtime/net_load/schedule_glue.hpp"
+#include "cache/kv_host/kv_tier.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -110,7 +111,7 @@ struct Options {
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
     int expert_policy = 0;        ///< --expert-policy classic: the fixed admission margin the record build ran;
                                   ///< 1 (adaptive): the residency margin follows the session's own
-                                  ///< reuse rhythm and tiers (hyper/core/expert_policy.hpp)
+                                  ///< reuse rhythm and tiers (experts/expert_policy.hpp)
     int expert_stage_mib = 0;     ///< --expert-stage-mib: the VRAM an adaptive policy may spend on predicted
                                   ///< experts, in MiB; 0: no staging
     int expert_admit = 0;         ///< --expert-admit: 0 v1 (one CPU miss against one copy: a copy that costs more
@@ -142,6 +143,10 @@ struct Options {
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
+    int kv_host_mib = 0;          ///< HYPER_KV_HOST / HYPER_KV_HOST_MIB: 0 is off; the q4_0 KV lives in pinned host
+                                  ///< RAM and VRAM holds only the hot slab; implies kv_grow false
+    int kv_slab_mib = 0;          ///< --kv-slab-mib: the VRAM KV slab per runner when the host tier is on; 0 keeps
+                                  ///< the built-in 256; it sizes the slab and never turns the tier on
     bool kv_given = false;        ///< --kv was passed: false means the family's own default, not a choice
     KvFmt kv_format = KvFmt::kQ4_0;   ///< the K and V caches' format; q4_0 by default (--kv selects fp16 or q8_0)
     bool kv_rotate = false;       ///< --kv-rotate: every KV head's values (K, V and the query) are transformed by the
@@ -159,7 +164,7 @@ struct Options {
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< HYPER_ROUTE_TAIL_SKIP); 0: none is
     bool tail_skip_auto = false;  ///< --tail-skip auto: drop only in a decode call, only place 2 and later, and only
-                                  ///< under a small weight share (hyper/core/tail_policy.hpp); 0 does the same
+                                  ///< under a small weight share (runtime/tail_policy.hpp); 0 does the same
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
@@ -238,6 +243,9 @@ struct Stats {
     int64_t tokens = 0, gpu_experts = 0, cpu_experts = 0, batch_cached = 0, batch_staged = 0;
     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
+    int64_t router_fences = 0;     ///< blocking waits on the router's scores (moe()): 40 a call on the host route,
+                                   ///< fewer by one per layer HYPER_QWEN4_CARD_ROUTE keeps on the card
+    int64_t card_layers = 0;       ///< MoE layers this call routes on the card (card_moe()), so no fence is taken
     double cpu_ms = 0, route_wait_ms = 0;
     double moe_host_ms = 0, moe_launch_ms = 0;   ///< HYPER_MOE_TIME: a decode step's host time in moe() and in its
                                                  ///< launch lane (diagnostic; never filled unless the flag is set)
@@ -254,6 +262,11 @@ struct Image {
     int n = 0, nx = 0;
     const float* rows = nullptr;
 };
+
+/// HYPER_QWEN4_ADAPT_WINDOW=0 restores the fixed pass window.  On by default, read by the same rule the --mtp
+/// arm uses (present and 0/off/no turns it off; anything else, or nothing, leaves it on).  Read once, at
+/// construction; decode.cpp defines it, so a run never re-reads the environment.
+bool qwen4_adapt_window_arm();
 
 class Engine {
 public:
@@ -419,6 +432,16 @@ public:
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+    /// How many tokens this pass may propose (the known token included), from the rate the passes' guesses have
+    /// been accepted at (note_pass_rows()).  `fixed` is today's answer, the one the caller would use with the arm
+    /// off: the first pass starts there, and HYPER_QWEN4_ADAPT_WINDOW=0 returns it unchanged for every pass.
+    int propose_window(int fixed);
+    /// One pass proposed `proposed` rows and kept `accepted` of them: the one place the window moves.  Called once
+    /// a pass, never a token; it allocates nothing.
+    void note_pass_rows(int proposed, int accepted);
+    /// The request's own line: the rows it proposed and accepted, their rate, and the window the next request
+    /// starts from.  One line a request, nothing when the arm is off or no pass guessed.
+    void adapt_request_end();
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
@@ -464,6 +487,12 @@ public:
     /// first card's reserve and the least that one of them has free.
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
+    /// The census: one row a memory class the engine holds, refreshed at load and once an
+    /// answer (census_classes(), called by trim()).  Serve reads it for the request-end
+    /// net-load line; read-only, O(1), no copy.
+    const hyper::net_load::Table& net_load_table() const { return net_load_; }
+    /// HYPER_NETLOAD_DETAIL set at load: whether serve prints the detail block.
+    bool net_load_detail() const { return net_detail_; }
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
@@ -495,7 +524,9 @@ public:
     void bind(int s);
     /// One token for each of n sequences, together: tokens[i] fed to sequence seqs[i] at its position, as eval()
     /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
-    /// differ; none of them has pictures past its position.  The bound sequence stays bound.
+    /// differ; none of them has pictures past its position.  The bound sequence stays bound.  Every row carries the
+    /// sequence it belongs to, and step() binds that sequence for the row's own work (input, head), so a step's rows
+    /// may come from different sequences and each reads and writes its own buffers at its own position.
     void step(const int* seqs, const int32_t* tokens, int n);
     /// step() with guesses (Options::batch_mtp, after Basalt's and Hyper's --batch-mtp): where guesses[i] is a token,
     /// it goes into sequence seqs[i] after tokens[i], at the next position, as a window's second token.  The rows
@@ -550,6 +581,14 @@ protected:
     virtual void alloc_caches() = 0;
     /// What row_bytes(), save_rows() and load_rows() are for the layers this engine runs.
     virtual size_t card_row_bytes() const = 0;
+    /// The basis this run's indexer cache is written in (QSA: 0 unrotated, 1 rotated).  A saved conversation
+    /// carries it in its header; a file in another basis is refused rather than read, because the two bases
+    /// score the same bytes differently.  0: the engine has no indexer and no field to compare.
+    /// Public: the conversation store reads it from outside the engine (cache/conversations.hpp), and it
+    /// returns a constant - it exposes no state and changes no behaviour.
+  public:
+    virtual int indexer_basis() const { return 0; }
+  protected:
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
     /// The scratch of the architecture's own kernels, a fbuf() each.  Called twice: the first time only counts.
@@ -757,6 +796,10 @@ protected:
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
+    /// HYPER_EXPERT_LAYER_COMPLETE: layer il has a slot path and all n_expert_ of its experts are resident.  The
+    /// card router fires only when every expert of a layer is on the card, so residency.cpp's shrink/grow trade
+    /// reads this to leave a whole layer alone and fill.cpp admits a layer whole or not at all.
+    bool layer_is_whole(int il) const;
     /// --expert-policy adaptive: build the policy's table once, from the profile and the rating's terms.
     void init_policy();
     /// Reads the experts outside VRAM into the mapped file's pages, most used
@@ -865,6 +908,9 @@ protected:
         size_t bytes = 0;   ///< for every `per` rows
         int per = 1;
     };
+    kv_host::KvTier kv_host_;
+    void* kv_stage_ = nullptr;
+    size_t kv_stage_bytes_ = 0;
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     void vmm_unmap(Mapped& m, size_t bytes);
@@ -955,6 +1001,10 @@ protected:
                                              ///< when cover() moved no cache memory (runtime/draft_sync.hpp)
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
+    bool layer_complete_ = false;            ///< HYPER_EXPERT_LAYER_COMPLETE=1: the cache admits whole layers only,
+                                             ///< highest total use first, so each complete layer's router runs on
+                                             ///< the card (fill_expert_cache() sets it; off is the per-expert fill)
+    std::vector<uint8_t> layer_whole_;       ///< per layer, 1 when every one of its experts is resident (the arm)
     void* blas_ = nullptr; ///< cuBLAS on st_
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
@@ -963,6 +1013,17 @@ protected:
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
+    /// The graph census and the stale-band sweep (runtime/engine/graphs.cpp, HYPER_QWEN4_GRAPH_LOG and
+    /// HYPER_QWEN4_GRAPH_PRUNE, both off by default).  note_graphs() runs on an idle stream at the top of run()
+    /// and step(); it is the only caller of the two below.
+    void note_graphs(int live_band, bool report);
+    int prune_graphs(int live_band);           ///< destroys the bands below the keep window, nulls their slots
+    std::string graph_summary(int freed) const;   ///< the one line, by kind and by room() band
+    /// True when a layer's head slots are numbered by the room() band (an attention layer: head_key() ==
+    /// room_key()); false for a gated delta net, whose key stays 0 in every band.
+    bool head_sized_by_room(int il) const;
+    int graph_reported_class_ = -1;   ///< the band the census last printed for, so it prints once a band
+    int graph_freed_ = 0;             ///< graphs the sweep has destroyed since the load
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
@@ -1072,6 +1133,7 @@ protected:
     int reserve_mib_ = 0;        ///< what the cache was sized to leave free
     bool ram_tight_ = false;     ///< the machine's RAM is within 5 GiB of the model's files (fill_expert_cache())
     int minds_ = 0;              ///< mind_vram()'s calls
+    int squeeze_streak_ = 0;     ///< consecutive low-free sightings before the shrink runs (vram_hysteresis.hpp)
     size_t live_at_ = 0;         ///< written tokens since write_live_heat() last wrote the map's feed
     int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
     size_t full_bytes_ = 0;
@@ -1107,6 +1169,15 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
+    // The adaptive pass window (HYPER_QWEN4_ADAPT_WINDOW, on by default).  Passes are judged by the share of the
+    // rows they proposed that they kept: an EWMA of it, one decision a pass, members only, so the pass allocates
+    // nothing.  A workload that keeps nearly every row it guesses earns a wider pass; one that throws half of
+    // them away gives one back.  Starts where the fixed rule is, so the arm's first pass changes nothing.
+    bool adapt_window_ = qwen4_adapt_window_arm();   ///< the arm, read once
+    int adapt_w_ = 0;                 ///< the window this pass may propose, 1..8; 0 until the first proposal
+    double adapt_rate_ = -1.0;        ///< EWMA of accepted/proposed over the passes; -1: none yet
+    int64_t adapt_prop_ = 0, adapt_acc_ = 0;   ///< this request's rows proposed and kept, for its own line
+    int64_t adapt_passes_ = 0;        ///< this request's passes that proposed a guess
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
     // has, so each way's time is kept for each window size (pick_way(), took_way()).
@@ -1238,6 +1309,7 @@ protected:
         float recent = 0;
         int64_t prior = 0;
         double rating = 0;   ///< expert_rating(), the admission order
+        float dens = 0;      ///< the policy's value per byte of VRAM, 0 when no policy: its own victim order
     };
     std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
     int n_swap_ = 0, n_trade_ = 0;
@@ -1250,7 +1322,7 @@ protected:
     // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules
-    // (hyper/core/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
+    // (runtime/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
     bool prefetch_on_ = false;
     int prefetch_slots_ = 0;         ///< pool entries allocated in start_swaps()
     uint8_t* prefetch_pin_[hyper::core::kPrefetchMaxEntries] = {};
@@ -1451,6 +1523,20 @@ protected:
     bool spec_valid_ = false;        ///< a capture is waiting for keep()/keep_step()
     int spec_rows_ = 0;              ///< rows in the capture
     std::vector<int32_t> spec_ids_;  ///< [layer][row][place] -> expert, sized on first use
+    // HYPER_EXPERT_FLOOR: a sequence's own last routed experts, protected across that sequence's turns.  With
+    // several sequences sharing one expert cache, an expert a worker routed on its last pass is very likely the
+    // one it routes again, and the other workers' churn would evict it every token.  Remembering each sequence's
+    // set and re-marking it at the start of that sequence's next pass keeps it inside the policy's existing
+    // in-use rule (mark_pass/protect_), with no change to the policy's interface.  One vector a sequence, each
+    // bounded at one working set (n_used_ * n_moe_ experts), the oldest dropped first.  Off by default when only
+    // one sequence exists: nothing competes for the cache, so there is nothing to defend and no byte may move.
+    bool expert_floor_ = false;                  ///< HYPER_EXPERT_FLOOR; on by default with more than one sequence
+    bool floor_ready_ = false;                   ///< the env above has been read once
+    std::vector<std::vector<int>> floor_seen_;   ///< one a sequence: its recent routed experts, oldest first
+    void floor_init();                           ///< read HYPER_EXPERT_FLOOR once and size floor_seen_
+    void floor_note(int seq, int x);             ///< remember one expert a sequence routed this pass
+    void floor_remark(int seq);                  ///< re-mark a sequence's remembered set at the start of its pass
+    int floor_bound() const { return n_used_ * n_moe_; }   ///< experts kept a sequence: one pass's working set
     // HYPER_CARD_ROUTING=1: every 128 card-routed calls, the routing is copied back and folded into the policy once,
     // at the next run()/step(), after its stream sync.
     bool card_route_learn_ = false;  ///< the env is on
@@ -1465,6 +1551,7 @@ protected:
     // HYPER_MOE_TIME=1: the diagnostic line's pointers into the cumulative counters, once a request.
     double moe_host_seen_ = 0, moe_launch_seen_ = 0, moe_cpu_seen_ = 0, moe_route_seen_ = 0;
     int64_t moe_launch_n_seen_ = 0, moe_gpu_seen_ = 0, moe_cpu_n_seen_ = 0;
+    int64_t moe_fence_n_seen_ = 0, moe_card_n_seen_ = 0;   ///< router fences and card-routed layers, per request
     // HYPER_EXPERT_CACHE=v2: counters taken at the copy site, because the values swapped_experts and the
     // staged totals held were taken at arrival or not at all.  The cache follower thread adds here; the
     // request boundary reads the deltas and feeds ExpertPolicy.  Only ever touched when cache_gen_ >= 2.

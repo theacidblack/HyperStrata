@@ -69,6 +69,13 @@ inline int stage_lookahead_depth(int slices, int want) {
     return want <= slices - 1 ? want : slices - 1;
 }
 
+/// The wait a staging round owes before it refills a pinned buffer, from the query of that buffer's last upload.
+/// A copy that has already left the buffer is no wait at all: the round then blocks on nothing, and the blocking
+/// call it skips is a driver round trip the engine thread pays once a round otherwise.  `query` is the event
+/// query's answer, 0 for success.
+enum class StageWait { kNone, kBlock };
+inline StageWait stage_round_wait(int query) { return query == 0 ? StageWait::kNone : StageWait::kBlock; }
+
 /// One step of the read's lookahead: the layer the step runs, the layer whose copy it queues (`next`), the
 /// slice that copy uses (`slot`), and the last step whose read of that slice must have recorded its free event
 /// before the copy starts (`wait_step`; -1 when the slice has never been used, so there is nothing to wait on).

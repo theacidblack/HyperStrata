@@ -1,7 +1,12 @@
 # Qwen4 engine internals
 
 The unit's code is in this folder. The host is `runtime/engine.cpp`/`runtime/engine.hpp`,
-trimmed here to the Qwen4 family. The model dossier - file layout, tensor
+trimmed here to the Qwen4 family, with the command line in `runtime/cli/`. The engine
+host is split into `runtime/engine/{load,prompt,decode,experts,stage,kv,graphs}.cpp`,
+with `experts.cpp` and `load.cpp` split again into `runtime/engine/experts/` and
+`runtime/engine/load/`; the core `runtime/engine.cpp` (527 lines) and every split file
+are compiled sources in `BUILD.txt`. The model is split the same way under `model/`
+(`loader`, `attend`, `attend_store`, `block`, `mtp`). The model dossier - file layout, tensor
 inventory, per-block table, features - is `docs/models/qwen4.md`; it is not
 repeated here. This page is the engine side: what loads, in what order, what sits
 where, which kernel runs when, and what the engine refuses.
@@ -16,12 +21,27 @@ include a lower module's header, never the reverse.
 
 | module | owns | may include |
 | --- | --- | --- |
-| `model/` | the unit: shape, loader, trunk, output rows, metadata refusals, replay, profiler | every module below, `qwen4.hpp` |
-| `attention/`, `ple/`, `gdn/`, `hyper_connections/`, `experts/`, `drafter/` | one subsystem each: QSA and sparse/tiled attention, the PLE reader and block, the fused GDN step, the two hyper-connection passes, the CPU expert path and the shared expert, MTP and the drafters | `kernels/`, `core/`, `platform/`, `qwen4.hpp` |
-| `kernels/` | the device primitives and their host facades | `core/`, `platform/` |
-| `cache/`, `platform/`, `vision/`, `core/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family tag, the draft policy | each other; no model code |
-| `runtime/` | the entry point, the engine host, and the developer metrics | every module above |
+| `model/` | the unit: shape, loader, trunk, output rows, metadata refusals, replay, profiler; split into `loader`, `attend`, `attend_store`, `block`, `mtp` | every module below, `qwen4.hpp` |
+| `attention/`, `ple/`, `gdn/`, `hyper_connections/`, `experts/`, `drafter/` | one subsystem each: QSA and sparse/tiled attention, the PLE reader and block, the fused GDN step, the two hyper-connection passes, the CPU expert path and the shared expert, MTP and the drafters | `kernels/`, `platform/`, `runtime/`, `qwen4.hpp` |
+| `attention/qsa/` | the QSA indexer's device bodies: pool, score, select, cache, and the cache-split plan (`tier`) | `attention/`, `kernels/`, `platform/`, `runtime/` |
+| `ple/reader/`, `ple/block/`, `ple/prefetch/` | the PLE split: the streaming reader, the table's row maths, the prefetch ring | `ple/`, `kernels/`, `platform/` |
+| `experts/policy/` | the adaptive expert-cache policy: value and expected value, admission, eviction, predictors | `experts/expert_policy.hpp`, `platform/` |
+| `experts/brain/` | the tiered residency state machine, the preload planner, the conductor, the heat map and the activation matrices | `experts/expert_policy.hpp`, `runtime/net_load/` (glue only) |
+| `cache/kv_host/` | the host KV tier: page table, arena, tier conductor, prefix index, LRU, draft ring, park store | `cache/disk/`, `platform/`, `runtime/` |
+| `cache/disk/` | the cold stores: the expert file, the parked KV pages, the shared NVMe queue, the bounce buffer | `platform/` |
+| `kernels/` | the device primitives and their host facades | `platform/` |
+| `cache/`, `platform/`, `vision/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family tag, the draft policy | each other; no model code |
+| `runtime/` | the engine host, the copy-channel schedule and the developer metrics | every module above |
+| `runtime/cli/` | the entry point, argv and the environment twins | `runtime/`, `qwen4.hpp` |
+| `runtime/engine/` | the split of the engine host: load, prompt, decode, experts, stage, kv, graphs | every module above |
+| `runtime/net_load/` | the AUTO memory policy, the class table, the balancer, the batch sizes, the transfer scheduler and its report | `runtime/`, `platform/` |
 | `shell/` | the shared prelude the generated wrappers include | nothing in this folder |
+
+`core/` was dissolved on 2026-12-09: `geometry.hpp` to `model/`, `device.hpp`, `gpu_lane.hpp`,
+`gpu_tier.hpp`, `emulate.hpp` and `sm75_series.hpp` to `platform/`, the `expert_policy.hpp`
+umbrella to `experts/`, and `expert_prefetch.hpp`, `tail_policy.hpp`, `hold_quota.hpp`,
+`window_budget.hpp`, `batch_rows.hpp`, `family_split.hpp`, `batch_finish.hpp` and
+`logit_guard.hpp` to `runtime/`.
 
 `qwen4.hpp` is the unit's one public face: it declares the block table and the
 `Qwen4` class, and it is what `runtime/engine.cpp` includes. No module includes
@@ -36,13 +56,16 @@ One family row and one constructor:
 - `runtime/engine.cpp` the family row, arch string `qwen4exp`, q4_0 default, q8_0
   and fp16 opt-in, expert cache on, no cache bias.
 - `runtime/engine.cpp` the arch-name row.
-- `runtime/engine.cpp` `std::make_unique<Qwen4>()`.
+- the engine host constructs the unit, `std::make_unique<Qwen4>()`. The host is
+  being split into `runtime/engine/` while the rest of the engine lands, so the
+  file that holds the constructor moves with that split (`runtime/engine/load/alloc.cpp`
+  at the 2026-12-09 listing); the registry table stays in `runtime/engine.cpp`.
 
 From GGUF open to READY:
 
 1. `Engine::load` opens the file set through the split-GGUF reader. Both shards
    are opened; the 10.73 GiB table is located, not read.
-2. `Qwen4::load_geometry()` (`model/qwen4.cpp`) runs `load_shape()` and
+2. `Qwen4::load_geometry()` (`model/loader.cpp`) runs `load_shape()` and
    `read_qwen4_shape()` from `model/qwen4_layout.hpp`. The first bad key throws with
    its name and value.
 3. Draft state resolves: block 40 is optional. A file with no `nextn.*` block
@@ -68,7 +91,7 @@ From GGUF open to READY:
    indexer cache. The KV format refusal lives here.
 10. `assign_scratch()` (`model/qwen4.cpp`) lays the GDN and attention scratch over
     one arena, then the PLE block scratch and the indexer scratch.
-11. `runtime/main.cpp` prints `READY <context> stop` after the engine reports its profile
+11. `runtime/cli/main.cpp` prints `READY <context> stop` after the engine reports its profile
     line.
 
 ## 2. Buffers and workspace
@@ -101,8 +124,9 @@ defect; see `AGENTS.md` section 3.
 
 | file | function | what it fuses | measured cost |
 | --- | --- | --- | --- |
-| `attention/qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8` | dense attention restricted to the selected blocks plus the trailing block; the walk visits each selected block's 4 tokens as an ascending range | 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical; parity with dense `attend()` better than 1.2e-7 |
-| `attention/qwen4_qsa.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm and RoPE, 4-token mean pool, rectified head score, top-512 MSD radix select | select 81 us at 32768 blocks (reported; no written log in this folder); an earlier 323 us is recorded |
+| `attention/qwen4_attend_mask.cu` | `attend_mask_q4`, `attend_mask_q8`, `attend_mask_f16` | dense attention restricted to the selected blocks plus the trailing block, for q4_0, q8_0 and f16; the walk visits each selected block's 4 tokens as an ascending range | 2.0 ms a row at 131072, 13.5x at 32768 and 2.5x at 4096 versus the prefix scan, bit-identical; parity with dense `attend()` better than 1.2e-7 |
+| `attention/qwen4_attend_flash.cuh` | `attend_flash_q4/q8/f16` and their `_split` pairs | the tiled tensor-core QSA attention over q4_0, q8_0 and f16, staged to fp16 in shared memory | PENDING |
+| `attention/qsa/score.cu`, `select.cu`, `pool.cu`, `cache.cu` | `qsa_store_raw_f16`, `qsa_query_f16`, `qsa_pool_f16`, `qsa_score_f16`, `qsa_select_device` | raw key store, query norm and RoPE, 4-token mean pool, rectified head score, top-512 MSD radix select | select 81 us at 32768 blocks (reported; no written log in this folder); an earlier 323 us is recorded |
 | `ple/qwen4_ple_block.cu` | `ple_norm`, `ple_gate`, `ple_conv`, `ple_add`, `ple_postops_normgate` | grouped RMS, gate, 4-tap dilation-3 conv, the add and the ring write in two launches | PENDING; the page read is 197 us cold |
 | `experts/qwen4_shexp.cu` | `shexp_fused` | the shared expert in three launches at a decode window, tiled 32 output rows a block | PENDING |
 | `hyper_connections/qwen4_hc.cu` | `hc_norm`, `hc_pre`, `hc_mean`, `hc_combine`, `hc_read_fused`, `hc_combine_norm` | four-stream RMS, SiLU, inject, the mean, `X + b*h`; `hc_read_fused` runs as hc_norm plus two launches tiled over their output rows | PENDING |
@@ -112,7 +136,7 @@ defect; see `AGENTS.md` section 3.
 `gdn/qwen4_gdn.cu` is live for n = 1..8; the chain runs above that
 (`gdn_use_fused(n) = n <= 8`). The indexer has a host oracle (`qsa_select` in
 `attention/qwen4_qsa.cpp`) and a device path (`qsa_select_device` in
-`attention/qwen4_qsa.cu`);
+`attention/qsa/select.cu`);
 `qwen4_qsa_gpu_test` asserts they return the same set in the same order. Scoring
 is batched; only selection is per row.
 
@@ -131,9 +155,10 @@ Decode, one token:
      `silu(1)`, `mul_sigmoid` with `z`, then `lin(wo)`.
    - Attention block: `attn_store` writes the KV rows; `idx_run` stores raw
      indexer keys, pools the completed block, scores every complete block and
-     selects top 512 plus tail; then `attend_mask_q4` above 2048 tokens, else
-     dense `attend`. `mul_sigmoid` applies the interleaved query gate, then
-     `lin(attn_output)`.
+     selects top 512 plus tail; then the sparse mask for the run's KV format
+     (`attend_mask_q4`, `attend_mask_q8` or `attend_mask_f16`, with the tiled
+     `attend_flash_q4/q8/f16` arm) above 2048 tokens, else dense `attend`.
+     `mul_sigmoid` applies the interleaved query gate, then `lin(attn_output)`.
    - `hc_combine` writes `r_ += b*h`.
    - The second `hc_mix` feeds the MoE: router on the card, 8 of 256 experts,
      shared expert, SwiGLU; `moe_shared` applies its own `sigmoid` gate.

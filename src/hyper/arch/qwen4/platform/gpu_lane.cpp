@@ -1,5 +1,5 @@
-// src/core/gpu_lane.cpp - the lane table.  Sources for every number: RAW/audit/gpu-hw-2026-11-30/.
-#include "core/gpu_lane.hpp"
+// platform/gpu_lane.cpp - the lane table.  Sources for every number: RAW/audit/gpu-hw-2026-11-30/.
+#include "platform/gpu_lane.hpp"
 
 #include <cstdio>
 #include <string>

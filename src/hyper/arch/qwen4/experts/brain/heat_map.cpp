@@ -5,15 +5,19 @@
 // a guess, because a heat map read half-wrong would order the tiers from a belief nobody measured.  The
 // encoder writes the same shape it accepts, and refuses to write a map the reader could not read back.
 //
-// Nothing here touches a file, the card or the model: the caller owns the bytes on disk, this module owns
-// their meaning.
+// Encoding and decoding never touch a file, the card or the model: the caller owns the bytes on disk, this
+// module owns their meaning.  save() is the one exception, and it writes only through a temp file and a rename.
 #include "heat_map.hpp"
+
+#include "platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace hyper::expert_brain {
 namespace {
@@ -152,6 +156,7 @@ bool parse_record(const std::string& line, Entry& e) {
 }  // namespace
 
 bool encode(const Map& m, std::string& out) {
+    if (m.version <= 0 || m.version > Map::kSchema) return false;  // never stamp a schema this build cannot read
     if (m.entries.size() > static_cast<std::size_t>(Map::kMaxEntries)) return false;
     if (m.n_layer < 0 || m.n_expert < 0 || m.n_routed < 0) return false;
     if (!text_ok(m.model_arch) || !text_ok(m.model_sample)) return false;
@@ -162,7 +167,7 @@ bool encode(const Map& m, std::string& out) {
     s.reserve(256 + m.entries.size() * 48);
     s += kHeader;
     s += ' ';
-    s += std::to_string(Map::kSchema);
+    s += std::to_string(m.version);
     s += '\n';
     s += "model-bytes ";
     s += std::to_string(m.model_bytes);
@@ -180,6 +185,8 @@ bool encode(const Map& m, std::string& out) {
     s += std::to_string(m.runs);
     s += "\nupdated ";
     s += std::to_string(m.updated);
+    s += "\nrows-seen ";
+    s += std::to_string(m.rows_seen);
     s += '\n';
     s += kColumns;
     s += '\n';
@@ -201,10 +208,11 @@ bool encode(const Map& m, std::string& out) {
     return true;
 }
 
-bool decode(const std::string& text, Map& out) {
+Verdict decode_why(const std::string& text, Map& out) {
     Map m;
     bool seen_bytes = false, seen_arch = false, seen_layer = false, seen_expert = false;
     bool seen_routed = false, seen_sample = false, seen_runs = false, seen_updated = false;
+    bool seen_rows = false;
     bool have_header = false, have_columns = false;
     int records = 0;
 
@@ -225,8 +233,13 @@ bool decode(const std::string& text, Map& out) {
         }
 
         if (!have_header) {
-            const std::string want = std::string(kHeader) + " " + std::to_string(Map::kSchema);
-            if (line != want) return false;
+            const std::string prefix = std::string(kHeader) + " ";
+            if (line.compare(0, prefix.size(), prefix) != 0) return Verdict::Malformed;
+            int version = 0;
+            if (!parse_int(line.substr(prefix.size()), version) || version <= 0) return Verdict::Malformed;
+            if (version > Map::kSchema) return Verdict::NewerSchema;
+            if (version != Map::kSchema) return Verdict::Malformed;  // no older schema exists
+            m.version = version;
             have_header = true;
             continue;
         }
@@ -238,67 +251,103 @@ bool decode(const std::string& text, Map& out) {
             }
             // a key line: "name value", one space, then a value that holds no space
             const std::size_t sp = line.find(' ');
-            if (sp == std::string::npos) return false;
+            if (sp == std::string::npos) return Verdict::Malformed;
             const std::string key = line.substr(0, sp);
             const std::string val = line.substr(sp + 1);
-            if (!val.empty() && val[0] == ' ') return false;
+            if (!val.empty() && val[0] == ' ') return Verdict::Malformed;
             bool* seen = nullptr;
             if (key == "model-bytes") {
                 seen = &seen_bytes;
-                if (!parse_u64(val, m.model_bytes)) return false;
+                if (!parse_u64(val, m.model_bytes)) return Verdict::Malformed;
             } else if (key == "model-arch") {
                 seen = &seen_arch;
-                if (!text_ok(val)) return false;
+                if (!text_ok(val)) return Verdict::Malformed;
                 m.model_arch = val;
             } else if (key == "model-layer") {
                 seen = &seen_layer;
-                if (!parse_int(val, m.n_layer) || m.n_layer < 0) return false;
+                if (!parse_int(val, m.n_layer) || m.n_layer < 0) return Verdict::Malformed;
             } else if (key == "model-expert") {
                 seen = &seen_expert;
-                if (!parse_int(val, m.n_expert) || m.n_expert < 0) return false;
+                if (!parse_int(val, m.n_expert) || m.n_expert < 0) return Verdict::Malformed;
             } else if (key == "model-routed") {
                 seen = &seen_routed;
-                if (!parse_int(val, m.n_routed) || m.n_routed < 0) return false;
+                if (!parse_int(val, m.n_routed) || m.n_routed < 0) return Verdict::Malformed;
             } else if (key == "model-sample") {
                 seen = &seen_sample;
-                if (!text_ok(val)) return false;
+                if (!text_ok(val)) return Verdict::Malformed;
                 m.model_sample = val;
             } else if (key == "runs") {
                 seen = &seen_runs;
-                if (!parse_u64(val, m.runs)) return false;
+                if (!parse_u64(val, m.runs)) return Verdict::Malformed;
             } else if (key == "updated") {
                 seen = &seen_updated;
-                if (!parse_u64(val, m.updated)) return false;
+                if (!parse_u64(val, m.updated)) return Verdict::Malformed;
+            } else if (key == "rows-seen") {
+                if (seen_rows) return Verdict::Malformed;
+                seen_rows = true;
+                if (!parse_u64(val, m.rows_seen)) return Verdict::Malformed;
+                continue;  // optional: a file from before the key existed simply has none
             } else {
-                return false;  // a key this schema does not name
+                return Verdict::Malformed;  // a key this schema does not name
             }
-            if (*seen) return false;  // a duplicate key is a malformed file
+            if (*seen) return Verdict::Malformed;  // a duplicate key is a malformed file
             *seen = true;
             continue;
         }
 
         // records
-        if (records >= Map::kMaxEntries) return false;  // refuse, never truncate
+        if (records >= Map::kMaxEntries) return Verdict::Malformed;  // refuse, never truncate
         Entry e;
-        if (!parse_record(line, e)) return false;
+        if (!parse_record(line, e)) return Verdict::Malformed;
         m.entries.push_back(e);
         ++records;
         if (nl == text.size()) break;
     }
 
-    if (!have_header || !have_columns) return false;
-    if (!(seen_bytes && seen_arch && seen_layer && seen_expert && seen_routed && seen_sample && seen_runs &&
-          seen_updated))
-        return false;
+    if (!have_header || !have_columns) return Verdict::Malformed;
+    // model-sample is optional so a file written before the key existed still reads; the identity check then
+    // treats a missing sample as "unknown", which same_model() accepts.
+    if (!(seen_bytes && seen_arch && seen_layer && seen_expert && seen_routed && seen_runs && seen_updated))
+        return Verdict::Malformed;
 
     sanitize(m);
     out = std::move(m);
-    return true;
+    return Verdict::Ok;
+}
+
+bool decode(const std::string& text, Map& out) { return decode_why(text, out) == Verdict::Ok; }
+
+const char* verdict_line(Verdict v) {
+    switch (v) {
+        case Verdict::Ok: return "heat map: accepted";
+        case Verdict::Malformed: return "heat map: not a heat map, ignored";
+        case Verdict::NewerSchema: return "heat map: newer schema than this build reads, ignored";
+        case Verdict::OtherModel: return "heat map: another model, ignored";
+        case Verdict::NoRows: return "heat map: read, no survivable row, ignored";
+    }
+    return "heat map: ignored";
+}
+
+Verdict load(const std::string& text, unsigned long long model_bytes, const std::string& arch,
+             const std::string& sample, unsigned long long rows_now, Map& out) {
+    Map m;
+    const Verdict v = decode_why(text, m);
+    if (v != Verdict::Ok) return v;
+    if (!same_model(m, model_bytes, arch, sample)) return Verdict::OtherModel;
+    // the file's heat was written rows_seen rows into that run; decay it by the rows since, so a stale file
+    // starts the cache colder than a fresh one instead of seeding it with yesterday's ranking.
+    if (rows_now > m.rows_seen) decay(m, rows_now - m.rows_seen);
+    if (m.entries.empty()) return Verdict::NoRows;
+    out = std::move(m);
+    return Verdict::Ok;
 }
 
 bool same_model(const Map& m, unsigned long long model_bytes, const std::string& arch,
                 const std::string& sample) {
-    return m.model_bytes == model_bytes && m.model_arch == arch && m.model_sample == sample;
+    if (m.model_bytes != model_bytes || m.model_arch != arch) return false;
+    // a file with no sample line predates the key; accept it rather than stranding an older map
+    if (!m.model_sample.empty() && m.model_sample != sample) return false;
+    return true;
 }
 
 int sanitize(Map& m) {
@@ -360,5 +409,135 @@ int trim(Map& m, int max_entries) {
 }
 
 int trim(Map& m) { return trim(m, Map::kMaxEntries); }
+
+std::vector<Key> top_entries(const Map& m, std::size_t n) {
+    std::vector<Key> keys;
+    if (n == 0) return keys;
+    std::vector<const Entry*> rows;
+    rows.reserve(m.entries.size());
+    for (const Entry& e : m.entries) rows.push_back(&e);
+    std::stable_sort(rows.begin(), rows.end(), [](const Entry* a, const Entry* b) {
+        if (a->heat != b->heat) return a->heat > b->heat;
+        if (a->layer != b->layer) return a->layer < b->layer;
+        return a->expert < b->expert;
+    });
+    const std::size_t take = n < rows.size() ? n : rows.size();
+    keys.reserve(take);
+    for (std::size_t i = 0; i < take; ++i) keys.push_back(Key{rows[i]->layer, rows[i]->expert});
+    return keys;
+}
+
+std::size_t Map::top_256_overlap(const Map& other) const {
+    std::vector<Key> a = top_entries(*this, kTopOverlap);
+    std::vector<Key> b = top_entries(other, kTopOverlap);
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    // both maps are one row per (layer, expert), so a plain intersection counts shared pairs once
+    std::size_t shared = 0;
+    std::size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] == b[j]) {
+            ++shared;
+            ++i;
+            ++j;
+        } else if (a[i] < b[j]) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return shared;
+}
+
+void decay(Map& m, unsigned long long rows, double half_life_rows) {
+    if (rows == 0 || !(half_life_rows > 0.0)) return;
+    const double f = std::exp(-static_cast<double>(rows) / half_life_rows);
+    if (!std::isfinite(f)) return;
+    const double top = static_cast<double>(std::numeric_limits<float>::max());
+    for (Entry& e : m.entries) {
+        const double h = static_cast<double>(e.heat) * f;
+        e.heat = h > top ? std::numeric_limits<float>::max() : static_cast<float>(h);
+        if (!(e.heat > 0.f)) e.heat = 0.f;  // a decayed-to-zero row stays zero, never a denormal below it
+    }
+}
+
+namespace {
+
+// (layer, expert) packed into one key for the merge's index: both are non-negative ints.
+unsigned long long merge_key(const Entry& e) {
+    return (static_cast<unsigned long long>(static_cast<unsigned int>(e.layer)) << 32) |
+           static_cast<unsigned int>(e.expert);
+}
+
+}  // namespace
+
+int merge(Map& dst, const Map& src, unsigned long long rows, double half_life_rows) {
+    decay(dst, rows, half_life_rows);
+    Map s = src;
+    decay(s, rows, half_life_rows);
+
+    std::unordered_map<unsigned long long, std::size_t> at;
+    at.reserve(dst.entries.size() * 2 + 8);
+    for (std::size_t i = 0; i < dst.entries.size(); ++i) at[merge_key(dst.entries[i])] = i;
+
+    const unsigned long long visits_top = std::numeric_limits<unsigned int>::max();
+    int added = 0;
+    for (const Entry& e : s.entries) {
+        auto it = at.find(merge_key(e));
+        if (it == at.end()) {
+            at[merge_key(e)] = dst.entries.size();
+            dst.entries.push_back(e);
+            ++added;
+            continue;
+        }
+        Entry& d = dst.entries[it->second];
+        // the hotter heat wins; an equal heat goes to the row seen more often, so a stale high-heat row cannot
+        // outrank one that earned the same heat across more visits
+        const bool src_wins = e.heat > d.heat || (e.heat == d.heat && e.visits > d.visits);
+        const unsigned long long visits = static_cast<unsigned long long>(d.visits) + e.visits;
+        const unsigned long long last = d.last_seen > e.last_seen ? d.last_seen : e.last_seen;
+        if (src_wins) d = e;  // keep the winning row's tier and last_seen
+        d.visits = visits > visits_top ? static_cast<unsigned int>(visits_top) : static_cast<unsigned int>(visits);
+        d.last_seen = last;
+    }
+
+    std::sort(dst.entries.begin(), dst.entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    return added;
+}
+
+bool save(const std::string& path, const Map& m) {
+    std::string text;
+    if (!encode(m, text)) {
+        std::fprintf(stderr, "hyper: heat map: not written, the map did not encode (%s)\n", path.c_str());
+        return false;
+    }
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = hyper::platform::fopen_utf8(tmp.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "hyper: heat map: cannot write %s\n", tmp.c_str());
+        return false;
+    }
+    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (std::fflush(f) != 0) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (ok) {
+#if defined(_WIN32)
+        std::wstring wt, wf;
+        ok = hyper::platform::path_wide_utf8(tmp, wt) && hyper::platform::path_wide_utf8(path, wf) &&
+             MoveFileExW(wt.c_str(), wf.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+        ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+    }
+    if (!ok) {
+        std::remove(tmp.c_str());
+        std::fprintf(stderr, "hyper: heat map: not written, %s\n", path.c_str());
+        return false;
+    }
+    return true;
+}
 
 }  // namespace hyper::expert_brain

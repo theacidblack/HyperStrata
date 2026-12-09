@@ -224,6 +224,8 @@ public:
     // from the start after a restore.
     struct Saved {
         uint64_t row_bytes, state_bytes, tokens, prompt, marks, piece_rows;
+        uint64_t idx_basis;   ///< the indexer cache's basis (QSA: 0 unrotated, 1 rotated); a file without the
+                              ///< field is read as 0, which is what the cache was before the rotation arm
     };
     /// What save() writes for the conversation as it stands; 0: the engine holds none.
     uint64_t save_bytes() const {
@@ -240,7 +242,8 @@ public:
         const int64_t n = len(s);
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
         const int64_t per = std::max<int64_t>((int64_t) (piece / std::max<size_t>(row, 1)), 1);
-        const Saved head{row, state, (uint64_t) n, (uint64_t) s.prompt, marks_saved(s), (uint64_t) per};
+        const Saved head{row, state, (uint64_t) n, (uint64_t) s.prompt, marks_saved(s), (uint64_t) per,
+                         (uint64_t) e_.indexer_basis()};
         const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[std::max((size_t) per * row, state)]);
         if (n < 1 || !buf || !put(&head, sizeof head) || !put(s.seq.data(), (size_t) n * 4)) return false;
         for (size_t k = first_saved(s); k < s.marks.size(); ++k) {
@@ -419,12 +422,39 @@ private:
     template<class Get>
     Restored read_start(uint64_t bytes, int64_t most, size_t piece, Get&& get, Saved& head, Slot& in) {
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
-        if (bytes < sizeof head || !get(&head, sizeof head) || head.row_bytes != row || head.state_bytes != state ||
-            head.tokens == 0 || head.tokens > (uint64_t) most || head.prompt > head.tokens || head.marks == 0 ||
-            head.marks > 64 || head.piece_rows == 0 ||
-            head.piece_rows > std::max<uint64_t>(piece / std::max<size_t>(row, 1), 1) ||
-            bytes != sizeof head + head.tokens * 4 + head.marks * (8 + state) + head.tokens * row)
+        // A session file's header has carried six fields since it shipped.  The seventh, the indexer cache's
+        // basis, came with HYPER_QWEN4_IDX_ROTATE: a file written before it has the six-field header, and the
+        // byte total says which form this is (the new header is exactly eight bytes longer).  No field is
+        // basis 0, the basis every cache had before the arm existed.
+        constexpr size_t kLegacyHead = 6 * sizeof(uint64_t);
+        uint64_t f[6] = {};
+        head = Saved{};
+        if (bytes < kLegacyHead || !get(f, kLegacyHead)) return Restored::other;
+        head.row_bytes = f[0], head.state_bytes = f[1], head.tokens = f[2];
+        head.prompt = f[3], head.marks = f[4], head.piece_rows = f[5];
+        if (head.row_bytes != row || head.state_bytes != state || head.tokens == 0 ||
+            head.tokens > (uint64_t) most || head.prompt > head.tokens || head.marks == 0 || head.marks > 64 ||
+            head.piece_rows == 0 ||
+            head.piece_rows > std::max<uint64_t>(piece / std::max<size_t>(row, 1), 1))
             return Restored::other;
+        const uint64_t rest = head.tokens * 4 + head.marks * (8 + state) + head.tokens * row;
+        if (bytes == (uint64_t) kLegacyHead + rest) {
+            head.idx_basis = 0;   // unversioned: the cache predates the rotation arm
+        } else if (bytes != (uint64_t) sizeof head + rest || !get(&head.idx_basis, 8)) {
+            return Restored::other;
+        }
+        // The cache is only read in the basis it was written in.  A file from another basis is not corrupt:
+        // it is left unread (nothing of the tokens, states or rows is fetched), one line names both bases, and
+        // the prompt is read again from its first token.  Mixing the two bases would score the wrong blocks.
+        if ((uint64_t) e_.indexer_basis() != head.idx_basis) {
+            FILE* log = o_.log ? o_.log : stderr;
+            std::fprintf(log,
+                         "hyper: session indexer cache basis %llu (%s) in the file, %d (%s) in this run: "
+                         "the cache is not read; the prompt is read again\n",
+                         (unsigned long long) head.idx_basis, head.idx_basis == 1 ? "rotated" : "unrotated",
+                         e_.indexer_basis(), e_.indexer_basis() == 1 ? "rotated" : "unrotated");
+            return Restored::other;
+        }
         const int64_t n = (int64_t) head.tokens;
         try {
             in.seq.resize((size_t) n);

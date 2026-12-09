@@ -6,11 +6,13 @@
 // never has to understand a tier and this reader never edits the profile.
 //
 // The file is a versioned text form, one record a line, so a person can read it and a diff shows what moved.
-// This module is pure logic: encode a Map to a string and decode a string to a Map.  The caller owns every
-// path and every byte on disk; nothing here opens a file, asks the card or knows the model.
+// Encoding and decoding stay pure string work.  The one place this module touches disk is save(), which writes
+// a temp file and renames it over the target so a crash mid-write never leaves half a map; load() reads no file
+// either.  Nothing here asks the card or knows the model.
 #ifndef HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP
 #define HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -29,17 +31,47 @@ struct Entry {
 
 enum class Tier : unsigned char { Out = 0, Predict = 1, Buffer = 2, Working = 3, Corpus = 4 };
 
+/// The (layer, expert) pair a preload hook asks for, without the scoring fields around it.
+struct Key {
+    int layer = 0;
+    int expert = 0;
+    bool operator<(const Key& o) const { return layer != o.layer ? layer < o.layer : expert < o.expert; }
+    bool operator==(const Key& o) const { return layer == o.layer && expert == o.expert; }
+};
+
+/// Why a text form was refused.  `verdict_line()` is the one line a caller may print; the engine starts cold on
+/// any value but Ok, so a file it cannot trust never seeds the cache.
+enum class Verdict {
+    Ok = 0,
+    Malformed = 1,    // not this shape, a bad field, or a record past the cap
+    NewerSchema = 2,  // written by a later build whose schema this one does not know
+    OtherModel = 3,   // a different GGUF (bytes, arch or sample)
+    NoRows = 4,       // readable and this model, but nothing survivable in it
+};
+
+const char* verdict_line(Verdict v);
+
 struct Map {
     static constexpr int kSchema = 1;
     static constexpr int kMaxEntries = 10240;
+    static constexpr int kTopOverlap = 256;
+    // Decay rows a heat is halved by, the file's own half-life.  A policy constant, not a measurement: a row
+    // not routed for this many written rows keeps half its heat.
+    static constexpr double kHalfLifeRows = 16384.0;
+    int version = kSchema;  // the schema the text declares; encode refuses a value this build does not know
     // identity, so a file for another GGUF is ignored rather than trusted
     unsigned long long model_bytes = 0;
     int n_layer = 0, n_expert = 0, n_routed = 0;
     std::string model_sample;  // the engine's 12 MiB sample hash, text
     std::string model_arch;    // e.g. "qwen4exp"
-    unsigned long long runs = 0;     // how many launches wrote this file
-    unsigned long long updated = 0;  // unix seconds
-    std::vector<Entry> entries;      // at most kMaxEntries, sorted by (layer, expert)
+    unsigned long long runs = 0;       // how many launches wrote this file
+    unsigned long long updated = 0;    // unix seconds
+    unsigned long long rows_seen = 0;  // the written-token clock when this map was written (0 = unknown, old file)
+    std::vector<Entry> entries;        // at most kMaxEntries, sorted by (layer, expert)
+
+    /// How many (layer, expert) pairs both this map's top kTopOverlap and other's top kTopOverlap hold, the
+    /// "second launch" measurement hook: a stable map keeps most of its hot set, a cold one shares little.
+    std::size_t top_256_overlap(const Map& other) const;
 };
 
 /// Serialise to the versioned text form.  False when the map cannot be written: more than kMaxEntries rows,
@@ -50,12 +82,41 @@ bool encode(const Map& m, std::string& out);
 
 /// Parse the text form.  False on any line it cannot parse, on an unknown schema, on a missing identity key,
 /// on a bad identity number, on a tier outside 0-4, and on a file naming more than kMaxEntries records (a
-/// refusal, never a silent truncation).  Blank lines are skipped.  A decoded map is sanitized.
+/// refusal, never a silent truncation).  Blank lines are skipped.  A decoded map is sanitized.  A missing
+/// `model-sample` line and a missing `rows-seen` line are accepted, so a file from before those keys existed
+/// stays readable.
 bool decode(const std::string& text, Map& out);
 
-/// True when the map was written for this GGUF: bytes, arch and sample all match.
+/// The same parse, naming the refusal for the caller's one log line.  decode() is this with Verdict::Ok only.
+Verdict decode_why(const std::string& text, Map& out);
+
+/// Read a text form for this exact GGUF, then decay every heat by the rows seen since the file was written
+/// (rows_now - rows_seen).  Returns OtherModel when the sample, arch or byte count differs; out is untouched
+/// on any refusal.  The caller prints verdict_line() once and starts cold.
+Verdict load(const std::string& text, unsigned long long model_bytes, const std::string& arch,
+             const std::string& sample, unsigned long long rows_now, Map& out);
+
+/// True when the map was written for this GGUF: bytes and arch must match; the sample must match when the
+/// file carries one (an old file with no sample line is accepted).
 bool same_model(const Map& m, unsigned long long model_bytes, const std::string& arch,
                 const std::string& sample);
+
+/// The n highest-heat (layer, expert) pairs, hottest first.  Ties on heat keep the lower (layer, expert), so the
+/// order is the same on every run; fewer than n when the map is smaller.  The engine seeds its cache from this.
+std::vector<Key> top_entries(const Map& m, std::size_t n);
+
+/// One decay step: heat *= exp(-rows / half_life_rows), in double and clamped back to a finite float.  Zero rows
+/// or a non-positive half-life leaves every heat exactly as it was.
+void decay(Map& m, unsigned long long rows, double half_life_rows = Map::kHalfLifeRows);
+
+/// Merge src into dst and return how many rows dst gained.  Both sides decay by `rows` first, then one row per
+/// (layer, expert): the hotter heat wins, and an equal heat goes to the row with more visits; visits add, the
+/// later last_seen wins, and the winner's tier survives.  The result is sorted by (layer, expert).
+int merge(Map& dst, const Map& src, unsigned long long rows, double half_life_rows = Map::kHalfLifeRows);
+
+/// Write the map atomically: `<path>.tmp`, flush and close, then rename over the target.  Never throws; a
+/// failure prints one line to stderr, removes the temp file and returns false.
+bool save(const std::string& path, const Map& m);
 
 /// Sanitize, sort by (layer, expert) and drop the lowest-heat rows beyond kMaxEntries.  Ties in heat keep the
 /// lower (layer, expert).  Returns how many rows were dropped.

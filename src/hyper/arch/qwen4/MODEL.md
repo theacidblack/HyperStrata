@@ -6,8 +6,8 @@ porting anything in this unit: the numbers decide what is fast and what is impos
 
 Sources, all read on 2026-12-08:
 `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf` metadata and tensor table,
-`model/qwen4_layout.hpp` (the reader and its refusals), `qwen4.hpp` (the tensor map),
-`model/qwen4.cpp` (the block graph), `attention/qwen4_qsa.hpp`, `gdn/qwen4_gdn.hpp`,
+`model/qwen4_layout.hpp` (the reader and its refusals), `qwen4.hpp` (the tensor map), `model/` (the block graph: `qwen4.cpp`, `block.cpp`,
+`attend.cpp`, `loader.cpp`), `attention/qwen4_qsa.hpp`, `gdn/qwen4_gdn.hpp`,
 `hyper_connections/qwen4_hc.hpp`, `ple/qwen4_ple.hpp`, `drafter/qwen4_mtp.hpp`.
 
 ## 1. Identity
@@ -222,9 +222,13 @@ projection. The top 512 complete blocks (2,048 tokens) are kept plus the trailin
 block. Below 2,049 positions every block is selected, which is why an indexer bug hides on short
 prompts.
 
-Only the q4_0 KV cache has the fused sparse kernel. q8_0 and fp16 are refused by name above the
-2,048-token budget. The indexer cache is one raw and one pooled row a token a layer and belongs to
-a saved conversation.
+Every KV format has both attention arms: a sparse mask kernel and a tiled flash
+kernel, the silent arm and the split arm, over q4_0, q8_0 and f16
+(`attention/qwen4_attend_mask.cu` and `attention/qwen4_attend_flash.cuh`). Above
+the 2,048-token budget the engine runs the sparse arm for the run's format; no
+format is refused for lacking a sparse kernel. The indexer cache keeps one raw
+key a token and one pooled key a 4-token block, a layer, and belongs to a saved
+conversation.
 
 ## 8. GDN: the 30 delta-net blocks
 
@@ -254,9 +258,11 @@ offset, so no two rows share a 4,096-byte page: 9.6 pages a token, about 39 KiB 
 usable bytes. Warm, that is a memcpy under 0.2 ms; cold, a page was measured at 197 us and the
 gather runs on the compute thread, which is the only case where it matters (up to ~1.9 ms a token).
 
-The log line labelled `ple: ... ms/token` is the whole model wall divided by tokens, not PLE time
-(`main.cpp` sets `ple_ms = prompt_ms + decode_ms`; `ple_request_line()` divides that by
-`read + produced`). Do not quote it as a PLE cost.
+The `PLE io: ...` line is one window's own delta: tokens, bytes, B/token, page reads, hits and misses all
+cover the same span, and the window closes where those counters are taken (every 64 decode tokens, or once a
+prompt call). The `ple: ... B/token` request line divides that same reader byte count by the request's tokens;
+both are bytes, never a clock. The old form printed cumulative counters beside a per-window byte count and a
+request wall under an `ms/token` label; neither is a PLE cost, and both are gone.
 
 ## 11. MTP head
 
@@ -278,7 +284,7 @@ Arithmetic over the tensor table, not a measurement. It is what the engine has t
 | MTP block, one expert | 2.06 MiB |
 | **total, every expert missing** | **3,377.75 MiB** |
 | same, KV q4_0 at 131,072 | + 396.0 MiB resident, +3,168 B a token |
-| indexer cache at 131,072 | 198.0 MiB resident, +1,584 B a token |
+| indexer cache at 131,072, q4_0 (11 layers: 72 raw + 18 pooled) | 123.75 MiB resident, +990 B a token (q8_0 233.75 MiB / 1,870; f16 440 MiB / 3,520) |
 
 Compute is not the constraint: about 2.92 GMAC = 5.83 GFLOP a token at 8 experts, which is a few
 percent of the card's throughput at any rate above 30 t/s. The engine is byte-bound:

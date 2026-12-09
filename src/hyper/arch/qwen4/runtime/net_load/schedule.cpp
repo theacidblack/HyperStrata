@@ -8,11 +8,13 @@
 #include "runtime/net_load/schedule.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace hyper::net_load {
 namespace {
 
 constexpr int kNoSlot = -1;
+constexpr long long kRetuneTokens = 256;
 
 // A refused lookup returns this; it is const so a caller can never write through it.
 const Transfer& missing_transfer() {
@@ -22,10 +24,130 @@ const Transfer& missing_transfer() {
 
 }  // namespace
 
+double cost_ms(unsigned long long bytes, Direction dir, const Link& link) {
+    double bps = 0.0;
+    switch (dir) {
+        case Direction::H2d: bps = link.h2d_bps; break;
+        case Direction::D2h: bps = link.d2h_bps; break;
+        case Direction::Nvme: bps = link.nvme_bps; break;
+    }
+    // An unmeasured lane is modelled as free rather than infinite cost, matching
+    // duration_of(): the caller treats zero as "this window is meaningless".
+    if (bps <= 0.0) return 0.0;
+    return static_cast<double>(bytes) / bps * 1000.0;
+}
+
 Scheduler::Scheduler(double bytes_per_ms) : bytes_per_ms_(bytes_per_ms) {
     transfers_.reserve(static_cast<std::size_t>(kCapacity));
     order_.reserve(static_cast<std::size_t>(kCapacity));
+    saved_transfers_.reserve(static_cast<std::size_t>(kCapacity));
+    saved_order_.reserve(static_cast<std::size_t>(kCapacity));
+    // Until warm-up calibration measures the lanes, model H2D and D2H as the lane
+    // the constructor was given; NVMe stays unknown so it costs nothing.
+    link_.h2d_bps = bytes_per_ms * 1000.0;
+    link_.d2h_bps = bytes_per_ms * 1000.0;
 }
+
+Direction Scheduler::dir_for(TransferClass cls) {
+    // A mandatory copy and a warm copy both ride H2D; a guess is a disk read first.
+    return cls == TransferClass::Guess ? Direction::Nvme : Direction::H2d;
+}
+
+int Scheduler::cap(TransferClass cls) {
+    switch (cls) {
+        case TransferClass::Mandatory: return 4;  // expert pool: 4 layers
+        case TransferClass::Warm: return 2;       // KV: 2 layers
+        case TransferClass::Guess: return 1;      // drafter: 1 layer
+    }
+    return 1;
+}
+
+double Scheduler::predict_ms(unsigned long long bytes, Direction dir) const {
+    return cost_ms(bytes, dir, link_);
+}
+
+int Scheduler::predict_layers(unsigned long long bytes, Direction dir) const {
+    if (layer_ms_ <= 0.0) return 0;
+    const double layers = predict_ms(bytes, dir) / layer_ms_;
+    return static_cast<int>(std::ceil(layers));
+}
+
+void Scheduler::calibrate(const Link& link, double layer_ms) {
+    link_ = link;
+    if (layer_ms > 0.0) layer_ms_ = layer_ms;
+}
+
+double Scheduler::layer_ms() const { return layer_ms_; }
+
+void Scheduler::set_prefetch_bytes(unsigned long long bytes) {
+    prefetch_bytes_ = bytes;
+}
+
+unsigned long long Scheduler::prefetch_bytes() const { return prefetch_bytes_; }
+
+bool Scheduler::retune(long long token_count) {
+    // The scheduler never counts tokens.  The caller says how many it has seen; a
+    // retune inside the 256-token window is a no-op, so a per-token caller cannot
+    // make the EWMA chase noise.
+    if (last_retune_tokens_ >= 0 && token_count - last_retune_tokens_ < kRetuneTokens)
+        return false;
+
+    const double sample = static_cast<double>(predict_layers(prefetch_bytes_, Direction::H2d));
+    if (last_retune_tokens_ < 0) {
+        prefetch_layers_ = sample;
+    } else {
+        prefetch_layers_ = retune_alpha_ * sample + (1.0 - retune_alpha_) * prefetch_layers_;
+    }
+    last_retune_tokens_ = token_count;
+    return true;
+}
+
+double Scheduler::prefetch_layers() const { return prefetch_layers_; }
+
+double Scheduler::late_feedback() const {
+    const long long attempts = static_cast<long long>(issued_window_) +
+                               static_cast<long long>(dropped_late_window_);
+    if (attempts <= 0) return 0.0;
+    const double pressure =
+        static_cast<double>(dropped_late_window_) / static_cast<double>(attempts);
+    if (pressure < 0.0) return 0.0;
+    if (pressure > 1.0) return 1.0;
+    return pressure;
+}
+
+void Scheduler::begin_window(double now_ms) {
+    // Nested begin_window() is a caller bug; keep the outer snapshot rather than
+    // losing it, and refresh only the clock.
+    if (!window_open_) {
+        saved_transfers_ = transfers_;
+        saved_order_ = order_;
+        saved_stats_ = stats_;
+        saved_issued_window_ = issued_window_;
+        saved_dropped_late_window_ = dropped_late_window_;
+        window_open_ = true;
+    }
+    window_now_ms_ = now_ms;
+}
+
+void Scheduler::commit() {
+    window_open_ = false;
+    saved_transfers_.clear();
+    saved_order_.clear();
+}
+
+void Scheduler::abort() {
+    if (!window_open_) return;
+    transfers_ = saved_transfers_;
+    order_ = saved_order_;
+    stats_ = saved_stats_;
+    issued_window_ = saved_issued_window_;
+    dropped_late_window_ = saved_dropped_late_window_;
+    window_open_ = false;
+    saved_transfers_.clear();
+    saved_order_.clear();
+}
+
+bool Scheduler::window_open() const { return window_open_; }
 
 int Scheduler::add(const Transfer& t) {
     if (static_cast<int>(transfers_.size()) >= kCapacity) return kNoSlot;
@@ -42,6 +164,36 @@ int Scheduler::size() const {
     return static_cast<int>(transfers_.size());
 }
 
+AddResult Scheduler::add_checked(const Transfer& t, double now_ms) {
+    if (static_cast<int>(transfers_.size()) >= kCapacity) return AddResult::DroppedFull;
+
+    // A copy whose lead is further ahead than its class may plan is refused by the
+    // cap before anything else.  The lead is in layers, the same unit as cap().
+    if (layer_ms_ > 0.0) {
+        const double lead_layers = (t.deadline_ms - now_ms) / layer_ms_;
+        if (lead_layers > static_cast<double>(cap(t.cls))) {
+            ++stats_.dropped;
+            ++stats_.dropped_cap;
+            return AddResult::DroppedCap;
+        }
+    }
+
+    // A copy that cannot finish before its deadline on the modelled lane is not
+    // issued.  Start at the later of now and the address-ready time.
+    const double start = t.ready_ms > now_ms ? t.ready_ms : now_ms;
+    const double done = start + predict_ms(t.size, dir_for(t.cls));
+    if (done > t.deadline_ms) {
+        ++stats_.dropped;
+        ++dropped_late_window_;
+        return AddResult::DroppedLate;
+    }
+
+    const int index = add(t);
+    if (index < 0) return AddResult::DroppedFull;
+    ++issued_window_;
+    return AddResult::Issued;
+}
+
 const Transfer& Scheduler::at(int index) const {
     if (index < 0 || index >= size()) return missing_transfer();
     return transfers_[static_cast<std::size_t>(index)];
@@ -55,6 +207,13 @@ void Scheduler::reset() {
     transfers_.clear();
     order_.clear();
     stats_ = SchedulerStats{};
+    issued_window_ = 0;
+    dropped_late_window_ = 0;
+    if (window_open_) {
+        saved_transfers_.clear();
+        saved_order_.clear();
+        window_open_ = false;
+    }
 }
 
 void Scheduler::set_safety_fraction(double f) {
@@ -67,6 +226,12 @@ void Scheduler::set_safety_fraction(double f) {
 
 void Scheduler::set_bandwidth(double bytes_per_ms) {
     bytes_per_ms_ = bytes_per_ms;
+    // The caller just measured the H2D lane; keep the transfer model on the same
+    // number the planner uses.  A later calibrate() overrides all three lanes.
+    if (link_.h2d_bps <= 0.0 || link_.h2d_bps == link_.d2h_bps) {
+        link_.h2d_bps = bytes_per_ms * 1000.0;
+        link_.d2h_bps = bytes_per_ms * 1000.0;
+    }
 }
 
 double Scheduler::duration_of(const Transfer& t) const {

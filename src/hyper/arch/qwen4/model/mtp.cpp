@@ -1,0 +1,164 @@
+// src/hyper/arch/qwen4/model/mtp.cpp - Qwen4-35B-A3B: the MTP drafter block path.
+//
+// Block 40's input projection, the kept rows, one guess a step and the batched attention branch.
+// Split out of model/qwen4.cpp with every body verbatim (owner order 2026-12-09).
+
+#include "qwen4.hpp"
+
+#include "model/geometry.hpp"
+#include "kernels/gdn/gdn_mma.hpp"
+#include "gdn/qwen4_gdn.hpp"
+#include "hyper_connections/qwen4_hc.hpp"
+#include "hyper_connections/qwen4_hc2.hpp"
+#include "qwen4_math.hpp"
+#include "qwen4_meta.hpp"
+#include "drafter/qwen4_mtp.hpp"
+#include "experts/qwen4_shexp.hpp"
+#include "ple/qwen4_ple.hpp"
+#include "ple/qwen4_ple_block.hpp"
+#include "attention/qwen4_attend_mask.hpp"
+#include "attention/qwen4_attend_flash.hpp"
+#include "attention/qwen4_qsa.hpp"
+#include "qwen4_profile.hpp"
+
+#include "runtime/runtime.hpp"
+#include "kernels/misc/kernels.hpp"
+#include "kernels/native/native_mmvq.hpp"
+
+#include "ggml.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace hyper {
+
+// Block 40's input for n rows.  The token embedding goes through enorm; the trunk's four-stream residual goes
+// through hnorm (one gamma a stream); the two sit side by side and nextn.eh_proj turns each concatenation into
+// one 2048-wide stream.  Chunked so the concatenation buffer is kMtpChunk rows, not a call's.
+void Qwen4::mtp_input(const int32_t* tokens, int64_t base_row, int n, const float* h4, bool store_only) {
+    if (n <= 0) return;
+    Block& B = blocks_[(size_t) n_layer_];
+    const int e = n_embd_, hc = shape_.hc;
+    const size_t hce = (size_t) hc * (size_t) e;
+    if (!B.nextn_eh_proj.p) throw std::logic_error("qwen4exp: block 40's nextn tensors are not loaded");
+    if (mtp_hr_ == nullptr) throw std::logic_error("qwen4exp: the drafter's pinned input is not allocated");
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    }
+    for (int off = 0; off < n; off += kMtpChunk) {
+        const int m = std::min(kMtpChunk, n - off);
+        // The previous chunk or draft() call may still be reading this pinned buffer: wait before overwriting it.
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        for (int r = 0; r < m; ++r) input(tokens[off + r], base_row + off + r, mtp_hr_ + (size_t) r * e);
+        copy2(mtp_hr_, mtp_cur_, m * e, nullptr, nullptr, 0, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        rms_norm(mtp_cur_, fp(B.nextn_enorm), mtp_en_, e, m, rms_eps_, st_, e);
+        qwen4::hc_norm(h4 + (size_t) off * hce, fp(B.nextn_hnorm), mtp_hn_, hc, e, m, rms_eps_, st_);
+        qwen4::mtp_pack(mtp_en_, mtp_hn_, mtp_cat_, e, hc, m, st_);
+        lin(B.nextn_eh_proj, mtp_cat_, mtp_x_, m * hc);
+        if (!store_only) continue;
+        // The prefix a later guess attends: the row's key and value, from the block's own attn read.
+        hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, m, xq_);
+        attn_store(B, base_row + off, m);
+        // Block 40's indexer sees every trunk row exactly as its KV does.  Without this its pool would hold only
+        // the rows a guess wrote, and a sparse selection above kQsaSparseAbove would score blocks it never got.
+        if (qwen4::mtp_qsa_enabled()) {
+            idx_store_keys(B, base_row + off, m);
+            idx_pool(B, base_row + off, m);
+        }
+    }
+}
+
+// The rows block 40 keeps for tokens [first, n) of a call that has run.  The base's version conditions on the
+// final mixer's 2048-wide output; block 40 needs the trunk's four-stream residual, kept by output_rows().
+void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
+    const size_t e = (size_t) n_embd_;
+    const size_t hce = (size_t) shape_.hc * e;
+    if (block_layer_ && first < n && mtp_h_ != nullptr && first < mtp_rows_) {
+        const int rows = std::min(n, mtp_rows_) - first;
+        mtp_input(tokens + first, pos_ + first, rows, mtp_h_ + (size_t) first * hce, true);
+    }
+    // A rejected guess's residual was not kept, so it must not seed the next round's first guess.
+    mtp_rows_ = std::min(mtp_rows_, n);
+    copy2(hn_ + (size_t) n * e, hn_, (int) e, nullptr, nullptr, 0, st_);
+    ahead_pos_ = -1;
+}
+
+// One token through block 40 at pos() + i, its guess picked from the shared output head.  The first guess
+// conditions on the trunk residual the last call left; the guesses after it condition on the block's own
+// four-stream state, as the base's single-stream path conditions on its own output.
+void Qwen4::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const int e = n_embd_, hc = shape_.hc;
+    const size_t hce = (size_t) hc * (size_t) e;
+    if (mtp_x_ == nullptr || mtp_own_ == nullptr)
+        throw std::logic_error("qwen4exp: draft_step was called without the drafter's scratch (--no-draft?)");
+    const int64_t pos = pos_ + i;
+    const float* h4 = nullptr;
+    if (i == 0) {
+        if (mtp_rows_ <= 0) throw std::logic_error("qwen4exp: the draft block has no trunk residual to read");
+        h4 = mtp_h_ + (size_t) (mtp_rows_ - 1) * hce;
+    } else {
+        h4 = mtp_own_;
+    }
+    mtp_input(&token, pos, 1, h4, false);
+    block_attend(pos, 1);
+    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1, xq_);
+    if (!batched(L, 1)) moe_router(L, 1);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, 1);
+    tok_ = nullptr;   // a guess's row has no token of the sequence
+    // A guessed row must not teach the shared expert policy: hold it for this MoE call only.
+    struct PolicyHold {
+        bool& hold;
+        bool was;
+        ~PolicyHold() { hold = was; }
+    } policy_hold{spec_hold_, spec_hold_};
+    spec_hold_ = true;
+    const bool expert_added = moe(L, n_layer_, 1);
+    spec_hold_ = policy_hold.was;
+    if (expert_added) moe_add(1);
+    qwen4::hc_combine(mtp_x_, fo_, hc_b_ffn_, hc, e, 1, st_);
+    // The block's own head mixer (nextn.hc_head_*), no inject: the analogue of the trunk's final mixer.
+    hc_mix(mtp_x_, B.nextn_hc_norm, B.nextn_hc_down, B.nextn_hc_up, nullptr, xn_, 1);
+    Dev head = output_;   // the matrix's first rows are the common tokens'
+    head.n_out = draft_rows();
+    lin(head, xn_, logits_, 1);
+    finish_logits(logits_, 1);
+    // The block's four-stream state for the next guess of this round.
+    ck(cudaMemcpyAsync(mtp_own_, mtp_x_, hce * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+       "qwen4 mtp state");
+}
+
+// Block 40's attention branch for n rows, the batched form of the stage draft_step() runs for one.  mtp_x_ holds
+// the block's input rows (mtp_input() leaves one hc * n_embd four-stream residual a row): hc_mix reads them to the
+// branch input, attn() attends the block's own KV and indexer caches at pos .. pos+n-1, and hc_combine writes the
+// branch back into mtp_x_.  attn() applies the same rule here as for a trunk attention layer, so block 40 stays
+// dense below the QSA budget and sparse above it.  The MoE, the nextn.hc_head mixer and the logits stay a row at
+// a time in draft_step(): the engine's batch draft hook is still the single-stream nextn path, so a batched guess
+// is not wired end to end yet.
+void Qwen4::block_attend(int64_t pos, int n) {
+    if (n <= 0) return;
+    if (mtp_x_ == nullptr)
+        throw std::logic_error("qwen4exp: block_attend was called without the drafter's scratch (--no-draft?)");
+    Block& B = blocks_[(size_t) n_layer_];
+    const int hc = shape_.hc, e = n_embd_;
+    hc_mix(mtp_x_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_);
+    mtp_dense_ = true;
+    attn(B, pos, n);
+    mtp_dense_ = false;
+    qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
+}
+
+}  // namespace hyper

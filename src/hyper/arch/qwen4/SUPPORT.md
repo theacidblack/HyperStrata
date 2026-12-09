@@ -67,16 +67,19 @@ table test:
 | --- | --- |
 | router (`native_mmvq_supported`) and `slots_kind` | the 22 above |
 | `iq_row_bytes` | the 22 above, plus BF16 30 (the token embedding) |
-| `dq_dispatch` | the 22 above minus 10, 11 and 39, plus BF16 30 for the embedding |
+| `dq_dispatch` | the 22 above minus Q2_K 10 and MXFP4 39, plus BF16 30 for the embedding |
 | `is_iq` (the host gate on the dequant entry points) | the `dq_dispatch` list without BF16 30; `embed_type_supported` adds 30 for the embedding |
-| grouped expert gate/up and down (`HYPER_FMT_FMTS`) | every `is_iq` type except Q3_K 11 |
+| grouped expert gate/up and down (`HYPER_FMT_FMTS`) | every `is_iq` type (all of them) |
 
-Q3_K (11) has a dequantizer and no dot product, so it has no grouped expert gate/up or
-down row and no `iq_mmvq` row; its matrix products run on the engine's own Q3_K mmvq
-kernels. Q2_K (10) and MXFP4 (39) are native and have their own mmvq and slots kernels
-but no dot-product row either, so neither has a grouped row. A native type's
-`iq_row_bytes` must equal `native_mmvq_weight_bytes`, and every native type must have a
-`slots_kind` row; the table test asserts both for all 22.
+Q3_K (11) has a dequantizer and a dot product (`vec_dot_q3_K_q8_1`, VDR 1), so it has both
+the grouped expert gate/up and down rows and the `iq_mmvq` row; it is fully dispatched
+through this file, with `iq_row_bytes` 110 bytes per 256 values. Q2_K (10) and MXFP4 (39) are
+native and have their own mmvq and slots kernels but no dot-product row either, so neither
+has a grouped row. A native type's `iq_row_bytes` must equal `native_mmvq_weight_bytes`, and
+every native type must have a `slots_kind` row; the table test asserts both for all 22.
+
+Q3_K arithmetic parity against the dequantize-then-dot reference is PENDING; the table test
+proves the dispatch row and the byte size, not the arithmetic.
 
 ## Requantized or refused
 
@@ -85,7 +88,7 @@ but no dot-product row either, so neither has a grouped row. A native type's
 | F32 | 0 | loads at F32 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
 | F16 | 1 | loads at F16 when the machine holds it; today requantized to BF16 at load | PENDING: keep shipped precision; no size refusal |
 | Q8_K | 15 | not selected | REFUSED |
-| BF16 | 30 | gemv/gemm host path | NATIVE for embed, not a quant of record |
+| BF16 | 30 | gemv/gemm host path | NATIVE for embed, not a quant of record. An all-BF16 set: resident dense weights are read by the host gemv/gemm path and reported as `bf16_bytes`; BF16 expert stacks have no grouped-MMQ row, are read host-side and reported as `bf16_expert_bytes` (not card-resident). The load estimate prints both terms. Arithmetic parity PENDING |
 | TQ1_0 | 34 | not selected | REFUSED (BitNet only) |
 | TQ2_0 | 35 | not selected | REFUSED (BitNet only) |
 | Q1_0 | 41 | not selected | REFUSED |

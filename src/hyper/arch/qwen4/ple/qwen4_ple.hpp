@@ -33,8 +33,6 @@
 #include <string>
 #include <vector>
 
-#include "runtime/subsystem_log.hpp"
-
 namespace hyper::qwen4 {
 
 // ---------------------------------------------------------------------------------------------- geometry
@@ -108,8 +106,9 @@ const char* ple_type_name(int type);
 /// The values one block holds, and its bytes.  0 for a type this reader does not decode.
 int ple_block_values(int type);
 int ple_block_bytes(int type);
-/// Refuses a ternary block type and any unknown one, naming it.  Empty string on success.
-std::string ple_type_refusal(int type);
+/// Refuses a ternary block type and any unknown one, naming the type id and, when `tensor_name` is given,
+/// the tensor it was read from.  Empty string on success.
+std::string ple_type_refusal(int type, const char* tensor_name = nullptr);
 /// The stride of one row of `dim` values in `type`, or 0 when dim is not a whole number of blocks.
 int64_t ple_row_bytes_for(int type, int64_t dim);
 /// Decodes one row of `dim` values.  False when the type is unknown or dim is not whole blocks.
@@ -130,6 +129,7 @@ struct PleTableMeta {
     int32_t eos = kPleEos;                ///< 248044
     int type = kPleIQ4_NL;                ///< the tensor's GGML type id
     int64_t row_bytes = 0;                ///< 0: derive from type and head_dim
+    std::string tensor_name = "per_layer_token_embd.weight";  ///< named in a type or stride refusal
     uint64_t mult[kPleMaxNgram] = {kPleMultipliers[0], kPleMultipliers[1], kPleMultipliers[2]};
     int64_t head_offset[kPleMaxHeads] = {};  ///< must equal the running sum of head_vocab
     int64_t head_vocab[kPleMaxHeads] = {};   ///< filled by facts()
@@ -165,6 +165,63 @@ void ple_rows_for_context(const PleTableMeta& meta, int32_t tok, int32_t prev1, 
 /// number fell; this is the order the gather's own row list implies.  Pure host code, no I/O.
 void ple_first_touch_pages(const PleTableMeta& meta, const uint32_t* rows, size_t n,
                            std::vector<uint64_t>& pages);
+
+// --------------------------------------------------------------------------------------- prefetch ring
+/// The adaptive prefetch ring (HYPER_PLE_PREFETCH_ADAPT).  Off unless armed: unset (or "0") leaves the
+/// shipped fixed ring, which queues every page a decode token names.  When armed it caps how many pages the
+/// ring issues for one token and refuses a page that just missed twice in a row.  It keeps only its own depth,
+/// token clock and cold ring; the accuracy it follows is the reader's own cache_hits/cache_misses, never a
+/// second counter set.  Pure host state, one thread owns it, and nothing here can fail a gather.
+class PlePrefetchRing {
+public:
+    static constexpr int kMinDepth = 1;
+    static constexpr int kMaxDepth = 8;
+    static constexpr int kRefreshTokens = 256;  ///< the depth is recomputed at most once per this many tokens
+    static constexpr int kColdTokens = 32;      ///< a page cold after two misses stays out this long
+    static constexpr int kColdSlots = 32;       ///< the small ring of cold pages
+
+    PlePrefetchRing();
+
+    /// True when HYPER_PLE_PREFETCH_ADAPT was set at construction (read once).
+    bool armed() const { return armed_; }
+    /// The current page depth, 1..8.  Only meaningful while armed; disarmed keeps the shipped fixed path.
+    int depth() const { return depth_; }
+    /// The ring's own token clock, advanced by observe().
+    int64_t clock() const { return clock_; }
+    /// True when the request is running out: fewer remaining tokens than the ring holds (depth).
+    bool draining() const { return remaining_ >= 0 && remaining_ < depth_; }
+    /// Whether the ring should issue a prefetch at all right now.
+    bool wants() const { return armed_ && depth_ > 0 && !draining(); }
+
+    /// Records one window: the pages one token names, and the reader's own hit/miss counters.  The depth is
+    /// recomputed from accuracy = hits/(hits+misses) at most once per kRefreshTokens tokens of progress.
+    void observe(uint64_t hits, uint64_t misses, int pages_per_token, int64_t tokens_done);
+
+    /// Admission for one page at the ring's clock: false while the page is cold.
+    bool admit(uint64_t page) const;
+    /// Records one page's outcome at the ring's clock: a hit clears it; a second miss in a row makes it cold.
+    void note_page(uint64_t page, bool hit);
+
+    /// The request's remaining tokens; fewer than the ring holds stops new prefetches.
+    void note_remaining(int64_t n);
+
+private:
+    struct Cold {
+        uint64_t page = 0;
+        int miss = 0;       ///< consecutive misses; 0 marks an empty slot
+        int64_t until = 0;  ///< the token clock a cold page may return
+    };
+    bool armed_ = false;
+    bool have_ = false;                ///< a depth has been computed at least once
+    int depth_ = kMaxDepth;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    int64_t clock_ = 0;
+    int64_t last_refresh_ = 0;
+    int64_t remaining_ = -1;           ///< -1: unknown, never drains
+    Cold cold_[kColdSlots];
+    int cold_next_ = 0;
+};
 
 // ------------------------------------------------------------------------------------------------- decode
 /// The FACTS file's row: IQ4_NL, `head_dim` values in 18-byte blocks.  Kept for a direct IQ4_NL test.
@@ -277,9 +334,26 @@ public:
     /// its pages are the first touched.
     void prefault_tokens_async(const int32_t* tokens, size_t n);
 
-    /// Blocks until every page queued by prefault_async() or prefault_tokens_async() has been touched.
-    /// close() calls it.
+    /// Fills the ROW cache for `rows` on the prefault pool, so the next gather(rows) is a pure row-cache
+    /// hit instead of a cold page-fault chain on the compute thread.  prefault_async() only touches the
+    /// pages; the row cache was filled solely by the gather itself, and the layer-1 gather is the first
+    /// caller of a decode token's rows, so it paid ~9-10 page touches (0.3-0.6 ms) a token.
+    ///
+    /// Safe by construction, and off the compute thread's path: the pool copies each row out of the view
+    /// and publishes it only into an EMPTY slot of the 8-way set.  It never evicts a row the current token
+    /// needs (a full set is left alone), it never takes a lock the gather takes, and a duplicate is
+    /// skipped.  Mapped backing only; the positioned path already batches through ahead().  Advisory:
+    /// nothing here can change what gather() returns.  HYPER_PLE_WARM_ROWS=0 is the control arm (today's
+    /// behaviour exactly), and HYPER_PLE_PREFAULT=0 keeps it off with the page prefetch it rides on.
+    void warm_rows_async(const uint32_t* rows, size_t n);
+
+    /// Blocks until every page queued by prefault_async() or prefault_tokens_async() has been touched, and
+    /// every row warm_rows_async() queued has been inserted.  close() calls it.
     void prefault_wait();
+
+    /// The adaptive ring's cancel: the request's remaining tokens.  When fewer remain than the ring holds,
+    /// no new decode prefetch is issued (a no-op unless HYPER_PLE_PREFETCH_ADAPT is armed).  Advisory.
+    void note_remaining(int64_t n);
 
     /// The configured bound on positioned reads in flight at once (one page each).
     static constexpr int queue_depth() { return kPlePagesInFlight; }
@@ -314,9 +388,32 @@ private:
 /// The table a production open() left open, or nullptr when the family has none (the host's request summary).
 const PleTable* ple_live_table();
 
-/// One request's PLE line from the reader's own counters: pages touched, the bytes they cost, ms a token and
-/// the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
-std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens, double ms);
+/// The PLE shard's place in the memory ledger, in the census's own units: its row count, its MiB, and
+/// whether any of it is pinned.  The table is streamed from a read-only mapping and is never resident,
+/// so `pinned` is false by construction; the flag is carried so a caller that ever pins the mapping
+/// reports it instead of a constant.  Pure host text, no I/O, no clock: one line per load, never a token.
+std::string ple_shard_line(const PleTableMeta& m, bool pinned);
+
+/// One request's PLE line from the reader's own counters: pages touched, the bytes they cost, bytes a token
+/// and the cache hit share.  Empty when the request read no row, so a family without a table says nothing.
+std::string ple_request_line(const PleTable& table, const PleTable::Stats& before, int64_t tokens);
+
+/// One "PLE io" window: the reader's counters over the tokens one printed window names.  Every field is a
+/// delta from the previous window, so hits, misses, page_reads and B/token describe the same span.
+struct PleWindow {
+    uint64_t tokens = 0;
+    uint64_t bytes = 0;
+    uint64_t page_reads = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+};
+
+/// The per-window delta of two Stats snapshots.  The caller keeps the snapshot the last printed line left and
+/// passes it here, so the counters and the byte count share one window boundary.
+PleWindow ple_window_delta(const PleTable::Stats& now, const PleTable::Stats& before, uint64_t tokens);
+
+/// The per-window "PLE io:" line from a window's own delta (never cumulative counters, never a request wall).
+std::string ple_io_line(const PleWindow& w);
 
 /// Whether the per-window "PLE io" line is due.  A prompt read prints one line a call (n >= 32 rows); a decode
 /// step prints one line each 64 tokens.  The old form fired on every call with n > 1, which under MTP is every

@@ -51,6 +51,8 @@
 #include "model/qwen4_meta.hpp"
 #include "ple/qwen4_ple.hpp"
 #include "attention/qwen4_qsa.hpp"
+#include "attention/qsa/raw_store.hpp"
+#include "attention/qsa/tier.hpp"
 #include "model/qwen4_replay.hpp"
 #include "vision/qwen4_mrope.hpp"
 
@@ -73,6 +75,9 @@ public:
     ~Qwen4() override;   ///< frees the device selection workspace
 
     size_t card_row_bytes() const override;
+    /// The indexer basis a session's saved cache is written in and must be read back in: the rotation arm's
+    /// decision for this run's indexer format.  cache/conversations.hpp compares it with the file's field.
+    int indexer_basis() const override { return qwen4::qsa_idx_basis(qopt_.idx_fmt); }
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     /// This architecture reads pictures: --mmproj loads the qwen3vl_merger encoder that vision_registry.hpp
@@ -157,6 +162,11 @@ private:
     /// The same store with the call's rotary positions already built (turns()): `first` is the position the
     /// call's first row turns at, `axes` its rows' three axis values on the card, or null for text alone.
     void attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first);
+    /// The host KV tier's store: pack the rows into the device stage, copy them to the pinned host stage,
+    /// append them to the authoritative host planes and place the rows the slab already holds.
+    void kv_store_host(Block& B, int64_t pos, int n, int vrot);
+    /// Copy one whole block from the host arena into its slab slot, plane by plane.
+    void kv_place_block(int ord, int block, int slot);
     /// Queues the PLE pages of a whole prompt read before its first batch: the pool faults them while the
     /// earlier batches compute, so the first token does not wait on the table.  No copy, advisory only.
     void read_ids(const int32_t* tokens, int n) override;
@@ -166,8 +176,14 @@ private:
     /// its image already in xq_ (hc_combine_norm_q8 wrote both), so the norm launch is skipped.
     void hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b, float* h0,
                 int n, void* h0_q8 = nullptr, const float* xh_in = nullptr);
+    /// Set by layer_tail when its fused write-back also ran the next layer's norm into hc_xh_ and its Q8_1
+    /// image into xq_: layer_head skips that norm launch when the flag names its layer and row count.
+    /// HYPER_QWEN4_TAIL_FUSE=0 restores the two launches (write-back, then the norm).
+    int hc_tail_il_ = -1, hc_tail_rows_ = 0;
     /// Q8_1 forms of xn_ for the branch and the router.
     void quant_xn(int n);
+    /// A layer-head product: the tiled Q8_0 launch at a one-column decode call, else lin() unchanged.
+    void lin_head(const Dev& w, const float* x, float* y, int n, const void* xq);
     /// The per-layer embedding for `n` rows from pos_: gather rows (head-slowest), key/value, the grouped
     /// norm, the gate, the conv and the add into r_ (block 1 only).
     void ple_apply(int n);
@@ -185,7 +201,9 @@ private:
     int32_t ple_id(int64_t row, int32_t tok) const;
     /// The QSA indexer for an attention layer: store the raw keys, pool the blocks that complete in this call,
     /// score every complete block and select per row.  Fills the mask used by attn() above 2048 tokens.
-    void idx_run(Block& B, int64_t pos, int n);
+    /// host_selection is true when this call's attention reads the selection on the host (the KV host tier):
+    /// the host copy idx_hsel_ is then the one that must be filled, and the card selector is not used.
+    void idx_run(Block& B, int64_t pos, int n, bool host_selection);
     void idx_store_keys(Block& B, int64_t pos, int n);   ///< raw indexer keys for n rows: the projection and the store
     void idx_pool(Block& B, int64_t pos, int n);         ///< the pooled key of each block those rows complete
     /// Each attention layer's indexer cache, cell for cell, after the KV rows of a saved state: n raw rows, then
@@ -207,6 +225,7 @@ private:
     /// A layer's weights beyond the Layer base, the GDN state pointers and the KV cache.
     struct Block {
         bool gdn = false;   ///< gated delta net; else full attention over the cache
+        int attn_ord = -1;  ///< attention ordinal among this card's layers (block order): the host KV tier's id
         // Gated delta net: q, k, v and the output gate are one [2048, 12288] matrix, split at load into
         // its first 8192 rows (q|k|v) and its last 4096 (z).  beta|alpha are one [2048, 64] matrix split
         // the same way, beta's 32 rows first.
@@ -249,6 +268,15 @@ private:
     float attn_scale_ = 0.f, theta_scale_ = 0.f;
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
+    // The host KV tier (Options::kv_host_mib): the slab's planes per attention layer (by ordinal), the plane
+    // geometry, the pinned stage and the page table's call counter.  Empty when the arm is off.
+    std::vector<uint8_t*> kv_slab_[4];       ///< [plane][ordinal]: kv_slots_ blocks of plane_block bytes
+    int kv_slots_ = 0;                      ///< slab blocks a layer
+    int kv_planes_ = 0;                     ///< 4 for q4_0/q8_0 (kq, ks, vq, vs), 2 for fp16 (keys, vals)
+    size_t kv_plane_row_[4] = {0, 0, 0, 0};  ///< bytes of one row in each plane
+    void* kv_stage_host_ = nullptr;         ///< pinned, kv_stage_bytes_: where the store's D2H lands
+    std::vector<kv_host::Claim> kv_claims_;  ///< the store's claim scratch
+    unsigned long long kv_epoch_ = 0;       ///< the page table's call number, one a resolve
     bool gdn_fused_ = true;          ///< take the fused GDN step at few rows (HYPER_QWEN4_GDN=0 is the A/B)
     bool gdn_mma_ready_ = false;     ///< chunked GDN MMA is built and this shape/card fits it
 
@@ -261,6 +289,8 @@ private:
     float* score_ = nullptr;
     float* sg_ = nullptr;   ///< the shared expert's gate, n values a call
     int chunk_ = 1;   ///< rows of attention one launch of attend() takes
+    int64_t dense_ctx_ = 0;  ///< positions the dense attend() score buffer spans: max_context only when a run forces
+                             ///< the dense path at any length; else the dense prefix, kQsaSparseAbove (2048)
     // Hyper-connection scratch: the normalized streams, the merged 260-row product, its SiLU, the up gate,
     // and the two injects (one per module).  Held for all rows.
     float *hc_xh_ = nullptr, *hc_u_ = nullptr, *hc_lo_ = nullptr, *hc_gate_ = nullptr;
@@ -301,7 +331,9 @@ private:
     std::vector<PleSeq> ple_seq_;   ///< a sequence's predecessors, by bound index
     std::vector<std::vector<float>> ple_hist_host_;  ///< a copy a sequence switch restores
     int ple_hist_owner_ = -1;       ///< the bound sequence whose history is on the card
-    uint64_t ple_bytes_before_ = 0;
+    // The "PLE io" window: the reader's counters at the last printed line and the tokens since it.  The window
+    // closes where the bytes are taken, so hits, misses, page_reads, bytes and B/token all describe that span.
+    qwen4::PleTable::Stats ple_io_before_;
     uint64_t ple_tokens_ = 0;
 
     // The rotary positions of a read's rows, three axis values each: built once for the whole read (read_axes())
@@ -345,6 +377,16 @@ private:
     qwen4::QsaSelectWorkspace idx_ws_;
     uint8_t* idx_dsel_ = nullptr;       ///< rows_ QsaSelection results, from fbuf()
     bool idx_host_select_ = false;      ///< the host selector was asked for, or the workspace would not init
+    // HYPER_QWEN4_IDX_TIER=1: the per-token raw indexer keys live in the three-tier host store instead of a
+    // VRAM slab, while the pooled block keys stay in VRAM where the score kernel reads them every token.
+    // A raw key is written once and read once, at pooling, so the store's ring covers it and nothing on the
+    // score path ever reads a raw key.  Off by default: every byte and every call is exactly what it was.
+    bool idx_tier_ = false;
+    qwen4::RawStore idx_raw_store_;       ///< the raw tier's ring, host arena and cold spill
+    qwen4::IdxPlan idx_tier_plan_;        ///< the split the store was sized from, for the alloc line
+    uint8_t* idx_tier_stage_ = nullptr;   ///< device scratch: raw rows in, pooled rows out
+    size_t idx_tier_stage_bytes_ = 0;
+    std::vector<uint8_t> idx_tier_host_;  ///< the D2H stage an append copies from
 
     // Block 40, the MTP drafter.  It is a QSA layer like the trunk's, over its own KV and indexer pool
     // (qwen4_qsa.hpp: qsa_selection_runs and mtp_qsa_enabled).  mtp_h_ keeps the trunk's pre-final-mixer

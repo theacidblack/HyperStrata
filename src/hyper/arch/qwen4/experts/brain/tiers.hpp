@@ -29,7 +29,14 @@
 namespace hyper::expert_brain {
 
 /// The four living sub-tiers plus the out-of-cache state.
+///
+/// The task names them C/W/B/P; the enum keeps the descriptive names and the mapping is fixed:
+///   Predict = P (predicted, transient), Buffer = B (cold / backup), Working = W (warm), Corpus = C
+/// (hot / confirmed).  Out is "not tracked".  The tier lives on the seen Slot beside heat and visits.
 enum class Sub : unsigned char { Out = 0, Predict = 1, Buffer = 2, Working = 3, Corpus = 4 };
+
+/// The explicit UCB default: 5 percent of the preload candidates are tried by exploration, not by raw score.
+constexpr float kDefaultExploreShare = 0.05f;
 
 /// The brain's own policy numbers.  Every default is the one core/expert_policy.hpp already uses, so a caller
 /// that sets nothing runs exactly the policy the rest of the cache speaks.
@@ -41,7 +48,7 @@ struct Weights {
     float c_lo = 0.20f;          // below this, demote / evict (kPolicyWarmAt)
     float margin = 1.25f;        // kPolicyMargin
     float stage_grace = 0.70f;   // kPolicyStageGrace
-    float explore_share = 0.05f; // UCB share of preloads
+    float explore_share = kDefaultExploreShare;  // UCB share of preloads, 5 percent by default
     float ucb_c = 1.0f;          // UCB constant under the sqrt
     int probation = 256;         // written tokens a P prediction gets before its set is replaced
     int adapt_every = 256;       // tokens between adaptation passes
@@ -56,6 +63,17 @@ struct Decision {
     bool load = false;    // intend to bring into the next tier up
     bool evict = false;   // intend to drop one level
     bool explore = false; // chosen by the UCB arm, not by raw score
+};
+
+/// One observed row of a replay stream: one call's routing, optionally preceded by a prediction set and
+/// followed by one adaptation pass.  replay() applies these with the same calls a live caller makes, so a
+/// stream fed twice with the same seed lands on the same tier state.
+struct ObservedRow {
+    int layer = 0;
+    int rows = 1;                // written tokens this observation carried
+    std::vector<int> ids;        // routed expert ids this observation saw
+    std::vector<int> predict;    // non-empty: install this prediction set before observing
+    bool adapt = true;           // run one adaptation pass after observing
 };
 
 /// The expert brain's state.  Sized once at construction; every table is one std::vector so nothing allocates
@@ -93,6 +111,25 @@ public:
     /// keeps the existing replay/tests exact, where one adapt() per observation is the pinned behaviour.
     int adapt(Decision* out, int out_cap);
 
+    /// The cheap per-step correction, one routed layer at a time.  For each routed expert e it moves a
+    /// bounded EWMA probability toward `hit` (1 when e was resident/preloaded, else 0) with alpha = 1/64,
+    /// and folds this layer's hit/prediction counts into a decayed precision window.  O(routed): no pow,
+    /// no sort, no sweep of the seen set, no allocation.  `resident` is indexed layer * n_expert + expert
+    /// (null means every hit is 0).  Returns the number of routed experts touched.
+    int correct_layer(int layer, const int* ids, int n, const unsigned char* resident);
+
+    /// One expert's predicted-residency probability (the EWMA above).  0 until it is corrected.
+    float prob_of(int layer, int expert) const;
+
+    /// The rolling precision of the correction: decayed hits / decayed predictions, 0 when empty.
+    float precision() const;
+
+    /// Sum of the probabilities of the experts the last correct_layer() saw (the predicted mass).
+    float predicted_sum() const { return predicted_sum_; }
+
+    /// How many experts the last correct_layer() touched (O(n_used), never a sweep).
+    int last_touched() const { return last_touched_; }
+
     Sub tier_of(int layer, int expert) const;
     float score_of(int layer, int expert) const;
     long long clock() const { return clock_; }
@@ -104,6 +141,36 @@ public:
     /// The UCB arm's tie-break seed.  Same stream + same seed => same decisions, bit for bit.  The seed is
     /// advanced by a fixed LCG inside adapt().
     void set_seed(unsigned long long seed) { seed_ = seed; }
+
+    /// The seed the exploration arm last used (read-only).  The arm is deterministic from this value alone.
+    unsigned long long seed() const { return seed_; }
+
+    /// The UCB exploration share actually in force (Weights::explore_share, 5 percent by default).
+    float explore_share() const { return w_.explore_share; }
+
+    /// The tiered-brain arm.  Off (the default) keeps every existing accessor at its pre-tier behaviour and
+    /// every new accessor at its default: in_flight false, priority 0, layer_bias 0, replay a no-op.
+    void set_enabled(bool on) { enabled_ = on; }
+    bool enabled() const { return enabled_; }
+
+    /// Mark one expert's prefetch in flight until `until_epoch` (the brain clock).  While in flight it ranks
+    /// above Corpus (C) in priority_of() and adapt() never demotes or evicts it.  Returns the epoch stored.
+    long long mark_in_flight(int layer, int expert, long long until_epoch);
+
+    /// Whether (layer, expert) has an unexpired in-flight mark at brain clock `now`.  False while the arm is off.
+    bool in_flight(int layer, int expert, long long now) const;
+
+    /// A victim/priority rank: in-flight (5) outranks Corpus C (4), then W (3), B (2), P (1), Out (0).
+    /// Returns 0 while the arm is off, so every new accessor keeps its default.
+    int priority_of(int layer, int expert) const;
+
+    /// The per-layer residency weight: positive early (keep resident), negative late (prefer prefetch), monotone
+    /// decreasing in the layer index over [0, n_layer - 1].  Zero (the default) while the arm is off.
+    float layer_bias(int layer) const;
+
+    /// Apply a recorded stream with the same updates a live caller makes (predict then observe, then adapt).
+    /// Returns the number of rows applied.  A no-op returning 0 while the arm is off.
+    int replay(const std::vector<ObservedRow>& rows);
 
 private:
     struct Slot {
@@ -121,6 +188,7 @@ private:
 
     int index_of(int layer, int expert) const;
     float score_slot(const Slot& s, int layer) const;
+    int adapt_enabled(Decision* out, int out_cap);
 
     int n_layer_ = 0;
     int n_expert_ = 0;
@@ -134,6 +202,9 @@ private:
     std::vector<unsigned char> pred_live_;   // whether a layer's prediction set is still on probation
     std::vector<int> pred_members_;          // n_layer * n_expert flat storage for every set
     std::vector<int> scratch_;               // n_layer * n_expert, the exploration sort buffer
+    std::vector<float> prob_;                // n_layer * n_expert, the per-expert residency EWMA
+    std::vector<long long> in_flight_;       // n_layer * n_expert, an in-flight prefetch's expiry epoch, -1 = none
+    std::vector<int> pred_hits_;             // hits seen by each layer's live prediction set
 
     long long clock_ = 0;
     long long total_visits_ = 0;
@@ -141,6 +212,11 @@ private:
     float ewma_gap_ = -1.f;
     bool gap_dirty_ = false;   // a reuse gap was recorded since the last advance(), so half_ owes a move
     unsigned long long seed_ = 0x9E3779B97F4A7C15ull;
+    float prec_hit_ = 0.f;      // decayed hits in the precision window
+    float prec_pred_ = 0.f;     // decayed predictions in the precision window
+    float predicted_sum_ = 0.f;
+    int last_touched_ = 0;
+    bool enabled_ = false;      // the C/W/B/P arm; off keeps every accessor at its default
 };
 
 }  // namespace hyper::expert_brain

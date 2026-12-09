@@ -47,7 +47,6 @@ struct DevRequest {
     // The PLE table, from the same Stats counters ple_request_line divides.
     long long ple_pages = 0;
     double ple_mib = 0.0;
-    double ple_ms = 0.0;
     double ple_hit = 0.0;
     // The prompt batch's experts, from Stats too.
     long long batch_cached = 0;
@@ -102,7 +101,6 @@ struct DevRun {
     long long cpu = 0;
     long long ple_pages = 0;
     double ple_mib = 0.0;
-    double ple_ms = 0.0;
     long long max_pos = 0;
 
     // Config echo, copied from the last request.

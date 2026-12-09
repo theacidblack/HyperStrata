@@ -242,7 +242,7 @@ attend_flash_kernel(const float* __restrict__ q, const void* __restrict__ kq, co
                     const void* __restrict__ vq, const uint16_t* __restrict__ vs, int64_t pos, int rows,
                     int n_head, int n_kv, float scale, const int32_t* __restrict__ sel_block, int sel_stride,
                     const int32_t* __restrict__ sel_tail, float* __restrict__ out,
-                    const long long* __restrict__ at_pos) {
+                    const long long* __restrict__ at_pos, const int32_t* __restrict__ row_slot) {
     if (!flash_mma_available()) return;
     constexpr int kHeads = kFlashGroup;
     constexpr int kD = kFlashDim;
@@ -316,7 +316,7 @@ attend_flash_kernel(const float* __restrict__ q, const void* __restrict__ kq, co
         // 32-value block and dequantises it in its own format (flash_load_tile).  V is written transposed.
         for (int item = threadIdx.x; item < kTile * (kD / 32); item += blockDim.x) {
             const int i = item / (kD / 32), b = item - i * (kD / 32);
-            flash_load_tile<FMT>(i, n, b, i < n ? sPos[i] : 0, kq, ks, vq, vs, krow, srow, kstride, sstride, sK, sV);
+            flash_load_tile<FMT>(i, n, b, i < n ? sPos[i] : 0, kq, ks, vq, vs, krow, srow, kstride, sstride, sK, sV, row_slot);
         }
         __syncthreads();
 
@@ -442,7 +442,7 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
                           const void* __restrict__ vq, const uint16_t* __restrict__ vs, int64_t pos, int rows,
                           int n_head, int n_kv, float scale, const int32_t* __restrict__ sel_block, int sel_stride,
                           const int32_t* __restrict__ sel_tail, float* __restrict__ scratch, int chunks,
-                          const long long* __restrict__ at_pos) {
+                          const long long* __restrict__ at_pos, const int32_t* __restrict__ row_slot) {
     if (!flash_mma_available()) {
         // A neutral partial (-inf max, zero sum and value) so the merge stays defined even where the host gate let
         // this through; on a build with the MMA it never runs.
@@ -559,7 +559,7 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
 
         for (int item = threadIdx.x; item < kTile * (kD / 32); item += blockDim.x) {
             const int i = item / (kD / 32), b = item - i * (kD / 32);
-            flash_load_tile<FMT>(i, n, b, i < n ? sPos[i] : 0, kq, ks, vq, vs, krow, srow, kstride, sstride, sK, sV);
+            flash_load_tile<FMT>(i, n, b, i < n ? sPos[i] : 0, kq, ks, vq, vs, krow, srow, kstride, sstride, sK, sV, row_slot);
         }
         __syncthreads();
 
@@ -739,26 +739,29 @@ bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
 
 void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                     int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                     int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                     const int32_t* row_slot) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtQ4><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 void attend_flash_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                     int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                     int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                     const int32_t* row_slot) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtQ8><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 void attend_flash_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
                       int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
-                      const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                      const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                      const int32_t* row_slot) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtF16><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 // The split arm stops dividing the grid by SM count at this many chunks; above it a chunk adds tiny slices, not
@@ -791,13 +794,13 @@ size_t attend_flash_q4_split_scratch(int rows, int n_head, int n_kv, int head_di
 void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq,
                            const uint16_t* vs, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
                            const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
-                           void* scratch, void* stream, const long long* at) {
+                           void* scratch, void* stream, const long long* at, const int32_t* row_slot) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
     cudaStream_t s = (cudaStream_t) stream;
     flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ4><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
         q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch, chunks,
-        at);
+        at, row_slot);
     flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
                                                                           n_kv, chunks, out);
 }
@@ -805,13 +808,13 @@ void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks
 void attend_flash_q8_split(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc,
                            const uint16_t* vsc, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
                            const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
-                           void* scratch, void* stream, const long long* at) {
+                           void* scratch, void* stream, const long long* at, const int32_t* row_slot) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
     cudaStream_t s = (cudaStream_t) stream;
     flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ8><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
         q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch, chunks,
-        at);
+        at, row_slot);
     flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
                                                                           n_kv, chunks, out);
 }
@@ -819,13 +822,13 @@ void attend_flash_q8_split(const float* q, const int8_t* kc, const uint16_t* ksc
 void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
                             int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
                             const int32_t* sel_tail, float* out, void* scratch, void* stream,
-                            const long long* at) {
+                            const long long* at, const int32_t* row_slot) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
     cudaStream_t s = (cudaStream_t) stream;
     flash_detail::attend_flash_split_kernel<flash_detail::kFmtF16><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
         q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch,
-        chunks, at);
+        chunks, at, row_slot);
     flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
                                                                           n_kv, chunks, out);
 }

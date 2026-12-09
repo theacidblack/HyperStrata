@@ -13,6 +13,21 @@
 // block.  There is no sink and no local window.  The indexer cache is separate from the main KV:
 // a raw 128-wide key per token and a pooled 128-wide key per complete block.
 //
+// INDEXER ROTATION (HYPER_QWEN4_IDX_ROTATE).  At q4_0 a key's outliers dominate the 4-bit round, so the
+// selected blocks drift from the f16 oracle.  Before each key is quantised, it is multiplied by the same
+// orthonormal Hadamard (the 128-value Sylvester FWHT with the 1/sqrt(128) normaliser, kernels/fwht.hpp)
+// that the KV cache's --kv-rotate uses.  A dot product is invariant under it as long as both sides are
+// rotated the same way, so the score is unchanged in exact arithmetic and the 4-bit round is much closer.
+// The transform is fixed and position independent: it is a matrix, not an angle, so no RoPE phase enters.
+// The exact order, written once here so the kernels cannot drift:
+//   raw key store   : W_ik x            -> rotate -> quantize (f16/q8_0/q4_0)
+//   pooled key      : mean of raw rows  -> unrotate -> RMSNorm -> RoPE -> rotate -> quantize
+//   query           : RMSNorm -> RoPE   -> rotate (once, in the score kernel) -> score
+// Pooling is before the pooled key's rotation because the mean and an orthonormal transform commute; the
+// raw keys are rotated only so their own q4_0 round is closer, and the pool un-rotates the mean before
+// the norm because RMSNorm with a per-channel gamma does not commute with the transform.  Off (the
+// control value 0) is bit-identical to the cache before this arm: no transform is applied anywhere.
+//
 // HOW TO WIRE (qwen4.cpp is owned by another agent today):
 // 1. At load, read blk.N.indexer.{q_proj [2048,512], k_proj [2048,128], q_norm [128], k_norm [128]}.
 //    The two norms are stored folded (1 + w) by the converter: multiply, do not add 1.
@@ -26,7 +41,8 @@
 //    qsa_score_heads; call qsa_select(score, n_complete, i, &sel).  Build the main attention mask 0 on
 //    the four tokens of each sel.block[b], and 0 on sel.tail_first..sel.tail_last, -inf elsewhere.
 // 5. Below 2051 tokens every complete block is selected, so the existing dense causal path is exact.
-// 6. qwen4_qsa.cu has the device pool, score and selection kernels.  qsa_select is the host oracle; the
+// 6. attention/qsa/pool.cu, qsa/score.cu and qsa/select.cu have the device pool, score and selection
+//    kernels (qsa/cache.cu the raw-key store).  qsa_select is the host oracle; the
 //    device selection (qsa_select_device) returns the same set in the same ascending order.
 #pragma once
 
@@ -57,6 +73,8 @@ inline constexpr float kQsaEps = 1e-6f;             ///< attention.layer_norm_rm
 inline constexpr int kQsaCacheElemBytes = 2;        ///< f16 width; the default is q4_0 (see QsaCacheFmt)
 inline constexpr int kQsaCacheLayers = 11;          ///< 10 trunk QSA layers plus the block-40 MTP layer
 inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the sparse mask runs (qsa_mode 1)
+inline constexpr int kQsaSelectRowsCap = 8;         ///< the widest decode window a capture selection batches
+inline constexpr int kQsaSelectSlicesCap = 32;      ///< the widest per-row grid the capture selection splits over
 
 /// The indexer cache's storage.  q4_0 is the engine default: 72 bytes a 128-key instead of f16's 256, so 11
 /// layers cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable.
@@ -77,6 +95,37 @@ inline int qsa_key_bytes(int dim, QsaCacheFmt fmt) {
 inline const char* qsa_cache_fmt_name(QsaCacheFmt fmt) {
     return fmt == QsaCacheFmt::kF16 ? "f16" : (fmt == QsaCacheFmt::kQ8_0 ? "q8_0" : "q4_0");
 }
+
+/// The indexer rotation arm.  HYPER_QWEN4_IDX_ROTATE is read once, on the first call:
+///   0        the control: no rotation anywhere, bit-identical to the cache before this arm
+///   > 0      force it on for every format (an experiment override)
+///   unset    on for q4_0 (outliers dominate its 4-bit round), off for q8_0 and f16 (it buys nothing there)
+/// The transform is the same orthonormal Hadamard the KV cache's --kv-rotate uses; see the order note at the
+/// top of this file.  A fixed matrix, so it is position independent.
+inline bool idx_rotate(QsaCacheFmt fmt) {
+    static const int arm = [] {
+        const char* v = std::getenv("HYPER_QWEN4_IDX_ROTATE");
+        return v == nullptr ? -1 : std::atoi(v);
+    }();
+    if (arm == 0) return false;
+    if (arm > 0) return true;
+    return fmt == QsaCacheFmt::kQ4_0;
+}
+
+/// The basis an indexer cache is written in.  HYPER_QWEN4_IDX_ROTATE changes what a stored raw and pooled key
+/// means, so a cache is only comparable with a cache in the same basis.  0 is the basis every cache had before
+/// the rotation arm existed (and the basis a saved conversation that carries no basis field is read as); 1 is
+/// rotated.  A session file stores the basis the run that wrote it was actually in, so a resume in another
+/// basis is refused and read again from the prompt instead of silently mixing the two.
+inline constexpr int kQsaBasisPlain = 0;    ///< no transform: the pre-rotation basis
+inline constexpr int kQsaBasisRotated = 1;  ///< Hadamard-rotated keys and pooled keys
+
+inline int qsa_basis_of(bool rotate) { return rotate ? kQsaBasisRotated : kQsaBasisPlain; }
+
+/// The basis a run with this indexer format writes: the arm's own decision (idx_rotate).
+inline int qsa_idx_basis(QsaCacheFmt fmt) { return qsa_basis_of(idx_rotate(fmt)); }
+
+inline const char* qsa_basis_name(int basis) { return basis == kQsaBasisRotated ? "rotated" : "unrotated"; }
 
 // ---------------------------------------------------------------------------------------------- arithmetic
 /// A requested top-block count clamped to the one the selection buffer holds.  Anything below 1 means the
@@ -108,6 +157,20 @@ inline bool mtp_qsa_enabled() {
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
+}
+
+/// Whether the indexer may select on the card for this call.  The host KV tier resolves each
+/// selected block to a slab row on the host, so it reads the selection from idx_hsel_.  That is a
+/// copy-back, not a reason to score and select every row on the CPU: idx_run() runs the card
+/// selector and copies the rows to the host before the tier walks them.  A card selection used to
+/// leave idx_hsel_ empty and the tier's first row read a null pointer (the 2026-12-09 crash), so
+/// the copy-back is what makes the card arm safe with the host tier on.  The flag is still a
+/// control arm: HYPER_QWEN4_QSA_SELECT=0 keeps the CPU selector.
+inline bool qsa_device_select(bool host_kv_tier, bool host_select_flag, bool workspace_ready,
+                              bool device_slots) {
+    (void) host_kv_tier;
+    if (host_select_flag) return false;
+    return workspace_ready && device_slots;
 }
 
 /// 1 / RMS over n values, fp32 sum of squares.
@@ -183,6 +246,10 @@ QSA_HD inline float qsa_score_heads(const float* q_heads, const float* kbar, int
 // -------------------------------------------------------------------------------------------- cache layout
 /// Byte layout of one QSA layer's indexer cache: the raw keys for every token, then the pooled keys for
 /// every complete block, both dim wide and elem_bytes each.  Sizes derive from context and ratio only.
+/// Under HYPER_QWEN4_IDX_TIER the raw array is not on the card: the host raw store (attention/qsa/
+/// raw_store.hpp) holds it in its three tiers, keyed by (sequence, layer, position), so two sequences
+/// bound at once never share a ring, an arena page or a row counter.  The layout below then describes
+/// only the pooled array the engine allocates.
 struct QsaCacheLayout {
     int64_t n_ctx = 0;          ///< tokens the cache holds
     int ratio = kQsaRatio;      ///< compress_ratios on this layer
@@ -254,7 +321,8 @@ bool qsa_select(const float* score, int n_complete, int64_t pos, QsaSelection* o
                 int ratio = kQsaRatio, int n_top = kQsaTopBlocks);
 
 // ---------------------------------------------------------------------------------------------- device (CUDA)
-// qwen4_qsa.cu.  Pool, score and selection run on the card; qsa_select above stays the host oracle.
+// attention/qsa/pool.cu, qsa/score.cu and qsa/select.cu.  Pool, score and selection run on the card;
+// qsa_select above stays the host oracle.
 // raw and pooled are the whole indexer cache (see QsaCacheLayout); pooled keys are written for every block
 // in [first_block, n_blocks).  For a batch of `rows` queries starting at pos0, a score at or past a row's
 // own complete-block count is written -inf so it can never be selected.  `stream` is a cudaStream_t.
@@ -316,6 +384,31 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
 ///   kQsaScoreKeystat    the key-stationary kernel, a CTA a (row tile, block chunk) (HYPER_QWEN4_QSA_SPLIT=1)
 ///   kQsaScoreWarpBlocks the window kernel, one CTA a row and its four warps on quarters of the row's blocks (a
 ///                       decode window's default, 1..8 rows; HYPER_QWEN4_QSA_ROWSCORE=0 restores the split row grid)
+// ------------------------------------------------------------------------------- tensor-core score arm
+// HYPER_QWEN4_IDX_TC is the rectified head score on the tensor cores (wmma m16n16k16, fp32 accumulate).  Read
+// once, off by default: unset or 0 keeps every kernel unchanged as the control.  1 takes the tensor-core path
+// when qsa_score_tc_allowed() says yes, else falls through to the control with no cost.
+//
+// ORDERING GUARANTEE, stated so nobody assumes it silently.  The control reduces a head's 128-value dot as
+// (q0k0 + q2k2) + (q1k1 + q3k3) at lane l, then shfl_down steps 16..1, all __fmul_rn/__fadd_rn.  The
+// tensor-core path stages the query and the dequantised key as fp16 and lets the mma unit accumulate in fp32 in
+// its own k-tree, so it rounds once a product and sums in a different order: it is NOT bit-identical.  A score
+// differs by ~1e-3 relative, so the top-512 set is identical unless two blocks are within that band.  The arm
+// stays off until a run measures it; the test pins this tolerance and the selection equality, not a silent
+// reorder.
+bool qsa_score_tc_arm();
+
+/// The gate for the tensor-core path: the two packed indexer formats (f16 forwards to the control) and sm_80 or
+/// newer.  Pure, so a test reads the same decision the engine takes.
+bool qsa_score_tc_allowed(QsaCacheFmt fmt, int cc_major);
+
+/// Test hook: -1 follows HYPER_QWEN4_IDX_TC, 0 forces the control, 1 forces the gate.  The engine never calls it.
+void qsa_score_tc_force(int v);
+
+/// 1 when the last qsa_score_fmt call launched the tensor-core kernel, else 0.  The test asserts it, so removing
+/// the arm fails rather than passing a self-comparison.
+int qsa_score_tc_last_path();
+
 enum QsaScoreArm {
     kQsaScoreSplitRow = 0,
     kQsaScoreOneCta = 1,
@@ -341,8 +434,15 @@ struct QsaSelectWorkspace {
     uint32_t* bmp = nullptr;        ///< device: one bit a block
     void* scratch = nullptr;        ///< device: per-CTA histograms and scan state
     QsaSelection* d_sel = nullptr;  ///< device: one selection
+    // The capture-safe two-pass arm's scratch: one key array a row (pass A), one candidate array a row, and one
+    // bitmap a row.  Allocated with the workspace, so a recorded launch allocates nothing.
+    uint64_t* tp_keys = nullptr;    ///< device: uint64_t[kQsaSelectRowsCap * max_blocks]
+    uint64_t* tp_cand = nullptr;    ///< device: uint64_t[kQsaSelectRowsCap * kQsaSelectSlicesCap * kQsaTopBlocks]
+    uint32_t* tp_bmp = nullptr;     ///< device: bitmap[kQsaSelectRowsCap], one per row
 
     bool ready() const { return keys != nullptr && bmp != nullptr && scratch != nullptr && d_sel != nullptr; }
+    /// True when the capture-safe two-pass scratch is present; a workspace that lacks it keeps the row kernel.
+    bool tp_ready() const { return tp_keys != nullptr && tp_cand != nullptr && tp_bmp != nullptr; }
 };
 
 /// Device bytes for a workspace over `max_blocks` blocks; 0 on a negative count.
@@ -378,6 +478,12 @@ bool qsa_select_device_rows(const float* d_score, int score_stride, int rows, in
 /// where five operations used to be enqueued.  sel_stride must hold n_top ids (kQsaTopBlocks in the engine) so a
 /// row's row is never shorter than the selection.  False when the batch cannot run, so the caller keeps the old
 /// path.  No host copy and no sync.  `at` as qsa_select_device_rows's.
+///
+/// A recorded launch (`at` non-null) takes the capture-safe two-pass selector when the row's context is at or above
+/// the cooperative floor: pass A writes each (row, slice) segment's local top-k into the workspace and pass B
+/// merges them.  Both are plain launches, so the launch is capturable and the top-k set and its tie-break are the
+/// one-CTA selector's exactly.  HYPER_QWEN4_SELECT_CAPTURE=0 is the control: it keeps the one-CTA-a-row kernel on
+/// a recorded launch, today's behaviour.  An eager launch (`at` null) is unchanged: it keeps the cooperative grid.
 bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int rows, int64_t pos0, int32_t* d_sel,
                                    int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws,
                                    int ratio = kQsaRatio, int n_top = kQsaTopBlocks, void* stream = nullptr,

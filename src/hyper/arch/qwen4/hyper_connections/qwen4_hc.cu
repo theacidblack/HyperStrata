@@ -126,9 +126,13 @@ __global__ void hc_read_down_kernel(const float* __restrict__ xh, const unsigned
 
 /// The up GEMV folded into the gated mean: one thread an output channel, kHcReadUpThreads channels a block.  The
 /// channel's four stream contributions are still added in stream order, and each gate is still the whole row's
-/// dot walked block by block (one lane), so h0 is the one-block read's value.
+/// dot walked block by block (one lane), so h0 is the one-block read's value.  When h0_q8 is non-null the warp
+/// also writes h0's Q8_1 image: channels are thread-contiguous here, so a warp owns one 32-block and its image
+/// is hc_mean_q8_kernel's bytes (the same quantizer, the same flat rows*e layout) without a second launch.
+__device__ __forceinline__ void hc_q8_block(float v, unsigned char* blk, int lane);
 __global__ void hc_read_up_kernel(const unsigned char* __restrict__ up_q8, const float* __restrict__ xh,
-                                  const float* __restrict__ lo, float* __restrict__ h0, int hc, int e, int lr) {
+                                  const float* __restrict__ lo, float* __restrict__ h0,
+                                  unsigned char* __restrict__ h0_q8, int hc, int e, int lr) {
     const int t = blockIdx.y;
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= e) return;
@@ -141,6 +145,12 @@ __global__ void hc_read_up_kernel(const unsigned char* __restrict__ up_q8, const
         acc = hc_gate_mean_add(acc, gate, x[(std::size_t) s * e + i], hc);
     }
     h0[(std::size_t) t * e + i] = acc;
+    if (h0_q8 != nullptr) {
+        // This thread's own value is its whole 32-block's lane, so no sync is needed before the warp quantizes.
+        const int lane = (int) (threadIdx.x & 31);
+        unsigned char* q = h0_q8 + ((std::size_t) t * e + (std::size_t) i) / kHcQ8BlockValues * kHcQ8_1Bytes;
+        hc_q8_block(acc, q, lane);
+    }
 }
 
 /// One (row, stream): r = hc_apply(r, h, b) in place, then the same grouped RMS into xh, in hc_norm_kernel's
@@ -358,11 +368,14 @@ void hc_combine(float* r, const float* h, const float* b, int hc, int e, int row
 }
 
 void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
-                   float* lo, float* b, float* h0, int hc, int e, int lr_stored, int rows, float eps,
-                   void* stream) {
+                   float* lo, float* b, float* h0, void* h0_q8, int hc, int e, int lr_stored, int rows,
+                   float eps, void* stream) {
     if (rows <= 0 || hc <= 0 || e <= 0 || lr_stored <= hc || lo == nullptr) return;
     const int d = hc * e, lr = lr_stored - hc;
     if (d % kHcQ8BlockValues != 0 || lr % kHcQ8BlockValues != 0) return;   // both rows must be whole Q8_0 blocks
+    // h0's image is a flat rows*e Q8_1 layout, one 32-block a warp lane.  e a whole 128 channels keeps every
+    // up-kernel block full, so no warp in hc_q8_block's shuffle is ever missing a lane that early-returned.
+    if (h0_q8 != nullptr && (e % kHcReadUpThreads) != 0) return;
     cudaStream_t s = (cudaStream_t) stream;
     // The grouped RMS first, which is hc_norm_kernel: one block a stream because a split of its sum would reorder
     // the reduction.  Then the two products, tiled over their output rows so a decode row's read lands on many
@@ -372,7 +385,7 @@ void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, 
                           32 * kHcReadDownWarps, 0, s>>>(xh, (const unsigned char*) down_q8, lo, b, hc, e,
                                                          lr_stored, lr);
     hc_read_up_kernel<<<dim3((e + kHcReadUpThreads - 1) / kHcReadUpThreads, rows), kHcReadUpThreads, 0, s>>>(
-        (const unsigned char*) up_q8, xh, lo, h0, hc, e, lr);
+        (const unsigned char*) up_q8, xh, lo, h0, (unsigned char*) h0_q8, hc, e, lr);
 }
 
 void hc_combine_norm(float* r, const float* h, const float* b, const float* gamma, float* xh, int hc, int e,
@@ -403,6 +416,16 @@ bool hc_fast_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_HC_FAST");
         return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+bool hc_read_fused_enabled() {
+    // Read once: the fused read is OPT IN until it wins a same-binary A/B (an earlier fused
+    // read measured slower).  HYPER_QWEN4_HC_FUSED=1 takes it; unset or 0 keeps the five calls.
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_HC_FUSED");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }

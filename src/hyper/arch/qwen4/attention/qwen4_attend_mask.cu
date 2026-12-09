@@ -146,35 +146,38 @@ __global__ void attend_mask_kernel(const float* __restrict__ q, const void* __re
 
 void attend_mask_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                    int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                    int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                    const int32_t* row_slot) {
     if (rows <= 0) return;
     if (dim != 256) throw std::runtime_error("attend_mask_q4: the attend mask is written for dim 256, got " + std::to_string(dim));
     const int warps = 8;
     const int blocks = (rows * n_head + warps - 1) / warps;
     attend_mask_kernel<256, kFmtQ4><<<blocks, 32 * warps, 0, (cudaStream_t) stream>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 void attend_mask_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
-                    int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                    int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                    const int32_t* row_slot) {
     if (rows <= 0) return;
     if (dim != 256) throw std::runtime_error("attend_mask_q8: the attend mask is written for dim 256, got " + std::to_string(dim));
     const int warps = 8;
     const int blocks = (rows * n_head + warps - 1) / warps;
     attend_mask_kernel<256, kFmtQ8><<<blocks, 32 * warps, 0, (cudaStream_t) stream>>>(
-        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 void attend_mask_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
                      int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
-                     const int32_t* sel_tail, float* out, void* stream, const long long* at) {
+                     const int32_t* sel_tail, float* out, void* stream, const long long* at,
+                     const int32_t* row_slot) {
     if (rows <= 0) return;
     if (dim != 256) throw std::runtime_error("attend_mask_f16: the attend mask is written for dim 256, got " + std::to_string(dim));
     const int warps = 8;
     const int blocks = (rows * n_head + warps - 1) / warps;
     attend_mask_kernel<256, kFmtF16><<<blocks, 32 * warps, 0, (cudaStream_t) stream>>>(
-        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at);
+        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
 }
 
 }  // namespace hyper::qwen4

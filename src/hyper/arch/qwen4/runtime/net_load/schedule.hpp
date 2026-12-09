@@ -26,6 +26,35 @@ namespace hyper::net_load {
 /// miss, Guess is free to drop.
 enum class TransferClass : unsigned char { Mandatory = 0, Warm = 1, Guess = 2 };
 
+/// Which way a byte moves.  H2d is the copy lane into the card, D2h the way back,
+/// Nvme a read from disk.  The three cost different milliseconds a byte.
+enum class Direction : unsigned char { H2d = 0, D2h = 1, Nvme = 2 };
+
+/// The measured bandwidth of each lane, in bytes a second.  A zero means the
+/// caller could not measure that lane; cost_ms then reports zero for it, never a
+/// division by zero.
+struct Link {
+    double h2d_bps = 0.0;
+    double d2h_bps = 0.0;
+    double nvme_bps = 0.0;
+};
+
+/// Milliseconds to move bytes over one lane.  Monotone in bytes for a fixed link:
+/// twice the bytes is twice the time.  A lane with no bandwidth costs nothing to
+/// model (the caller treats that as "this lane is meaningless"), never infinity.
+double cost_ms(unsigned long long bytes, Direction dir, const Link& link);
+
+/// Why add_checked() took or refused a copy.  Issued means it joined this window.
+/// DroppedLate means it could not finish before its deadline.  DroppedCap means its
+/// lead is more layers than its class is allowed.  DroppedFull means the reserved
+/// slots were exhausted (the int-returning add() reports the same as -1).
+enum class AddResult : unsigned char {
+    Issued = 0,
+    DroppedLate = 1,
+    DroppedCap = 2,
+    DroppedFull = 3,
+};
+
 /// One copy the caller wants placed in the window.  id is the caller's handle (a
 /// block id, an expert id); the scheduler never interprets it.
 struct Transfer {
@@ -45,6 +74,7 @@ struct Transfer {
 /// finished past their deadline; exposed_ms is the Mandatory overrun only.
 struct SchedulerStats {
     int issued = 0, dropped = 0, late = 0;
+    int dropped_cap = 0;          // refused for exceeding its class's layer cap
     double exposed_ms = 0.0;
     double idle_ms = 0.0;
     unsigned long long bytes = 0;
@@ -65,6 +95,62 @@ public:
     /// when the reserved slots are full.  The output fields are reset here.
     int add(const Transfer& t);
 
+    /// Add with the two refusal rules applied, against now_ms.  A copy whose
+    /// predicted completion is past its deadline is DroppedLate; a copy whose lead
+    /// is more layers than its class cap is DroppedCap.  A refused copy never joins
+    /// the window and is counted in stats() (dropped, and dropped_cap when a cap
+    /// refused it).  Existing add() above stays the unconditional path.
+    AddResult add_checked(const Transfer& t, double now_ms);
+
+    /// Layers of lead this class is allowed to plan ahead: experts 4, KV 2,
+    /// drafter 1.  Mandatory carries the expert pool, Warm the KV, Guess the
+    /// drafter.  A transfer planned further ahead than this is not issued.
+    static int cap(TransferClass cls);
+
+    /// Milliseconds a copy of bytes costs on dir under the calibrated link.
+    double predict_ms(unsigned long long bytes,
+                      Direction dir = Direction::H2d) const;
+
+    /// How many layers of lead a copy of bytes needs: ceil(predict_ms / layer_ms).
+    /// This is the number the prefetch distance is built from.
+    int predict_layers(unsigned long long bytes,
+                       Direction dir = Direction::H2d) const;
+
+    /// Warm-up calibration.  Stores the measured lane bandwidths and the measured
+    /// layer time (ms); predict_ms() and predict_layers() read them from then on.
+    void calibrate(const Link& link, double layer_ms);
+
+    /// The calibrated layer time, ms.  Default 0.2 ms until calibrate() runs.
+    double layer_ms() const;
+
+    /// Reference size the prefetch distance is re-derived from.  Default one MiB,
+    /// one routed expert block on this engine.
+    void set_prefetch_bytes(unsigned long long bytes);
+    unsigned long long prefetch_bytes() const;
+
+    /// Re-derive the prefetch distance as an EWMA of the predicted layers.  Only
+    /// recomputes once at least 256 tokens have passed since the last retune; the
+    /// scheduler does not count tokens, the caller passes how many it has seen.
+    /// Returns true when this call actually re-derived the distance.
+    bool retune(long long token_count);
+
+    /// The current prefetch distance in layers (0 until the first retune).
+    double prefetch_layers() const;
+
+    /// Back-pressure for the brain, 0..1.  The ratio of DroppedLate to issued
+    /// copies in the current window; 1 when every attempt was dropped late, 0 when
+    /// none was.  The brain reads this to slow its guesses.
+    double late_feedback() const;
+
+    /// Transactional window.  begin_window() snapshots the transfers, order and
+    /// counters; commit() keeps the result; abort() restores the snapshot, so a
+    /// rejected plan leaves stats unchanged.  plan() itself is unchanged and may be
+    /// called between begin_window() and commit()/abort().
+    void begin_window(double now_ms);
+    void commit();
+    void abort();
+    bool window_open() const;
+
     /// Plan the window starting at now_ms: earliest-deadline-first within class,
     /// class order Mandatory > Warm > Guess, one transfer in flight at a time on
     /// the modelled single lane.  Fills start_ms/done_ms/issued/dropped on each
@@ -83,12 +169,35 @@ public:
 
 private:
     double duration_of(const Transfer& t) const;
+    static Direction dir_for(TransferClass cls);
 
     std::vector<Transfer> transfers_;
     std::vector<int> order_;  // the class/deadline permutation, reserved once
     double bytes_per_ms_ = kDefaultBytesPerMs;
     double safety_fraction_ = 0.10;
     SchedulerStats stats_{};
+
+    // Calibrated model, and the prefetch distance it drives.
+    Link link_{};
+    double layer_ms_ = 0.2;                     // measured layer time until calibrated
+    unsigned long long prefetch_bytes_ = 1ull << 20;  // one routed expert block
+    double prefetch_layers_ = 0.0;              // EWMA, 0 until the first retune
+    long long last_retune_tokens_ = -1;         // -1 = never retuned
+    double retune_alpha_ = 0.25;                // EWMA weight of the newest sample
+
+    // Back-pressure window counters (not reset by plan()): every attempt through
+    // add_checked() lands in exactly one of these.
+    int issued_window_ = 0;
+    int dropped_late_window_ = 0;
+
+    // The transactional snapshot; only held while window_open_ is true.
+    bool window_open_ = false;
+    double window_now_ms_ = 0.0;
+    std::vector<Transfer> saved_transfers_;
+    std::vector<int> saved_order_;
+    SchedulerStats saved_stats_{};
+    int saved_issued_window_ = 0;
+    int saved_dropped_late_window_ = 0;
 };
 
 }  // namespace hyper::net_load

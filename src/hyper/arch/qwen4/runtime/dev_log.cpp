@@ -91,7 +91,6 @@ std::string dev_request_line(const DevRequest& r) {
     add(s, "route_ms", "%.1f", r.route_ms);
     add(s, "ple_pages", "%lld", r.ple_pages);
     add(s, "ple_mib", "%.2f", r.ple_mib);
-    add(s, "ple_ms", "%.1f", r.ple_ms);
     add(s, "ple_hit", "%.0f", r.ple_hit);
     add(s, "batch_cached", "%lld", r.batch_cached);
     add(s, "batch_staged", "%lld", r.batch_staged);
@@ -138,7 +137,6 @@ std::string dev_run_line(const DevRun& r) {
     add(s, "cpu", "%lld", r.cpu);
     add(s, "ple_pages", "%lld", r.ple_pages);
     add(s, "ple_mib", "%.2f", r.ple_mib);
-    add(s, "ple_ms", "%.1f", r.ple_ms);
     add(s, "max_pos", "%lld", r.max_pos);
     add(s, "arch", "%s", clean(r.arch).c_str());
     add(s, "kv_fmt", "%s", clean(r.kv_fmt).c_str());

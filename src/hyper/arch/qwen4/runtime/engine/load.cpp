@@ -1,0 +1,1252 @@
+// src/hyper/arch/qwen4/runtime/engine/load.cpp - the load path of the Qwen4 engine, split out of engine.cpp.
+#include "runtime/engine.hpp"
+#include "runtime/draft_sync.hpp"
+#include "runtime/env_policy.hpp"
+#include "runtime/net_load/report.hpp"
+#include "runtime/halves_policy.hpp"
+#include "runtime/read_policy.hpp"
+#include "runtime/router_ahead.hpp"
+#include "runtime/net_load/policy.hpp"
+#include "experts/stage_copy.hpp"
+#include "experts/stage_plan.hpp"
+#include "experts/moe_group.hpp"
+#include "experts/qwen4_row_table.hpp"
+#include "experts/brain/heat_map.hpp"
+
+#include "vision/vision_registry.hpp"
+#include "kernels/mmq/mmq.hpp"
+#include "qwen4.hpp"
+#include "model/qwen4_profile.hpp"
+#include "runtime/runtime.hpp"
+#include "kernels/misc/kernels.hpp"
+#include "runtime/batch_rows.hpp"
+#include "runtime/family_split.hpp"
+#include "runtime/hold_quota.hpp"
+#include "runtime/tail_policy.hpp"
+#include "runtime/window_budget.hpp"
+#include "kernels/native/native_mmvq.hpp"
+#include "platform/memory.hpp"
+#include "platform/utf8_path.hpp"
+
+#include "ggml.h"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <platform/cpu_relax.hpp>
+#include <mutex>
+#include <new>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#ifdef __linux__
+#include <sched.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <immintrin.h>
+#include <psapi.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
+#endif
+
+namespace hyper {
+
+static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
+
+namespace {
+
+constexpr int kMaxStagedTiles = 8;   // the most size classes HYPER_STAGED_TILE_KINDS makes of the staged experts
+
+// The profile's hot term is a uint16 scaled by kHotScale; hot above 65535/16 saturates.
+constexpr double kHotScale = 16.0;
+
+// The profile's two wall-clock half-lives, in seconds: hot resumes the last task, used ages out slowly.
+constexpr double kHotHalfLife = 30.0 * 60.0;
+
+constexpr double kUsedHalfLife = 7.0 * 24.0 * 3600.0;
+
+// The env flag, read once, as HYPER_FATTN_Q4 is.  Unset or any value but 1: the path without the lane.
+bool split_moe_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_SPLIT_MOE");
+        return v && std::atoi(v) == 1;
+    }();
+    return on;
+}
+
+// A container's CPU quota is not in the affinity mask: a 25-CPU pod on a 208-thread host shows 208.
+// `quota` is set when there is one.
+int usable_cpus(bool* quota_set = nullptr) {
+    long long n = (long long) std::thread::hardware_concurrency();
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) n = CPU_COUNT(&set);
+    long long quota = -1, period = 0;
+    if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {   // "max 100000" when there is no quota
+        if (std::fscanf(f, "%lld %lld", &quota, &period) != 2) quota = -1;
+        std::fclose(f);
+    } else if (FILE* q = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+        if (std::fscanf(q, "%lld", &quota) != 1) quota = -1;
+        std::fclose(q);
+        if (FILE* p = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+            if (std::fscanf(p, "%lld", &period) != 1) period = 0;
+            std::fclose(p);
+        }
+    }
+    if (quota > 0 && period > 0) {
+        n = std::min(n, std::max(1LL, quota / period));
+        if (quota_set) *quota_set = true;
+    }
+#else
+    // A pin is an operator's reservation, the same way a container quota is: the CPUs this process may use are the
+    // ones to count, not the machine's.  Process Lasso on the reference rig pins the engine to 6 of 16 logical
+    // processors; without this the default would start 11 threads on 6 and every layer would wait for a thread that
+    // shares its CPU.  An unpinned process keeps the machine's count.
+    DWORD_PTR allowed = 0, system = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed != 0 && allowed != system) {
+        int used = 0;
+        for (DWORD_PTR m = allowed; m != 0; m &= m - 1) ++used;
+        if (used > 0) {
+            n = used;
+            if (quota_set) *quota_set = true;
+        }
+    }
+#endif
+    return (int) std::max(n, 1LL);
+}
+
+// The CPU threads when --threads names none: 70% of the usable CPUs, so that the PC's other programs keep the
+// rest.  With a thread for every CPU the CPU was 90 to 94% busy while an answer was written, on 16 cores of a
+// Xeon beside a card held to 8 GB; 22 threads of 32 left it 66% busy, wrote as fast, and 19 to 23% faster
+// beside another program's load on 8 CPUs, since a layer waits for its slowest thread and a thread that has to
+// share its CPU is the slowest.  A container with a CPU quota keeps them all: that is a server with no desktop
+// to leave CPU to, and a recorded model's CPU experts there take 15 ms a token with 18 threads where 12.8 with 24.
+int default_threads() {
+    bool quota = false;
+    const int n = usable_cpus(&quota);
+    return quota ? n : std::max(1, (n * 7 + 5) / 10);
+}
+
+// On a machine with several NUMA nodes the file cache's pages are on the node whose CPU read them first, and the
+// CPU reads the experts at the speed of memory: from the other node that is slower (29.4 against 22.5 ms of CPU
+// experts a token on a two-socket Xeon).  `spans` are the experts in the mapped files.  When most of their pages
+// are on one node, and the process may use `threads` CPUs of it, this thread is kept on that node's CPUs, and so
+// are the threads it starts from then on.  Returns the node, or -1 when nothing was changed.
+int stay_near(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const std::vector<std::string>& files,
+              int threads, double& share) {
+#ifdef __linux__
+    if (access("/sys/devices/system/node/node1", F_OK) != 0) return -1;   // one node
+    // A page shows in numa_maps once it is mapped: touch a few thousand, spread over the experts.
+    size_t total = 0;
+    for (const auto& s : spans) total += s.second;
+    const size_t step = std::max<size_t>(total / 4096, 4096);
+    volatile uint8_t seen = 0;
+    for (const auto& s : spans)
+        for (size_t at = 0; at < s.second; at += step) seen = (uint8_t) (seen + s.first[at]);
+
+    std::vector<std::string> real;
+    for (const std::string& f : files)
+        if (char* r = realpath(f.c_str(), nullptr)) {
+            real.emplace_back(r);
+            std::free(r);
+        }
+    std::vector<long long> pages;   // per node, of the model's files
+    if (FILE* f = std::fopen("/proc/self/numa_maps", "r")) {
+        char* line = nullptr;
+        size_t cap = 0;
+        while (getline(&line, &cap, f) > 0) {
+            const char* file = std::strstr(line, " file=");
+            if (!file) continue;
+            file += 6;
+            const size_t len = std::strcspn(file, " \n");
+            bool ours = false;
+            for (const std::string& r : real) ours = ours || (r.size() == len && r.compare(0, len, file, len) == 0);
+            for (const char* p = file + len; ours && (p = std::strstr(p, " N")) != nullptr; ++p) {
+                int node = 0;
+                long long n = 0;
+                if (std::sscanf(p, " N%d=%lld", &node, &n) != 2 || node < 0 || node > 1023) continue;
+                if ((size_t) node >= pages.size()) pages.resize((size_t) node + 1, 0);
+                pages[(size_t) node] += n;
+            }
+        }
+        std::free(line);
+        std::fclose(f);
+    }
+    long long all = 0;
+    for (long long n : pages) all += n;
+    if (all == 0) return -1;
+    const int best = (int) (std::max_element(pages.begin(), pages.end()) - pages.begin());
+    share = (double) pages[(size_t) best] / (double) all;
+    if (share < 0.6) return -1;   // split between the nodes: one is as good as another
+
+    cpu_set_t may, node;
+    CPU_ZERO(&node);
+    const std::string list = "/sys/devices/system/node/node" + std::to_string(best) + "/cpulist";
+    if (FILE* f = std::fopen(list.c_str(), "r")) {   // "52-103,156-207"
+        int a = 0, b = 0;
+        while (std::fscanf(f, "%d", &a) == 1) {
+            b = a;
+            int c = std::fgetc(f);
+            if (c == '-' && std::fscanf(f, "%d", &b) == 1) c = std::fgetc(f);
+            for (int i = a; i <= b && i < CPU_SETSIZE; ++i) CPU_SET(i, &node);
+            if (c != ',') break;
+        }
+        std::fclose(f);
+    }
+    if (sched_getaffinity(0, sizeof(may), &may) != 0) return -1;
+    CPU_AND(&node, &node, &may);
+    if (CPU_COUNT(&node) < threads || sched_setaffinity(0, sizeof(node), &node) != 0) return -1;
+    return best;
+#else
+    (void) spans, (void) files, (void) threads, (void) share;
+    return -1;
+#endif
+}
+
+// The whole pages of a span of the mapped files leave this process's memory, for what the card has a copy of and
+// the CPU does not read.  The file cache keeps them (the standby list on Windows, the page cache on Linux): the
+// machine counts them as available and takes them for whatever needs memory, and a read that comes after finds
+// them there without the disk.  After a 32K prompt on the laptop the engine held all 15.9 GiB of the file,
+// 4.2 GiB of it dense weights and experts the card had; with those dropped, the 11.7 GiB of experts the CPU reads.
+size_t page_bytes() {
+    static const size_t page = [] {
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return (size_t) si.dwPageSize;
+#else
+        return (size_t) sysconf(_SC_PAGESIZE);
+#endif
+    }();
+    return page;
+}
+
+void drop_pages(const uint8_t* p, size_t n) {
+    const size_t page = page_bytes();
+    const uintptr_t a = ((uintptr_t) p + page - 1) / page * page, b = ((uintptr_t) p + n) / page * page;
+    if (!p || b <= a) return;
+#ifdef _WIN32
+    VirtualUnlock((void*) a, b - a);   // pages that are not locked leave the working set (and it returns FALSE)
+#else
+    madvise((void*) a, b - a, MADV_DONTNEED);   // a private mapping that is never written reads the file again
+#endif
+}
+
+// Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
+// an expert's two in one tensor), and their downs.
+template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
+    const size_t n = (size_t) (e1 - e0);
+    f(L.exp_gate + (size_t) e0 * L.gu_stride, n * L.gu_stride);
+    if (L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
+    f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
+}
+
+// expert_bytes() of each run of L's experts that take() takes, a run of neighbours in one call
+template <class P, class F> void expert_runs(const Layer& L, int n_expert, P&& take, F&& f) {
+    for (int e = 0; e < n_expert;) {
+        if (!take(e)) {
+            ++e;
+            continue;
+        }
+        int g = e + 1;
+        while (g < n_expert && take(g)) ++g;
+        expert_bytes(L, e, g, f);
+        e = g;
+    }
+}
+
+// A small SHA-256, for the profile's model sample (format 2).  Public-domain style: 64-byte blocks, big-endian words.
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu,
+                     0x5be0cd19u};
+    uint8_t buf[64] = {};
+    size_t n = 0;            // bytes in buf
+    uint64_t total = 0;      // bytes fed
+    static uint32_t rol(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
+    static uint32_t be(const uint8_t* p) {
+        return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | p[3];
+    }
+    void block(const uint8_t* p) {
+        static const uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) w[i] = be(p + 4 * i);
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rol(w[i - 15], 7) ^ rol(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rol(w[i - 2], 17) ^ rol(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t s1 = rol(e, 6) ^ rol(e, 11) ^ rol(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+            const uint32_t s0 = rol(a, 2) ^ rol(a, 13) ^ rol(a, 22);
+            const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = s0 + mj;
+            hh = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += hh;
+    }
+    void add(const uint8_t* p, size_t len) {
+        total += len;
+        while (len > 0) {
+            const size_t m = std::min(len, sizeof buf - n);
+            std::memcpy(buf + n, p, m);
+            n += m, p += m, len -= m;
+            if (n == sizeof buf) block(buf), n = 0;
+        }
+    }
+    void add(const char* s) { add((const uint8_t*) s, std::strlen(s)); }
+    std::string hex() {
+        const uint64_t bits = total * 8;
+        const uint8_t one = 0x80, zero = 0;
+        add(&one, 1);
+        while (n != 56) add(&zero, 1);
+        uint8_t len[8];
+        for (int i = 0; i < 8; ++i) len[i] = (uint8_t) (bits >> (56 - 8 * i));
+        add(len, 8);
+        char out[65];
+        for (int i = 0; i < 8; ++i) std::snprintf(out + 8 * i, 9, "%08x", (unsigned) h[i]);
+        return std::string(out, 64);
+    }
+};
+
+// The sample in a format 2 header: sha256 of the model's byte count and three 4 MiB windows, the first, the middle
+// and the last, read from the mapped files' views (which are the model's bytes, in order).  About 12 MiB read.
+std::string model_sample(const std::vector<std::pair<const uint8_t*, size_t>>& views, uint64_t bytes) {
+    Sha256 sha;
+    sha.add(std::to_string(bytes).c_str());
+    constexpr size_t kWin = size_t(4) << 20;
+    const auto feed = [&](uint64_t off, size_t len) {
+        for (const auto& [base, size] : views) {
+            if (!base) continue;
+            if (off >= size) {
+                off -= size;
+                continue;
+            }
+            const size_t take = (size_t) std::min<uint64_t>(len, size - off);
+            sha.add(base + off, take);
+            len -= take;
+            off = 0;
+            if (len == 0) return;
+        }
+    };
+    if (bytes > 0) {
+        feed(0, (size_t) std::min<uint64_t>(kWin, bytes));
+        if (bytes > 2 * kWin) feed(bytes / 2 - kWin / 2, kWin);
+        if (bytes > kWin) feed(bytes - kWin, (size_t) std::min<uint64_t>(kWin, bytes));
+    }
+    return sha.hex();
+}
+
+// A format 2 profile's identity and its records.  get/read are separate: the identity is checked before any record is
+// used, so a mismatched file never seeds the cache.
+struct ProfileId {
+    uint64_t bytes = 0;
+    std::string arch;
+    int layer = 0, expert = 0, routed = 0;
+    std::string sample;
+};
+
+// Lines of "layer expert count".  A missing file is not an error: the first run writes it.
+void read_profile(const std::string& path, int n_layer, int n_expert, std::vector<int64_t>& out) {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return;
+    out.assign((size_t) n_layer * n_expert, 0);
+    int il = 0, e = 0;
+    long long n = 0;
+    while (std::fscanf(f, "%d %d %lld", &il, &e, &n) == 3)
+        if (il >= 0 && il < n_layer && e >= 0 && e < n_expert && n > 0) out[(size_t) il * n_expert + e] = n;
+    std::fclose(f);
+}
+
+// Trim a line's CR and LF.
+std::string trim_line(char* line) {
+    size_t n = std::strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    return std::string(line);
+}
+
+// Reads a format 2 profile.  Returns true when the file is version 2 (whether or not its identity matched); false when
+// it is absent or version 1, which read_profile() then reads.  A matched file fills `prior` with used decayed by
+// kUsedHalfLife and `recent` with hot decayed by kHotHalfLife, both by the elapsed wall time since `saved`.  A record
+// with no hot field reads hot 0; unknown lines are skipped.
+bool read_profile2(const std::string& path, const ProfileId& want, int n_layer, int n_expert,
+                   std::vector<int64_t>& prior, std::vector<float>& recent, bool& match, int64_t& saved,
+                   ProfileId& seen, bool& records_ok) {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char line[512];
+    if (!std::fgets(line, sizeof line, f)) {
+        std::fclose(f);
+        return false;
+    }
+    const std::string first = trim_line(line);
+    // Not a format-2 file at all: the old "layer expert count" format (or junk), which read_profile() reads.
+    if (first.rfind("hyper-expert-profile", 0) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    // A format this build does not know: never read its fields as version 1's.
+    if (first != "hyper-expert-profile 2") {
+        std::fclose(f);
+        match = false;
+        records_ok = false;
+        seen = ProfileId{};
+        return true;
+    }
+    ProfileId got;
+    bool records = false;
+    while (std::fgets(line, sizeof line, f)) {
+        const std::string s = trim_line(line);
+        if (s.rfind("model-bytes ", 0) == 0) got.bytes = std::strtoull(s.c_str() + 12, nullptr, 10);
+        else if (s.rfind("model-arch ", 0) == 0) got.arch = s.substr(11);
+        else if (s.rfind("model-layer ", 0) == 0) got.layer = std::atoi(s.c_str() + 12);
+        else if (s.rfind("model-expert ", 0) == 0) got.expert = std::atoi(s.c_str() + 13);
+        else if (s.rfind("model-routed ", 0) == 0) got.routed = std::atoi(s.c_str() + 13);
+        else if (s.rfind("model-sample ", 0) == 0) got.sample = s.substr(13);
+        else if (s.rfind("saved ", 0) == 0) saved = std::strtoll(s.c_str() + 6, nullptr, 10);
+        else if (s == "layer expert used hot") {
+            records = true;
+            break;
+        }
+    }
+    seen = got;
+    records_ok = records;
+    match = records && got.bytes == want.bytes && got.arch == want.arch && got.layer == want.layer &&
+            got.expert == want.expert && got.routed == want.routed && got.sample == want.sample;
+    if (!match) {
+        std::fclose(f);
+        return true;   // version 2, but not this model: never seed from it
+    }
+    prior.assign((size_t) n_layer * n_expert, 0);
+    recent.assign((size_t) n_layer * n_expert, 0.f);
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const double elapsed = saved > 0 && now > saved ? (double) (now - saved) : 0.0;
+    const double used_keep = std::exp2(-elapsed / kUsedHalfLife);
+    const double hot_keep = std::exp2(-elapsed / kHotHalfLife);
+    int il = 0, e = 0;
+    unsigned long long used = 0;
+    unsigned hot = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        const int n = std::sscanf(line, "%d %d %llu %u", &il, &e, &used, &hot);
+        if (n < 3) continue;
+        if (il < 0 || il >= n_layer || e < 0 || e >= n_expert) continue;
+        const size_t i = (size_t) il * n_expert + (size_t) e;
+        // an untrusted file: a wrapped or absurd count is clamped, never allowed to overflow the rounding
+        const double u = std::min((double) used * used_keep, 4294967295.0);
+        prior[i] = (int64_t) std::llround(std::max(0.0, u));
+        if (n >= 4) recent[i] = (float) ((double) hot / kHotScale * hot_keep);
+        hot = 0;   // a 3-field record's hot reads 0
+    }
+    std::fclose(f);
+    return true;
+}
+
+size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
+
+// The host KV tier's pinned bytes for one token: the same slot arithmetic model/qwen4.cpp's alloc_caches()
+// uses for slot_row (K and V planes only; the indexer cache is its own VRAM, not pinned host KV), times the
+// attention layers.  This is what the tier pins, so it is what the fit guard must size, not the indexer's.
+size_t kv_host_bytes_per_token(const Qwen4Shape& s, KvFmt fmt) {
+    if (s.n_attn <= 0 || s.n_kv <= 0 || s.head_dim <= 0) return 0;
+    const size_t k = (size_t) s.n_kv * (size_t) s.head_dim;
+    size_t per_layer = 0;
+    if (fmt == KvFmt::kQ4_0) {
+        per_layer = 2 * (size_t) qwen4::q4_0_row_bytes((int64_t) k);
+    } else if (fmt == KvFmt::kQ8_0) {
+        const size_t scales = (size_t) s.n_kv * ((size_t) s.head_dim / 32) * sizeof(uint16_t);
+        per_layer = 2 * (k + scales);
+    } else if (fmt == KvFmt::kFp16) {
+        per_layer = (size_t) 2 * k * sizeof(uint16_t);   // K and V, fp16 each
+    } else {
+        return 0;   // an unknown format is refused by alloc_caches(), never guessed here
+    }
+    return per_layer * (size_t) s.n_attn;
+}
+
+// The RAM the OS reports it can give out now.  0 means it did not answer: the guard then leaves the load to
+// its own allocation and never refuses on a guess.
+size_t available_physical_memory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullAvailPhys : 0;
+#else
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page > 0 ? (size_t) pages * (size_t) page : 0;
+#endif
+}
+
+// The reserve when none is asked for: a sixty-fourth of the card, 128 to 768 MiB.  An 8 GB card keeps 128 MiB,
+// which is the standard the owner set on 2026-11-29: the expert cache takes every other byte, and the measured
+// runs hold 36-38 t/s decode at 129 MiB free without paging.  When the machine's RAM is tight for the model, a
+// thirty-second, 128 to 1,024: on an 8 GB laptop with 32 GB, Ornith's APEX-I-Quality (23 GB) read a
+// 24,000-token prompt at 1,392 and 1,138 tokens/s with 256 MiB kept free and at 1,532 and 1,451 with 512.
+// Under Windows what the card is short of moves to the system's RAM, which the file then has less of.
+int default_reserve_mib(size_t total_b, bool ram_tight) {
+    if (ram_tight) return (int) std::clamp<size_t>(total_b >> 25, 128, 1024);
+    return (int) std::clamp<size_t>(total_b >> 26, 128, 768);
+}
+}  // namespace
+
+std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const {
+    return gg_ ? gg_->views() : std::vector<std::pair<const uint8_t*, size_t>>{};
+}
+
+void Engine::load(const Options& o) {
+    const auto t_load = std::chrono::steady_clock::now();
+    const auto since = [&t_load] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
+    };
+    // A second load() on this Engine replaces the mapping and the layer set: the prefetch thread from the first
+    // load must stop before anything it reads moves, and its job, warm marks and views go with it.  A pool load
+    // leaves prefetch_k_ set without a thread.  The block near the end of load() starts a fresh thread if the new
+    // load asks for prefetch.
+    if (pre_ready_ || prefetch_k_ > 0) {
+        {
+            std::lock_guard<std::mutex> l(pre_m_);
+            pre_quit_ = true;
+            pre_have_ = false;
+        }
+        pre_cv_.notify_all();
+        if (pre_thread_.joinable()) pre_thread_.join();
+        pre_job_.clear();
+        pre_job_warm_.clear();
+        pre_done_.clear();
+        pre_warmed_.clear();
+        views_.clear();
+        pre_ready_ = false;
+        prefetch_k_ = 0;
+        hfree(h_ahead_);
+        h_ahead_ = nullptr;
+        ahead_dev_ = nullptr;   // the old buffer stays in dev_allocs_ and is freed at destruction
+    }
+    opt_ = o;
+    cache_gen_ = opt_.expert_cache >= 2 ? 2 : 1;   // v2 is opt-in; anything else is today's v1
+    if (const char* v = std::getenv("HYPER_CARD_ROUTING")) card_route_learn_ = std::atoi(v) == 1;
+    card_seen_ = 0;        // a second load's card counters start over
+    card_pending_ = 0;
+    if (card_route_learn_)
+        std::fprintf(stderr, "hyper: card routing is reported to the expert policy every 128 tokens\n");
+    // Each family ships the swap its card work needs (kFamilies); --phase-swap overrides it, and 0,0 turns it off.
+    if (opt_.phase_prefill_mib < 0) opt_.phase_prefill_mib = family_swap_prefill_mib_;
+    if (opt_.phase_decode_mib < 0) opt_.phase_decode_mib = family_swap_decode_mib_;
+    asked_reserve_mib_ = o.vram_reserve_mib;
+    if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
+    if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
+        throw std::runtime_error("a prompt batch is 1 to 4096 tokens");
+    if (opt_.stage_mib < 0) throw std::runtime_error("the staging buffer must be at least 1 MiB (0: the default)");
+    if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
+    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 64)
+        throw std::runtime_error("0 to 64 experts can be on their way into the cache at a time");
+    if (opt_.window < 0 || opt_.window > 8)
+        throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
+    if (opt_.lock_experts && opt_.ram_experts_mib >= 0)
+        throw std::runtime_error("--lock-experts locks every expert outside VRAM in RAM, so it does not go with "
+                                 "--ram-experts-mib");
+    if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (HYPER_ROUTE_TAIL_SKIP) cannot be negative");
+    if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
+        throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
+    if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
+        throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
+    if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
+    // HYPER_QWEN4_ROUTER_AHEAD names an arm that would score layer L's router during layer L-1.
+    // Its input is not there yet: layer_head() builds the router's xn_ from the residual after
+    // L's own attention, so the only router L-1 could score is L-1's own.  Refuse the arm by
+    // name rather than route every layer from the layer below's input (runtime/router_ahead.hpp).
+    if (const char* va = std::getenv("HYPER_QWEN4_ROUTER_AHEAD"); va && va[0] == '1' && va[1] == '\0') {
+        if (qwen4::router_ahead_step(0).next < 0)
+            throw std::runtime_error(std::string("HYPER_QWEN4_ROUTER_AHEAD is refused: ") +
+                                     qwen4::router_ahead_refusal());
+    }
+    stage_ab_ = stage_ab_enabled();   // the staging path's control arm, read once here and not on the hot path
+    const char* stream_stage = std::getenv("HYPER_STREAM_STAGE_KINDS");
+    const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
+    stream_stage_ = requested_stream_stage && stage_copy_streaming_available();
+    if (requested_stream_stage)
+        std::fprintf(stderr, "hyper: HYPER_STREAM_STAGE_KINDS: %s\n",
+                     stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
+    gg_ = std::make_unique<Shards>(opt_.model);
+    // The first load of a Windows session pays for what every later load finds warm: the 16-23 GiB file opened and
+    // its pages faulted in, the CUDA driver's context, and cuBLAS.  These lines name which one takes the time, so a
+    // slow first start is a measured step and not a guess.
+    std::fprintf(stderr, "hyper: load: model file opened in %.1f s\n", since());
+    // The engine rotates with the file's rope.freq_base only.  A file that asks for a scaled rotation is refused by
+    // name, with the key it carries: loading it unscaled would degrade past its training context with no message.
+    const MetaValue* rope_orig = meta_in(*gg_, "rope.scaling.original_context_length");
+    const std::string rope_scale = qwen4_meta::rope_refusal(
+        meta_in(*gg_, "rope.scaling.type"), meta_in(*gg_, "rope.scaling.factor"), rope_orig,
+        meta_in(*gg_, "context_length") ? (int64_t) meta_in(*gg_, "context_length")->u : 0);
+    if (!rope_scale.empty()) throw std::runtime_error(opt_.model + ": " + rope_scale);
+    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
+    // q4_0 is the format this fork tests and ships, and no --kv means it for Qwen4.
+    if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0)
+        std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
+    if (opt_.kv_rotate)
+        std::fprintf(stderr, "hyper: --kv-rotate: every KV head is held in the orthonormal Hadamard basis\n");
+    load_geometry();
+    if (block_ != dg_.get()) dg_.reset();
+    hi_ = end_ < 0 ? n_layer_ : end_;
+
+    // HYPER_STAGED_TILE_KINDS=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
+    // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
+    // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
+    // are in them: with the median staged expert at 15 rows, a 64-column tile is 43% full.  The numbers are
+    // ascending row counts.  The results are one launch's to the bit, except where llama.cpp's MMQ uses stream-k
+    // (Mmq::split_exact()), which adds a row's partial sums in an order set by the launch's tile count.
+    if (const char* v = std::getenv("HYPER_STAGED_TILE_KINDS"); v && *v) {
+        std::vector<int> t;
+        bool ok = true;
+        for (const char* p = v; *p && ok;) {
+            char* end = nullptr;
+            const long x = std::strtol(p, &end, 10);
+            ok = end != p && x > 0 && x < 100000 && (t.empty() || x > t.back()) && (*end == ',' || !*end) &&
+                 (int) t.size() < kMaxStagedTiles - 1;
+            t.push_back((int) x);
+            p = *end ? end + 1 : end;
+        }
+        if (ok) {
+            staged_tiles_ = t;
+        } else {
+            std::fprintf(stderr, "hyper: HYPER_STAGED_TILE_KINDS=%s is not ascending row counts a comma apart: "
+                                 "ignored\n", v);
+        }
+    }
+    // HYPER_FREEZE_EXPERTS=1: an answer's experts are the cache's as it was at the request's first token.  The
+    // split between the card's experts and the CPU's (moe()) decides a layer's sums to the last bit - the two
+    // paths add in different orders - so a greedy answer is a function of the request alone only while the split
+    // is.  A freeze holds it still from the request's first token to its last: the followers' uploads are still
+    // made and still arrive, but their slots are claimed only between requests, where nothing reads the cache.
+    // What it costs: an expert the answer keeps using but that arrived after its first token is computed on the
+    // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
+    // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
+    freeze_experts_ = freeze_experts_asked_ = std::getenv("HYPER_FREEZE_EXPERTS") != nullptr;
+    // HYPER_QWEN4_DRAFT_SYNC=1 arms the draft guard (runtime/draft_sync.hpp): a guess skips the drain before
+    // draft_step() when that guess's cover() mapped or shrank nothing.  Unset or any other value is the path that
+    // shipped: one drain a guess, before the step, whatever cover() did.
+    if (const char* v = std::getenv("HYPER_QWEN4_DRAFT_SYNC")) draft_sync_guard_ = v[0] == '1' && v[1] == '\0';
+    if (freeze_experts_)
+        std::fprintf(stderr, "hyper: the experts' split is frozen for the engine's whole run "
+                             "(HYPER_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
+                             "and the only cache change after load is the serve VRAM resize\n");
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
+    st_ = st;
+    for (void*& row : ev_row_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        row = ev;
+    }
+    ev_ = ev_row_[0];
+    blas_ = blas_create(st_);
+    std::fprintf(stderr, "hyper: load: CUDA and cuBLAS ready in %.1f s\n", since());
+    // The card maps VRAM onto reserved addresses a piece at a time: the attention caches grow with the sequence,
+    // and the expert cache has what a short one leaves (cover()).  With --kv-whole the attention caches are one
+    // allocation each (kv_alloc()) and the expert cache still gives VRAM to other programs and takes it back
+    // (mind_vram()): refilled in one allocation instead, it only ever got smaller.
+    ck(cudaGetDevice(&device_), "cudaGetDevice");
+    CUdevice dev = 0;
+    int vmm = 0;
+    if (cuDeviceGet(&dev, device_) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) == CUDA_SUCCESS && vmm) {
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device_;
+        vmm_ = cuMemGetAllocationGranularity(&grain_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS &&
+               grain_ > 0;
+    }
+    pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
+    if (opt_.vram_pool && !pool_on_)
+        std::fprintf(stderr, "hyper: --vram-pool needs VMM and growing attention caches: off\n");
+    if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
+    // HYPER_SPLIT_MOE=1: a bounded share of a decode call's misses is staged to VRAM and computed on the card
+    // beside the CPU's (moe()).  Read once, as HYPER_FATTN_Q4 is; unset or any other value is the path without the
+    // lane.  Off under the RAM pool, which owns the miss path, and when the card's experts are off.
+    split_moe_ = split_moe_env() && opt_.gpu_experts && opt_.ram_experts_mib < 0;
+    if (split_moe_)
+        std::fprintf(stderr, "hyper: HYPER_SPLIT_MOE=1: up to %.0f%% of a decode call's experts outside VRAM "
+                             "on the card\n", (double) split_share_ * 100.0);
+
+
+    // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
+    const TensorInfo* te = gg_->find("token_embd.weight");
+    const ggml_type_traits* tt = te ? ggml_get_type_traits((ggml_type) te->type) : nullptr;
+    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+        !tt || tt->blck_size <= 0 || n_embd_ % tt->blck_size != 0 || (te->type != kTypeF32 && !tt->to_float))
+        throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +
+                                 std::to_string(n_vocab_) + "] in a type ggml converts to floats, it is " +
+                                 (te ? shape_of(*te) : "missing"));
+    tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
+    tok_type_ = te->type;
+    tok_embd_ = gg_->data(*te);
+
+    // twice: the first pass adds up the arena, the second fills it
+    for (int pass = 0; pass < 2; ++pass) {
+        const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
+        layers_.assign((size_t) n_all, Layer{});
+        n_moe_ = 0;
+        dense_at_ = 0;
+        begin_pass();
+        for (int il = 0; il < n_all; ++il) {
+            if (runs(il)) load_layer(il);
+            // The lab's load screen reads this line. Pass 0 only sizes the
+            // arena, so the weights' own progress is pass 1 over the layers.
+            if (pass == 1 && (il + 1 == n_all || ((il + 1) * 10) / n_all != (il * 10) / n_all))
+                std::fprintf(stderr, "hyper: load: %d%% (weights)\n", ((il + 1) * 10 / n_all) * 10);
+        }
+        if (hi_ == n_layer_) {
+            const char* norm_name = output_norm_name();
+            const TensorInfo* norm = gg_->find(norm_name);
+            if (const Names* a = norm ? nullptr : tensor_alias(norm_name))
+                for (const char* other : a->other)
+                    if (other && !norm) norm = gg_->find(other);
+            out_norm_ = upload(norm, norm_name, output_norm_width(), 1, kF32);
+            // a file without an output matrix ties the output to the token table
+            const TensorInfo* head = gg_->find("output.weight");
+            output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
+                             kAnyMat);
+        }
+        if (draft_) load_drafter();
+        if (pass == 0) {
+            dense_bytes_ = dense_at_;
+            dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
+            zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
+        }
+    }
+    std::fprintf(stderr, "hyper: load: weights mapped in %.1f s\n", since());
+    fill_cold_weight();   // the rating's per-layer visit count, once, before any ordering reads it
+
+    // The KV-to-host trade, decided here because alloc() below is where the attention caches take VRAM: a KV
+    // that only fits by growing out of the expert cache is what leaves 12.5% of the experts resident at 131072.
+    // The live sizing policy (net_load::plan_memory, the same rules autotune.hpp binds) already answers whether
+    // the whole context's KV fits in VRAM beside the dense floor and the reserve; when it does not, the KV moves
+    // to the host tier and the VRAM it would have mapped stays with the expert cache in the same load.  The
+    // operator always wins: a reserve, a RAM pool or a host-KV value asked for by hand is left exactly as asked,
+    // and HYPER_AUTOTUNE_EXPERTS=0 restores the sizing without the trade.
+    {
+        const char* arm = std::getenv("HYPER_AUTOTUNE_EXPERTS");
+        const bool arm_off = arm && arm[0] == '0' && arm[1] == '\0';
+        const bool hand_kv = opt_.kv_host_mib > 0 || std::getenv("HYPER_KV_HOST") != nullptr ||
+                             std::getenv("HYPER_KV_HOST_MIB") != nullptr;
+        if (!arm_off && !hand_kv && opt_.gpu_experts && opt_.vram_reserve_mib < 0 &&
+            opt_.ram_experts_mib == -2 && opt_.batch == 0 && n_moe_ > 0) {
+            // The whole context's KV as the architecture sizes it (model/qwen4_layout.hpp's own arithmetic), not
+            // the mapped rows: the question is whether the context fits, and cover() maps it as it grows.
+            hyper::Qwen4Shape kv_shape;
+            std::string kv_err;
+            auto get = [&](const char* key) { return gg_->get(key); };
+            unsigned long long kv_bytes = 0;
+            if (read_qwen4_shape(get, kv_shape, kv_err))
+                kv_bytes = qwen4::kv_bytes_per_token(kv_shape, kv_shape.n_attn) * (unsigned long long) opt_.max_context;
+            unsigned long long expert_bytes = 0;
+            for (const Layer& L : layers_)
+                if (L.moe) expert_bytes += (unsigned long long) n_expert_ * (unsigned long long) (L.gu2() + L.d_bytes);
+            size_t free_b = 0, total_b = 0;
+            ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+            net_load::Hardware hw;
+            hw.vram_total = total_b;
+            hw.vram_free = free_b;
+            hw.ram_total = hyper::platform::total_physical_memory();
+            hw.ram_avail = 0;   // unknown here: the trade is a VRAM decision, and 0 is "not measured", not free
+            net_load::ModelNeeds needs;
+            needs.dense_bytes = dense_bytes_;
+            needs.expert_bytes = expert_bytes;
+            needs.kv_bytes = kv_bytes;
+            const net_load::Plan plan = net_load::plan_memory(hw, needs);
+            // The fit is Roomy only when every routed expert is in VRAM (the class that streams, fit.hpp).  Anything
+            // less is Tight or Degraded.  That alone is not a reason to move the KV: experts stream, the KV does
+            // not.  Every KV byte read from the host is a resolve on the attention critical path, in prefill and in
+            // decode, and a same-binary run measured 835 t/s with the KV in VRAM against 396 t/s with it on the
+            // host.  So the trade now fires only when the policy itself says the context cannot fit beside the
+            // dense floor (plan.kv_host > 0).  HYPER_KV_HOST_PREFER_EXPERTS=1 restores the old arm, where any fit
+            // below Roomy moved the whole context to the host so the expert cache kept the VRAM.
+            const char* prefer = std::getenv("HYPER_KV_HOST_PREFER_EXPERTS");
+            const bool prefer_experts = prefer && prefer[0] == '1' && prefer[1] == '\0';
+            if (plan.kv_host > 0 || (prefer_experts && plan.vram_experts < needs.expert_bytes)) {
+                opt_.kv_host_mib = 1;   // the tier's default slab; the whole context lives in pinned host RAM
+                std::fprintf(stderr,
+                             "hyper: autotune: the fit is not roomy (%llu of %llu MiB of experts in VRAM), so the "
+                             "%llu MiB KV moves to the host and the expert cache keeps the VRAM (HYPER_KV_HOST wins; "
+                             "HYPER_AUTOTUNE_EXPERTS=0 restores the old sizing)\n",
+                             plan.vram_experts >> 20, needs.expert_bytes >> 20, kv_bytes >> 20);
+            }
+        }
+    }
+
+    // A guess needs the recurrent layers' state as it was before it.  The window scratch keeps at most kSnapPlaces
+    // records whatever --window is (window_budget.hpp), so a longer window costs no more VRAM than four.  The
+    // default is still four for a model whose every guess keeps a copy: that is a decode-speed choice now, not a
+    // VRAM one.  A model without such layers pays nothing for a longer one.  The layers are counted by now.
+    if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
+    opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+    // A model that guesses its own block runs every layer for it, so on one card.  Off unless HYPER_BLOCK_GUESS=1:
+    // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
+    // one more such call a round, so the policy asks for few (docs/BACKENDS.md).
+    const char* bg = std::getenv("HYPER_BLOCK_GUESS");
+    block_guess_ = bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && opt_.window > 1 && block_mask() >= 0 &&
+                   !split_;
+    if (block_guess_) std::fprintf(stderr, "hyper: HYPER_BLOCK_GUESS: the model guesses its own blocks\n");
+    // The host KV tier pins every sequence's whole context at load: max_sequences x layers x max_blocks x
+    // slot_bytes, or per_token x context x sequences.  Nothing checked that the machine had the RAM before the
+    // arenas were built, so an over-asked run failed or swapped after load.  Refuse it here, before alloc()
+    // opens the tier, naming the shortfall and the largest context that still fits at this sequence count.
+    if (opt_.kv_host_mib > 0) {
+        hyper::Qwen4Shape kv_shape;
+        std::string kv_err;
+        auto get = [&](const char* key) { return gg_->get(key); };
+        if (read_qwen4_shape(get, kv_shape, kv_err)) {
+            const size_t per_token = kv_host_bytes_per_token(kv_shape, opt_.kv_format);
+            int seqs = opt_.batch + 1;
+            if (seqs < 1) seqs = 1;
+            if (seqs > 8) seqs = 8;   // alloc_caches() refuses more than the concurrency cap by name
+            if (per_token > 0) {
+                const unsigned long long wanted = (unsigned long long) per_token *
+                                                  (unsigned long long) opt_.max_context *
+                                                  (unsigned long long) seqs;
+                const size_t avail = available_physical_memory();
+                if (avail > 0) {
+                    const size_t margin = size_t(2) << 30;   // room for everything that is not the KV
+                    const size_t free_ram = avail > margin ? avail - margin : 0;
+                    const unsigned long long fit =
+                        free_ram / ((unsigned long long) per_token * (unsigned long long) seqs);
+                    if (wanted > (unsigned long long) free_ram)
+                        throw std::runtime_error(
+                            "the host KV tier: " + std::to_string(seqs) + " sequences at context " +
+                            std::to_string(opt_.max_context) + " need " + std::to_string(wanted) +
+                            " bytes of pinned host KV, but only " + std::to_string(free_ram) +
+                            " bytes of RAM are free after a 2048 MiB margin; the largest context that fits at " +
+                            std::to_string(seqs) + " sequences is " + std::to_string(fit) +
+                            " tokens (lower --max-context or --concurrency)");
+                    std::fprintf(stderr,
+                                 "hyper: host KV: %d sequences at context %d pin %llu bytes of host RAM "
+                                 "(%llu MiB free after a 2048 MiB margin)\n",
+                                 seqs, opt_.max_context, wanted, (unsigned long long) (free_ram >> 20));
+                }
+            }
+        }
+    }
+    alloc();
+    std::fprintf(stderr, "hyper: load: caches in %.1f s\n", since());
+    // The partner memory, once the layer shape is known.  A model too large for the fixed table leaves it empty, and
+    // the partner term is zero; the rating still runs on hot and used.
+    {
+        uint16_t counts[ExpertHint::kMaxLayers];
+        const int nl = std::min<int>((int) layers_.size(), ExpertHint::kMaxLayers);
+        for (int l = 0; l < nl; ++l) counts[l] = layers_[(size_t) l].moe ? (uint16_t) n_expert_ : 0;
+        hint_.init(nl, counts);
+        // A model above the table's cap leaves it empty: no partner share, so the policy's prediction term is zero
+        // and --expert-stage-mib has no candidate.  Say so once, rather than let a stage arm look inert.
+        int hint_total = 0;
+        for (int l = 0; l < nl; ++l) hint_total += (int) counts[l];
+        if (hint_.layers() == 0 && hint_total > 0)
+            std::fprintf(stderr,
+                         "hyper: partner table: %d experts in %d layers is above the %d it holds; co-activation "
+                         "prediction and expert staging are off for this model\n",
+                         hint_total, nl, ExpertHint::kMaxExpertsTotal);
+    }
+    // The profile: format 2 carries the task rating (hot) and the lifetime rating (used); version 1 carries the counts
+    // only and loads as used with hot 0.  A format 2 file whose identity is another model is refused, cold start.
+    // Start from nothing every load: a reused Engine must never carry another model's seeds into this one.
+    profile_state_ = 0;
+    profile_saved_ = 0;
+    prior_.clear();
+    recent_.clear();
+    // The heat map, on by default (owner order 2026-12-08): the tiered brain's decayed heat, persisted beside the
+    // profile under the same identity.  HYPER_HEATMAP=0 is the control arm and changes no byte and no number;
+    // HYPER_HEATMAP=<path> keeps it on at another file; HYPER_HEATMAP_EVERY=<written tokens> writes it during a long
+    // run too (unset or 0: at unload only).  Read once, here, so every branch below sees one setting.
+    heat_prior_.clear();
+    heat_runs_ = 0;
+    heat_at_ = 0;
+    {
+        const char* arm = std::getenv("HYPER_HEATMAP");
+        heat_on_ = !(arm && arm[0] == '0' && arm[1] == '\0');
+        heat_path_ = opt_.profile.empty() ? std::string() : opt_.profile + ".heat";
+        if (heat_on_ && arm && arm[0] != '\0' && !(arm[0] == '1' && arm[1] == '\0')) heat_path_ = arm;
+        heat_on_ = heat_on_ && !heat_path_.empty() && gg_ != nullptr;
+        const char* every = std::getenv("HYPER_HEATMAP_EVERY");
+        const long long n = every ? std::atoll(every) : 0;
+        heat_every_ = n > 0 ? (size_t) n : 0;
+    }
+    // The one identity both expert files are keyed by: bytes, arch, shape and the 12 MiB sample.  Taken once, so the
+    // profile and the heat map can never disagree about which GGUF they belong to.
+    const bool have_id = gg_ != nullptr && (!opt_.profile.empty() || heat_on_);
+    model_sample_ = have_id ? model_sample(gg_->views(), gg_->bytes()) : std::string();
+    if (!opt_.profile.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(opt_.profile, ec)) {
+            profile_state_ = 0;   // no file
+        } else {
+            ProfileId want;
+            want.bytes = gg_->bytes();
+            want.arch = family_log_ ? family_log_ : "";
+            want.layer = n_moe_;
+            want.expert = n_expert_;
+            want.routed = n_used_;
+            want.sample = model_sample_;
+            bool match = false, records_ok = false;
+            int64_t saved = 0;
+            ProfileId seen;
+            if (read_profile2(opt_.profile, want, (int) layers_.size(), n_expert_, prior_, recent_, match, saved, seen,
+                              records_ok)) {
+                profile_saved_ = saved;
+                if (!records_ok) {   // a version 2 header with no usable records
+                    profile_state_ = 3;
+                    prior_.clear();
+                    recent_.clear();
+                } else if (match) {
+                    profile_state_ = 1;
+                } else {
+                    profile_state_ = 2;   // another build's: never seed from it
+                    prior_.clear();
+                    recent_.clear();
+                }
+            } else {
+                // version 1 ("layer expert count"): it loads as used with hot 0, and upgrades on the next save.
+                read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
+                const bool any = std::any_of(prior_.begin(), prior_.end(), [](int64_t v) { return v > 0; });
+                profile_state_ = any ? 1 : 3;
+                if (!any) {
+                    prior_.clear();
+                    recent_.clear();
+                }
+            }
+        }
+    }
+    // The heat map, read before the cache is filled so its hot rows seed the policy the fill orders by (init_policy(),
+    // reached from fill_expert_cache() below).  A file for another model is one line and nothing else; a missing one
+    // is silent, because the first unload writes it.  The identity is the profile's, so the two files cannot drift.
+    if (heat_on_ && have_id) load_heat_map(heat_path_, gg_->bytes(), family_log_ ? family_log_ : "", model_sample_);
+    // Seed recent_ (hot) from the profile so the load order, the warm and the hold follow the last task; start_swaps()
+    // keeps a sized recent_ instead of zeroing it.
+    std::fprintf(stderr, "hyper: load: profile read in %.1f s\n", since());
+    {
+        const size_t ne_all = layers_.size() * (size_t) n_expert_;
+        if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);
+        // HYPER_EXPERT_PRELOAD: put the persisted heat map into the hot term the cache fill orders by
+        // (expert_rating()), so fill_expert_cache() gives its slots to the experts the last run actually used,
+        // hottest first, before the first token.  The fill is the existing admission and placement path; this only
+        // supplies the ordering, it copies nothing.  The heat is divided by the profile's own hot scale, exactly as
+        // init_policy() compares the two, and the hotter of profile and heat wins per expert, so the seed never
+        // drops what the profile already knew.  A heat map that was absent, malformed or for another GGUF left
+        // heat_prior_ empty (load_heat_map() decides that), so the arm is then a no-op, not a second identity
+        // check.  HYPER_EXPERT_PRELOAD=0 is the control arm and leaves recent_ exactly as it was, costing one
+        // compare.  An adaptive policy (opt_.expert_policy) already seeds itself from heat_prior_ in init_policy(),
+        // so the classic fill is the only one that needs this and the adaptive path is untouched.
+        const char* arm = std::getenv("HYPER_EXPERT_PRELOAD");
+        const bool arm_off = arm != nullptr && (std::strcmp(arm, "0") == 0 || std::strcmp(arm, "off") == 0 ||
+                                                std::strcmp(arm, "false") == 0 || std::strcmp(arm, "no") == 0);
+        if (!arm_off && opt_.expert_policy == 0 && heat_prior_.size() == ne_all) {
+            size_t rows = 0;
+            for (size_t i = 0; i < ne_all; ++i) {
+                if (!(heat_prior_[i] > 0.f)) continue;
+                const float hot = heat_prior_[i] / (float) kHotScale;
+                if (i < recent_.size() && recent_[i] < hot) recent_[i] = hot;
+                ++rows;
+            }
+            if (rows > 0)
+                std::fprintf(stderr, "hyper: expert preload: %zu heat rows order the cache fill\n", rows);
+        }
+    }
+    warm_on_load_ = true;
+    fill_expert_cache();
+    std::fprintf(stderr, "hyper: load: expert cache in %.1f s\n", since());
+    ensure_stage();
+    // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
+    // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
+    // mapping the attention caches - finds what it expects.
+    ck(cudaStreamSynchronize(cs(st_)), "the load");
+    // The card has the dense weights now, and the CPU does not read them again.
+    for (const auto& [p, n] : uploaded_) drop_pages(p, n);
+    uploaded_ = {};
+    // The Heat Map starts from the cache as the load left it, not from the file of the last session.
+    write_live_heat();
+    // A card of a split that has less free beside its layers than the reserve it keeps by default runs out of VRAM
+    // in a later request, where one card alone can do nothing else.  It may be that another program held VRAM when
+    // the split was made.  A larger reserve asked for (--vram-reserve-mib) only leaves the card without experts.
+    if (split_ && !exp_) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const int need = default_reserve_mib(total_b, ram_tight_);
+        if (free_b <= (size_t(need) << 20))
+            throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
+                                     std::to_string(free_b >> 20) + " MiB of VRAM free, less than the " +
+                                     std::to_string(need) + " MiB the card needs beside them: give it fewer layers "
+                                     "(--layer-split), or free VRAM another program holds");
+    }
+    // A card that holds every expert has VRAM to spare, and the attention caches take the whole context's rows
+    // there now when they fit: VRAM left free is what another program takes, and the caches would then grow out of
+    // the expert cache (cover()), which does not get it back when that program ends.  A piece of the expert cache
+    // (kArenaPiece) is the margin, so that cover() cuts nothing.
+    if (!kv_.empty() && all_cached()) {
+        size_t more = 0;
+        for (const Kv& k : kv_) more += k.reserved - k.mapped;
+        for (const Seq& q : seqs_)
+            for (const Kv& k : q.kv) more += k.reserved - k.mapped;
+        if ((int64_t) ((more + kArenaPiece) >> 20) + reserve_mib_ <= vram_free_mib()) {
+            for (int s = sequences() - 1; s >= 0; --s) {   // ends with the first one bound
+                if (s != bound_) {
+                    park_bound();
+                    take_bound(s);
+                }
+                cover(opt_.max_context);
+            }
+        }
+    }
+    const int threads = opt_.threads > 0 ? opt_.threads : default_threads();
+    mind_memory();
+    // The card's expert set is final now (mind_memory() grows the cache): warm the RAM side, the experts it does not
+    // hold, and only those.  The thread is joined below, before READY.
+    start_warm(false);
+    // the routed experts in the mapped files, and of them the ones the CPU reads through the mapping: those the
+    // card does not have, as many as Options::ram_experts_mib keeps
+    std::vector<std::pair<const uint8_t*, size_t>> spans;
+    const auto to = [](auto& v) { return [&v](const uint8_t* p, size_t n) { v.emplace_back(p, n); }; };
+    outside_bytes_ = 0;
+    for (const Layer& L : layers_)
+        if (L.moe)
+            expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e]; },
+                        [&](const uint8_t*, size_t n) { outside_bytes_ += n; });
+    // Options::ram_experts_mib below -1, the default: every expert outside VRAM in RAM when they fit in what is free,
+    // with kRamHeadroom left for the rest of the process; else a budget of what is free less that.  Through the
+    // mapping, experts that do not fit are read back a fault at a time: on the lab's machine held to 12 GB, a
+    // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
+    // mapped and 61, 88 and 120 with a budget of 6 GiB.
+    // The pool the engine builds: an explicit --ram-experts-mib wins, -1 stays the mapping path the operator's A/B
+    // uses, and -2 (the default adaptive hold) takes the pool plan_memory() sized in fill_expert_cache(); when the
+    // plan finds no pool, the file stays mapped as it always was: VRAM takes the experts that fit and the CPU reads
+    // the rest through the mapping, with no second copy in RAM.
+    const bool policy_pool = opt_.ram_experts_mib == -2 && policy_ram_pool_mib_ > 0;
+    const int64_t ram_pool_mib = opt_.ram_experts_mib >= 0 ? opt_.ram_experts_mib
+                                : policy_pool ? policy_ram_pool_mib_ : opt_.ram_experts_mib;
+    // ram_keep() and hold_experts() read Options::ram_experts_mib, so the plan's pool is settled into it here - what
+    // ram_experts_mib() documents as "as load() settled it" - and the RAM outside the slots splits the same budget.
+    if (ram_pool_mib >= 0) opt_.ram_experts_mib = ram_pool_mib;
+    if (ram_pool_mib >= 0) {
+        // each size of slot takes the share of the budget its experts outside VRAM have of all of those
+        pool_size_of_.assign(layers_.size(), 0);
+        std::vector<size_t> outside;   // by size
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t b = (L.gu2() + L.d_bytes + 63) / 64 * 64;
+            size_t c = 0;
+            while (c < pool_sizes_.size() && pool_sizes_[c].bytes != b) ++c;
+            if (c == pool_sizes_.size()) {
+                pool_sizes_.push_back({b, 0, 0, 0, 0});
+                outside.push_back(0);
+            }
+            pool_size_of_[il] = (uint8_t) c;
+            for (int e = 0; e < n_expert_; ++e) outside[c] += L.slot[(size_t) e] ? 0 : b;
+        }
+        const size_t want = ((size_t) ram_pool_mib << 20) / 4;   // a quarter of the budget; kept_ has the rest
+        size_t all = 0, slots = 0;
+        for (size_t b : outside) all += b;
+        for (size_t c = 0; c < pool_sizes_.size(); ++c) {
+            // a call's experts are of one layer, so one size; one that finds every slot of its size held by this
+            // call and the next goes through the mapping (pool_take())
+            PoolSize& z = pool_sizes_[c];
+            const double part = all ? (double) outside[c] / (double) all : 0.0;
+            z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
+            const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);   // a call's and the next one's
+            z.prot_max = z.n - std::max(turn, z.n / 4);
+            z.first = slots;
+            z.at = pool_bytes_;
+            slots += z.n;
+            pool_bytes_ += z.n * z.bytes;
+        }
+        pool_.reset(new uint8_t[pool_bytes_]);
+        pool_of_.assign(layers_.size() * (size_t) n_expert_, -1);
+        pool_who_.assign(slots, -1);
+        pool_tick_.assign(slots, 0);
+        pool_ref_.assign(slots, 0);
+        pool_prot_.assign(slots, 0);
+        pool_pin_.assign(slots, 0);
+        prompt_use_.assign(layers_.size() * (size_t) n_expert_, 0.f);
+        pool_pending_.reset(new std::atomic<int>[slots]);
+        pool_failed_.reset(new std::atomic<uint8_t>[slots]);
+        for (size_t v = 0; v < slots; ++v) pool_pending_[v].store(0), pool_failed_[v].store(0);
+        // 8: on the laptop 4 left a call waiting for its reads 8% longer; 12 were no better than 8
+        for (int t = 0; t < 8; ++t) pool_threads_.emplace_back([this] { pool_loop(); });
+        pool_state_.reset(new std::atomic<uint8_t>[slots]);
+        for (size_t s = 0; s < slots; ++s) pool_state_[s].store(0);
+        // The next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well.  When
+        // the pool is the plan's (the operator named no budget), the plan's own depth applies, clamped to the 1..4
+        // the lookahead was measured for; the buffers below stay sized for 8 parts, as they always were.
+        prefetch_k_ = policy_pool && policy_prefetch_depth_ > 0
+                          ? std::clamp(policy_prefetch_depth_, 1, 4) : 8;
+        const size_t part = 16 * (size_t) n_expert_;   // a part's rows: up to 16
+        ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
+        h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
+    }
+    const std::vector<uint8_t> keep = ram_keep();
+    if (ram_pool_mib >= 0) {
+        kept_ = keep;
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            if (!sh) continue;
+            const auto v = sh->views();
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+        }
+    }
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        expert_bytes(L, 0, n_expert_, to(spans));
+    }
+    if (!workers_) {   // a later card's engine has the first one's
+        if (opt_.stay_near) {   // before any thread that reads the experts is started
+            std::vector<std::string> files = gg_->paths();
+            if (dg_) files.insert(files.end(), dg_->paths().begin(), dg_->paths().end());
+            node_ = stay_near(spans, files, threads, node_share_);
+        }
+        workers_ = std::make_shared<Workers>(threads);
+    }
+    route_tmp_.assign((size_t) workers_->threads() * 2 * n_expert_, 0.f);
+    if (opt_.cache_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
+    start_swaps();
+    reset();
+    std::vector<std::pair<int, int>> outside;
+    if (opt_.lock_experts) {
+        locked_.assign(layers_.size() * (size_t) n_expert_, 0);
+        for (size_t il = 0; il < layers_.size(); ++il)
+            for (int e = 0; layers_[il].moe && e < n_expert_; ++e)
+                if (!layers_[il].slot[(size_t) e]) outside.emplace_back((int) il, e);
+    }
+    // nothing is read from the files when every expert is in VRAM
+    if (warm_thread_.joinable()) {
+        warm_thread_.join();
+        warm_on_load_ = false;
+        const double ws = std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_started_).count();
+        std::fprintf(stderr, "hyper: load: 100%% (warm)\n");
+        std::fprintf(stderr, "hyper: load: %.1f GiB warm in %.1f s\n", (double) warm_.total / (1 << 30), ws);
+        warm_spans_.clear();
+        if (!outside.empty()) lock_outside(outside, " (--lock-experts)");
+        else hold_experts();
+    } else if (!all_cached()) {
+        // No thread ran (the card had no room to fill, or a resize): read the
+        // same chosen set on this thread. One copy, the file's own pages.
+        start_warm(true);
+        if (!warm_spans_.empty()) {
+            std::fprintf(stderr, "hyper: load: 100%% (warm)\n");
+            std::fprintf(stderr, "hyper: load: %.1f GiB warm in %.1f s\n", (double) warm_.total / (1 << 30),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_started_).count());
+            warm_spans_.clear();
+        }
+        if (!outside.empty()) lock_outside(outside, " (--lock-experts)");
+        else hold_experts();
+    } else {
+        hold_experts();
+    }
+    warm_on_load_ = false;
+    refresh_scores();
+    refresh_partners();
+    report_rating();
+    // HYPER_PREFETCH=1: with no RAM pool, moe_router() also scores the next MoE layer's router, and a thread of
+    // the engine's reads that layer's likeliest experts through the file cache while this layer is computed. The
+    // CPU's read of them then finds the pages warm. No slot, no lock, no copy kept: the thread holds one buffer
+    // and drops it. Unset, prefetch_k_ stays 0 and none of this runs.
+    if (!pool_ && !all_cached() && prefetch_wanted() && !pre_ready_) {
+        prefetch_k_ = 4;                              // the next layer's best four experts of each token
+        const size_t part = 16 * (size_t) n_expert_;  // a part's rows: up to 16
+        ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
+        h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
+        pre_warmed_.assign(layers_.size() * (size_t) n_expert_, 0);
+        // read_file() reads through the view it is given: the files' bytes, as read_file() has them for a pool
+        views_.clear();
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            if (!sh) continue;
+            const auto v = sh->views();
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+        }
+        pre_quit_ = false;   // a prior load() left it true when it stopped that load's thread
+        pre_thread_ = std::thread([this] { prefetch_loop(); });
+        pre_ready_ = true;
+    }
+    // HYPER_BRAIN=1: the conductor, built only where its actions can land - a pool with slots, and the lookahead
+    // buffers that carry the prediction.  Off, or without either, brain_on_ stays false and every branch in this
+    // file is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once per routed
+    // layer, the conductor advances its clock and decays heat once per token group (layers_per_token), and it runs
+    // adapt() once every brain_every_ written tokens.
+    {
+        const char* v = std::getenv("HYPER_BRAIN");
+        const bool arm = v && v[0] == '1' && v[1] == '\0';
+        if (arm && pool_ && prefetch_k_ > 0 && h_ahead_ && ahead_dev_ && n_used_ <= kMaxUsed) {
+            conductor_ = std::make_unique<hyper::expert_brain::Conductor>(n_layer_, n_expert_);
+            brain_resident_.assign((size_t) n_layer_ * (size_t) n_expert_, 0);
+            brain_cand_.assign((size_t) 16 * (size_t) kMaxUsed, 0);
+            brain_score_.assign((size_t) 16 * (size_t) kMaxUsed, 0.f);
+            const char* e = std::getenv("HYPER_BRAIN_EVERY");
+            const int every = e ? std::atoi(e) : 0;
+            brain_every_ = every > 0 ? every : 256;
+            conductor_->set_layer_cadence(n_moe_ > 0 ? n_moe_ : 1, brain_every_);
+            brain_on_ = true;
+        }
+    }
+    // The census, once, after every class is sized: this is the one-shot site (CENSUS-MAP.md (a)).
+    // One std::string, no card, no clock; the detail flag is read here and never again.
+    net_detail_ = std::getenv("HYPER_NETLOAD_DETAIL") != nullptr;
+    census_classes();
+    std::fprintf(stderr, "%s\n", net_load::Report().line(net_load_).c_str());
+    // HYPER_SCHEDULE=1: the transfer scheduler, read once, here, with the rest of the load-time arms.  Off,
+    // schedule_on_ stays false and every site below takes the path it already had.  The three sub-knobs are
+    // tuning values with the module's own defaults behind them, never a claim: the lane is bytes a
+    // millisecond measured by nobody yet (ESTIMATE), and a layer's time is the conductor's ESTIMATE.
+    schedule_on_ = [] {
+        const char* v = std::getenv("HYPER_SCHEDULE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (schedule_on_) {
+        sched_t0_ = std::chrono::steady_clock::now();   // the arm's clock origin; read only when it is on
+        if (const char* b = std::getenv("HYPER_SCHEDULE_BW")) {
+            const double bw = std::atof(b);
+            if (bw > 0.0) sched_.set_bandwidth(bw);
+        }
+        if (const char* m = std::getenv("HYPER_SCHEDULE_LAYER_MS")) {
+            const double ms = std::atof(m);
+            if (ms > 0.0) sched_layer_ms_ = ms;
+        }
+        if (const char* f = std::getenv("HYPER_SCHEDULE_SAFETY")) {
+            const double safety = std::atof(f);
+            if (safety >= 0.0) sched_.set_safety_fraction(safety);
+        }
+    }
+}
+
+}  // namespace hyper

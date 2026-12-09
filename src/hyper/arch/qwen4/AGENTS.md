@@ -17,6 +17,29 @@ Read it before any optimization: the byte totals, not the FLOP totals, decide
 what is fast on this rig. `AGENTS.md` (this page) is the rule sheet for the code;
 `MODEL.md` is the specification of the model the code must not misread.
 
+## Compatibility resolver
+
+This engine has one compatibility resolver, split by role across `platform/`:
+
+- `platform/gpu_lane.{hpp,cpp}`: the lane table `kLanes` and `gpu_lane(cc)`; one row a
+  compute capability, with its `windows` flag and every capability bit it has.
+- `platform/gpu_tier.hpp`: the variant registry `kLaneRules`, one rule a lane, mapping
+  a lane to the kernel tier it may run and its portable fallback.
+- `platform/device.cu`: the `cudaDeviceProp` read, the driver and toolkit report, and
+  the `gpu_arch_problem()` / `cuda_arch_problem()` refusals.
+
+The inputs are the card's compute capability, its `cudaDeviceProp` (shared memory,
+threads, registers, `luid`), the toolkit and driver, and the lane's `windows` flag. The
+OS split itself is compile time, `_WIN32` against `__linux__` (`platform/memory.cpp`,
+`platform/utf8_path.hpp`). Subsystems ask the resolver; they never read the card.
+
+Every kernel, cache policy, KV format, graph path and staging path this engine adds
+must have an optimized variant for each architecture that needs one and a correct
+fallback for every other supported lane and for both Windows and Linux. No code here
+may assume the owner's lane (sm_86) or Windows; a hardcoded architecture check outside
+`platform/` is a defect. A region that cannot run on a lane is refused by name through
+the resolver, never skipped silently.
+
 ## 1. Scope
 
 The unit owns:
@@ -27,13 +50,16 @@ The unit owns:
 | layout and shape refusals | `model/qwen4_layout.hpp` |
 | delta-net host rule | `model/qwen4_math.hpp` |
 | hyper-connections | `hyper_connections/qwen4_hc.cu`, `hyper_connections/qwen4_hc.hpp`, `hyper_connections/qwen4_hc2.cu`, `hyper_connections/qwen4_hc2.hpp` |
-| PLE reader and block | `ple/qwen4_ple.cpp`, `ple/qwen4_ple.hpp`, `ple/qwen4_ple_block.cu`, `ple/qwen4_ple_block.hpp` |
-| QSA indexer | `attention/qwen4_qsa.cpp`, `attention/qwen4_qsa.cu`, `attention/qwen4_qsa.hpp` |
+| PLE reader and block | `ple/qwen4_ple.cpp`, `ple/qwen4_ple.hpp`, `ple/qwen4_ple_block.cu`, `ple/qwen4_ple_block.hpp`; split into `ple/reader/`, `ple/block/`, `ple/prefetch/` (2026-12-09) |
+| QSA indexer | `attention/qwen4_qsa.cpp`, `attention/qwen4_qsa.hpp`; the device code is `attention/qsa/{pool,score,select,cache}.cu` and the tier plan is `attention/qsa/{tier,raw_store}.cpp` (2026-12-09) |
 | attention | `attention/qwen4_attend_mask.cu`, `attention/qwen4_attend_mask.hpp`, `attention/qwen4_attend_flash.cu`, `attention/qwen4_attend_flash.cuh`, `attention/qwen4_attend_flash.hpp` |
 | fused GDN step | `gdn/qwen4_gdn.cu`, `gdn/qwen4_gdn.hpp` |
 | MTP packaging | `drafter/qwen4_mtp.cu`, `drafter/qwen4_mtp.hpp` |
 | shared expert, profiler, replay | `experts/qwen4_shexp.cu`, `experts/qwen4_shexp.hpp`, `model/qwen4_profile.cpp`, `model/qwen4_profile.hpp`, `model/qwen4_replay.hpp` |
 | tests | the four `qwen4_*_test.cu` plus the two header-only host tests under `tests/engines/qwen4/model/`, the three quant tests under `tests/engines/qwen4/kernels/`, and the host and tool tests under `tests/engines/qwen4/host/` and `tests/engines/qwen4/tools/` |
+| host KV and disk tiers | `cache/kv_host/{page_table,arena,kv_tier,prefix,lru,draft_ring,park_store,gather}`, `cache/disk/{expert_file,park,queue,bounce,page_io}` (2026-12-09) |
+| net load | `runtime/net_load/{classes,report,policy,schedule,schedule_glue,balancer,batch,arbiter,traffic,probe,solver,fit}` (2026-12-09) |
+| expert brain | `experts/brain/{conductor,tiers,preload,heat_map,activation}`, `experts/policy/{value,admit,evict,predictors}` (2026-12-09) |
 
 Rules:
 
@@ -59,13 +85,13 @@ still runs, and still answers, wrongly.
 | 5 | hyper-connection collapse and re-attach | branch input is the mean over the 4 streams, `h0 = (1/4) * sum_s sigmoid(G[s]) * Xh[s]`; write-back is `X + b*h` with `b = 2*sigmoid(z/4)`, one `b` a stream. The mix is scaled by `1/4` on both paths; the carry is identity with no cross-stream matrix | `hyper_connections/qwen4_hc.hpp` (collapse and re-attach); `qwen4_hc_math_test` |
 | 6 | QSA key pooling | a block key is the mean of its 4 raw keys taken BEFORE RMSNorm and BEFORE RoPE, then rotated at the block's first position `4b` | `attention/qwen4_qsa.hpp` (the pooling note); `qwen4_qsa_test` |
 | 7 | QSA score | unweighted rectified sum: `(1/sqrt(128)) * sum_h ReLU(q_idx[i,h] . kbar_b)`. No learned head weight, no softmax, no output projection | `attention/qwen4_qsa.hpp` (the score note); `qwen4_qsa_test` |
-| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` (`kQsaTopBlocks`, the selection note); `model/qwen4.cpp` (the selection call); `qwen4_qsa_test` |
+| 8 | QSA selection | top 512 complete blocks (2048 tokens at ratio 4) plus the trailing incomplete block, always. No sink block, no local window; below 2049 positions every block is selected | `attention/qwen4_qsa.hpp` (`kQsaTopBlocks`, the selection note); `model/attend.cpp` (the selection call, moved there on 2026-12-09); `qwen4_qsa_test` |
 | 9 | compression ratio | `compress_ratios = 4` pools indexer keys only. The attention KV stays one K+V row a token | `attention/qwen4_qsa.hpp` (`kQsaRatio`); `model/qwen4.cpp` (the layout read) |
 | 10 | block 40 | the MTP block, not a trunk layer. The block is optional: a 40-block file with no nextn block loads trunk-only with the drafter off (`plan_nextn`). When present, `n_layer = block_count - nextn_predict_layers = 40`; block 40 has its own attention, MoE, hyper-connections and six `nextn.*` tensors, and must never enter the trunk loop | `qwen4.hpp` (the block table); `model/qwen4_layout.hpp` (`plan_nextn`); `model/qwen4.cpp` (block 40) |
 | 11 | indexer RoPE pairing | the indexer query and pooled block key rotate with qwen4's rope type, pairing value `p` with `p + rotary/2`. An interleaved `(2p, 2p+1)` rotation keeps the same angles, so the error hides below 2049 positions | `attention/qwen4_qsa.hpp` (the RoPE pairing note); `qwen4_qsa_test` |
 | 12 | indexer cache lifetime | the indexer cache tracks the attention cache cell for cell: one raw 128-value key a token, one pooled key a block. It is part of a saved conversation | `attention/qwen4_qsa.hpp`; the session save and load paths |
-| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/qwen4.cpp` (block 40 runs the same selection rule) |
-| 14 | KV format and QSA | every KV format has both arms: a tiled flash sparse kernel (sm_80 and up) and a portable mask sparse kernel (every lane). q4_0, q8_0 and fp16 all select the QSA top blocks, split and one-launch arms included. There is no "q8_0 and fp16 have no sparse kernel" refusal: `attend_flash_q8/f16` and `attend_mask_q8/f16` take the selection index (`qwen4.cpp:1000-1023`, "Every KV format has both arms"). Corrected 2026-12-08: the old line described a state before the q8/f16 sparse kernels landed | `model/qwen4.cpp` (the KV dispatch); `attention/qwen4_attend_flash.cuh`, `qwen4_attend_mask.cu` |
+| 13 | block 40 attention | the reference block 40 is a QSA layer with its own indexer, not a dense layer | `model/attend.cpp` (block 40 runs the same selection rule) |
+| 14 | KV format and QSA | every KV format has both arms: a tiled flash sparse kernel (sm_80 and up) and a portable mask sparse kernel (every lane). q4_0, q8_0 and fp16 all select the QSA top blocks, split and one-launch arms included. There is no "q8_0 and fp16 have no sparse kernel" refusal: `attend_flash_q8/f16` and `attend_mask_q8/f16` take the selection index (`model/attend.cpp`, "Every KV format has both arms"; the dispatch moved there on 2026-12-09). Corrected 2026-12-08: the old line described a state before the q8/f16 sparse kernels landed | `model/attend.cpp` (the KV dispatch); `attention/qwen4_attend_flash.cuh`, `qwen4_attend_mask.cu` |
 | 15 | MTP input and kept rows | block 40's input copy takes the same event guard as the base draft path, and the drafter's row count never exceeds the rows actually kept | `model/qwen4.cpp` (the MTP input guard) |
 
 Two more, easy to miss:
@@ -322,8 +348,11 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   `experts/`, `drafter/`, `ple/`, `gdn/`, `hyper_connections/`, `vision/`, `runtime/`,
   `platform/`, `kernels/`.
 - One responsibility per file. A file over 800 lines that is not a single table gets
-  split (`../AGENTS.md:6`). The two god files are known and have no plan yet:
-  `runtime/engine.cpp` 8,892 lines and `runtime/main.cpp` 2,757 (`TODO.md` W5).
+  split (`../AGENTS.md:6`). The two god files were split on 2026-12-09: `runtime/engine.cpp`
+  is 527 lines with `runtime/engine/{load,prompt,decode,experts,stage,kv,graphs}.cpp` and
+  their `load/` and `experts/` subsplits, and `runtime/main.cpp` became
+  `runtime/cli/{main,args,env,serve,session}.cpp`. Only `runtime/engine/load.cpp` (1,061)
+  is still over the cap, and it is documented in that file.
 - No cross-engine include or link. Gate 1 of the strip is PASS for all 35 compiled
   sources; a new escape is a defect (`TODO.md`, Gate 1).
 - Duplicate rather than share. Copying a proven module here and tailoring it is

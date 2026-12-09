@@ -151,15 +151,16 @@ struct AttendMaskWalk {
 void attend_mask_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
                     int sel_stride, const int32_t* sel_tail, float* out, void* stream,
-                    const long long* at = nullptr);
+                    const long long* at = nullptr, const int32_t* row_slot = nullptr);
 
 void attend_mask_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
                     int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
                     int sel_stride, const int32_t* sel_tail, float* out, void* stream,
-                    const long long* at = nullptr);
+                    const long long* at = nullptr, const int32_t* row_slot = nullptr);
 
 void attend_mask_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
                      int n_head, int n_kv, float scale, const int32_t* sel_block, int sel_stride,
-                     const int32_t* sel_tail, float* out, void* stream, const long long* at = nullptr);
+                     const int32_t* sel_tail, float* out, void* stream, const long long* at = nullptr,
+                     const int32_t* row_slot = nullptr);
 
 }  // namespace hyper::qwen4

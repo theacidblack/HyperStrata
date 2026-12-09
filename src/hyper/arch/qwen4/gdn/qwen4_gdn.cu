@@ -25,11 +25,14 @@
 #include "qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
 
-#include "kernels/native_mmvq.hpp"
+#include "kernels/native/native_mmvq.hpp"
+#include "kernels/misc/dp4a.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -367,6 +370,98 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
     }
 }
 
+// ============================ q|k|v and z, one launch ============================
+//
+// The decode step's two input products (attn_qkv_gate, 12288 rows, and ssm_a's gate z, 4096 rows) read the same
+// token image and nothing lies between them, so they are two launches a block only because the several-matrix
+// flash that beta|alpha takes (native_mmvq_slots) carries ONE n_out for all of its slots and these two widths
+// differ, 12288 against 4096.  This is the layer head's own one-row tiling (kernels/misc/kernels.cu,
+// q8_0_head_tile) over both matrices instead: blockIdx.x below blocks_a is q|k|v, at or above it is z, and a
+// block is that kernel's block with a different base pointer.  Every output row is the head tile's - and so the
+// one-row kernel's - to the bit: the same kbx from tid / 4, the same stride, the same two dp4a a block, the same
+// cross-warp partials and the same warp tree.  A row's sum does not depend on how many rows a block walks, so
+// this holds whatever HYPER_QWEN4_HEAD_TILE picks for the two-launch arm.
+//
+// One row only.  At n > 1 each of the caller's launches is native_mmvq's multi-column kernel and there is no
+// two-width multi-column form, so this declines and the caller runs its two launches unchanged.
+struct TileQ80Block {
+    half d;
+    int8_t qs[32];
+};
+struct TileQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(TileQ80Block) == 34 && alignof(TileQ80Block) == 2, "Q8_0 is 34 bytes per 32 values");
+static_assert(sizeof(TileQ81Block) == 36 && alignof(TileQ81Block) == 4, "Q8_1 is 36 bytes per 32 values");
+
+constexpr int kTileRows = 8;                                   // the layer head's default tile
+constexpr int kTileWarps = 4;                                  // the block native_mmvq's one-column kernel runs
+constexpr int kTileBpi = 2 * kTileWarps * 32 / 8;              // 32 activation blocks a step
+
+// native_mmvq.cu's load_int_b2: the GGUF's 34-byte stride leaves a block's codes two-byte aligned, so a code word
+// is two 16-bit loads and a little-endian combine.
+__device__ __forceinline__ int tile_int2(const int8_t* p, int i32) {
+    const auto* h = reinterpret_cast<const uint16_t*>(p);
+    return int(h[2 * i32]) | (int(h[2 * i32 + 1]) << 16);
+}
+
+template<int ROWS>
+__launch_bounds__(kTileWarps * 32, 4)
+__global__ void gdn_qkv_z_kernel(const TileQ80Block* __restrict__ w_a, const TileQ80Block* __restrict__ w_b,
+                                 const TileQ81Block* __restrict__ x, float* __restrict__ y_a,
+                                 float* __restrict__ y_b, int n_in, int n_a, int n_b, int blocks_a) {
+    const int tid = 32 * int(threadIdx.y) + int(threadIdx.x);
+    const int gx = int(blockIdx.x);
+    const bool on_a = gx < blocks_a;                    // q|k|v below, z above
+    const TileQ80Block* w = on_a ? w_a : w_b;
+    float* y = on_a ? y_a : y_b;
+    const int n_out = on_a ? n_a : n_b;
+    const int row0 = ROWS * (on_a ? gx : gx - blocks_a);
+    const int bpr = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    float tmp[ROWS] = {};
+    for (int kbx = tid / 4; kbx < bpr; kbx += kTileBpi) {
+        const TileQ81Block* xb = x + kbx;               // the activation block: one read, ROWS uses
+        const float d1 = __low2float(xb->ds);
+        const int u0 = tile_int2(xb->qs, kqs);
+        const int u1 = tile_int2(xb->qs, kqs + 1);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const TileQ80Block* wr = w + std::size_t(row0 + i) * bpr + kbx;
+                int sumi = HYPER_DP4A(tile_int2(wr->qs, kqs), u0, 0);
+                sumi = HYPER_DP4A(tile_int2(wr->qs, kqs + 1), u1, sumi);
+                tmp[i] += (float) wr->d * d1 * (float) sumi;   // the same expression, in the same order
+            }
+        }
+    }
+    __shared__ float partial[kTileWarps - 1][ROWS][32];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < kTileWarps - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        tmp[i] = warp_sum(tmp[i]);
+        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+// HYPER_QWEN4_GDN_SLOTS, read once.  Unset or non-zero takes the one launch; 0 keeps the two launches, so an A/B
+// can run both in one binary (qwen4_gdn_test holds them to the same numbers).
+bool slots_config() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_GDN_SLOTS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // HYPER_QWEN4_GDN_FUSED, read once.  Unset or non-zero takes the one-row body; 0 keeps the row-loop kernel for
 // every call, so an A/B can run both in one binary (qwen4_gdn_test holds them to the same numbers).
 bool one_row_config() {
@@ -415,6 +510,24 @@ void gdn_fused(const float* proj, float* past, const float* conv_w, const float*
         stride, snaps);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
+}
+
+bool gdn_slots_on() { return slots_config(); }
+
+bool gdn_project_qkv_z(int type, const void* wqkv, const void* wz, const void* xq, float* qkv_out, float* z_out,
+                       int rows, int n_in, int n_qkv, int n_z, void* stream) {
+    if (!gdn_slots_on() || type != 8 || rows != 1) return false;   // Q8_0, one row: the only shape this tiles
+    if (!wqkv || !wz || !xq || !qkv_out || !z_out || !stream) return false;
+    if (n_in <= 0 || n_in % 32 != 0 || n_qkv <= 0 || n_z <= 0) return false;
+    const int blocks_a = (n_qkv + kTileRows - 1) / kTileRows;
+    const int blocks_b = (n_z + kTileRows - 1) / kTileRows;
+    const dim3 threads(32, kTileWarps);
+    gdn_qkv_z_kernel<kTileRows><<<unsigned(blocks_a + blocks_b), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const TileQ80Block*>(wqkv), static_cast<const TileQ80Block*>(wz),
+        static_cast<const TileQ81Block*>(xq), qkv_out, z_out, n_in, n_qkv, n_z, blocks_a);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("gdn_project_qkv_z: ") + cudaGetErrorString(e));
+    return true;
 }
 
 bool gdn_project_beta_alpha(int type, const void* beta, const void* alpha, const void* xq, float* beta_out,

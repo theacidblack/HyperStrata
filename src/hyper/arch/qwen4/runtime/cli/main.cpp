@@ -61,6 +61,7 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <unistd.h>
 #endif
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -534,13 +535,83 @@ void no_power_throttling() {
 #endif
 }
 
+// The physical core of every allowed logical processor, for the default pin.  One record a core on Windows and
+// one sysfs file a processor on Linux; a core is named by its lowest processor, so "the first cores" means the
+// lowest numbered ones whatever order the system lists them in.  False when the platform cannot be read or the
+// records do not cover every allowed processor: the caller then assumes one core a processor and says so.
+#ifdef _WIN32
+static bool topology_core_of(const std::vector<int>& available, std::vector<int>& core_of) {
+    DWORD len = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) || len == 0) return false;
+    std::vector<size_t> bytes((len + sizeof(size_t) - 1) / sizeof(size_t));   // size_t gives the record alignment
+    auto* base = reinterpret_cast<unsigned char*>(bytes.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(base), &len))
+        return false;
+    core_of.assign(available.size(), -1);
+    for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len;) {
+        auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(base + at);
+        if (rec->Size == 0) return false;
+        int lowest = -1;   // the core's own number: its first logical processor
+        for (WORD g = 0; g < rec->Processor.GroupCount; ++g) {
+            const GROUP_AFFINITY& ga = rec->Processor.GroupMask[g];
+            if (ga.Group != 0) continue;   // the process's own group was checked before this pin
+            for (int bit = 0; bit < (int) (8 * sizeof(KAFFINITY)); ++bit)
+                if (((ga.Mask >> bit) & 1) && (lowest < 0 || bit < lowest)) lowest = bit;
+        }
+        if (lowest >= 0 && rec->Processor.GroupCount > 0) {
+            const KAFFINITY cover = rec->Processor.GroupMask[0].Mask;
+            for (size_t i = 0; i < available.size(); ++i)
+                if (core_of[i] < 0 && ((cover >> available[i]) & 1)) core_of[i] = lowest;
+        }
+        at += rec->Size;
+    }
+    for (const int c : core_of)
+        if (c < 0) return false;
+    return true;
+}
+#elif defined(__linux__)
+static bool topology_core_of(const std::vector<int>& available, std::vector<int>& core_of) {
+    core_of.assign(available.size(), -1);
+    for (size_t i = 0; i < available.size(); ++i) {
+        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(available[i]) +
+                                 "/topology/thread_siblings_list";
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) return false;
+        char buf[128] = {0};
+        const bool got = std::fgets(buf, sizeof buf, f) != nullptr;
+        std::fclose(f);
+        if (!got) return false;
+        const std::string text(buf);
+        int lowest = -1;
+        size_t at = 0;
+        while (at <= text.size()) {
+            size_t comma = text.find(',', at);
+            if (comma == std::string::npos) comma = text.size();
+            const std::string tok = text.substr(at, comma - at);
+            at = comma + 1;
+            if (tok.empty()) break;
+            const size_t dash = tok.find('-');
+            const int first = std::atoi(tok.substr(0, dash).c_str());
+            if (lowest < 0 || first < lowest) lowest = first;
+            if (comma == text.size()) break;
+        }
+        if (lowest < 0) return false;
+        core_of[i] = lowest;
+    }
+    return true;
+}
+#endif
+
 // --cpu-threads: keep the process on logical processors, so that a worker thread can avoid the SMT
 // sibling of another worker.  --cpu-cores is the same flag under a deprecated name.  The value is a
 // count, taken from the highest numbered logical processors down, or a list and ranges of logical
 // processor numbers.  A pin only narrows the mask the process already has: it never widens onto a
 // processor the launcher or the OS did not allow.  This runs once, in main, before the engine makes
 // any thread: the process affinity covers every thread made afterwards, so no thread is pinned by
-// hand.  With no pin flag the process mask is left untouched and nothing is printed.
+// hand.  With no pin flag the default policy applies: the first two physical cores are kept for
+// the system, the rest are used, and a count spreads one logical processor a core before any SMT
+// sibling.  --cpu-threads still wins unchanged when given.
 void apply_cpu_affinity(const std::string& cores_spec, const std::string& threads_spec) {
     const bool alias = !cores_spec.empty();
     if (alias && !threads_spec.empty()) {
@@ -549,7 +620,7 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
         return;
     }
     const std::string& spec = alias ? cores_spec : threads_spec;
-    if (spec.empty()) return;
+    const bool default_pin = spec.empty();
     if (alias)
         std::fprintf(stderr, "hyper: CPU affinity: --cpu-cores is deprecated, its list names logical processors "
                              "like --cpu-threads\n");
@@ -583,8 +654,29 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
     }
     std::vector<int> chosen;
     std::string why;
-    if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
-        !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
+    int reserved = 0;
+    bool assumed = false;
+    // A launcher's own pin (Process Lasso and the like) is operator intent: the default policy must not
+    // reserve two more cores out of an already narrowed mask, or a request for six cores would silently
+    // run on four.  Only an unpinned process (mask equal to the system's) takes the default pin.
+    if (default_pin && proc != sys) {
+        std::fprintf(stderr, "hyper: CPU affinity: the process is already pinned by its launcher (%d logical "
+                             "processors), left as it is\n", (int) available.size());
+        return;
+    }
+    if (default_pin) {
+        std::vector<int> core_of;
+        assumed = !topology_core_of(available, core_of);
+        if (assumed) {   // one core a processor: still safe, just not spread over the real cores
+            core_of.resize(available.size());
+            for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;
+        }
+        if (!hyper::hostcli::default_cpu_pin(available, core_of, chosen, reserved, &why)) {
+            std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
+            return;
+        }
+    } else if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+               !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
         std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
@@ -603,9 +695,16 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
         std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
         return;
     }
-    std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
-                 list.c_str(), (int) chosen.size(), (int) available.size(),
-                 (int) available.size() - (int) chosen.size());
+    if (default_pin)
+        std::fprintf(stderr,
+                     "hyper: CPU affinity: default pin logical %s, %d of the %d processors this process may use, "
+                     "%d physical cores kept for the system, %s topology\n",
+                     list.c_str(), (int) chosen.size(), (int) available.size(), reserved,
+                     assumed ? "assumed" : "real");
+    else
+        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
+                     list.c_str(), (int) chosen.size(), (int) available.size(),
+                     (int) available.size() - (int) chosen.size());
 #elif defined(__linux__)
     // The mask set here is inherited by every thread made afterwards, so the pool, the stagers and
     // the host loop all follow it.
@@ -620,8 +719,32 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
         if (CPU_ISSET(c, &allowed_set)) available.push_back(c);
     std::vector<int> chosen;
     std::string why;
-    if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
-        !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
+    int reserved = 0;
+    bool assumed = false;
+    // Same rule as Windows: a mask a launcher or container already narrowed is operator intent, so the
+    // default policy leaves it alone.  Only an unpinned process takes the default pin.
+    {
+        const long onln = sysconf(_SC_NPROCESSORS_ONLN);
+        if (default_pin && onln > 0 && (long) CPU_COUNT(&allowed_set) < onln) {
+            std::fprintf(stderr, "hyper: CPU affinity: the process is already pinned by its launcher (%d logical "
+                                 "processors of %ld online), left as it is\n",
+                         CPU_COUNT(&allowed_set), onln);
+            return;
+        }
+    }
+    if (default_pin) {
+        std::vector<int> core_of;
+        assumed = !topology_core_of(available, core_of);
+        if (assumed) {
+            core_of.resize(available.size());
+            for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;
+        }
+        if (!hyper::hostcli::default_cpu_pin(available, core_of, chosen, reserved, &why)) {
+            std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
+            return;
+        }
+    } else if (!hyper::hostcli::parse_cpu_pin(spec, available, chosen, &why) ||
+               !hyper::hostcli::narrow_to_allowed(available, chosen, &why)) {
         std::fprintf(stderr, "hyper: CPU affinity: %s\n", why.c_str());
         return;
     }
@@ -644,9 +767,16 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
         std::fprintf(stderr, "hyper: CPU affinity: the system refused the mask, left as it is\n");
         return;
     }
-    std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
-                 list.c_str(), (int) chosen.size(), (int) available.size(),
-                 (int) available.size() - (int) chosen.size());
+    if (default_pin)
+        std::fprintf(stderr,
+                     "hyper: CPU affinity: default pin logical %s, %d of the %d processors this process may use, "
+                     "%d physical cores kept for the system, %s topology\n",
+                     list.c_str(), (int) chosen.size(), (int) available.size(), reserved,
+                     assumed ? "assumed" : "real");
+    else
+        std::fprintf(stderr, "hyper: CPU affinity: logical %s, %d of the %d processors this process may use, %d left\n",
+                     list.c_str(), (int) chosen.size(), (int) available.size(),
+                     (int) available.size() - (int) chosen.size());
 #else
     // Not Windows, not Linux: no pin is offered here.
     (void) spec;

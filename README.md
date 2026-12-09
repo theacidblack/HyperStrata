@@ -253,6 +253,38 @@ table is in [docs/BUILD.md](docs/BUILD.md).
 
 The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 
+## CPU threads and pinning
+
+The engine runs CPU work on a fixed pool: expert compute, the indexer and the reader threads.
+Two workers on the two hyperthreads of one physical core fight for the same execution units, and a
+process that takes every core on a big machine starves the operating system, the driver and the
+server that talks to it. So the default is a policy, not "all cores":
+
+- the **first two physical cores** (four logical processors on a hyperthreading machine) are left to
+  the system and are never used by the engine;
+- the engine uses the rest, and it puts **one worker on each physical core before it uses any core's
+  second hyperthread**, so no two workers share a core while a free core exists;
+- on a machine too small for that rule, it reserves one core, and on a two-processor machine it
+  reserves nothing. It never leaves itself without a usable CPU.
+
+`--cpu-threads N|LIST` overrides the policy. `N` is a count taken from the processors the process may
+use, starting at the lowest one the policy leaves; `LIST` is an explicit set of logical processor
+numbers. `--cpu-cores` is the same flag under an old name. A pin only narrows: it never takes a
+processor the process was not already allowed to use, so a launcher's own pin, a container quota or
+an OS restriction is respected rather than widened.
+
+On Windows, a launcher such as Process Lasso that pins the whole process works too and is honoured: an
+already narrowed process mask is operator intent, so the engine leaves it exactly as it is, sizes its
+pool from it and prints one line saying so. Pinning the process yourself and then passing a wider
+`--cpu-threads` does nothing - the narrower mask wins. The default policy applies only to an unpinned
+process, where the engine can see the whole machine.
+
+Pinning is expected for a measured run. An unpinned process is scheduled wherever the OS likes,
+including onto the cores the system needs, and a speed figure taken that way is not comparable with
+one taken pinned. The engine prints one line at start: how many logical processors it kept, how many
+it left, how many physical cores it reserved for the system, and whether it read a real topology or
+had to assume one core a processor.
+
 ## When the engine stops at start
 
 A card, a driver or a memory plan the engine cannot serve is refused before a model is touched, with

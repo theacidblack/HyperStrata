@@ -7,6 +7,7 @@
 // the process may not use.  A revert to the old physical-core mapping cannot answer them.
 #include "runtime/cpu_pin_list.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -110,6 +111,49 @@ void test_never_widen() {
           "an empty choice stays empty");
 }
 
+// The default policy: the first two physical cores are kept for the system, and the rest are used one logical
+// processor a core before any SMT sibling.  A machine with fewer than four usable processors keeps fewer cores.
+void test_default_pin() {
+    // 16 logical processors on 8 physical cores, SMT siblings adjacent: core c owns 2c and 2c + 1.
+    V all = cpus(16);
+    V core_of;
+    for (int i = 0; i < 16; ++i) core_of.push_back(i / 2);
+    V chosen;
+    int reserved = 0;
+    std::string why;
+    check(hyper::hostcli::default_cpu_pin(all, core_of, chosen, reserved, &why) && reserved == 2,
+          "the default pin keeps two physical cores for the system");
+    check(chosen.size() == 12, "12 of the 16 logical processors are left for the engine");
+    check(std::find(chosen.begin(), chosen.end(), 0) == chosen.end() &&
+              std::find(chosen.begin(), chosen.end(), 1) == chosen.end() &&
+              std::find(chosen.begin(), chosen.end(), 2) == chosen.end() &&
+              std::find(chosen.begin(), chosen.end(), 3) == chosen.end(),
+          "the first two cores' four logical processors are not chosen");
+    check(chosen.size() >= 4 && chosen[0] / 2 == 2 && chosen[1] / 2 == 3 && chosen[2] / 2 == 4 &&
+              chosen[3] / 2 == 5,
+          "the first four chosen are one a core, ascending, before any sibling");
+    check(chosen.size() == 12 && chosen[4] / 2 == 6 && chosen[5] / 2 == 7 && chosen[6] == 5,
+          "the last two cores are filled before the first sibling is stacked");
+
+    // Two usable processors: keeping one core would leave fewer than two, so no core is kept.
+    V two{0, 1};
+    V two_core{0, 1};
+    chosen.clear();
+    reserved = 0;
+    check(hyper::hostcli::default_cpu_pin(two, two_core, chosen, reserved, &why) && reserved == 0 &&
+              chosen == (V{0, 1}),
+          "two usable processors keep no core, and none are left out");
+
+    // Three usable processors on three cores: two reserved leaves one, so one core is reserved.
+    V three{0, 1, 2};
+    V three_core{0, 1, 2};
+    chosen.clear();
+    reserved = 0;
+    check(hyper::hostcli::default_cpu_pin(three, three_core, chosen, reserved, &why) && reserved == 1 &&
+              chosen == (V{1, 2}),
+          "three usable processors keep one core and run on the other two");
+}
+
 }  // namespace
 
 int main() {
@@ -119,6 +163,7 @@ int main() {
     test_refusals();
     test_sparse_set();
     test_never_widen();
+    test_default_pin();
     if (g_fail) {
         std::printf("cpu_pin_list_test: %d of %d failed\n", g_fail, g_checks);
         return 1;

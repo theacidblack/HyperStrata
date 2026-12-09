@@ -138,4 +138,62 @@ inline bool narrow_to_allowed(const std::vector<int>& available, std::vector<int
     return true;
 }
 
+// The default pin when the operator gives no --cpu-threads: keep the first physical cores for the system and run
+// on the rest.  `core_of[i]` is the physical core of `available[i]`, or the processor's own number when a platform
+// cannot report cores (the caller then says the topology was assumed).  The chosen order is one logical processor
+// for each kept core in ascending core order, then the siblings of those cores, so a count taken from the front of
+// this list spreads over cores before it stacks two threads on one core's execution units.  Returns false and fills
+// `why` only when the map does not cover the processors; a caller that passes a full map always gets a set.
+inline bool default_cpu_pin(const std::vector<int>& available, const std::vector<int>& core_of,
+                            std::vector<int>& out, int& reserved_cores, std::string* why) {
+    out.clear();
+    reserved_cores = 0;
+    if (available.empty() || available.size() != core_of.size()) {
+        if (why) *why = "the core map does not cover the processors the process may use";
+        return false;
+    }
+    // One group a physical core, groups in ascending core order, each group's own processors ascending.
+    std::vector<std::pair<int, int>> pairs;
+    pairs.reserve(available.size());
+    for (size_t i = 0; i < available.size(); ++i) pairs.emplace_back(core_of[i], available[i]);
+    std::sort(pairs.begin(), pairs.end());
+    std::vector<int> ids;
+    std::vector<std::vector<int>> groups;
+    for (const auto& p : pairs) {
+        if (ids.empty() || ids.back() != p.first) {
+            ids.push_back(p.first);
+            groups.emplace_back();
+        }
+        groups.back().push_back(p.second);
+    }
+    // The reserve rule: the two lowest cores are kept for the system.  If that leaves fewer than two usable
+    // processors, keep one core; if even that leaves fewer than two, keep none.  A machine never loses every
+    // processor it has to the system, and two threads are the point of running the engine at all.
+    const auto kept_after = [&](int reserve) {
+        size_t kept = available.size();
+        for (int i = 0; i < reserve && i < (int) groups.size(); ++i) kept -= groups[(size_t) i].size();
+        return kept;
+    };
+    int reserve = 2;
+    if (kept_after(2) < 2) reserve = 1;
+    if (kept_after(1) < 2) reserve = 0;
+    reserved_cores = std::min<int>(reserve, (int) groups.size());
+    // Rank 0 of every kept core first, then rank 1 (each core's SMT sibling), and so on.
+    size_t deepest = 0;
+    for (const auto& g : groups) deepest = std::max(deepest, g.size());
+    for (size_t rank = 0; rank < deepest; ++rank)
+        for (size_t c = (size_t) reserved_cores; c < groups.size(); ++c)
+            if (rank < groups[c].size()) out.push_back(groups[c][rank]);
+    if (out.empty()) {   // a guard, not a path: every core reserved would mean keeping every processor
+        out = available;
+        reserved_cores = 0;
+    }
+    if (why) {
+        if (reserved_cores >= 2) *why = "the first two physical cores are kept for the system";
+        else if (reserved_cores == 1) *why = "the first physical core is kept for the system, two would leave too few";
+        else *why = "no core is kept for the system, one would leave too few";
+    }
+    return true;
+}
+
 }  // namespace hyper::hostcli

@@ -1,7 +1,7 @@
 // tests/engines/qwen4/host/doorbell_test.cpp - the router doorbell's bookkeeping and its fallback selection.
 //
-// Pins runtime/doorbell.hpp without a card: the flag parse, the publish/fallback gate every arm it must turn down,
-// and the bounded wait with its give-up.  The card-side kernels (doorbell.cu) need a device; their contract is
+// Pins runtime/doorbell.hpp without a card: the flag parse (on unless 0/off/no), the publish/fallback gate every
+// arm it must turn down, and the bounded wait with its give-up.  The card-side kernels (doorbell.cu) need a device; their contract is
 // modelled here from doorbell.hpp and moe.cpp's fence so a change to the give-up rule fails in the fast lane.
 // It fails when the doorbell is reverted: the header and its predicates disappear.
 #include "runtime/doorbell.hpp"
@@ -45,15 +45,15 @@ struct FakeDevice {
 int main() {
     using namespace hyper::doorbell;
 
-    // The flag: only an explicit "1" arms the doorbell.  Unset and every control word keep copy2 + ev_.
+    // The flag: on unless an explicit off word.  Unset, empty and every value but 0/off/no arm the doorbell.
     check(parse_armed("1"), "1 arms");
-    check(!parse_armed(nullptr), "unset is off");
-    check(!parse_armed(""), "empty is off");
+    check(parse_armed(nullptr), "unset arms: the fast path is the default");
+    check(parse_armed(""), "empty arms: the fast path is the default");
     check(!parse_armed("0"), "0 is off");
     check(!parse_armed("off"), "off is off");
-    check(!parse_armed("false"), "false is off");
+    check(parse_armed("false"), "a word that is not an off word arms");
     check(!parse_armed("no"), "no is off");
-    check(!parse_armed("2"), "2 is off");
+    check(parse_armed("2"), "a value that is not an off word arms");
 
     State s;
     Block b;

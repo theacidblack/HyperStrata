@@ -323,12 +323,13 @@ public:
     // known, collect right before the block that consumes the rows.  Their table is 320,001,536 rows of 90
     // bytes for a 160-wide head; ours is 160,003,584 rows of 72 bytes for a 128-wide head.  Shape only.
 
-    /// True when HYPER_QWEN4_PLE_SPLIT=1 selected the split at open.  Off, issue()/collect() still work: the
-    /// old blocking gather runs at issue() and collect() only copies the floats out, so a caller pays the same
-    /// read, in the same order, for the same bytes as today.
+    /// True when HYPER_QWEN4_PLE_SPLIT was read at open and is not 0/off/no.  It is on by default.  With the split
+    /// off, issue()/collect() still work: the old blocking gather runs at issue() and collect() only copies the
+    /// floats out, so a caller pays the same read, in the same order, for the same bytes as today.
     bool split_enabled() const;
 
-    /// True when HYPER_QWEN4_PLE_LATENCY=1 was read at open.  Off is today's path exactly: the prompt
+    /// True when HYPER_QWEN4_PLE_LATENCY was read at open and is not 0/off/no.  It is on by default.  Off is
+    /// today's path exactly: the prompt
     /// prefault touches pages and leaves the row cache to the compute thread's gather.  On, the prefault
     /// pool also fills the row cache for each 256-token block it hashes ("warm"), so the layer-1 gather
     /// reads warm rows instead of paying a serial demand fault a page on the compute thread; the prompt

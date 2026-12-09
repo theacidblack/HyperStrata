@@ -82,10 +82,12 @@ Conductor::Conductor(int n_layer, int n_expert, const Weights& w) : brain_(n_lay
     // branch below is one bool test.  Unset or empty is on, the default.
     const char* v = std::getenv("HYPER_QWEN4_ACTIVATION");
     act_on_ = !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0));
-    // HYPER_QWEN4_CACHE_DECAY=1: read once, here, so a run's arm cannot change between tokens.  Unset leaves
-    // the decay score at zero and the conductor's output exactly as it was before this arm existed.
+    // The decayed use score is the default: read once, here, so a run's arm cannot change between tokens.  An
+    // explicit HYPER_QWEN4_CACHE_DECAY=0 (or off/no) is the control arm and leaves the decay score at zero, the
+    // conductor's output exactly as it was before this arm existed.
     const char* d = std::getenv("HYPER_QWEN4_CACHE_DECAY");
-    if (d && d[0] == '1' && d[1] == '\0') set_cache_decay(true, kDecayCadence);
+    const bool decay_on = !(d && *d && (std::strcmp(d, "0") == 0 || std::strcmp(d, "off") == 0 || std::strcmp(d, "no") == 0));
+    if (decay_on) set_cache_decay(true, kDecayCadence);
 }
 
 void Conductor::set_cache_decay(bool on, int cadence_tokens) {

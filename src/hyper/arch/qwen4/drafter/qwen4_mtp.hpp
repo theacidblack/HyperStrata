@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace hyper::qwen4 {
 
@@ -35,7 +36,7 @@ QWEN4_MTP_HD inline float mtp_pack_value(const float* en, const float* hn, long 
 /// cat[(t*hc + s) * 2e + i] = i < e ? en[t*e + i] : hn[(t*hc + s)*e + (i - e)], for rows tokens.
 void mtp_pack(const float* en, const float* hn, float* cat, int e, int hc, int rows, void* stream);
 
-// The draft head's candidate row set (HYPER_QWEN4_HEAD_SUBSET=1, off by default).
+// The draft head's candidate row set (on by default; HYPER_QWEN4_HEAD_SUBSET=0 turns it off).
 //
 // output.weight is 540 MB read in full for every token, and a draft step reads it again for every guess.  The
 // drafter proposes a token, it never appends one: a guess is checked by the full head on the verify pass, and the
@@ -47,8 +48,12 @@ void mtp_pack(const float* en, const float* hn, float* cat, int e, int hc, int r
 constexpr int kHeadSubsetMin = 8;    ///< below this many known rows, the step reads the full head
 constexpr int kHeadSubsetCap = 64;   ///< the most rows one draft step may score
 
-/// The flag's value, read once and cached.  "1" arms the subset; unset or anything else keeps today's full head.
-inline bool head_subset_on(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+/// The flag's value, read once and cached.  On unless the value is an explicit off word: unset, empty and every
+/// other word arm the subset; only "0", "off" and "no" keep today's full head.
+inline bool head_subset_on(const char* v) {
+    if (v == nullptr || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
+}
 inline bool head_subset_enabled() {
     static const bool on = head_subset_on(std::getenv("HYPER_QWEN4_HEAD_SUBSET"));
     return on;

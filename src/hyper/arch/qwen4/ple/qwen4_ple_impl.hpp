@@ -133,8 +133,8 @@ struct PleTable::Impl {
     // Their table is 320,001,536 rows of 90 bytes for a 160-wide head; ours is 160,003,584 rows of 72 bytes
     // for a 128-wide head.  We take the shape, never a number.  One token in flight per table: a second
     // issue() before collect() is refused by name.
-    bool split_armed = false;        // HYPER_QWEN4_PLE_SPLIT=1, read once at open; off is today's path
-    bool latency_armed = false;      // HYPER_QWEN4_PLE_LATENCY=1, read once at open; off is today's path
+    bool split_armed = false;        // HYPER_QWEN4_PLE_SPLIT: on unless =0, read once at open; off is the blocking gather
+    bool latency_armed = false;      // HYPER_QWEN4_PLE_LATENCY: on unless =0, read once at open; off issues no warm
     bool split_outstanding = false;  // an issue() with no collect() yet
     bool split_pending = false;      // that issue named a non-empty row list still owed to collect()
     std::vector<uint32_t> split_rows;   // the rows issue() was handed

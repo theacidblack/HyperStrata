@@ -680,17 +680,23 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     const char* fault_env = std::getenv("HYPER_QWEN4_PLE_FAULT");
     im.fault_mode = fault_env != nullptr && fault_env[0] == '2' ? 2 : (fault_env != nullptr && fault_env[0] == '1' ? 1 : 0);
     im.fault_pending = false;  // armed after the probe, so open's own read is never the injected batch
-    // D3: the split read is opt-in; unset keeps today's path exactly (issue() gathers, collect() copies out).
+    // D3: the split read is the default; HYPER_QWEN4_PLE_SPLIT=0 (or off/no) is the control arm and keeps today's
+    // path exactly (issue() gathers, collect() copies out).
     // The keep-alive is off by default (0); it is read once here, never on the read path.
     const char* split_env = std::getenv("HYPER_QWEN4_PLE_SPLIT");
-    im.split_armed = split_env != nullptr && split_env[0] == '1';
+    im.split_armed = !(split_env && *split_env &&
+                       (std::strcmp(split_env, "0") == 0 || std::strcmp(split_env, "off") == 0 ||
+                        std::strcmp(split_env, "no") == 0));
     // The latency arm is read once here, next to the other PLE arms, so no read path touches the environment.
-    // Off (unset or "0") is today's path byte for byte: the prefault touches pages only.
+    // On by default; HYPER_QWEN4_PLE_LATENCY=0 (or off/no) is the control arm and is today's path byte for byte:
+    // the prefault touches pages only.
     const char* latency_env = std::getenv("HYPER_QWEN4_PLE_LATENCY");
-    im.latency_armed = latency_env != nullptr && latency_env[0] == '1';
+    im.latency_armed = !(latency_env && *latency_env &&
+                         (std::strcmp(latency_env, "0") == 0 || std::strcmp(latency_env, "off") == 0 ||
+                          std::strcmp(latency_env, "no") == 0));
     if (im.latency_armed)
         std::fprintf(stderr,
-                     "hyper: qwen4: PLE prefault also warms the row cache (HYPER_QWEN4_PLE_LATENCY=1)\n");
+                     "hyper: qwen4: PLE prefault also warms the row cache (HYPER_QWEN4_PLE_LATENCY off: =0)\n");
     im.split_outstanding = false;
     im.split_pending = false;
     im.split_rows.clear();

@@ -5,9 +5,10 @@
 //   1. the score is monotone and forgets: a seeded expert untouched for a half-life falls below a fresh one;
 //   2. a decay swap never evicts an expert the near layers are about to read;
 //   3. with the arm off the old path is unchanged: no decay score, no swap action.
-// Host only: no card, no model, no environment.
+// Host only: no card, no model.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "experts/brain/conductor.hpp"
 #include "experts/brain/tiers.hpp"
@@ -20,6 +21,18 @@ using hyper::expert_brain::LayerView;
 using hyper::expert_brain::Tick;
 
 namespace {
+
+// The constructor reads HYPER_QWEN4_CACHE_DECAY once; these drive that read in a test, then leave it unset.
+void set_env(const char* key, const char* value) {
+#ifdef _WIN32
+    _putenv_s(key, value != nullptr ? value : "");
+#else
+    if (value != nullptr)
+        setenv(key, value, 1);
+    else
+        unsetenv(key);
+#endif
+}
 
 int failures = 0;
 
@@ -135,8 +148,8 @@ void test_off_is_todays_behaviour() {
     const int one[1] = {1};
     b.observe_layer(0, one, 1, 1);
     b.advance(32);
-    check(!b.decay_on(), "the arm is off by default");
-    check(b.decay_use(0, 1) == 0.f, "no score is kept while the arm is off");
+    check(!b.decay_on(), "a default-constructed Brain keeps no score");
+    check(b.decay_use(0, 1) == 0.f, "no score is kept while the brain's decay is off");
 
     Tick t;
     LayerView view;
@@ -152,12 +165,43 @@ void test_off_is_todays_behaviour() {
     for (int i = 0; i < n; ++i) check(out[i].kind != ActKind::Evict, "the control arm makes no swap");
 }
 
+// 4. The environment rule the constructor owns: the decay is on unless the value is an explicit off word.
+void test_env_default() {
+    set_env("HYPER_QWEN4_CACHE_DECAY", nullptr);
+    {
+        Conductor c(1, 4);
+        check(c.cache_decay_on(), "unset HYPER_QWEN4_CACHE_DECAY -> the decay is on (default)");
+    }
+    set_env("HYPER_QWEN4_CACHE_DECAY", "");
+    {
+        Conductor c(1, 4);
+        check(c.cache_decay_on(), "empty HYPER_QWEN4_CACHE_DECAY -> the decay is on (default)");
+    }
+    set_env("HYPER_QWEN4_CACHE_DECAY", "0");
+    {
+        Conductor c(1, 4);
+        check(!c.cache_decay_on(), "HYPER_QWEN4_CACHE_DECAY=0 -> the control arm");
+    }
+    set_env("HYPER_QWEN4_CACHE_DECAY", "off");
+    {
+        Conductor c(1, 4);
+        check(!c.cache_decay_on(), "HYPER_QWEN4_CACHE_DECAY=off -> the control arm");
+    }
+    set_env("HYPER_QWEN4_CACHE_DECAY", "1");
+    {
+        Conductor c(1, 4);
+        check(c.cache_decay_on(), "HYPER_QWEN4_CACHE_DECAY=1 -> the decay");
+    }
+    set_env("HYPER_QWEN4_CACHE_DECAY", nullptr);
+}
+
 }  // namespace
 
 int main() {
     test_decay_forgets();
     test_guard_protects_upcoming_read();
     test_off_is_todays_behaviour();
+    test_env_default();
     if (failures == 0) {
         std::fprintf(stderr, "cache_decay_test: ok\n");
         return 0;

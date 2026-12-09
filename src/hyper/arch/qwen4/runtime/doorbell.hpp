@@ -18,21 +18,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace hyper::doorbell {
 
-// HYPER_QWEN4_DOORBELL=1 arms the doorbell.  Read once at load.  Any other value, and unset, leaves the engine on
-// the copy2 + ev_ path it always ran, byte-identical (the A/B fallback arm).
+// The doorbell is the default: the fast path runs unasked.  HYPER_QWEN4_DOORBELL=0 (or off/no) is the control arm
+// and leaves the engine on the copy2 + ev_ path it always ran, byte-identical.  Read once at load.
 inline bool parse_armed(const char* value) {
-    if (value == nullptr) return false;
-    char low[8];
-    std::size_t n = 0;
-    for (; value[n] != '\0' && n + 1 < sizeof low; ++n) {
-        const char c = value[n];
-        low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-    }
-    low[n] = '\0';
-    return low[0] == '1' && low[1] == '\0';
+    if (value == nullptr || value[0] == '\0') return true;
+    return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
 }
 
 // The largest router call the mapped block publishes for.  A decode step carries at most Options::batch + 1 rows
@@ -54,7 +48,7 @@ constexpr unsigned kDeviceSpinBound = 1u << 10;
 
 // Host-side accounting for one engine.  Kept apart from the CUDA block so a test can drive it directly.
 struct State {
-    bool armed = false;         ///< HYPER_QWEN4_DOORBELL=1 and a mapped block exists
+    bool armed = false;         ///< the doorbell is on (unset or any word but 0/off/no) and a mapped block exists
     unsigned step = 0;          ///< publications rung since load
     unsigned consumed = 0;      ///< the last step the host has read or discarded
     unsigned giveups = 0;       ///< bounded waits that gave up (the fallback path ran)

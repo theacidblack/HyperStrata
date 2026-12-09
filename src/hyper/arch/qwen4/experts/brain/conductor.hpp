@@ -145,7 +145,7 @@ private:
     bool live_depth_init_ = false;       // first layer sets the depth to its lead bound
     double live_lead_ms_ = 0.25;         // per-layer time; the tick's layer_ms when it exposes one
     int reader_threads_ = 1;             // copy-lane reader threads (budget scale)
-    // HYPER_QWEN4_CACHE_DECAY's cadence.  Off by default; the constructor reads the flag once.
+    // HYPER_QWEN4_CACHE_DECAY's cadence.  On unless =0; the constructor reads the flag once.
     bool decay_on_ = false;
     int decay_cadence_ = 32;
     long long decay_tokens_ = 0;

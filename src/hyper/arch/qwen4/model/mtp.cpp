@@ -138,7 +138,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     // it again; a guess only has to propose, and the accepted token is still sampled by the full head in eval(), so
     // scoring a bounded set of the conversation's own recent tokens cannot change the model's output distribution.
     // The set is the PLE position ring's tokens for this sequence, newest first, plus the token this step feeds.
-    // HYPER_QWEN4_HEAD_SUBSET=1 arms it; unset keeps today's full head byte for byte.  A set below kHeadSubsetMin,
+    // HYPER_QWEN4_HEAD_SUBSET: on unless =0, so it arms the bounded head by default; a set below kHeadSubsetMin,
     // a head the kernel cannot take (not Q8_0, a scaled view), or a vocabulary no larger than the cap all take the
     // full head for that step.
     constexpr uint32_t kQ8_0 = 8;

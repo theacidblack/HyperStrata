@@ -2,20 +2,21 @@
 //
 // B3: on a token whose experts miss VRAM the host computes them.  The work is posted in moe() and
 // joined in moe_add(), so the cached experts' card launches and the split lane run beside it.  The
-// arm HYPER_QWEN4_CPU_POST=1 moves that post to the earliest point the layer's ids and input rows
-// exist, before the split lane and the launches; unset keeps the point the deferred path already
-// used, so the arm is a same-binary A/B and its control is that path, unchanged.
+// early post is the default; HYPER_QWEN4_CPU_POST=0 (or off/no) is the control arm and keeps the
+// point the deferred path already used, so a run stays a same-binary A/B.
 #pragma once
 
 #include <cstdlib>
+#include <cstring>
 
 namespace hyper {
 namespace cpu_post {
 
-// Only an explicit "1" arms the move.  Unset and every other word ("0", "off", "2", empty) keep
-// today's order: the post stays after the launches, and the same bytes reach the same sum.
+// On unless the value is an explicit off word.  Unset, empty and every other word ("1", "2") arm
+// the move; only "0", "off" and "no" keep today's order, and the same bytes reach the same sum.
 inline bool parse_armed(const char* value) noexcept {
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
+    if (value == nullptr || value[0] == '\0') return true;
+    return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
 }
 
 // The environment arm, read once for the process.  A decode pass reads this bool a layer; the

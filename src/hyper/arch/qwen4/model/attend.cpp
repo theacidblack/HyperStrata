@@ -120,12 +120,14 @@ SelDoorbell& sel_doorbell() {
     return s;
 }
 
-// Read once, on the first selection the host needs.  Unset, or any value but 1, leaves every launch, wait, byte
-// and result exactly as they were before the arm existed (the A/B control).
+// Read once, on the first selection the host needs.  The mapped pinned selection is the default; an explicit
+// HYPER_QWEN4_SEL_ASYNC=0 (or off/no) is the control arm and leaves every launch, wait, byte and result exactly as
+// they were before the arm existed.
 inline bool sel_async_armed() {
     static const bool armed = [] {
         const char* v = std::getenv("HYPER_QWEN4_SEL_ASYNC");
-        return v != nullptr && std::atoi(v) == 1;
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
     }();
     return armed;
 }

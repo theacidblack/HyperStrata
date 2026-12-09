@@ -5,10 +5,9 @@
 //   1. One token in flight per table.  A second issue() before collect() is refused, and last_error()
 //      names it ("second issue() before collect()").  collect() with no issue() outstanding is refused
 //      and named too.  (basalt ple_reader.hpp's issue/collect contract; artifacts/engines/basalt.)
-//   2. The flag chooses the arm.  Unset: issue() runs today's blocking gather and collect() only copies
-//      the decoded floats out, so the read happens at issue() and the bytes come from the same call.
-//      Set (HYPER_QWEN4_PLE_SPLIT=1): issue() only prefetches/submits, and collect() is where the rows
-//      are copied out.  Both arms return the same decoded floats.
+//   2. The flag chooses the arm.  Unset (the default) or "1": issue() only prefetches/submits, and collect()
+//      is where the rows are copied out.  "0" (or off/no): issue() runs today's blocking gather and collect()
+//      only copies the decoded floats out, so the read happens at issue().  Both arms return the same floats.
 //
 // Host only: synthetic 72-byte-row table in the system temp dir, no GPU, no model, no 10.7 GiB download.
 // Needs the four ple sources to link: ple/qwen4_ple.cpp, ple/reader/, ple/block/, ple/prefetch/ (register
@@ -131,30 +130,52 @@ int main() {
 
     std::vector<float> got((size_t) n * kPleHeadDim);
 
-    // ---- 1. The flag unset: today's blocking path, the read lands at issue().
+    // ---- 1. The flag unset: the split arm is the default, so issue() only submits and collect() copies out.
     {
         EnvGuard split("HYPER_QWEN4_PLE_SPLIT", nullptr);
         PleTable t;
         std::string err;
         if (!open_table(t, file, err)) {
-            std::printf("FAIL: open (unset arm): %s\n", err.c_str());
+            std::printf("FAIL: open (default arm): %s\n", err.c_str());
             return 1;
         }
-        check(!t.split_enabled(), "unset HYPER_QWEN4_PLE_SPLIT -> the old blocking arm");
+        check(t.split_enabled(), "unset HYPER_QWEN4_PLE_SPLIT -> the split arm (default on)");
         const PleTable::Stats s0 = t.stats();
-        check(t.issue(rows, n), "unset arm: issue() accepted");
+        check(t.issue(rows, n), "default arm: issue() accepted");
         const PleTable::Stats s1 = t.stats();
-        check(s1.bytes_read > s0.bytes_read, "unset arm: the read happened at issue() (today's path)");
-        check(t.collect(got.data()), "unset arm: collect() accepted");
+        check(s1.bytes_read == s0.bytes_read, "default arm: issue() copies no rows (prefetch/submit only)");
+        check(t.collect(got.data()), "default arm: collect() accepted");
         const PleTable::Stats s2 = t.stats();
-        check(s2.bytes_read == s1.bytes_read, "unset arm: collect() reads no new bytes, only copies out");
+        check(s2.bytes_read > s1.bytes_read, "default arm: the rows are copied at collect()");
         check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
-              "unset arm: issue()+collect() returns the decoded rows");
+              "default arm: issue()+collect() returns the decoded rows");
     }
 
-    // ---- 2. The outstanding-request contract, still on the unset arm (the contract is flag independent).
+    // ---- 1b. HYPER_QWEN4_PLE_SPLIT=0: today's blocking path, the read lands at issue().  The control arm is
+    //         unchanged, byte for byte.
     {
-        EnvGuard split("HYPER_QWEN4_PLE_SPLIT", nullptr);
+        EnvGuard split("HYPER_QWEN4_PLE_SPLIT", "0");
+        PleTable t;
+        std::string err;
+        if (!open_table(t, file, err)) {
+            std::printf("FAIL: open (control arm): %s\n", err.c_str());
+            return 1;
+        }
+        check(!t.split_enabled(), "HYPER_QWEN4_PLE_SPLIT=0 -> the old blocking arm");
+        const PleTable::Stats s0 = t.stats();
+        check(t.issue(rows, n), "control arm: issue() accepted");
+        const PleTable::Stats s1 = t.stats();
+        check(s1.bytes_read > s0.bytes_read, "control arm: the read happened at issue() (today's path)");
+        check(t.collect(got.data()), "control arm: collect() accepted");
+        const PleTable::Stats s2 = t.stats();
+        check(s2.bytes_read == s1.bytes_read, "control arm: collect() reads no new bytes, only copies out");
+        check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+              "control arm: issue()+collect() returns the decoded rows");
+    }
+
+    // ---- 2. The outstanding-request contract, on the control arm (the contract is flag independent).
+    {
+        EnvGuard split("HYPER_QWEN4_PLE_SPLIT", "0");
         PleTable t;
         std::string err;
         if (!open_table(t, file, err)) {
@@ -170,7 +191,7 @@ int main() {
 
     // ---- 3. collect() with no issue() outstanding is refused and named.
     {
-        EnvGuard split("HYPER_QWEN4_PLE_SPLIT", nullptr);
+        EnvGuard split("HYPER_QWEN4_PLE_SPLIT", "0");
         PleTable t;
         std::string err;
         if (!open_table(t, file, err)) {
@@ -181,7 +202,7 @@ int main() {
         check(has(t.last_error(), "collect() with no issue()"), "the no-issue refusal is named");
     }
 
-    // ---- 4. The flag set: issue() only submits, collect() copies the rows out; same floats.
+    // ---- 4. The flag set: issue() only submits, collect() copies the rows out; same floats.  Same law as unset.
     {
         EnvGuard split("HYPER_QWEN4_PLE_SPLIT", "1");
         PleTable t;
@@ -206,6 +227,6 @@ int main() {
         std::printf("ple_split_test: %d FAIL\n", g_fail);
         return 1;
     }
-    std::printf("ple_split_test: 18 checks passed\n");
+    std::printf("ple_split_test: 25 checks passed\n");
     return 0;
 }

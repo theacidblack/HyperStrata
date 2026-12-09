@@ -98,8 +98,9 @@ int main() {
         // model/qwen4.cpp was split (2026-12-09).
         const std::string attend = read_source("model/attend.cpp");
         const std::string loader = read_source("model/loader.cpp");
-        check(has(attend, "idx_sel_, qwen4::kQsaTopBlocks, idx_tail_") &&
-                  !has(attend, "idx_sel_, qopt_.qsa_top_blocks, idx_tail_"),
+        check(has(attend, "qwen4::kQsaTopBlocks, ctail") &&
+                  !has(attend, "qopt_.qsa_top_blocks, ctail") &&
+                  !has(attend, "qopt_.qsa_top_blocks, idx_tail_"),
               "H2: the mask is launched with the written width, never the override");
         check(has(loader, "qwen4::top_blocks_problem("), "H2: the load validates a --qsa-top override");
 

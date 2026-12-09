@@ -1,8 +1,8 @@
 // tests/engines/qwen4/host/workers_test.cpp - Workers: every task of a batch runs once, and a task that shares out work of its
 // own comes back.  The rest of cpu_experts.cpp needs ggml, so CMake builds this: hyper_workers_test.
 //
-// B3's posting contract lives here too, because it is the same pool: HYPER_QWEN4_CPU_POST arms only
-// on exactly "1", a decode call defers the post for moe_add() to join, and moe.cpp posts the arm's
+// B3's posting contract lives here too, because it is the same pool: HYPER_QWEN4_CPU_POST is on unless
+// its value is 0/off/no, a decode call defers the post for moe_add() to join, and moe.cpp posts the arm's
 // job before the split lane and the cached launches.  Reverting B3 fails the cpu_post checks.
 #include "experts/cpu_experts.hpp"
 #include "runtime/engine/experts/cpu_post.hpp"
@@ -39,16 +39,17 @@ std::string read_source(const std::filesystem::path& path) {
 void cpu_post_checks() {
     using namespace hyper::cpu_post;
 
-    // Only an explicit "1" arms the move.  Unset and every control word leave the deferred path
-    // where it is, which is today's order for the arm-off case.
+    // The early post is the default.  Unset, empty and a word that is not an off word arm the move; only
+    // "0", "off" and "no" keep the deferred path where it is.
     check_post(parse_armed("1"), "1 arms the early post");
-    check_post(!parse_armed(nullptr), "unset is off");
-    check_post(!parse_armed(""), "empty is off");
+    check_post(parse_armed(nullptr), "unset arms: the fast path is the default");
+    check_post(parse_armed(""), "empty arms: the fast path is the default");
     check_post(!parse_armed("0"), "0 is off");
     check_post(!parse_armed("off"), "off is off");
-    check_post(!parse_armed("2"), "2 is off");
-    check_post(!parse_armed("10"), "10 is off");
-    check_post(!parse_armed(" 1"), "a leading space is off: the load reads the value literally");
+    check_post(!parse_armed("no"), "no is off");
+    check_post(parse_armed("2"), "a value that is not an off word arms");
+    check_post(parse_armed("10"), "a value that is not an off word arms");
+    check_post(parse_armed(" 1"), "a leading space is not an off word: the load reads the value literally");
 
     // defer is the existing deferred path; early is only when the arm is on.
     const Plan off = plan(true, false, false, 1, 8, false, false);

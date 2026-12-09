@@ -3,7 +3,8 @@
 // The drafter may score a bounded set of the conversation's own rows instead of the whole 248,320-row head.  The
 // laws: the set carries the token the full head would choose when that token is in the set, an untouched row is
 // -INFINITY and therefore can never be sampled over a finite candidate, a set below the minimum falls back to the
-// full head, and the flag unset is today's path.  Host only: the candidate builder and the mask are pure functions;
+// full head, and the flag unset is the fast path (on); 0/off/no keep today's full head.  Host only: the candidate
+// builder and the mask are pure functions;
 // the device kernels mirror them and are read here as source so a revert is caught without a card.
 #include "drafter/qwen4_mtp.hpp"
 
@@ -46,11 +47,15 @@ int main() {
     using hyper::test::check;
     using hyper::test::check_eq;
 
-    // 1. The flag: only "1" arms the subset; unset, "0" and any other text keep today's full head.
-    check(!head_subset_on(nullptr), "unset keeps the full head");
+    // 1. The flag is on unless an explicit off word: unset, empty and "1" arm the subset; "0", "off" and "no"
+    //    keep today's full head.
+    check(head_subset_on(nullptr), "unset arms: the fast path is the default");
+    check(head_subset_on(""), "empty arms: the fast path is the default");
     check(!head_subset_on("0"), "0 keeps the full head");
-    check(!head_subset_on("yes"), "a non-1 value keeps the full head");
-    check(!head_subset_on("10"), "10 is not 1 and keeps the full head");
+    check(!head_subset_on("off"), "off keeps the full head");
+    check(!head_subset_on("no"), "no keeps the full head");
+    check(head_subset_on("yes"), "a word that is not an off word arms the candidate set");
+    check(head_subset_on("10"), "a value that is not an off word arms the candidate set");
     check(head_subset_on("1"), "1 arms the candidate set");
 
     // 2. The builder is newest first, drops duplicates and ids outside the matrix, and honours the cap.
@@ -97,8 +102,9 @@ int main() {
         }
     }
 
-    // 5. The flag unset is today's path: the engine source keeps the full-head arm and only reaches the subset
-    //    behind the flag and the minimum.  Both files are read so a revert fails here without a card.
+    // 5. The flag unset is the fast path: the engine source keeps the full-head arm for an explicit off and only
+    //    reaches the subset behind the flag and the minimum.  Both files are read so a revert fails here without a
+    //    card.
     {
         const std::string mtp = read_source("model/mtp.cpp");
         check(!mtp.empty(), "the draft step source is readable");

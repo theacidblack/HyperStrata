@@ -71,7 +71,7 @@ int main() {
 
     // 1. The draft buffers are pooled, not allocated a call.  The scratch accessors exist and the old locals are
     //    gone, so the heap does not sit between two tokens.
-    check(decode.find("std::vector<Row>& draft_rows_scratch()") != std::string::npos,
+    check(decode.find("std::vector<Engine::Row>& draft_rows_scratch()") != std::string::npos,
           "decode: draft_rows_scratch() owns the rows buffer");
     check(decode.find("std::vector<int32_t>& draft_toks_scratch()") != std::string::npos,
           "decode: draft_toks_scratch() owns the token buffer");

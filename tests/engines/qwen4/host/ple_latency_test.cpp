@@ -2,8 +2,8 @@
 // on the n-gram table's row reads, by warming rows on the prefault pool instead of reading them on the
 // compute thread.  This file pins the three facts the arm rests on:
 //
-//   1. The flag is read once at open, off by default.  Unset and "0" leave today's path exactly; "1" arms
-//      it, and a later environment change does not move it (open is the only reader).
+//   1. The flag is read once at open, on by default.  Unset and "1" arm the overlapped arm; "0" (or off/no)
+//      leaves today's path, and a later environment change does not move it (open is the only reader).
 //   2. The overlap order is issue-before-consume: the prefault pool warms a block's rows right after it
 //      faults that block's pages, and the unit's chunk loop warms the chunk after next one iteration before
 //      the chunk is gathered.  Both read model/qwen4.cpp and ple/prefetch/qwen4_ple_prefetch.cpp as text.
@@ -161,16 +161,16 @@ int main() {
     for (int r = 0; r < n; ++r) expected_row(rows[r], want.data() + (size_t) r * kPleHeadDim);
     std::vector<float> got((size_t) n * kPleHeadDim);
 
-    // ---- 1. The flag: off by default, "1" arms it, "0" is off, and open is the only reader.
+    // ---- 1. The flag: on by default, "0" is off, "1" is on, and open is the only reader.
     {
         EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", nullptr);
         PleTable t;
         std::string err;
         if (!open_table(t, file, err)) {
-            std::printf("FAIL: open (unset arm): %s\n", err.c_str());
+            std::printf("FAIL: open (default arm): %s\n", err.c_str());
             return 1;
         }
-        check(!t.latency_armed(), "unset HYPER_QWEN4_PLE_LATENCY -> today's path");
+        check(t.latency_armed(), "unset HYPER_QWEN4_PLE_LATENCY -> the overlapped arm (default on)");
     }
     {
         EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", "0");
@@ -181,6 +181,16 @@ int main() {
             return 1;
         }
         check(!t.latency_armed(), "HYPER_QWEN4_PLE_LATENCY=0 -> today's path");
+    }
+    {
+        EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", "off");
+        PleTable t;
+        std::string err;
+        if (!open_table(t, file, err)) {
+            std::printf("FAIL: open (off arm): %s\n", err.c_str());
+            return 1;
+        }
+        check(!t.latency_armed(), "HYPER_QWEN4_PLE_LATENCY=off -> today's path");
     }
     {
         EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", "1");
@@ -215,16 +225,16 @@ int main() {
               "armed: the warm passes change no decoded row");
     }
     {
-        EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", nullptr);
+        EnvGuard arm("HYPER_QWEN4_PLE_LATENCY", "0");
         PleTable t;
         std::string err;
         if (!open_table(t, file, err)) {
             std::printf("FAIL: open (cold arm): %s\n", err.c_str());
             return 1;
         }
-        check(t.gather(rows, n, got.data()), "unset: the cold gather succeeds");
+        check(t.gather(rows, n, got.data()), "control: the cold gather succeeds");
         check(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
-              "unset: the cold gather is the same bytes as the armed one");
+              "control: the cold gather is the same bytes as the armed one");
     }
 
     // ---- 3. The source order: the pool warms a block right after it touches that block's pages, and the

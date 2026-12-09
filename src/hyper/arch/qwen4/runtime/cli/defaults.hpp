@@ -14,7 +14,13 @@
 
 #include "runtime/cli/cli.hpp"
 #include "attention/qwen4_qsa.hpp"
+#include "drafter/guesses.hpp"
+#include "drafter/qwen4_mtp.hpp"
 #include "ple/qwen4_ple.hpp"
+#include "runtime/doorbell.hpp"
+#include "runtime/engine/experts/cpu_post.hpp"
+#include "runtime/engine/experts/vram_hysteresis.hpp"
+#include "runtime/engine/keepwarm.hpp"
 
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
@@ -58,6 +64,69 @@ inline std::string default_idx_kv(const Args&) {
     return "q4_0";
 }
 
+// The boolean arms and numbers whose default is decided inside the file that reads them.  Naming each one here, beside
+// the row that prints it, keeps --defaults and the test reading one value instead of a copy; the comment names the
+// file and rule the constant stands for.  None of these is read from the environment: --defaults prints what this
+// build does with the variable unset, never what one shell set.
+inline constexpr bool kEnvSelAsyncDefault = true;      // model/attend.cpp: on unless HYPER_QWEN4_SEL_ASYNC=0/off/no
+inline constexpr bool kEnvCacheDecayDefault = true;    // experts/brain/conductor.cpp: on unless CACHE_DECAY=0/off/no
+inline constexpr bool kEnvPleSplitDefault = true;      // ple/reader/qwen4_ple_reader.cpp: on unless PLE_SPLIT=0/off/no
+inline constexpr bool kEnvPleLatencyDefault = true;    // ple/reader/qwen4_ple_reader.cpp: on unless PLE_LATENCY=0/off/no
+inline constexpr bool kEnvCacheFloorDefault = true;    // experts/cache_size.cpp: only HYPER_QWEN4_CACHE_FLOOR=0 turns it off
+inline constexpr bool kEnvAdaptWindowDefault = true;   // engine/decode.cpp: only 0/off/no turns the gear off
+inline constexpr int kEnvDraftMaxDefault = 3;          // engine/decode.cpp: unset, empty or not 1..3 keeps 3
+inline constexpr bool kEnvPleMmapDefault = qwen4::kPleMmapDefault;  // ple/qwen4_ple.hpp: mapping is the default
+inline constexpr bool kEnvPleDefault = true;           // model/loader.cpp: only HYPER_QWEN4_PLE=0 disables it
+inline constexpr int kEnvQsaModeDefault = 1;           // model/loader.cpp: unset is mode 1, sparse above 2048
+
+// A boolean arm prints "on" or "off".  The two number forms keep --defaults a stable, parseable text: a float as its
+// shortest decimal and the gear period at one place.
+inline std::string default_on_off(bool on) { return on ? "on" : "off"; }
+inline std::string default_shortest(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%g", v);
+    return b;
+}
+inline std::string default_one_place(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f", v);
+    return b;
+}
+
+// The environment arms.  Where the file that reads the arm has a parse helper, the reader calls it with a null value
+// so the printed default is that helper's own answer, not a second copy of the rule; where the rule is inline in a
+// .cpp, the named constant above is the one place it lives for this table and the test.
+inline std::string default_doorbell(const Args&) {
+    return default_on_off(hyper::doorbell::parse_armed(nullptr));
+}
+inline std::string default_sel_async(const Args&) { return default_on_off(kEnvSelAsyncDefault); }
+inline std::string default_cpu_post(const Args&) {
+    return default_on_off(hyper::cpu_post::parse_armed(nullptr));
+}
+inline std::string default_cache_decay(const Args&) { return default_on_off(kEnvCacheDecayDefault); }
+inline std::string default_head_subset(const Args&) {
+    return default_on_off(hyper::qwen4::head_subset_on(nullptr));
+}
+inline std::string default_ple_split(const Args&) { return default_on_off(kEnvPleSplitDefault); }
+inline std::string default_ple_latency(const Args&) { return default_on_off(kEnvPleLatencyDefault); }
+inline std::string default_keepwarm(const Args&) {
+    return default_on_off(hyper::keepwarm::flag_from_env(nullptr) == hyper::keepwarm::Flag::kOn);
+}
+inline std::string default_cache_floor(const Args&) { return default_on_off(kEnvCacheFloorDefault); }
+inline std::string default_adapt_window(const Args&) { return default_on_off(kEnvAdaptWindowDefault); }
+
+// The value settings an arm changes.  Each reads the same field or constant the engine runs with, so a changed
+// default moves the printed row with it.
+inline std::string default_draft_max(const Args&) { return std::to_string(kEnvDraftMaxDefault); }
+inline std::string default_mtp_min_p(const Args& a) { return default_shortest((double) a.o.mtp_min_p); }
+inline std::string default_mtp_top_p(const Args& a) { return default_shortest((double) a.o.mtp_top_p); }
+inline std::string default_mtp_temperature(const Args& a) { return default_shortest((double) a.o.mtp_temperature); }
+inline std::string default_mtp_max_depth(const Args& a) { return std::to_string(a.o.mtp_max_depth); }
+inline std::string default_cache_floor_slots(const Args&) {
+    return std::to_string(qwen4::kExpertCacheFloorSlots);
+}
+inline std::string default_gear_period_s(const Args&) { return default_one_place(spec::kGearPeriodS); }
+
 // The one table, in the order --defaults prints it.  It is the only place these rows live: a new default
 // is added here once and the lab reads it from the binary rather than from a copy of its own.
 inline const DefaultRow* launcher_defaults(int& count) {
@@ -75,6 +144,25 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"ple-cache-mb", default_ple_cache_mb, "Qwen4: PLE row cache budget in MiB"},
         {"qsa-top", default_qsa_top, "Qwen4: QSA mask top complete blocks"},
         {"idx-kv", default_idx_kv, "Qwen4: QSA indexer cache storage"},
+        // The new speed settings, read from the field or constant the engine runs with.
+        {"draft-max", default_draft_max, "Qwen4: widest adaptive draft gear, the HYPER_QWEN4_DRAFT_MAX default"},
+        {"mtp-min-p", default_mtp_min_p, "Qwen4: draft min-p floor, a guess under it is dropped"},
+        {"mtp-top-p", default_mtp_top_p, "Qwen4: nucleus the draft's confidence is taken over"},
+        {"mtp-temperature", default_mtp_temperature, "Qwen4: draft logits' temperature, under 1 sharpens"},
+        {"mtp-max-depth", default_mtp_max_depth, "Qwen4: adaptive draft gear ceiling, 1 to 3"},
+        {"cache-floor-slots", default_cache_floor_slots, "Qwen4: expert cache slots a shrink may not go below"},
+        {"gear-period-s", default_gear_period_s, "Qwen4: seconds between two adaptive draft gear changes"},
+        // The environment arms last, each printing its compiled default with the variable unset.
+        {"doorbell", default_doorbell, "environment arm: HYPER_QWEN4_DOORBELL=0 keeps the copy2 + ev_ path (default on)"},
+        {"sel-async", default_sel_async, "environment arm: HYPER_QWEN4_SEL_ASYNC=0 blocks on the QSA selection (default on)"},
+        {"cpu-post", default_cpu_post, "environment arm: HYPER_QWEN4_CPU_POST=0 posts CPU experts late (default on)"},
+        {"cache-decay", default_cache_decay, "environment arm: HYPER_QWEN4_CACHE_DECAY=0 leaves the use score flat (default on)"},
+        {"head-subset", default_head_subset, "environment arm: HYPER_QWEN4_HEAD_SUBSET=0 scores the full head (default on)"},
+        {"ple-split", default_ple_split, "environment arm: HYPER_QWEN4_PLE_SPLIT=0 gathers in one call (default on)"},
+        {"ple-latency", default_ple_latency, "environment arm: HYPER_QWEN4_PLE_LATENCY=0 skips the row warm (default on)"},
+        {"keepwarm", default_keepwarm, "environment arm: HYPER_QWEN4_KEEPWARM=0 stops the idle VRAM touch (default on)"},
+        {"cache-floor", default_cache_floor, "environment arm: HYPER_QWEN4_CACHE_FLOOR=0 drops the cache floor (default on)"},
+        {"adapt-window", default_adapt_window, "environment arm: HYPER_QWEN4_ADAPT_WINDOW=0 fixes the draft window (default on)"},
     };
     count = (int) (sizeof(kRows) / sizeof(kRows[0]));
     return kRows;

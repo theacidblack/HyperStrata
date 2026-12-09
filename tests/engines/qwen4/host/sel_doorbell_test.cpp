@@ -7,6 +7,7 @@
 // flag, the mapped block, the event and the give-up notes disappear and the source checks below fail.
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -42,11 +43,12 @@ int count(const std::string& s, const char* part) {
     return n;
 }
 
-// The flag as sel_async_armed() parses it: only an explicit "1" arms; unset and every other word keep today's
-// blocking copy.  Modelled on the host so no engine object is needed.
+// The flag as sel_async_armed() parses it: on unless an explicit off word; unset, empty and every other word take
+// the mapped pinned selection, and 0/off/no keep today's blocking copy.  Modelled on the host so no engine object
+// is needed.
 bool armed(const char* v) {
-    if (v == nullptr) return false;
-    return v[0] == '1' && v[1] == '\0';
+    if (v == nullptr || v[0] == '\0') return true;
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
 }
 
 // The publish gate and the bounded poll, as the three call sites take them.  `answered` is the event; the host
@@ -90,13 +92,13 @@ struct FakeDoor {
 }  // namespace
 
 int main() {
-    // The flag: only "1".  Unset and every control word leave every launch, wait, byte and result as before.
-    check(!armed(nullptr), "unset is off");
-    check(!armed(""), "empty is off");
+    // The flag: on unless an explicit off word.  Unset, empty and every value but 0/off/no arm the selection.
+    check(armed(nullptr), "unset arms: the fast path is the default");
+    check(armed(""), "empty arms: the fast path is the default");
     check(!armed("0"), "0 is off");
     check(!armed("off"), "off is off");
-    check(!armed("true"), "true is off");
-    check(!armed("2"), "2 is off");
+    check(armed("true"), "a word that is not an off word arms");
+    check(armed("2"), "a value that is not an off word arms");
     check(armed("1"), "1 arms");
 
     // The gate: off, a recorded launch, a window above the block and a broken block all keep today's copy.

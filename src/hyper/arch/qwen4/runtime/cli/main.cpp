@@ -531,7 +531,27 @@ void usage() {
                  "                         HYPER_EXPERT_PREFETCH_SLOTS=N sets the pool size (default 4, most 8)\n"
                  "environment: HYPER_EXPERT_ADMIT=v2  inside v2, admission is an expected-value decision in the\n"
                  "                         engine's measured units - expected host ms saved per byte against the\n"
-                 "                         resident's - instead of a fixed density margin (default: the margin)\n",
+                 "                         resident's - instead of a fixed density margin (default: the margin)\n"
+                 "environment: Qwen4 arms. Each line is a variable, the compiled default this binary prints in\n"
+                 "                         --defaults, and what it changes; unset is that default.\n"
+                 "  HYPER_QWEN4_DOORBELL        on: =0 maps nothing and keeps the per-layer event sync\n"
+                 "  HYPER_QWEN4_SEL_ASYNC       on: =0 keeps the blocking QSA selection copy\n"
+                 "  HYPER_QWEN4_CPU_POST        on: =0 posts a layer's CPU experts after the split lane\n"
+                 "  HYPER_QWEN4_CACHE_DECAY     on: =0 places experts only from the request-end heat map\n"
+                 "  HYPER_QWEN4_HEAD_SUBSET     on: =0 scores the whole draft vocabulary every guess\n"
+                 "  HYPER_QWEN4_PLE_SPLIT       on: =0 gathers the PLE rows in one blocking read\n"
+                 "  HYPER_QWEN4_PLE_LATENCY     on: =0 issues no row warm on the prefault pool\n"
+                 "  HYPER_QWEN4_KEEPWARM        on: =0 stops the idle touch of every resident allocation\n"
+                 "  HYPER_QWEN4_CACHE_FLOOR     on: =0 drops the 1536-slot expert cache floor\n"
+                 "  HYPER_QWEN4_ADAPT_WINDOW    on: =0 fixes the draft window instead of the 1-2-3 gear\n"
+                 "  HYPER_QWEN4_DRAFT_MAX       3: the widest adaptive draft gear, 1 to 3, clamped\n"
+                 "  HYPER_PLE_MMAP              on: =0 reads the PLE table with positioned reads, not a mapping\n"
+                 "  HYPER_QWEN4_QSA             1: indexer mode 0 dense, 1 sparse above 2048, 2 mask at any length,\n"
+                 "                         3 mask with an empty selection\n"
+                 "  HYPER_QWEN4_PLE             on: =0 runs without the per-layer embedding\n"
+                 "  HYPER_QWEN4_PLE_CACHE_MB    the PLE row cache budget, the same knob as --ple-cache-mb\n"
+                 "  HYPER_QWEN4_QSA_TOP         the QSA top-block override, the same knob as --qsa-top\n"
+                 "  HYPER_QWEN4_IDX_KV          the indexer cache format, the same knob as --idx-kv\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
                  cache_bias_help().c_str());
 }

@@ -145,6 +145,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     /// The vocabulary head: at up to eight rows it takes the tiled Q8_0 launch the layer head uses, on the rows'
     /// own Q8_1 image built here; every other row count is the base's lin().
+public:
     void output_lin(const Dev& w, const float* x, float* y, int n) override;
     /// The draft half of the output head.  The rows only propose a guess, so with HYPER_QWEN4_HEAD_SUBSET armed
     /// they may score the conversation's own recent rows (drafter/qwen4_mtp.hpp) instead of the whole 540 MB head.
@@ -154,6 +155,7 @@ protected:
     /// final sample and always takes the full head.  Static so the draft paths, which live in Engine::, reach a
     /// member of this unit without a downcast at every call.
     static void output_head(Engine& e, const Dev& w, const float* x, float* y, int n, bool draft);
+protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     /// The prompt batch's route on the card, the same rule route() runs on the host: a softmax over all 256
     /// experts, the top 8, renormalised, ties to the lower expert.  moe_card() needs this override or it refuses

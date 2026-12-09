@@ -91,9 +91,11 @@ int main() {
                   "step() passes false and keeps the final sample on the full head");
     }
 
-    // 5. The flag's own law, held by the drafter header: only "1" arms it, unset keeps today's path.
-    check(!hyper::qwen4::head_subset_on(nullptr), "unset keeps the full head");
+    // 5. The flag's own law, held by the drafter header: unset and "1" arm it, an off word does not.
+    check(hyper::qwen4::head_subset_on(nullptr), "unset arms the bounded draft head");
     check(hyper::qwen4::head_subset_on("1"), "1 arms the draft head");
+    check(!hyper::qwen4::head_subset_on("0"), "0 keeps the full head");
+    check(!hyper::qwen4::head_subset_on("off"), "off keeps the full head");
 
     return hyper::test::report("output_lin_draft_test");
 }

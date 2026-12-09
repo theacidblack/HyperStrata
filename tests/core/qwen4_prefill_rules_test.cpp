@@ -105,7 +105,21 @@ int main() {
     const std::string loader = read_source("model/loader.cpp");
     check_has(block, "qwen4::hc_read_fused_q8(n)", "the read's fused arm asks the header's row rule");
     check_has(block, "qwen4::hc_read_fused_enabled()", "the fused read is behind HYPER_QWEN4_HC_FUSED");
-    check_lacks(block, "n <= qwen4::kHcFastRows", "the fused arm takes no hardcoded row bound");
+    // The fused arm's guard is the header's own rule, not a row bound written beside the call.  Scope the
+    // check to the two calls that take the fused read: the tail arms elsewhere in the file keep their own
+    // row bound and are not this rule.
+    {
+        const std::string call = "if (qwen4::hc_read_fused_q8(n)";
+        int calls = 0;
+        bool all_clean = true;
+        for (std::string::size_type p = block.find(call); p != std::string::npos; p = block.find(call, p + 1)) {
+            ++calls;
+            const std::string::size_type end = block.find('\n', p);
+            const std::string line = block.substr(p, end == std::string::npos ? std::string::npos : end - p);
+            if (line.find("kHcFastRows") != std::string::npos) all_clean = false;
+        }
+        check(calls >= 1 && all_clean, "the fused arm takes no hardcoded row bound");
+    }
     // The blocker, pinned where it lives: a prompt product's MMQ branch quantizes its own activation and
     // returns before the caller's Q8_1 image is consulted, so that image is unread at 1024 rows.
     const std::string engine = read_source("runtime/engine.cpp");

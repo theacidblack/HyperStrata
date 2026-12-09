@@ -2910,6 +2910,11 @@ if(HYPER_BUILD_TESTS)
   add_executable(keepwarm_test tests/engines/qwen4/host/keepwarm_test.cpp)
   target_include_directories(keepwarm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
   add_test(NAME keepwarm_test COMMAND keepwarm_test)
+  # The binary is the flag truth: every new arm and setting is a --defaults row read from its constant, and
+  # usage() names every environment arm.
+  add_executable(launcher_defaults_test tests/engines/qwen4/host/launcher_defaults_test.cpp)
+  target_include_directories(launcher_defaults_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME launcher_defaults_test COMMAND launcher_defaults_test)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

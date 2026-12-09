@@ -173,6 +173,21 @@ if(HYPER_ENABLE_CUDA)
   endif()
   find_package(CUDAToolkit REQUIRED)
   set(_hyper_cuda_toolkit_version "${CUDAToolkit_VERSION}")
+  # The release lane: one binary a CUDA major, because a binary links one libcudart and no loader can bridge two.
+  # cu12 runs on drivers 525..579 and carries every card up to sm_90; cu13 runs on 580 and above and carries
+  # sm_100/103/120 as well.  The lane goes into the executable's name, so a machine can never be handed a binary
+  # whose toolkit its driver does not have.  This is not a portable build and adds no switch: the lane is read
+  # from the toolkit that is actually compiling.
+  string(REGEX MATCH "^[0-9]+" _hyper_cuda_major "${CUDAToolkit_VERSION}")
+  if(_hyper_cuda_major STREQUAL "13")
+    set(HYPER_LANE cu13)
+  elseif(_hyper_cuda_major STREQUAL "12")
+    set(HYPER_LANE cu12)
+  else()
+    set(HYPER_LANE "cu${_hyper_cuda_major}")
+  endif()
+  add_compile_definitions(HYPER_LANE="${HYPER_LANE}")
+  message(STATUS "Hyper: lane ${HYPER_LANE} (CUDA ${CUDAToolkit_VERSION})")
   option(HYPER_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   if(NOT _hyper_cuda_archyper_arg STREQUAL "")
     # The caller's value wins as it stands: `86`, `86-real` (the lab's form), a list `75;86`, or `native`
@@ -2940,3 +2955,14 @@ endif()
 
 
 
+
+# ---- the lane's name --------------------------------------------------------
+# One binary a CUDA major, named for its lane and this engine's version: hyper-cu12-0.2.0.exe on a CUDA 12 build,
+# hyper-cu13-0.2.0.exe on a CUDA 13 build.  The name carries the two facts a machine has to know before it runs
+# the file: which toolkit built it, and which engine it is.  The plain hyper.exe the lab and the run chain look
+# for is written as a copy, so both names are the same binary and nothing downstream changes.
+set_target_properties(hyper PROPERTIES OUTPUT_NAME "hyper-${HYPER_LANE}-${PROJECT_VERSION}")
+add_custom_command(TARGET hyper POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:hyper>"
+          "$<TARGET_FILE_DIR:hyper>/hyper${CMAKE_EXECUTABLE_SUFFIX}"
+  COMMENT "hyper-${HYPER_LANE}-${PROJECT_VERSION} written, and hyper${CMAKE_EXECUTABLE_SUFFIX} as its copy")

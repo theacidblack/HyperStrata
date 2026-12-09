@@ -82,6 +82,11 @@
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
 #endif
+// The release lane the build recorded: cu12, cu13, or dev when nothing named one.  Printed with the version so a
+// machine can tell which binary it is running without looking at the file name.
+#ifndef HYPER_LANE
+#define HYPER_LANE "dev"
+#endif
 
 using hyper::cli::apply_env;
 using hyper::cli::Args;
@@ -794,11 +799,11 @@ int main(int argc, char** argv) {
         const char* built = hyper::core::compiled_gpu_archs();
         const int card = dev.cc_major * 10 + dev.cc_minor;
         if (built[0] != '\0')
-            std::fprintf(stderr, "hyper %s, built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, built, card,
-                         dev.name.c_str());
+            std::fprintf(stderr, "hyper %s (%s), built for sm_%s; this card is sm_%d (%s)\n", HYPER_VERSION, HYPER_LANE,
+                         built, card, dev.name.c_str());
         else
-            std::fprintf(stderr, "hyper %s, built for an unrecorded architecture; this card is sm_%d (%s)\n",
-                         HYPER_VERSION, card, dev.name.c_str());
+            std::fprintf(stderr, "hyper %s (%s), built for an unrecorded architecture; this card is sm_%d (%s)\n",
+                         HYPER_VERSION, HYPER_LANE, card, dev.name.c_str());
         // The driver must understand the CUDA version this binary was built against; below it, the first kernel
         // launch fails with a runtime error that names no version.  Say both numbers before loading a model.
         {

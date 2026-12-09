@@ -928,9 +928,15 @@ void Qwen4::ple_apply(int n) {
             }
         }
         if (m2 == 0) break;
-        // The next chunk's pages are queued only now, after this chunk's kernels are on the card: the
-        // gather's faults and reads then run beside the kernels instead of ahead of them.
-        (void) ple_.ahead(next_rows.data(), m2 * nhead);   // advisory: gather() reads what it still needs
+        // The next chunk's rows are handed to the pool only now, after this chunk's kernels are on the card,
+        // so its page faults and its copy run on the pool beside those kernels.  The gather is I/O, the
+        // compute thread is the clock, and a sync on it there is the cold-start cliff: the mapped arm warms
+        // the row cache off this thread and this thread's gather then reads what the pool has landed, reading
+        // the rest itself.  Nothing is waited for here; the positioned arm still submits its read batch.
+        if (ple_.is_mapped())
+            ple_.warm_rows_async(next_rows.data(), (size_t) m2 * (size_t) nhead);  // gather reads the rest
+        else
+            (void) ple_.ahead(next_rows.data(), m2 * nhead);   // advisory: gather() reads what it still needs
         const int next_slot = 1 - emb_slot;
         {
             Profile::Cpu g(Stage::PleGather, n);

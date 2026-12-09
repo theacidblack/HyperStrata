@@ -600,7 +600,11 @@ void PleTable::warm_rows_async(const uint32_t* rows, size_t n) {
     if (arm != nullptr && arm[0] == '0') return;
     const char* pf_env = std::getenv("HYPER_PLE_PREFAULT");
     if (pf_env != nullptr && pf_env[0] == '0') return;
-    if (n > 64) n = 64;   // one decode token's row list; 64 is the widest head count the meta may declare
+    // A decode token names at most 64 rows; a prompt chunk names kPleChunkRows tokens' worth, and warming
+    // only its first 64 would leave the chunk's copy on the compute thread.  The bound is that chunk's own
+    // row list, so the queue stays bounded and a prompt call is never truncated mid-chunk.
+    const size_t chunk_rows = (size_t) kPleChunkRows * (size_t) kPleMaxHeads;
+    if (n > chunk_rows) n = chunk_rows;
     std::lock_guard<std::mutex> lk(im.pf_m);
     const bool idle = !im.pf_warm_on ||
                       (im.pf_warm_next >= im.pf_warm_rows.size() && im.pf_warm_outstanding == 0);
@@ -609,7 +613,7 @@ void PleTable::warm_rows_async(const uint32_t* rows, size_t n) {
         im.pf_warm_next = 0;
         im.pf_warm_outstanding = 0;
     }
-    if (im.pf_warm_rows.size() > 4096) return;   // bounded: a pool that never catches up drops the newest
+    if (im.pf_warm_rows.size() > chunk_rows) return;   // bounded: a pool that never catches up drops the newest
     im.pf_warm_rows.insert(im.pf_warm_rows.end(), rows, rows + n);
     im.pf_warm_on = true;
     if (im.pf_pool.empty()) {

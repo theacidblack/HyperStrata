@@ -296,3 +296,13 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
 }
 
 }  // namespace hyper::kernels::cpu
+
+// The C-linkage door an engine uses (qwen4/experts/cpu_experts.hpp): a C-linkage name is the same symbol in
+// every namespace, so an engine source compiled inside its own wrapper namespace still reaches this library.
+extern "C" bool hyper_cpu_avx2_ok(void) noexcept { return hyper::kernels::cpu::cpu_avx2_ok(); }
+
+extern "C" void hyper_iq256_rows_c(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+                                   int nt, float* const* out, int r0, int r1) noexcept {
+    hyper::kernels::cpu::iq256_rows(ggml_type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+

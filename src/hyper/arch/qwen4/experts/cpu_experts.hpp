@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -89,6 +90,20 @@ struct CpuExpert {
 
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
+
+/// True when the gate/up dot of a layer runs on hyper_kernels_cpu's iq256_rows (IQ4_XS, type 23, on AVX2
+/// or newer) instead of ggml-cpu's vec_dot.  ggml's variant is chosen at compile time by
+/// ggml_get_type_traits_cpu; iq256_rows is picked at run time from a CPUID probe, so one binary serves every
+/// CPU it may meet.  False keeps ggml's vec_dot: a CPU without AVX2 (iq256_rows is an AVX2 translation unit)
+/// or HYPER_NO_IQ256 set - no machine loses correctness.
+bool cpu_expert_iq4xs_dot(int gu_type, int u_type, int n_embd) noexcept;
+
+// The C-linkage door to hyper_kernels_cpu.  An engine header included inside hyper_<arch> would otherwise
+// declare an engine-local copy of the kernel (the wrapper's namespace alias), and the link would look for a
+// symbol the shared library does not have.  A C-linkage name is the same symbol in every namespace.
+extern "C" bool hyper_cpu_avx2_ok(void) noexcept;
+extern "C" void hyper_iq256_rows_c(int ggml_type, const uint8_t* w, size_t row_bytes, int n,
+                                   const void* const* act, int nt, float* const* out, int r0, int r1) noexcept;
 
 
 /// For each of `rows` tokens, with n_embd values of x and of out each:

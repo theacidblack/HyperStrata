@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <platform/cpu_relax.hpp>
 #include <mutex>
@@ -266,6 +267,11 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
     while (users_.load() != 0) hyper::platform::cpu_relax();
 }
 
+bool cpu_expert_iq4xs_dot(int gu_type, int u_type, int n_embd) noexcept {
+    static const bool on = hyper_cpu_avx2_ok() && std::getenv("HYPER_NO_IQ256") == nullptr;
+    return on && gu_type == 23 && u_type == 23 && n_embd % 256 == 0;
+}
+
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
     init_once();
     for (const int type : {gu_type, d_type}) {
@@ -343,13 +349,63 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const int* orderp = order.data();
     const int gu_tasks = (n_ff + kRowsPerTask - 1) / kRowsPerTask;
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
-    workers.run(first + n_run * gu_tasks, [&](int t) {
+    const bool native_gu = cpu_expert_iq4xs_dot(gu_type, u_type, n_embd);
+    workers.run(first + n_run * gu_tasks, [&, native_gu](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
         const int u = orderp[t / gu_tasks], i0 = runp[u], i1 = runp[u + 1];
         if (late && late[byp[i0]]) (*wait)(experts[byp[i0]].gate);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
+        if (native_gu) {
+            // IQ4_XS gate/up on our runtime-dispatched iq256_rows: ggml-cpu's vec_dot is fixed at compile
+            // time by the build host's instruction set, this kernel is chosen by a CPUID probe at run time.
+            // The Q8_K activation bytes are still ggml's from_float above; only the dot moved.
+            static thread_local std::vector<const void*> taps, tups;
+            static thread_local std::vector<float> gv, uv;
+            static thread_local std::vector<float*> gops, uops;
+            const int nt = i1 - i0;
+            taps.resize((size_t) nt);
+            tups.resize((size_t) nt);
+            gv.resize((size_t) nt);
+            uv.resize((size_t) nt);
+            gops.resize((size_t) nt);
+            uops.resize((size_t) nt);
+            for (int q = 0; q < nt; ++q) {
+                const int j = byp[i0 + q];
+                taps[(size_t) q] = actp + (size_t) experts[j].row * a_bytes;
+                tups[(size_t) q] = actup + (size_t) experts[j].row * au_step;
+                gops[(size_t) q] = &gv[(size_t) q];
+                uops[(size_t) q] = &uv[(size_t) q];
+            }
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t* gate = e.gate + (size_t) r * gu_row;
+                const uint8_t* up = e.up + (size_t) r * u_row;
+                hyper_iq256_rows_c(23, gate, gu_row, n_embd, taps.data(), nt, gops.data(), 0, 1);
+                hyper_iq256_rows_c(23, up, u_row, n_embd, tups.data(), nt, uops.data(), 0, 1);
+                for (int q = 0; q < nt; ++q) {
+                    const int j = byp[i0 + q];
+                    float g = gv[(size_t) q], u = uv[(size_t) q];
+                    g *= e.gate_scale;
+                    u *= e.up_scale;
+                    if (situ_beta > 0) {
+                        g = situ_beta * std::tanh(g / situ_beta) * (1.f / (1.f + std::exp(-g)));
+                        u = situ_lb * std::tanh(u / situ_lb);
+                        hp[(size_t) j * n_ff + r] = g * u;
+                        continue;
+                    }
+                    if (gelu) {
+                        hp[(size_t) j * n_ff + r] =
+                            0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * u;
+                        continue;
+                    }
+                    g = std::min(g, limit);
+                    u = std::clamp(u, -limit, limit);
+                    hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                }
+            }
+            return;
+        }
         for (int r = r0; r < r1; ++r) {
             const uint8_t* gate = e.gate + (size_t) r * gu_row;
             const uint8_t* up = e.up + (size_t) r * u_row;
@@ -494,6 +550,7 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     const auto act_from = traits(tg->vec_dot_type)->from_float;
     const auto hq_from = traits(td->vec_dot_type)->from_float;
     const auto au_from = traits(tu->vec_dot_type)->from_float;
+    const bool native_gu = cpu_expert_iq4xs_dot(gu_type, u_type, n_embd);
 
     std::vector<Workers::Step> steps;
     steps.reserve(own_act ? 5 : 4);
@@ -505,12 +562,60 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                              au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
                          }});
     steps.push_back({n_run * gu_tasks, [s, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd, gu_row, u_row,
-                                        limit, gelu, situ_beta, situ_lb, gu_tasks](int t) {
+                                        limit, gelu, situ_beta, situ_lb, gu_tasks, native_gu](int t) {
                          const int u = s->order[(size_t) (t / gu_tasks)], i0 = s->run[(size_t) u],
                                    i1 = s->run[(size_t) u + 1];
                          if (latep && latep[s->by[(size_t) i0]]) s->wait(s->experts[(size_t) s->by[(size_t) i0]].gate);
                          const CpuExpert& e = s->experts[(size_t) s->by[(size_t) i0]];
                          const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
+                         if (native_gu) {
+                             // see cpu_experts(): IQ4_XS gate/up on the run-time dispatched iq256_rows
+                             static thread_local std::vector<const void*> taps, tups;
+                             static thread_local std::vector<float> gv, uv;
+                             static thread_local std::vector<float*> gops, uops;
+                             const int nt = i1 - i0;
+                             taps.resize((size_t) nt);
+                             tups.resize((size_t) nt);
+                             gv.resize((size_t) nt);
+                             uv.resize((size_t) nt);
+                             gops.resize((size_t) nt);
+                             uops.resize((size_t) nt);
+                             for (int q = 0; q < nt; ++q) {
+                                 const int j = s->by[(size_t) (i0 + q)];
+                                 taps[(size_t) q] = actp + (size_t) s->experts[(size_t) j].row * a_bytes;
+                                 tups[(size_t) q] = actup + (size_t) s->experts[(size_t) j].row * au_step;
+                                 gops[(size_t) q] = &gv[(size_t) q];
+                                 uops[(size_t) q] = &uv[(size_t) q];
+                             }
+                             for (int r = r0; r < r1; ++r) {
+                                 const uint8_t* gate = e.gate + (size_t) r * gu_row;
+                                 const uint8_t* up = e.up + (size_t) r * u_row;
+                                 hyper_iq256_rows_c(23, gate, gu_row, n_embd, taps.data(), nt, gops.data(), 0, 1);
+                                 hyper_iq256_rows_c(23, up, u_row, n_embd, tups.data(), nt, uops.data(), 0, 1);
+                                 for (int q = 0; q < nt; ++q) {
+                                     const int j = s->by[(size_t) (i0 + q)];
+                                     float g = gv[(size_t) q], uu = uv[(size_t) q];
+                                     g *= e.gate_scale;
+                                     uu *= e.up_scale;
+                                     if (situ_beta > 0) {
+                                         g = situ_beta * std::tanh(g / situ_beta) * (1.f / (1.f + std::exp(-g)));
+                                         uu = situ_lb * std::tanh(uu / situ_lb);
+                                         s->h[(size_t) j * n_ff + r] = g * uu;
+                                         continue;
+                                     }
+                                     if (gelu) {
+                                         s->h[(size_t) j * n_ff + r] =
+                                             0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) *
+                                             uu;
+                                         continue;
+                                     }
+                                     g = std::min(g, limit);
+                                     uu = std::clamp(uu, -limit, limit);
+                                     s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
+                                 }
+                             }
+                             return;
+                         }
                          for (int r = r0; r < r1; ++r) {
                              const uint8_t* gate = e.gate + (size_t) r * gu_row;
                              const uint8_t* up = e.up + (size_t) r * u_row;

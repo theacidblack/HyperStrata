@@ -1851,7 +1851,10 @@ if(HYPER_NATIVE_EXPERTS)
     target_compile_definitions(hyper_kernels_cpu PRIVATE HYPER_ISA_FLOOR_NONE=1)
   endif()
   target_link_libraries(hyper_kernels_cpu PUBLIC ggml-cpu ggml-base)
-  target_compile_definitions(hyper_kernels_cpu PUBLIC HYPER_NATIVE_EXPERTS=1)
+  # PRIVATE: the engine's sources see ggml-cpu through this library's PUBLIC link, but the code that asks
+  # "is this pack native" lives in expert_layout.cpp inside the library; the macro does not leak into hyper's
+  # own compile line or into hyper_qwen4.
+  target_compile_definitions(hyper_kernels_cpu PRIVATE HYPER_NATIVE_EXPERTS=1)
   if(HYPER_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
@@ -2243,6 +2246,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     set(_hyper_driver CUDA::cuda_driver)
   endif()
   target_link_libraries(hyper PRIVATE hyper_qwen35 hyper_flint hyper_inkling2 hyper_qwen4
+    hyper_kernels_cpu
     ggml-cpu ggml-base ${_hyper_gpu_blas_target}
     ${_hyper_gpu_runtime_target} ${_hyper_driver} Threads::Threads)
   if(HYPER_ENABLE_VISION)
@@ -2426,7 +2430,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
                                                        ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gg}/src/ggml-cuda
                                                        ${_hyper_gpu_include_directories})
   target_compile_options(hyper_expert_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-  target_link_libraries(hyper_expert_parity PRIVATE hyper_mmq hyper_kernels ggml-cpu ggml-base
+  target_link_libraries(hyper_expert_parity PRIVATE hyper_mmq hyper_kernels hyper_kernels_cpu ggml-cpu ggml-base
                                                   ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target}
                                                   Threads::Threads)
   # what a CPU drafter would cost a window: the block's products and its attention, on this CPU's kernels.
@@ -2434,7 +2438,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   add_executable(hyper_draft_cpu_bench tests/engines/qwen4/tools/draft_cpu_bench.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(hyper_draft_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
-  target_link_libraries(hyper_draft_cpu_bench PRIVATE ggml-cpu ggml-base Threads::Threads)
+  target_link_libraries(hyper_draft_cpu_bench PRIVATE hyper_kernels_cpu ggml-cpu ggml-base Threads::Threads)
   # its attention is plain C++ loops: fast math lets the compiler vectorize them, as a hand-written kernel would be.
   # A bench, not the engine (the engine's CPU kernels are intrinsics, see src/kernels/cpu/).
   if(MSVC)
@@ -2722,8 +2726,16 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   add_executable(qwen4_workers_test tests/engines/qwen4/host/workers_test.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(qwen4_workers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                         ${CMAKE_CURRENT_SOURCE_DIR}/include ${_hyper_gg}/include)
-  target_link_libraries(qwen4_workers_test PRIVATE ggml-cpu ggml-base Threads::Threads)
+  target_link_libraries(qwen4_workers_test PRIVATE hyper_kernels_cpu ggml-cpu ggml-base Threads::Threads)
   add_test(NAME qwen4_workers_test COMMAND qwen4_workers_test)
+  # Qwen4's IQ4_XS gate/up dot on hyper_kernels_cpu's runtime-dispatched iq256_rows: one random row and one
+  # Q8_K activation against ggml's vec_dot (rel <= 1e-5), and the call site's CPUID-probed dispatch.  Host only.
+  add_executable(qwen4_iq4xs_dot_parity src/hyper/arch/qwen4/experts/iq4xs_dot_parity.cpp
+                 src/hyper/arch/qwen4/experts/cpu_experts.cpp)
+  target_include_directories(qwen4_iq4xs_dot_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  target_link_libraries(qwen4_iq4xs_dot_parity PRIVATE hyper_kernels_cpu ggml-cpu ggml-base Threads::Threads)
+  add_test(NAME qwen4_iq4xs_dot_parity COMMAND qwen4_iq4xs_dot_parity)
   # the conductor's activation wiring: one push a pass, one loop line, the control arm, depth seeding (no GPU)
   add_executable(qwen4_activation_matrix_test tests/engines/qwen4/host/activation_matrix_test.cpp
                  src/hyper/arch/qwen4/experts/brain/conductor.cpp
@@ -2737,7 +2749,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
   add_executable(workers_pipeline_test tests/core/workers_pipeline_test.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
   target_include_directories(workers_pipeline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint
                                                            ${CMAKE_CURRENT_SOURCE_DIR}/include ${_hyper_gg}/include)
-  target_link_libraries(workers_pipeline_test PRIVATE ggml-cpu ggml-base Threads::Threads)
+  target_link_libraries(workers_pipeline_test PRIVATE hyper_kernels_cpu ggml-cpu ggml-base Threads::Threads)
   add_test(NAME workers_pipeline_test COMMAND workers_pipeline_test)
   set_tests_properties(workers_pipeline_test PROPERTIES LABELS suite)
   # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand

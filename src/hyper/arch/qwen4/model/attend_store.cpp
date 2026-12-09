@@ -72,20 +72,11 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
     lin(B.wv, xn_, v_, n, xq_);
     const int kv = n_kv_ * head_dim_;
     if (kv_host_.on()) {
-        // The host tier appends one contiguous run of rows at one position under the bound sequence, and places
-        // its blocks through the bound sequence's slab.  A per-row route that crossed sequences would write the
-        // wrong arena (and kv_place_block() reads bound() too), so it is refused by name here rather than
-        // silently quoted from the wrong conversation; a one-row call, or a run that is the bound sequence's own,
-        // passes and keeps today's store exactly.
-        if (per_row) {
-            for (int r = 0; r < n; ++r)
-                if (rows_of_[r].seq != bound() || rows_of_[r].pos != pos + r)
-                    throw std::runtime_error(
-                        "hyper: qwen4exp: the host KV tier stores one sequence's contiguous rows; the batched "
-                        "head's rows cross sequences (HYPER_KV_HOST=0 runs them)");
-        }
         // The host planes are authoritative: the store packs the rows into the stage, append() writes every
-        // row there, and only rows whose block already holds a slab slot are copied to the slab.
+        // row there into the arena of the sequence that owns it, and only rows whose block already holds a
+        // slab slot are copied to the slab.  kv_store_host() reads the same rows_of_ table this call did, so
+        // a batched head's rows each land in their own sequence; every other call appends its one run under
+        // the bound sequence exactly as before.  A row that crosses sequences is no longer refused here.
         kv_store_host(B, pos, n, vrot);
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         if (per_row) {
@@ -166,8 +157,10 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
 // The host KV tier's store for one attention layer.  The rows are packed into the device stage at row 0,
 // copied once to the pinned host stage, appended to the authoritative host planes, and every row whose
 // block already holds a slab slot is copied back up.  A resident row's copy is a cache fill, never a write:
-// append never claims and never evicts.  One helper so the async ring can later replace the synchronous
-// staging without touching the caller.
+// append never claims and never evicts.  Each append names the sequence that owns the rows it writes, so a
+// batched head whose rows belong to different sequences writes each row into its own arena; the signature
+// is unchanged because the rows arrive on Engine::rows_of_.  One helper so the async ring can later replace
+// the synchronous staging without touching the caller.
 void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
     const int ord = B.attn_ord;
     if (ord < 0 || ord >= kv_host_.layers())
@@ -199,9 +192,39 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
     ck(cudaStreamSynchronize(cs(st_)), "host KV staging");
     kv_claims_.clear();
     kv_claims_.reserve((size_t) n);
-    // The bound sequence: the tier keys its host planes and row table by seq, and this store runs on the
-    // layer path of the one sequence the engine has bound.  The header fix that threads seq as a parameter
-    // is outside the files this change may touch, so read it here, as the layer id comes from B.attn_ord.
+    // The tier keys its host planes and row table by sequence, so every append names the sequence that owns
+    // the rows it writes.  A batched head publishes exactly this call's rows (the same test attn_store() takes
+    // for its per-row store), and those rows may belong to different sequences and need not be contiguous, so
+    // each is appended on its own at its own position; every other call, m = 1 included, appends one
+    // contiguous run under the bound sequence, which is the store this tier has always had.
+    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n;
+    if (per_row) {
+        for (int r = 0; r < n; ++r) {
+            // The pinned stage holds the call's rows in order, so row r's plane bytes are its own source.
+            uint8_t* rp[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int p = 0; p < kv_planes_; ++p) rp[p] = h[p] + (size_t) r * kv_plane_row_[p];
+            const int s = rows_of_[r].seq;
+            const int64_t rpos = rows_of_[r].pos;
+            if (!kv_host_.append(ord, rpos, 1, rp[0], kv_planes_ > 1 ? rp[1] : nullptr,
+                                 kv_planes_ > 2 ? rp[2] : nullptr, kv_planes_ > 3 ? rp[3] : nullptr,
+                                 kv_claims_, s))
+                throw std::runtime_error("the host KV tier refused to append a row at position " +
+                                         std::to_string(rpos) + " in sequence " + std::to_string(s));
+            for (const kv_host::Claim& c : kv_claims_) {
+                // One appended row yields at most that row's claim; anything else would copy another row's bytes.
+                if (c.block * 4 + (c.slot & 3) != rpos)
+                    throw std::runtime_error("the host KV tier reported a slab row outside the appended row");
+                for (int p = 0; p < kv_planes_; ++p) {
+                    const size_t rb = kv_plane_row_[p];
+                    ck(cudaMemcpyAsync(kv_slab_[p][(size_t) ord] + (size_t) c.slot * rb, rp[p], rb,
+                                       cudaMemcpyHostToDevice, cs(st_)),
+                       "host KV slab");
+                }
+            }
+            kv_claims_.clear();
+        }
+        return;
+    }
     const int seq = bound();
     if (!kv_host_.append(ord, pos, n, h[0], kv_planes_ > 1 ? h[1] : nullptr,
                          kv_planes_ > 2 ? h[2] : nullptr, kv_planes_ > 3 ? h[3] : nullptr, kv_claims_, seq))
@@ -221,10 +244,16 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
 }
 
 // Place one block into a slab slot: the whole block of every plane, from the host arena (the authority).
-// resolve() reports a slot index, so all four rows move together.  The arena is sequence-major: this runs
-// on the bound sequence's layer path, so it reads the same seq that caller passed to row_slot() and resolve().
+// resolve() reports a slot index, so all four rows move together.  The arena is sequence-major: the claim's
+// slot is absolute (base + local, kv_tier.hpp), so the sequence that owns the block is the one whose
+// contiguous slab range holds that slot.  Reading it back from the slot keeps a block in the arena of the
+// sequence that placed it, even when a batched head's row is not the bound sequence's; with one sequence the
+// quota is every slot, so the sequence is 0, the bound id, and today's copy is unchanged.
 void Qwen4::kv_place_block(int ord, int block, int slot) {
-    const int seq = bound();
+    const int quota = kv_host_.slots_per_sequence();
+    if (quota <= 0 || slot < 0 || slot >= kv_host_.slots_per_layer())
+        throw std::runtime_error("the host KV tier was handed a slab slot outside its pool");
+    const int seq = slot / quota;
     for (int p = 0; p < kv_planes_; ++p) {
         const uint8_t* src = kv_host_.arena(ord, p, seq).block_ptr(block);
         if (src == nullptr)

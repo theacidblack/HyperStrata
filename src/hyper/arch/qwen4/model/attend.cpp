@@ -294,8 +294,8 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                     if (got > (int) resolved.size())
                         throw std::runtime_error("the host KV tier claimed more blocks than its scratch holds");
                     for (int c = 0; c < got; ++c)
-                        // Same seq as row_slot()/resolve() above: kv_place_block() reads it from the bound
-                        // sequence (the header fix that would pass it as a parameter is outside this change).
+                        // Same seq as row_slot()/resolve() above: kv_place_block() reads the sequence back from
+                        // the claim's absolute slab slot, so it places a block in the arena that owns it.
                         kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
                 }
                 const int64_t cpos = pos + r0;

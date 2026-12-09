@@ -1245,6 +1245,109 @@ void Engine::load(const Options& o) {
                      held(net_load::ClassId::CudaContext) >> 20, reserve_mib_,
                      (unsigned long long) (free_b >> 20), resident, routed, percent);
     }
+    // How many runners the card fits for the KV tier and context this load settled, printed beside the budget
+    // above, and refused when the run asked for more.  A runner's VRAM is the KV it really allocates, its
+    // indexer cache and its recurrent state.  The KV term is read from the allocation, never from the shape:
+    // with the host tier on, VRAM holds one slab and the tier partitions it into a contiguous range per
+    // sequence, so a runner owns vram_bytes() / max_sequences(); the rest of its context is pinned host RAM
+    // and costs no VRAM.  With the tier off, the attention cache is one allocation a sequence and holds the
+    // whole context at this format, which the cache allocation already recorded in bufs_.  The fixed floor is
+    // the dense weights, the shared scratch, the staging buffer and the reserve: the routed expert cache is the
+    // elastic part the count trades against (it shrinks as runners are added), so it is not a floor and is
+    // counted by the budget line above, not here.  The slab sits only in the per-runner KV term below, not in
+    // the floor: counting it twice would charge every runner for a pool it shares.  The indexer term is the
+    // arithmetic model/qwen4.cpp allocated it with: a split that runs only part of the layers, or a raw-key
+    // tier that moves the indexer's raw rows to the host, would change that figure.  Two terms are real VRAM
+    // but not folded in here because their size needs the unit's own private constants: the PLE conv history
+    // and its position ring per sequence (about 1.5 + 1 MiB a runner, under the 1024 MiB reserve); they are
+    // named PENDING below rather than guessed.  The host tier's row table and page table are page-locked host
+    // memory (cudaHostAlloc mapped), not VRAM, so they are excluded too.
+    {
+        hyper::Qwen4Shape cs;
+        std::string cs_err;
+        auto get = [&](const char* key) { return gg_->get(key); };
+        if (read_qwen4_shape(get, cs, cs_err) && cs.n_attn > 0) {
+            const int requested = std::min(8, std::max(1, opt_.batch + 1));
+            // The indexer format and raw-key tier from the same environment the loader reads (a CLI --idx-kv
+            // writes this variable): q4_0 by default, the tier's pooled-only arm when it is on.
+            qwen4::QsaCacheFmt ifmt = qwen4::QsaCacheFmt::kQ4_0;
+            if (const char* f = std::getenv("HYPER_QWEN4_IDX_KV")) {
+                const std::string v(f);
+                if (v == "q8_0") ifmt = qwen4::QsaCacheFmt::kQ8_0;
+                else if (v == "f16" || v == "fp16") ifmt = qwen4::QsaCacheFmt::kF16;
+            }
+            const bool idx_tier = [] {
+                const char* v = std::getenv("HYPER_QWEN4_IDX_TIER");
+                return v != nullptr && std::atoi(v) == 1;
+            }();
+            unsigned long long idx_bytes = 0;
+            for (int il = 0; il < cs.n_layer; ++il) {
+                if (cs.recurrent_at(il)) continue;
+                const int ratio = cs.compress_at(il) > 0 ? cs.compress_at(il) : qwen4::kQsaRatio;
+                const qwen4::QsaCacheLayout lay = qwen4::qsa_cache_layout_fmt(opt_.max_context, ratio, ifmt);
+                idx_bytes += idx_tier ? lay.pooled_bytes : lay.total_bytes;
+            }
+            // The KV term from what the allocation holds in VRAM, not from the shape: a tier on reports its
+            // one slab, a pool partitioned per sequence, so a runner's share is vram_bytes() / max_sequences();
+            // a tier off records one whole-context attention cache a sequence in bufs_ (per > 0 is a kv_alloc()
+            // buffer, per == 0 is the indexer's, whose term is computed below), so the sum is one runner's KV.
+            unsigned long long kv_bytes = 0;
+            if (kv_host_.on()) {
+                const int nseq = kv_host_.max_sequences() > 0 ? kv_host_.max_sequences() : 1;
+                kv_bytes = (unsigned long long) (kv_host_.vram_bytes() / (size_t) nseq);
+            } else {
+                for (const Buf& b : bufs_)
+                    if (b.per > 0)
+                        kv_bytes += (unsigned long long) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
+            }
+            const char* kv_term = kv_host_.on() ? "kv slab" : "kv cache";
+            // The recurrent state one sequence keeps, as alloc() sized it: state_n_ plus the draft rows.
+            const unsigned long long state_bytes =
+                (unsigned long long) (state_n_ + (draft_ ? (size_t) rows_ * (size_t) n_embd_ : 0)) * sizeof(float);
+            const unsigned long long per_runner = kv_bytes + idx_bytes + state_bytes;
+            // The largest per-runner term names what bounds the count.
+            const char* term = kv_bytes >= idx_bytes && kv_bytes >= state_bytes ? kv_term
+                               : idx_bytes >= state_bytes                       ? "indexer cache"
+                                                                                : "recurrent state";
+            size_t free_b = 0, total_b = 0;
+            ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+            const int rsv = reserve_mib() > 0 ? reserve_mib() : 1024;   // the slab code's own default
+            const unsigned long long reserve = (unsigned long long) rsv << 20;
+            const unsigned long long cap = (unsigned long long) total_b > reserve ? total_b - reserve : 0;
+            // The floor: dense weights, the shared scratch (one arena for every sequence) and the staging
+            // buffer.  The routed expert cache is elastic and left out on purpose (see the block comment).  The
+            // KV slab is not here: it is the per-runner term above, and a floor entry would count it twice.
+            const unsigned long long fixed = (unsigned long long) dense_bytes_ +
+                                             (unsigned long long) scratch_at_ * sizeof(float) +
+                                             (unsigned long long) stage_bytes_;
+            int fit = 0;
+            for (int n = 1; n <= 8; ++n) {
+                if (per_runner == 0 || fixed + (unsigned long long) n * per_runner <= cap)
+                    fit = n;
+                else
+                    break;
+            }
+            const bool all_fit = fit >= 8;
+            std::fprintf(stderr,
+                         "hyper: concurrency ladder: %d runners fit (%s first over) ; requested %d\n", fit,
+                         all_fit ? "none over through 8" : term, requested);
+            // The two per-sequence PLE buffers are real VRAM but their size needs the unit's private constants;
+            // they are named here rather than guessed, and the 1024 MiB reserve covers them.
+            if (!cs.ple_layers.empty())
+                std::fprintf(stderr,
+                             "hyper: concurrency ladder: PLE history/ring PENDING (per-sequence card buffers, "
+                             "excluded from the per-runner sum)\n");
+            if (requested > fit)
+                throw std::runtime_error(
+                    "the concurrency ladder: this run asked for " + std::to_string(requested) +
+                    " runners, but the card fits " + std::to_string(fit) + " at context " +
+                    std::to_string(opt_.max_context) + " (the " + term +
+                    " term bounds it); lower --concurrency to " + std::to_string(fit));
+        } else {
+            std::fprintf(stderr,
+                         "hyper: concurrency ladder: PENDING (the model shape could not be read, no terms summed)\n");
+        }
+    }
     // HYPER_SCHEDULE=1: the transfer scheduler, read once, here, with the rest of the load-time arms.  Off,
     // schedule_on_ stays false and every site below takes the path it already had.  The three sub-knobs are
     // tuning values with the module's own defaults behind them, never a claim: the lane is bytes a

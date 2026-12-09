@@ -77,6 +77,51 @@ def test_the_shim_bin_dir_follows_the_seam_not_the_host(monkeypatch) -> None:
     assert lab_ops.default_bin_dir() == Path("/opt/tools/bin")
 
 
+def test_no_page_decides_the_host_itself() -> None:
+    """Every OS fact a page needs comes from hyperlab.platform, never the stdlib."""
+    forbidden = ("os.name", "sys.platform", "subprocess.CREATE_", "os.killpg")
+    found: list[str] = []
+    for path in sorted((NEWLAB_DIR / "hyperlab" / "pages").rglob("*.py")):
+        relative = path.relative_to(NEWLAB_DIR).as_posix()
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            code = line.split("#", 1)[0]
+            for token in forbidden:
+                if token in code:
+                    found.append(f"{relative}:{number}: {line.strip()}")
+    assert not found, "a page decided the host itself:\n" + "\n".join(found)
+
+
+def test_engine_actions_refuse_a_mac_with_one_sentence(monkeypatch) -> None:
+    """Build, start, update and migrate never open a question a Mac cannot answer."""
+    from hyperlab.pages.engine import page as engine_page
+
+    page = object.__new__(engine_page.EnginePage)
+    seen: list[str] = []
+    page._set_note = seen.append
+    monkeypatch.setattr(engine_page.platform, "host_os", lambda: platform.MACOS)
+    sentence = (
+        "this PC builds no engine: the engine needs CUDA, and there is no Metal build."
+    )
+    assert page.engine_block().startswith("this PC builds no engine:")
+    for action in (page._ask_build, page._ask_start, page.ask_update, page.ask_migrate):
+        seen.clear()
+        action()
+        assert seen == [sentence], action.__name__
+    for action in (page.build, page.start):
+        seen.clear()
+        result = action(confirm=True)
+        assert result.ok is False
+        assert seen == [sentence]
+    seen.clear()
+    assert page.update_from("nowhere").ok is False
+    assert seen == [sentence]
+    seen.clear()
+    assert page.migrate_from("nowhere").ok is False
+    assert seen == [sentence]
+
+
 def test_the_page_truncation_helpers_do_not_cut_on_a_separator() -> None:
     """A POSIX path is shortened by width, not at a backslash."""
     path = "/home/user/models/qwen3.6-35b-a3b-q4_k_m.gguf"

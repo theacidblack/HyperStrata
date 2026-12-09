@@ -16,6 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from ..action_chip import ActionChip
+from .modal import modal_css
 
 
 class _WordInput(Input):
@@ -40,20 +41,7 @@ class _WordInput(Input):
 
 
 class Dialog(ModalScreen[object]):
-    DEFAULT_CSS = """
-    Dialog {
-        align: center middle;
-        background: $surface 80%;
-    }
-    Dialog .dialog {
-        width: 90%;
-        max-width: 60;
-        height: auto;
-        max-height: 90%;
-        background: $surface-container-high;
-        border: $shape-hard $outline;
-        padding: $space-2 $space-3;
-    }
+    DEFAULT_CSS = modal_css("Dialog", ".dialog") + """
     Dialog .dialog-title {
         color: $on-surface;
         text-style: bold;

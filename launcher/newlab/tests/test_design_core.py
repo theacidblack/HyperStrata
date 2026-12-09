@@ -64,8 +64,11 @@ def test_one_type_scale_and_every_role_has_a_class() -> None:
     assert TYPE_SCALE == (
         "caption",
         "label",
+        "kicker",
         "subtitle",
         "body",
+        "numeric",
+        "code",
         "title",
         "stat",
         "display",

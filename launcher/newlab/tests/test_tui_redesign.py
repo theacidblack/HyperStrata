@@ -48,6 +48,26 @@ def stop_timers(app) -> None:
             setattr(app, name, None)
 
 
+async def wait_until(pilot, predicate, timeout: float = 1.0) -> bool:
+    """Poll a condition instead of sleeping a fixed time.
+
+    A fixed pause is a race: the test passed alone and failed in the batch
+    when the machine was busy.  This waits only as long as the fact takes.
+    """
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if predicate():
+                return True
+        except Exception:  # noqa: BLE001 - the widget may still be building
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        await pilot.pause(0.02)
+
+
 def seed_models(lab) -> None:
     lab.runtime_models_file.parent.mkdir(parents=True, exist_ok=True)
     lab.runtime_models_file.write_text(
@@ -112,9 +132,12 @@ def test_the_status_row_reports_the_scroll_position_on_a_long_page(
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause(0.2)
             app.action_show_page("settings")
-            await pilot.pause(0.3)
+            # The one row is repainted by the next shell tick, so allow a
+            # couple of seconds under a loaded machine instead of racing it.
+            assert await wait_until(
+                pilot, lambda: "below" in app.selection_hint, timeout=3.0
+            ), app.selection_hint
             hint = app.selection_hint
-            assert "below" in hint, hint
             assert "PgUp/PgDn" in hint, hint
             assert app.query_one("#hint-row").region.height == 1
             stop_timers(app)

@@ -36,6 +36,7 @@ from support.labfixtures import (  # noqa: E402
     make_lab,
     model_row,
     read_only_write,
+    resize_app,
     screen_text,
     show_page,
     text_at,
@@ -274,9 +275,49 @@ def test_logs_folder_missing_zero_binary_and_huge(tmp_path: Path, monkeypatch) -
         assert len(LogFollower(lab.logs_dir).load().lines) <= 400
         assert len(catalog.tail_text(huge, max_lines=200).splitlines()) <= 200
 
-    seen = case_walk(app, prepare)
-    assert_readable(seen)
-    assert "huge" in text_at(seen, "logs").lower()
+    async def walk(pilot, width: int, height: int) -> dict[str, str]:
+        """Every page, including the hidden Logs surface, at one size.
+
+        Logs has no painted tab (design 8.10), so ``visible_pages`` leaves it
+        out; visiting it here is the only way its list and viewer are checked
+        at 80x24 as well as 120x36.
+        """
+        seen: dict[str, str] = {}
+        pages = list(app.visible_pages())
+        if "logs" not in pages:
+            pages.append("logs")
+        for page in pages:
+            await show_page(app, page)
+            assert_clean(app, width, height)
+            seen[page] = screen_text(app)
+        return seen
+
+    async def check() -> None:
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
+            await prepare(pilot)
+            seen = await walk(pilot, 120, 36)
+            assert "huge" in seen["logs"].lower()
+
+            resize_app(app, 80, 24)
+            await asyncio.sleep(0.22)
+            seen = await walk(pilot, 80, 24)
+            assert "huge" in seen["logs"].lower()
+
+            # The list shares the page with the viewer: check it narrow too.
+            page = app.query_one("#page-logs")
+            page.back()
+            await pilot.pause()
+            assert_clean(app, 80, 24)
+
+            if app._layout_timer is not None:
+                app._layout_timer.stop()
+                app._layout_timer = None
+            await asyncio.sleep(0.1)
+
+    asyncio.run(check())
 
 
 # --------------------------------------------------------------------------
@@ -478,3 +519,22 @@ def test_damaged_catalog_note_reaches_the_models_page(
 
     seen = case_walk(app, prepare)
     assert_readable(seen)
+
+
+def test_a_failed_run_names_x_not_k(tmp_path: Path) -> None:
+    """V-SRV-17: the Server page and the global key are x, never k."""
+    from hyperlab.services.server import ServerService
+
+    lab = make_lab(tmp_path)
+    svc = ServerService(
+        lab,
+        http=lambda url, timeout: (200, "{}"),
+        probe=lambda port: False,
+        holder=lambda port: None,
+        clock=lambda: 1.0,
+    )
+    svc._last_error = "the server exited (code 1)"
+    result = svc.stop()
+    assert result.ok is False
+    assert "press x to clear it" in result.message
+    assert "press k" not in result.message

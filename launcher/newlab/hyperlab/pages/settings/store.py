@@ -306,12 +306,17 @@ class SettingsStore:
         if not self._dirty:
             return "no change to save"
         data: dict[str, Any] = {}
+        existing_ok = True
         try:
             existing = json.loads(self.config_file.read_text(encoding="utf-8-sig"))
             if isinstance(existing, dict):
                 data.update(existing)
-        except Exception:  # noqa: BLE001 - first save has no old file
+            else:
+                existing_ok = False
+        except FileNotFoundError:
             pass
+        except Exception:  # noqa: BLE001 - a damaged file keeps its backup
+            existing_ok = False
         values = self._values.as_dict()
         data["lab_home"] = values["lab_home"]
         data["paths"] = {key: values[key] for key in PATH_KEYS}
@@ -332,7 +337,9 @@ class SettingsStore:
         try:
             self.config_file.parent.mkdir(parents=True, exist_ok=True)
             temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            if self.config_file.is_file():
+            # Keep the old file as .bak, but never let a damaged file overwrite
+            # the last good backup: one unrelated toggle would then lose both.
+            if existing_ok and self.config_file.is_file():
                 try:
                     bak = self.config_file.with_suffix(".json.bak")
                     bak.write_bytes(self.config_file.read_bytes())

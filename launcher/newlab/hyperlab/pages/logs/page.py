@@ -33,7 +33,7 @@ from .export import FolderPrompt
 from .panels.log_list.panel import LogListPanel
 from .panels.log_stream.panel import LogStreamPanel
 from .search import SearchPrompt
-from .tail import FOLLOW_SECONDS, LogFollower
+from .tail import FOLLOW_SECONDS, LogFollower, run_config_note
 
 
 def export_name(path: Path, folder: Path) -> Path:
@@ -48,18 +48,44 @@ def export_name(path: Path, folder: Path) -> Path:
     return folder / f"{stem}-{number}{suffix}"
 
 
+class RunNoteStreamPanel(LogStreamPanel):
+    """The viewer, with one run-config sentence under its header.
+
+    A config copied from another PC still reads, but its absolute roots do
+    not exist here.  The note says so once, above the lines; it never blocks
+    the read and it is empty for a local run.
+    """
+
+    def __init__(self, follower: LogFollower, note: Callable[[], str]) -> None:
+        super().__init__(follower)
+        self._note = note
+
+    def _head_text(self, view) -> str:  # noqa: ANN001 - a LogView
+        head = super()._head_text(view)
+        try:
+            note = self._note()
+        except Exception:  # noqa: BLE001 - a note never stops the viewer
+            note = ""
+        return f"{head}\n{note}" if note else head
+
+
 class LogsPage(LabPage):
     PAGE_NAME = "Logs"
     DEFAULT_CSS = """
     LogsPage {
         overflow-y: auto;
+        overflow-x: hidden;
     }
     LogsPage .report {
         height: 1fr;
+        min-width: 0;
     }
     LogsPage LogListPanel,
     LogsPage LogStreamPanel {
         height: 1fr;
+        min-width: 0;
+        max-width: 100%;
+        overflow-x: hidden;
     }
     """
     # Esc, Backspace and Del stay the shell's keys; the page handles them in
@@ -83,10 +109,12 @@ class LogsPage(LabPage):
     ) -> None:
         super().__init__(**kwargs)
         lab = catalog.paths()
-        self.follower = follower or LogFollower(lab.logs_dir)
+        self.follower = follower or LogFollower(
+            lab.logs_dir, extra_dirs=(catalog.run_logs_dir(lab),)
+        )
         self.list_panel = LogListPanel(self.follower)
         self.list_panel.on_open = self._open_from_click
-        self.panel = LogStreamPanel(self.follower)
+        self.panel = RunNoteStreamPanel(self.follower, self._run_note)
         self._clipboard = clipboard
         self._running_ids = running_ids
         self._failed_ids = failed_ids
@@ -94,6 +122,9 @@ class LogsPage(LabPage):
         self.open_viewer = False
         self._timer: Timer | None = None
         self._small: bool | None = None
+        # A hosted copy (the Server page's Files view) runs no timer of its
+        # own: the host owns the tick (V-SRV-28).
+        self._hosted = False
 
     def compose(self) -> ComposeResult:
         from hyperlab.components.report import Report
@@ -140,6 +171,17 @@ class LogsPage(LabPage):
                 return {name[: -len(suffix)]}
         return set()
 
+    def _run_note(self) -> str:
+        """One sentence when the opened log's run config came from another PC."""
+        try:
+            entry = self.follower.current_file()
+            if entry is None:
+                return ""
+            lab = getattr(self.app, "lab_paths", None)
+            return run_config_note(self.follower.logs_dir, entry.log_id, lab)
+        except Exception:  # noqa: BLE001 - a note never stops the viewer
+            return ""
+
     def _too_small(self) -> bool:
         """The terminal's size, not this widget's inner size.
 
@@ -177,6 +219,7 @@ class LogsPage(LabPage):
                 self.panel.display = False
             except Exception:  # noqa: BLE001 - not mounted yet
                 pass
+            self._sync_timer()
             return
         self.panel.enabled = self.open_viewer
         try:
@@ -197,6 +240,7 @@ class LogsPage(LabPage):
                 setter(self.selection_hint())
             except Exception:  # noqa: BLE001 - a hint never stops a reload
                 pass
+        self._sync_timer()
 
     def _refocus(self) -> None:
         self.focus_if_visible()
@@ -374,11 +418,27 @@ class LogsPage(LabPage):
             pass
 
     def _start_timer(self) -> None:
-        if not self.is_page_visible():
+        self._sync_timer()
+
+    def _sync_timer(self) -> None:
+        """The 0.2 s timer exists only in the viewer, only while following.
+
+        In the list view its tick did nothing, and a hosted copy has the
+        Server page's tick instead (V-SRV-10, V-SRV-28).
+        """
+        wanted = (
+            not self._hosted
+            and self.is_page_visible()
+            and self.open_viewer
+            and self.follower.follow
+        )
+        if not wanted:
             self._stop_timer()
             return
         if self._timer is None:
-            self._timer = self.set_interval(FOLLOW_SECONDS, self._tick, name="log-follow")
+            self._timer = self.set_interval(
+                FOLLOW_SECONDS, self._tick, name="log-follow"
+            )
         self._tick()
 
     def _stop_timer(self) -> None:
@@ -387,11 +447,21 @@ class LogsPage(LabPage):
             self._timer = None
 
     def _tick(self) -> None:
-        if not self.is_page_visible():
+        if not self.is_page_visible() or not self.open_viewer:
             self._stop_timer()
             return
+        if not self.follower.follow:
+            self._stop_timer()
+            return
+        self.panel.poll()
+
+    def refresh_from_cache(self) -> None:
+        """The host's tick: repaint from the follower's caches, start no timer."""
+        self._sync_timer()
         if self.open_viewer:
             self.panel.poll()
+        else:
+            self.list_panel.reload()
 
     # --- keys ----------------------------------------------------------
     def _announce(self, result: ActionResult | None) -> None:
@@ -451,8 +521,49 @@ class LogsPage(LabPage):
     def action_next_file(self) -> None:
         self.step_file(1)
 
+    def _run_job(self, progress: str, work) -> None:
+        """Run one slow log job off the key thread and report its result.
+
+        The toast names the job first, then the result; the UI thread only
+        paints those two sentences (V-SRV-05).
+        """
+        self._announce(ActionResult(True, progress))
+
+        def runner() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
+                result = ActionResult(False, f"the job failed: {exc}")
+            try:
+                self.app.call_from_thread(self._announce, result)
+            except Exception:  # noqa: BLE001 - the page may be closing
+                pass
+
+        try:
+            self.run_worker(
+                runner, thread=True, name="log-job", group="log-job", exclusive=True
+            )
+        except Exception:  # noqa: BLE001 - no worker loop: do it once, visibly
+            self._announce(work())
+
     def action_copy(self) -> None:
-        self._announce(self.copy_selected())
+        entry = self.follower.current_file()
+        if entry is None:
+            self._announce(ActionResult(False, "nothing is selected"))
+            return
+
+        def work():
+            text, error = self._read_entry(entry)
+            if error:
+                return ActionResult(False, error)
+            # The clipboard write belongs to the UI thread; the file read does
+            # not, so the worker hands the text back before it is applied.
+            applied = self.app.call_from_thread(self._copy_delivered, entry, text)
+            return applied or ActionResult(
+                True, f"copied {entry.name} to the clipboard"
+            )
+
+        self._run_job(f"copying {entry.name} ...", work)
 
     def action_export(self) -> None:
         entry = self.follower.current_file()
@@ -470,7 +581,10 @@ class LogsPage(LabPage):
 
     def _export_answer(self, folder: str | None) -> None:
         if folder:
-            self._announce(self.export_selected(folder))
+            self._run_job(
+                f"exporting to {folder} ...",
+                lambda: self.export_selected(folder),
+            )
 
     def action_clear(self) -> None:
         if not self.follower.files():
@@ -565,14 +679,15 @@ class LogsPage(LabPage):
         name = self.follower.path.name if self.follower.path else "none"
         return ActionResult(True, f"file {name}")
 
-    def copy_selected(self) -> ActionResult:
-        entry = self.follower.current_file()
-        if entry is None:
-            return ActionResult(False, "nothing is selected")
+    def _read_entry(self, entry) -> tuple[str, str]:
+        """The whole file and no error, or an empty text and one sentence."""
         try:
-            text = entry.path.read_text(encoding="utf-8", errors="replace")
+            return entry.path.read_text(encoding="utf-8", errors="replace"), ""
         except OSError as exc:
-            return ActionResult(False, f"the copy failed: {exc}")
+            return "", f"the copy failed: {exc}"
+
+    def _copy_delivered(self, entry, text: str) -> ActionResult | None:
+        """Put a worker-read text on the clipboard from the UI thread."""
         try:
             if self._clipboard is not None:
                 self._clipboard(text)
@@ -581,6 +696,17 @@ class LogsPage(LabPage):
         except Exception as exc:  # noqa: BLE001 - a clipboard is not required
             return ActionResult(False, f"the copy failed: {exc}")
         return ActionResult(True, f"copied {entry.name} to the clipboard")
+
+    def copy_selected(self) -> ActionResult:
+        entry = self.follower.current_file()
+        if entry is None:
+            return ActionResult(False, "nothing is selected")
+        text, error = self._read_entry(entry)
+        if error:
+            return ActionResult(False, error)
+        return self._copy_delivered(entry, text) or ActionResult(
+            True, f"copied {entry.name} to the clipboard"
+        )
 
     def export_selected(self, folder: str) -> ActionResult:
         entry = self.follower.current_file()
@@ -647,4 +773,4 @@ class LogsPage(LabPage):
         return ActionResult(True, f"removed {entry.name}")
 
 
-__all__ = ["LogsPage", "export_name"]
+__all__ = ["LogsPage", "RunNoteStreamPanel", "export_name"]

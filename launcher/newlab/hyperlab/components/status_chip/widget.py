@@ -1,41 +1,39 @@
 """A state word, colour second. Every state also says its word.
 
 The base states are the design system's four (ok, warn, error, neutral).  The
-running, loading, ready, failed, blocked and idle words are aliases: each one
-paints with the same token as its base state, so a status never invents a
-colour of its own.
+vocabulary lives in ``services/run_feed.py``: this widget owns no second table.
+It maps a word to its base state and paints that state's token, so a status
+never invents a colour of its own.
 """
 
 from __future__ import annotations
 
+import re
+
 from textual.widgets import Static
 
-STATES = ("ok", "warn", "error", "neutral")
+from ...services.run_feed import BASE_STATES, STATE_BASE, STATE_WORDS
 
-# The words a page actually sets, and the base state that paints each one.
-STATE_ALIASES: dict[str, str] = {
-    "ok": "ok",
-    "ready": "ok",
-    "done": "ok",
-    "loaded": "ok",
-    "unloaded": "ok",
-    "warn": "warn",
-    "running": "warn",
-    "loading": "warn",
-    "starting": "warn",
-    "working": "warn",
-    "unloading": "warn",
-    "cancelled": "warn",
-    "error": "error",
-    "failed": "error",
-    "neutral": "neutral",
-    "idle": "neutral",
-    "stopped": "neutral",
-    "blocked": "neutral",
-}
+STATES = BASE_STATES
 
-# Every word the chip accepts, base words first.
-STATE_NAMES: tuple[str, ...] = tuple(STATE_ALIASES)
+# Compatibility names for callers that imported the vocabulary from here.
+# They are the same objects as run_feed's, not a copy.
+STATE_ALIASES = STATE_BASE
+STATE_NAMES = STATE_WORDS
+
+#: Runs of characters that a CSS class name cannot carry, such as a space.
+_UNSAFE_CLASS = re.compile(r"[^a-z0-9_-]+")
+
+
+def state_class(word: str) -> str:
+    """A valid CSS class for a state word: ``no file`` -> ``-no-file``."""
+    slug = _UNSAFE_CLASS.sub("-", str(word or "").strip().lower()).strip("-")
+    if not slug:
+        slug = "neutral"
+    elif slug[0].isdigit():
+        # A class may not start with a digit; the leading hyphen would not help.
+        slug = f"s-{slug}"
+    return f"-{slug}"
 
 
 class StatusChip(Static):
@@ -80,6 +78,7 @@ class StatusChip(Static):
         super().__init__(text, **kwargs)
         self.state = ""
         self.word = "neutral"
+        self._state_classes: set[str] = set()
         self.set_state(state)
 
     def set_state(self, state: str) -> None:
@@ -88,8 +87,15 @@ class StatusChip(Static):
             word = "neutral"
         self.word = word
         self.state = STATE_ALIASES[word]
-        for name in STATE_NAMES:
-            self.set_class(name == word, f"-{name}")
+        # The word's own class keeps its identity; the base state's class is
+        # what the CSS paints, so a word with no rule of its own still gets a
+        # colour. Only these two change, never the whole vocabulary.
+        classes = {state_class(word), state_class(self.state)}
+        for name in self._state_classes - classes:
+            self.remove_class(name)
+        for name in classes - self._state_classes:
+            self.add_class(name)
+        self._state_classes = classes
 
     def set_text(self, text: str, state: str | None = None) -> None:
         self.update(text)

@@ -117,4 +117,4 @@ def hint_line(key: str, text: str, tail: str = ""):
     return line
 
 
-__all__ = ["KvRow", "LABEL_WIDTH", "Section", "hint_line"]
+__all__ = ["KvRow", "LABEL_WIDTH", "Section"]

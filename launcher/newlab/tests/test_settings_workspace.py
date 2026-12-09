@@ -257,8 +257,16 @@ def test_restore_asks_before_it_replaces_the_engine(lab: catalog.LabPaths) -> No
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             await pilot.press("B")
-            await pilot.pause()
+            for _ in range(200):
+                if isinstance(app.screen, Dialog):
+                    break
+                await pilot.pause(0.01)
             assert isinstance(app.screen, Dialog)
+            # The screen exists a frame before its children are composed.
+            for _ in range(200):
+                if app.screen.query(".dialog-body"):
+                    break
+                await pilot.pause(0.01)
             body = str(app.screen.query_one(".dialog-body", Static).render())
 
             title = str(app.screen.query_one(".dialog-title", Static).render())
@@ -335,6 +343,20 @@ def test_the_default_is_auto_and_keeps_the_system_mask(lab: catalog.LabPaths) ->
     assert panel.map_lines(120)[1].startswith("auto:")
 
 
+def test_a_damaged_settings_file_keeps_the_last_good_backup(lab: catalog.LabPaths) -> None:
+    # A crash left settings.json truncated; one unrelated toggle must not also
+    # overwrite the good .bak with the damaged file.
+    good = json.dumps({"tick": 2, "run_logs": True}, indent=2)
+    lab.settings_file.with_suffix(".json.bak").write_text(good, encoding="utf-8")
+    lab.settings_file.write_text('{"tick": 2, "run_lo', encoding="utf-8")
+    store = store_module.SettingsStore(lab)
+    store.set_theme("violet")
+    assert store.save() == ""
+    assert lab.settings_file.with_suffix(".json.bak").read_text(encoding="utf-8") == good
+    saved = json.loads(lab.settings_file.read_text(encoding="utf-8"))
+    assert saved["theme"] == "violet"
+
+
 def test_selecting_a_thread_saves_custom_with_its_mask(lab: catalog.LabPaths) -> None:
     write_settings(lab, pin={"kind": "auto", "logical": [4, 6]})
     panel = CpuPanel(store_module.SettingsStore(lab), eight_core_topology())
@@ -409,7 +431,10 @@ def test_the_pathyper_form_keeps_a_refused_value_on_screen(tmp_path: Path, lab: 
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
             page.action_edit_paths("logs_dir")
-            await pilot.pause(0.2)
+            for _ in range(200):
+                if getattr(app.focused, "id", "") == "field-logs_dir":
+                    break
+                await pilot.pause(0.01)
             assert type(app.screen).__name__ == "PathsEditor"
             assert getattr(app.focused, "id", "") == "field-logs_dir"
             app.screen.query_one("#field-logs_dir").value = "relative-logs"

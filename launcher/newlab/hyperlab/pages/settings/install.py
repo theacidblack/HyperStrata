@@ -126,7 +126,9 @@ class EngineUpdater:
         text = (out or "").strip() or (err or "").strip()
         first = text.splitlines()[0].strip() if text else ""
         match = _VERSION_RE.search(first) or _VERSION_RE.search(text)
-        if code != 0 and not match:
+        # A non-zero exit is a failure even when the output holds a number
+        # that looks like a version: the process did not answer as an engine.
+        if code != 0:
             detail = f": {first}" if first else ""
             return Probe(
                 str(target), False, "", first, f"--version failed (code {code}){detail}"
@@ -253,7 +255,10 @@ class EngineUpdater:
         )
 
     def _backup(self, install: Path) -> Path | None:
-        stamp = datetime.fromtimestamp(self.clock()).strftime("%Y%m%d-%H%M%S")
+        # One naming rule with the Versions list (engines.py): the dashed
+        # stamp its backup pattern recognises, so a Settings backup is also
+        # listed, pruned and restorable from Versions.
+        stamp = datetime.fromtimestamp(self.clock()).strftime("%Y-%m-%d-%H%M")
         folder = Path(self.lab.lab_home) / "backup"
         folder.mkdir(parents=True, exist_ok=True)
         suffix = install.suffix or platform.binary_suffix()
@@ -330,6 +335,15 @@ class EngineUpdater:
         entry = entries[index - 1]
         install = self.lab.engine_file
         install.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the engine that is here now, so a backup that cannot run is not
+        # left installed: the probe decides, exactly as it does after update.
+        previous: Path | None = None
+        if install.is_file():
+            previous = install.with_name(install.name + ".before-restore")
+            try:
+                shutil.copy2(install, previous)
+            except OSError:
+                previous = None
         try:
             temp = install.with_name(install.name + ".restore")
             shutil.copy2(entry.path, temp)
@@ -337,6 +351,29 @@ class EngineUpdater:
         except OSError as exc:
             return UpdateResult(False, f"the backup was not restored: {exc}")
         probe = self.probe(install)
+        if not probe.ok:
+            reason = probe.reason or "it did not answer --version"
+            if previous is not None and previous.is_file():
+                try:
+                    shutil.copy2(previous, install)
+                    kept = "the present engine was kept"
+                    previous.unlink(missing_ok=True)
+                except OSError:
+                    kept = "the present engine could not be put back"
+            else:
+                try:
+                    install.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                kept = "nothing was restored"
+            return UpdateResult(
+                False, f"the backup was not restored: {reason}; {kept}", entry.path
+            )
+        if previous is not None:
+            try:
+                previous.unlink(missing_ok=True)
+            except OSError:
+                pass
         return UpdateResult(
             True,
             f"restored {entry.name} ({probe.version or 'no version'})",

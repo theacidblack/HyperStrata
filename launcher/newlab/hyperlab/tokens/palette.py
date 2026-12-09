@@ -68,7 +68,9 @@ LIGHT_TEXT: dict[str, str] = {
     "text-soft": "#383838",
     "muted": "#5C5C5C",
     "dim": "#6E6E6E",
-    "disabled": "#9A9A9A",
+    # Disabled still recedes, but a disabled word is text a reader must be
+    # able to see: it clears the 3:1 UI floor on white (2.8:1 was a defect).
+    "disabled": "#8A8A8A",
     # A divider is a border: 3:1 on white, not a near-white line.
     "rule": "#8A9096",
     "accent": "#7A5A2E",
@@ -139,6 +141,52 @@ def tint(accent: str, background: str = BACKGROUND, ratio: float = SELECT_RATIO)
     return "#{:02X}{:02X}{:02X}".format(*mixed)
 
 
+def _channel(value: int) -> float:
+    part = value / 255
+    return part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4
+
+
+def luminance(colour: str) -> float:
+    """Relative luminance of one hex colour (WCAG 2.x)."""
+    red, green, blue = _rgb(colour)
+    return (
+        0.2126 * _channel(red)
+        + 0.7152 * _channel(green)
+        + 0.0722 * _channel(blue)
+    )
+
+
+def contrast_ratio(first: str, second: str) -> float:
+    """WCAG contrast ratio between two hex colours, 1.0 to 21.0."""
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+#: Body text must clear 4.5:1; large text and borders must clear 3:1.
+BODY_CONTRAST = 4.5
+LARGE_CONTRAST = 3.0
+
+#: Text roles that carry body copy, and therefore the 4.5:1 floor.
+BODY_TEXT_ROLES: tuple[str, ...] = (
+    "text",
+    "text-soft",
+    "muted",
+    "dim",
+    "accent",
+    "accent2",
+    "ok",
+    "warn",
+    "bad",
+    "log",
+)
+
+#: UI text that is allowed the 3:1 floor: a disabled word is not body copy.
+UI_TEXT_ROLES: tuple[str, ...] = ("disabled",)
+
+#: A rule is a border, never body text.
+BORDER_ROLES: tuple[str, ...] = ("rule",)
+
+
 DEFAULT_THEME = "sand"
 THEME_ORDER: tuple[str, ...] = ("sand", "acid", "violet", "orange")
 
@@ -191,6 +239,53 @@ HEAT_ROLES: tuple[str, ...] = (
     "heat-5",
     "heat-6",
 )
+
+# The high-contrast scheme is a twin: one dark and one light ramp, both with
+# every role.  It is a separate scheme, not a fifth accent: the four presets
+# still differ only by accent, and contrast is chosen for readers who need it.
+CONTRAST_DARK: dict[str, str] = {
+    "text": "#FFFFFF",
+    "text-soft": "#F2F2F2",
+    "muted": "#DADADA",
+    "dim": "#BDBDBD",
+    "disabled": "#A6A6A6",
+    "rule": "#A8A8A8",
+    "accent": "#FFD479",
+    "accent2": "#C9D6E3",
+    "ok": "#B7F5A8",
+    "warn": "#FFE08A",
+    "bad": "#FFB4AB",
+    "log": "#E6E6E6",
+}
+
+CONTRAST_LIGHT: dict[str, str] = {
+    "text": "#000000",
+    "text-soft": "#1A1A1A",
+    "muted": "#333333",
+    "dim": "#4A4A4A",
+    "disabled": "#5E5E5E",
+    "rule": "#5C5C5C",
+    "accent": "#6B4A16",
+    "accent2": "#3A4652",
+    "ok": "#1F4D1A",
+    "warn": "#6B4A00",
+    "bad": "#8B1A10",
+    "log": "#20262B",
+}
+
+
+def contrast_scheme(light: bool = False) -> dict[str, str]:
+    """The full high-contrast scheme for one ramp: every role, both twins."""
+    roles = _build(light)[DEFAULT_THEME]
+    roles.update(CONTRAST_LIGHT if light else CONTRAST_DARK)
+    return roles
+
+
+#: Both twins by name, for a picker or a test that wants the whole scheme.
+CONTRAST_THEMES: dict[str, dict[str, str]] = {
+    "contrast-dark": contrast_scheme(False),
+    "contrast-light": contrast_scheme(True),
+}
 
 
 def set_light(light: bool) -> None:

@@ -13,61 +13,28 @@ Colour is a role, never a value in a screen. The four presets and their values l
 differs between presets (Space Sand, Acid Green, Blue Violet, Orange); text levels, rules and status
 roles are shared.
 
-### hyper-dark (default)
+### Roles
 
-| role | value | use |
-| --- | --- | --- |
-| `primary` | `#D0BCFF` | selection, focus, key numbers, links |
-| `on_primary` | `#381E72` | text on a primary fill |
-| `primary_container` | `#4F378B` | selected row fill, chips |
-| `on_primary_container` | `#EADDFF` | text on that fill |
-| `surface` | `#141218` | app background |
-| `surface_container` | `#211F26` | panels and cards |
-| `surface_container_high` | `#2B2930` | raised card, dialog |
-| `on_surface` | `#E6E0E9` | primary text |
-| `on_surface_variant` | `#CAC4D0` | captions, labels, secondary text |
-| `outline` | `#938F99` | card borders, dividers |
-| `outline_variant` | `#49454F` | subtle dividers |
-| `error` | `#F2B8B5` | failures, refusals |
-| `on_error` | `#601410` | text on an error fill |
-| `success` | `#A6D89A` | ready, healthy |
-| `warning` | `#F5D48A` | slow path, unproven |
+The palette has one role vocabulary (`palette.ROLE_NAMES`), filled by four
+accent presets and by a two-ramp high-contrast twin:
 
-### hyper-light
+`text`, `text-soft`, `muted`, `dim`, `disabled`, `rule`, `accent`, `accent2`,
+`ok`, `warn`, `bad`, `log`, `heat-1`..`heat-6`, `sel-bg`, `hover-bg`.
 
-| role | value |
-| --- | --- |
-| `primary` | `#6750A4` |
-| `on_primary` | `#FFFFFF` |
-| `primary_container` | `#EADDFF` |
-| `on_primary_container` | `#21005D` |
-| `surface` | `#FEF7FF` |
-| `surface_container` | `#F3EDF7` |
-| `surface_container_high` | `#ECE6F0` |
-| `on_surface` | `#1D1B20` |
-| `on_surface_variant` | `#49454F` |
-| `outline` | `#79747E` |
-| `outline_variant` | `#CAC4D0` |
-| `error` | `#B3261E` |
-| `on_error` | `#FFFFFF` |
-| `success` | `#2E6B2B` |
-| `warning` | `#7A5900` |
-
-### hyper-contrast
-
-Same roles as dark, with `surface` `#000000`, `on_surface` `#FFFFFF`,
-`on_surface_variant` `#FFFFFF`, `outline` `#FFFFFF`, `primary` `#FFFFFF`,
-`primary_container` `#FFFFFF` and `on_primary_container` `#000000`.
+Every value is generated in `hyperlab/tokens/palette.py`; this file never
+repeats a hex value, so the two cannot disagree. The contrast floors
+(`BODY_CONTRAST`, `LARGE_CONTRAST`) and the ratio function live in the same
+module, and `tests/test_tokens.py` checks every text/background pair on both
+ramps.
 
 Rules:
 
-1. Body text contrast is at least 4.5:1. Large text and borders at least 3:1. On the dark
-   ramp `dim` is `#757575` and `rule` is `#5A6068`; on the light ramp `dim` is `#6E6E6E` and
-   `rule` is `#8A9096`. A grey that fails this is a defect, not a mood.
+1. Body text contrast is at least 4.5:1. Large text and borders at least 3:1. A
+   grey that fails this is a defect, not a mood.
 2. Colour never carries meaning alone. A state also has a word: `READY`, `FAILED`, `NOT MEASURED`.
 3. One accent per screen. The accent is accent text on the current tab, never a painted band:
-   the selected row and the current tab carry the accent, nothing else. The dark Blue Violet
-   accent is `#B388FF` so it reads as body text on black.
+   the selected row and the current tab carry the accent, nothing else. Each preset's accent is
+   chosen so it reads as body text on its field.
 4. An error chip is a fill: its text is `on-error`, the field colour, not the body text colour.
 
 ### Terminal background
@@ -113,6 +80,9 @@ Terminal type is weight, colour and tracking. No font sizes.
 | `title` | bold, on-surface | page and panel title |
 | `subtitle` | normal, on-surface-variant | one line under a title |
 | `body` | normal, on-surface | content |
+| `numeric` | bold, on-surface, right-aligned | table and telemetry numbers |
+| `code` | normal, log | paths, log lines, verbatim values |
+| `kicker` | bold, on-surface-variant, tracked | a block head above a group |
 | `caption` | dim, on-surface-variant | units, timestamps, counts |
 | `label` | uppercase, one space between letters, dim | field and section labels |
 

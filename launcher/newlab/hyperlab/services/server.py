@@ -15,7 +15,6 @@ import inspect
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -267,6 +266,24 @@ def state_word(state: str) -> str:
     return STATE_WORD_ALIASES.get(word, word or "stopped")
 
 
+def shown_state(phase: str, health: Health) -> str:
+    """The one word the state and the health fact both show (design 11.1).
+
+    The run feed owns progress, so a loading feed stays loading even when a
+    probe answers early.  The health probe confirms readiness: once it is ok,
+    a feed that has not caught up cannot leave the state saying loading.
+    """
+    phase_word = state_word(phase) if phase else ""
+    health_word = state_word("ready" if health.ok else health.state)
+    if phase_word == "loading":
+        return "loading"
+    if phase_word == "failed":
+        return "failed"
+    if health_word == "ready":
+        return "ready"
+    return phase_word or health_word
+
+
 @dataclass(frozen=True)
 class Snapshot:
     state: str
@@ -281,6 +298,8 @@ class Snapshot:
     holder: PortHolder | None = None
     phase: str = ""
     exit_code: int | None = None
+    model_file: str = ""
+    context: int | None = None
 
     @property
     def alive(self) -> bool:
@@ -313,6 +332,7 @@ class SubprocessProcess:
         cwd: str | None,
         log_path: Path | None,
         env: dict[str, str] | None = None,
+        headless: bool = False,
     ) -> None:
         self._log = None
         kwargs: dict[str, Any] = {"cwd": cwd}
@@ -326,7 +346,12 @@ class SubprocessProcess:
             # The Server page reads files, so the streams are simply dropped.
             kwargs["stdout"] = subprocess.DEVNULL
             kwargs["stderr"] = subprocess.DEVNULL
-        kwargs.update(platform.process_group_kwargs())
+        # headless: the server must outlive this lab (settings.json "headless").
+        # Default off: closing the lab stops the server and unloads the model.
+        kwargs.update(platform.process_group_kwargs(detached=headless))
+        if headless and platform.is_windows():
+            # No console to inherit: the detached server must not read one.
+            kwargs["stdin"] = subprocess.DEVNULL
         kwargs["env"] = platform.child_env(env)
         try:
             self._popen = subprocess.Popen(argv, **kwargs)
@@ -387,7 +412,7 @@ class AdoptedProcess:
         return None if self._alive(self.pid) else 0
 
     def terminate(self) -> None:
-        # An adopted server is a windowless console app: taskkill without /F only posts WM_CLOSE, which such a
+        # An adopted server is a windowless console app: a polite end only posts WM_CLOSE, which such a
         # process ignores.  There is no graceful channel to a process whose parent is gone, so the end is forced.
         self._end(self.pid, force=True)
         self._ended = 0
@@ -443,15 +468,8 @@ def _pid_alive(pid: int, *, now: float | None = None) -> bool:
 
 
 def _end_pid(pid: int, *, force: bool) -> None:
-    """End one adopted server: taskkill on Windows, SIGTERM/SIGKILL elsewhere.  Never raises."""
-    try:
-        if platform.is_windows():
-            command = ["taskkill", "/PID", str(pid), "/T"] + (["/F"] if force else [])
-            subprocess.run(command, capture_output=True, timeout=10, check=False)
-            return
-        os.kill(pid, getattr(signal, "SIGKILL", 9) if force else getattr(signal, "SIGTERM", 15))
-    except Exception:  # noqa: BLE001 - a dead process is already gone
-        pass
+    """End one adopted server through the platform seam.  Never raises."""
+    platform.end_process(pid, force=force)
 
 
 def port_is_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
@@ -623,6 +641,19 @@ def _switch(value: Any) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "on", "yes")
 
 
+def keep_running_on_exit(lab: catalog.LabPaths) -> bool:
+    """``keep_running_on_exit`` from settings.json: leave the server running after the lab closes.
+
+    Off by default.  On, the server child is started detached from this lab's
+    console, so closing the lab (or its terminal) does not stop it; the next lab
+    adopts it from the port, and the user can unload it there.  Off, the server
+    is this lab's child and ends with it, which is the normal day-to-day case.
+    """
+    state = catalog_store.read_json_state(lab.settings_file)
+    data = state.json if state.ok and isinstance(state.json, dict) else {}
+    return _switch(data.get("keep_running_on_exit"))
+
+
 def log_switches(lab: catalog.LabPaths) -> tuple[bool, bool]:
     """``(server_log, engine_log)`` from settings.json; both off when absent.
 
@@ -718,8 +749,9 @@ def _default_process(
     cwd: str | None,
     log_path: Path | None,
     env: dict[str, str] | None = None,
+    headless: bool = False,
 ) -> SubprocessProcess:
-    return SubprocessProcess(argv, cwd, log_path, env=env)
+    return SubprocessProcess(argv, cwd, log_path, env=env, headless=headless)
 
 
 # --------------------------------------------------------------------------
@@ -749,7 +781,7 @@ class ServerService:
         self._probe = probe or port_is_open
         self._holder = holder or port_holder
         self._clock = clock
-        self._python = python or sys.executable
+        self._python = python or platform.python_executable()
         self._stage = stage_runner or run_stage
         self._ram_gib = ram_gib
         self._adopt_handle = adopt_handle or AdoptedProcess
@@ -967,7 +999,10 @@ class ServerService:
             parts.append((str(path), stat.st_size, stat.st_mtime_ns))
         if not parts and not self.task_lines:
             return None
-        parts.append(("task", len(self.task_lines), self._starting))
+        # The lines themselves, not just their count: a same-length rewrite
+        # (a start note replaced by the first engine line) still changes the
+        # phase word.
+        parts.append(("task", tuple(self.task_lines), self._starting))
         return tuple(parts)
 
     def _cached_phase(self) -> str:
@@ -1313,7 +1348,13 @@ class ServerService:
         if self._cancel.is_set():
             return self._cancelled()
         try:
-            if self._factory_env:
+            if self._factory is _default_process:
+                # "keep running" decides whether the server outlives this lab.
+                process = _default_process(
+                    argv, str(self.lab.dev_root), spawn_log, spawn_env,
+                    keep_running_on_exit(self.lab),
+                )
+            elif self._factory_env:
                 process = self._factory(
                     argv, str(self.lab.dev_root), spawn_log, spawn_env
                 )
@@ -1507,7 +1548,7 @@ class ServerService:
                 self._health = Health("failed", line)
                 self._operation = ""
                 return ActionResult(
-                    False, f"{line}; press k to clear it, or S to retry"
+                    False, f"{line}; press x to clear it, or S to retry"
                 )
             self._health = Health("stopped", "no server is running")
             self._operation = ""
@@ -1760,13 +1801,19 @@ class ServerService:
             # A live process is loading or ready, and the run feed says which.
             # The health probe only runs on demand, so its last word can be
             # "stopped" while the model is already reading its weights.
-            state = phase or self._health.state
+            state = shown_state(phase, self._health)
             if self._last_error:
                 # A failed stop keeps the handle but is still a failure: report
                 # it as failed (design 11.1/16.4), never as if it were loading.
                 state = "failed"
             if self._unloading:
                 state = "unloading"
+        model = self._model or {}
+        model_file = str(model.get("gguf") or "")
+        try:
+            context = int(float(str(model.get("ctx")))) if model.get("ctx") else None
+        except (TypeError, ValueError):
+            context = None
         return Snapshot(
             state=state,
             detail=self._health.detail or self._last_error,
@@ -1780,6 +1827,8 @@ class ServerService:
             holder=self._holder_seen,
             phase=phase,
             exit_code=self._exit_code,
+            model_file=model_file,
+            context=context,
         )
 
     # --- durable run record -------------------------------------------

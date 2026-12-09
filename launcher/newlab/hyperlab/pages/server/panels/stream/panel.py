@@ -143,10 +143,19 @@ class InferencePanel(Vertical):
             self.advance(self.lines())
         return list(self._rows)
 
+    def cached_rows(self) -> list:
+        """The rows already parsed, with no read of the log.
+
+        The page's reload already paints a fresh feed before it reads rows; a
+        fallback read here would open the log on the UI thread (12.2/12.6).
+        """
+        return list(self._rows)
+
     def window(self) -> list:
-        if not self._rows:
+        # The first read scans the feed; later ticks reuse the parsed ring.
+        rows = self.rows()
+        if not rows:
             return []
-        rows = list(self._rows)
         if self.rows_back <= 0:
             return rows[-MAX_RECORDS:]
         end = max(0, len(rows) - self.rows_back)
@@ -340,9 +349,14 @@ class InferencePanel(Vertical):
         elif following:
             if added:
                 rows = list(self._rows)
-                for row in rows[total - added:]:
-                    self._write(body, row, theme, room)
-                self._painted += added
+                if added >= len(rows):
+                    # More arrived than the bounded ring holds (its first
+                    # window): the tail slice would miss the head, so repaint.
+                    self._paint(body, rows, theme, room)
+                else:
+                    for row in rows[-added:]:
+                        self._write(body, row, theme, room)
+                    self._painted += added
             elif self._painted == 0 and total:
                 self._paint(body, self.window(), theme, room)
         else:
@@ -413,9 +427,13 @@ class InferencePanel(Vertical):
         return width if width > 0 else None
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
-        """Re-cut every row once at the new width; resize is not a tick."""
-        if self.display:
-            self.render_stream(force=True)
+        """Re-cut every row once at the new width; a resize is a render.
+
+        It repaints the raw window already parsed, never re-reads the log: the
+        read belongs to the worker (12.2 rule 7, 12.6).
+        """
+        if self.display and self._raw is not None:
+            self.render_stream(force=True, lines=self._raw)
 
 
 def request_text_waiting(theme: str, room: int | None):

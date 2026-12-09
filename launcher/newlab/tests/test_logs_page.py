@@ -257,12 +257,24 @@ def test_enter_opens_escape_closes_and_h_l_step_files(tmp_path: Path) -> None:
     run(check())
 
 
-def test_a_hidden_logs_page_stops_the_follow_timer(tmp_path: Path) -> None:
+def test_the_follow_timer_runs_only_in_the_viewer_while_following(
+    tmp_path: Path,
+) -> None:
+    """V-SRV-10: no 0.2 s wake-up in the list, or while follow is off."""
     write_logs(tmp_path)
     page = page_for(tmp_path)
 
     async def check() -> None:
         async with mount(page) as pilot:
+            await pilot.pause(0.2)
+            assert page._timer is None  # noqa: SLF001 - the list needs no tick
+            page.open_file(tmp_path / "m1.log")
+            await pilot.pause(0.2)
+            assert page._timer is not None  # noqa: SLF001
+            page.follow(False)
+            await pilot.pause(0.2)
+            assert page._timer is None  # noqa: SLF001 - paused, nothing to poll
+            page.follow(True)
             await pilot.pause(0.2)
             assert page._timer is not None  # noqa: SLF001
             page.display = False
@@ -271,6 +283,9 @@ def test_a_hidden_logs_page_stops_the_follow_timer(tmp_path: Path) -> None:
             page.display = True
             await pilot.pause(0.2)
             assert page._timer is not None  # noqa: SLF001
+            page.back()
+            await pilot.pause(0.2)
+            assert page._timer is None  # noqa: SLF001 - back in the list
 
     run(check())
 
@@ -970,6 +985,55 @@ def test_each_run_row_names_its_context_and_a_dash_without_one(
     run(check((80, 24)))
 
 
+def test_an_opened_log_from_another_pc_shows_one_note_in_the_header(
+    tmp_path: Path,
+) -> None:
+    """V-OS-02: the viewer says the config is foreign once, and still reads."""
+    import json
+    from types import SimpleNamespace
+
+    logs = tmp_path / "logs"
+    write_logs(logs)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    other = tmp_path / "other-pc" / "HyperStrata" / "dev"
+    config = run_dir / "m1.json"
+    config.write_text(json.dumps({"cwd": str(other)}), encoding="utf-8")
+    page = page_for(logs)
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.app.lab_paths = SimpleNamespace(
+                dev_root=tmp_path / "dev",
+                lab_home=tmp_path / "lab",
+                logs_dir=logs,
+            )
+            page.open_file(logs / "m1.log")
+            head = ""
+            for _ in range(40):
+                head = str(page.query_one("#log-file-line").render())
+                if "another PC" in head:
+                    break
+                await pilot.pause(0.05)
+            assert "another PC" in head, head
+            assert str(other) in head, head
+            assert head.count("another PC") == 1, head
+            # The note sits above the lines; it does not stop the read.
+            assert page.query_one("#logs-view").lines
+
+            # A config that points inside this lab says nothing.
+            config.write_text(
+                json.dumps({"cwd": str(tmp_path / "dev")}), encoding="utf-8"
+            )
+            page.panel.poll(force=True)
+            await pilot.pause(0.1)
+            head = str(page.query_one("#log-file-line").render())
+            assert "another PC" not in head, head
+
+    run(check())
+
+
 # --------------------------------------------------------------------------
 # Resize: the header repaints at the new width and the selection stays seen
 # --------------------------------------------------------------------------
@@ -1207,6 +1271,43 @@ def test_the_letter_verbs_fire_on_their_own_keys(tmp_path: Path) -> None:
             assert copied, "y did not copy the selected log"
 
     run(check())
+
+
+def test_the_viewer_appends_the_window_delta_instead_of_repainting() -> None:
+    """V-SRV-13: a full 400-line window that slides by one appends one row."""
+    from hyperlab.pages.logs.panels.log_stream.panel import LogStreamPanel
+
+    panel = LogStreamPanel(object())
+    panel._total = 400  # noqa: SLF001 - the paint model is the test's subject
+    panel._source_lines = [f"line-{index}" for index in range(1, 401)]  # noqa: SLF001
+    window = [f"line-{index}" for index in range(2, 402)]
+    assert panel._delta(window) == ["line-401"]  # noqa: SLF001
+    # The caller records the painted window; the same window is then no work.
+    panel._source_lines = window  # noqa: SLF001
+    assert panel._delta(window) == []  # noqa: SLF001
+    # A file that moved more than a window cannot be appended: repaint.
+    assert panel._delta([f"line-{index}" for index in range(900, 1300)]) is None  # noqa: SLF001
+
+
+def test_the_log_caches_are_bounded_and_least_recently_used() -> None:
+    """V-SRV-14: one documented size, and a hot entry is not evicted first."""
+    from collections import OrderedDict
+
+    from hyperlab.pages.logs.tail import (
+        CONTEXT_CACHE_SIZE,
+        PEAK_CACHE_SIZE,
+        READ_CACHE_SIZE,
+        _lru_get,
+        _lru_put,
+    )
+
+    assert min(READ_CACHE_SIZE, PEAK_CACHE_SIZE, CONTEXT_CACHE_SIZE) >= 8
+    cache: OrderedDict = OrderedDict()
+    _lru_put(cache, "a", 1, 2)
+    _lru_put(cache, "b", 2, 2)
+    assert _lru_get(cache, "a") == 1  # a is hot again
+    _lru_put(cache, "c", 3, 2)
+    assert "b" not in cache and "a" in cache and "c" in cache
 
 
 def test_the_list_header_keeps_every_column_at_the_real_inner_width() -> None:

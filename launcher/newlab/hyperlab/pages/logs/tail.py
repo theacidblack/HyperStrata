@@ -46,7 +46,7 @@ _PEAK_DECODE = re.compile(
 _PEAK_CACHE: OrderedDict[
     tuple[str, int, float], tuple[float | None, float | None]
 ] = OrderedDict()
-_CONTEXT_CACHE: OrderedDict[tuple[str, int, float], str] = OrderedDict()
+_CONTEXT_CACHE: OrderedDict[tuple[str, int, float], tuple[str, str]] = OrderedDict()
 
 
 def _lru_get(cache: OrderedDict, key):
@@ -179,11 +179,24 @@ def matches_level(line: str, level: str) -> bool:
     return level in classify(line)
 
 
-def list_logs(logs_dir: Path) -> list[LogFile]:
-    try:
-        files = [item for item in logs_dir.iterdir() if item.is_file() and item.name.endswith(".log")]
-    except OSError:
-        return []
+def _log_files(folders: list[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for folder in folders:
+        try:
+            items = list(folder.iterdir())
+        except OSError:
+            continue
+        for item in items:
+            if item.is_file() and item.name.endswith(".log") and item not in seen:
+                seen.add(item)
+                files.append(item)
+    return files
+
+
+def list_logs(logs_dir: Path, extra_dirs: tuple[Path, ...] = ()) -> list[LogFile]:
+    folders = [Path(logs_dir), *(Path(folder) for folder in extra_dirs)]
+    files = _log_files(folders)
     found: list[LogFile] = []
     for item in files:
         try:
@@ -286,12 +299,28 @@ def cached_peaks(path: Path | None) -> tuple[float | None, float | None] | None:
     return _lru_get(_PEAK_CACHE, (str(path), stat.st_size, stat.st_mtime))
 
 
-def run_context_text(logs_dir: Path, log_id: str) -> str:
+def _context_key(config: Path, stat, lab) -> tuple:  # noqa: ANN001 - os.stat_result
+    """One cache key: the file, its stamp, and the lab the note was judged against.
+
+    The list reads the context with no lab (only the number), then the viewer
+    reads it again with the lab to judge a foreign root.  Without the lab in
+    the key the second read reused the first, lab-less answer and the note
+    never appeared.
+    """
+    roots = (
+        str(getattr(lab, "dev_root", "") or ""),
+        str(getattr(lab, "lab_home", "") or ""),
+    )
+    return (str(config), stat.st_size, stat.st_mtime_ns, *roots)
+
+
+def run_context_text(logs_dir: Path, log_id: str, lab=None) -> str:
     """The context this run was given, from its run config, or ``-``.
 
     The run config sits beside the log folder as ``run/<id>.json`` and carries
     ``--max-context`` in its args.  A file with no config, or a config that
-    cannot be read, is a dash, never an invented number.
+    cannot be read, is a dash, never an invented number.  ``lab`` is optional:
+    when it is given, a config from another PC is also detected (V-OS-02).
     """
     if not log_id:
         return "-"
@@ -300,15 +329,20 @@ def run_context_text(logs_dir: Path, log_id: str) -> str:
         stat = config.stat()
     except OSError:
         return "-"
-    key = (str(config), stat.st_size, stat.st_mtime)
+    key = _context_key(config, stat, lab)
     cached = _lru_get(_CONTEXT_CACHE, key)
     if cached is not None:
-        return cached
+        return cached[0]
     value = "-"
+    note = ""
     try:
         payload = json.loads(config.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         payload = None
+    if isinstance(payload, dict) and lab is not None:
+        from hyperlab.services import runconfig
+
+        note = runconfig.foreign_root_sentence(payload, lab)
     args = payload.get("args") if isinstance(payload, dict) else None
     if isinstance(args, list):
         for index, item in enumerate(args):
@@ -318,8 +352,20 @@ def run_context_text(logs_dir: Path, log_id: str) -> str:
                 except (TypeError, ValueError):
                     value = "-"
                 break
-    _lru_put(_CONTEXT_CACHE, key, value, CONTEXT_CACHE_SIZE)
+    _lru_put(_CONTEXT_CACHE, key, (value, note), CONTEXT_CACHE_SIZE)
     return value
+
+
+def run_config_note(logs_dir: Path, log_id: str, lab=None) -> str:
+    """One sentence when this run's config came from another PC, else ""."""
+    run_context_text(logs_dir, log_id, lab=lab)
+    config = Path(logs_dir).parent / "run" / f"{log_id}.json"
+    try:
+        stat = config.stat()
+    except OSError:
+        return ""
+    cached = _lru_get(_CONTEXT_CACHE, _context_key(config, stat, lab))
+    return cached[1] if cached is not None else ""
 
 
 def _os_reason(exc: OSError) -> str:
@@ -334,10 +380,14 @@ class LogFollower:
         self,
         logs_dir: Path,
         *,
+        extra_dirs: tuple[Path, ...] = (),
         window: int = WINDOW_LINES,
         reader=catalog.tail_text,
     ) -> None:
         self.logs_dir = logs_dir
+        # More folders to read, such as the run-log folder the server writes to
+        # even when Settings' logs_dir points elsewhere.
+        self.extra_dirs = tuple(Path(folder) for folder in extra_dirs)
         self.window = window
         self._reader = reader
         self.path: Path | None = None
@@ -352,6 +402,11 @@ class LogFollower:
         self._read_cache: OrderedDict[str, tuple[tuple, tuple[str, str]]] = (
             OrderedDict()
         )
+        # The filtered window and its search matches, for one exact input.
+        # ``load`` runs on every tick; re-splitting and re-scanning 400 lines
+        # each time was the viewer's cost.  The key names everything that can
+        # change the answer, so a hit is always the same view.
+        self._view_cache: tuple[tuple, tuple[tuple[str, ...], tuple[int, ...]]] | None = None
         self._files_mtime: int | None = None
 
     # --- files ---------------------------------------------------------
@@ -367,8 +422,13 @@ class LogFollower:
                 mtime: int | None = self.logs_dir.stat().st_mtime_ns
             except OSError:
                 mtime = None
+            for folder in self.extra_dirs:
+                try:
+                    mtime = (mtime or 0) ^ folder.stat().st_mtime_ns
+                except OSError:
+                    continue
             if not self._files or mtime != self._files_mtime:
-                self._files = list_logs(self.logs_dir)
+                self._files = list_logs(self.logs_dir, extra_dirs=self.extra_dirs)
                 self._files_mtime = mtime
         return self._files
 
@@ -423,6 +483,11 @@ class LogFollower:
 
     def index(self) -> int:
         entries = self.files(refresh=False)
+        if self.path is None and entries:
+            # The list asks for the cursor before anything was opened: the
+            # newest file is what follow would show, so it is the selection.
+            self.path = entries[0].path
+            return 0
         for position, entry in enumerate(entries):
             if entry.path == self.path:
                 return position
@@ -565,6 +630,28 @@ class LogFollower:
             return "", _os_reason(exc)
         return text, ""
 
+    def _filter(
+        self, window: tuple[str, ...], key: tuple
+    ) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        """The window at the level, and the search matches, for one input.
+
+        Cached on ``key`` because the follow tick calls ``load`` five times a
+        second and the file rarely changes between two ticks; an unchanged
+        input returns the previous tuples with no split and no scan.
+        """
+        if self._view_cache is not None and self._view_cache[0] == key:
+            return self._view_cache[1]
+        lines = tuple(line for line in window if matches_level(line, self.level))
+        needle = self.search.lower()
+        matches = tuple(
+            index + 1
+            for index, line in enumerate(lines)
+            if needle and needle in line.lower()
+        )
+        result = (lines, matches)
+        self._view_cache = (key, result)
+        return result
+
     def load(self) -> LogView:
         entries = self.files()
         if self._auto:
@@ -578,11 +665,8 @@ class LogFollower:
             self.path = entries[0].path
         text, error = self._read(self.path) if self.path else ("", "")
         window = tuple(text.splitlines()[-self.window:])
-        lines = tuple(line for line in window if matches_level(line, self.level))
-        needle = self.search.lower()
-        matches = tuple(
-            index + 1 for index, line in enumerate(lines) if needle and needle in line.lower()
-        )
+        key = (str(self.path), text, self.level, self.search, self.window)
+        lines, matches = self._filter(window, key)
         if matches:
             self._match_index %= len(matches)
         else:
@@ -610,10 +694,13 @@ class LogFollower:
 
 
 __all__ = [
+    "CONTEXT_CACHE_SIZE",
     "FOLLOW_SECONDS",
     "LEVELS",
     "LEVEL_LABELS",
     "PEAK_BYTES",
+    "PEAK_CACHE_SIZE",
+    "READ_CACHE_SIZE",
     "SEARCH_CONTEXT",
     "WINDOW_LINES",
     "LogFile",
@@ -625,5 +712,6 @@ __all__ = [
     "list_logs",
     "log_peaks",
     "matches_level",
+    "run_config_note",
     "run_context_text",
 ]

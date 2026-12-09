@@ -30,6 +30,18 @@ def bar_text(app) -> str:
     return str(app.query_one("#tab-bar").render().plain)
 
 
+def cell_slice(text: str, start: int, end: int) -> str:
+    """The characters whose cells fall inside ``[start, end)``."""
+    kept: list[str] = []
+    x = 0
+    for char in text:
+        width = cell_len(char)
+        if x >= start and x + width <= end:
+            kept.append(char)
+        x += width
+    return "".join(kept)
+
+
 def _style_rgb(style: str) -> tuple[int, int, int] | None:
     """The colour of one span, from either the hex or the rgb() form."""
     text = str(style or "")
@@ -312,24 +324,32 @@ def test_splash_screen_is_pushed_on_start_and_a_key_closes_it() -> None:
 
     run(check())
 
-def test_hint_bar_wraps_and_points_at_the_overflow() -> None:
-    """The footer wraps; when the rows run out it says how many `?` holds."""
+def test_hint_bar_wraps_and_rolls_instead_of_truncating() -> None:
+    """The footer wraps; when the rows run out it rolls, it never trims a pair."""
     for width in (60, 80, 100, 120):
         for screen in ("engine", "models", "logs", "settings"):
             pairs = keymap.hint_pairs(screen, width)
             assert pairs[-1] == ("?", "keys"), (screen, width)
-            rows = keymap.wrap_pairs(pairs, width, max_rows=3)
+            rows, (page, pages) = keymap.footer_view(pairs, width, max_rows=3)
+            assert 0 <= page < pages, (screen, width, page, pages)
             assert 1 <= len(rows) <= 3, (screen, width)
             for row in rows:
                 line = "   ".join(f"{key} {what}" for key, what in row)
                 assert cell_len(line) <= width, (screen, width, line)
-            # The last pair is either the help key or the overflow pointer.
-            last = rows[-1][-1]
-            assert last == ("?", "keys") or last[0].startswith("+"), (screen, last)
-    # A dense page at two rows must say where the rest went.
-    dense = keymap.wrap_pairs(keymap.hint_pairs("settings", 60), 60, max_rows=2)
-    assert dense[-1][-1][0].startswith("+"), dense
-    assert dense[-1][-1][1] == "in ?", dense
+            # No overflow marker is ever jammed onto a row: every pair shown
+            # is a real key from the map (a page may bind "+" itself).
+            shown = {pair for row in rows for pair in row}
+            assert shown <= set(pairs), (screen, width, shown - set(pairs))
+    # A dense page at two rows rolls: every pair is reachable page by page.
+    pairs = keymap.hint_pairs("settings", 60)
+    seen: list[tuple[str, str]] = []
+    _rows, (page, pages) = keymap.footer_view(pairs, 60, max_rows=2)
+    assert pages >= 2
+    for index in range(pages):
+        rows, (shown, _pages) = keymap.footer_view(pairs, 60, max_rows=2, offset=index * 2)
+        assert shown == index
+        seen.extend(pair for row in rows for pair in row)
+    assert seen == pairs
     first = keymap.hint_pairs("engine", 40)[0]
     assert first == ("w/s", "move")
 
@@ -366,8 +386,8 @@ def test_the_selection_hint_follows_the_page_and_clears_when_empty(
     run(check())
 
 
-def test_the_small_window_footer_wraps_and_points_at_the_overflow() -> None:
-    """A short window spends two rows, keeps every row whole, and says `+N`."""
+def test_the_small_window_footer_wraps_and_rolls() -> None:
+    """A short window spends two rows, keeps every row whole, and marks its page."""
     async def check() -> None:
         async with HyperLab().run_test(size=(80, 24)) as pilot:
             await pilot.pause()
@@ -375,18 +395,21 @@ def test_the_small_window_footer_wraps_and_points_at_the_overflow() -> None:
             app.action_show_page("settings")
             await pilot.pause()
             pairs = keymap.hint_pairs("settings", 80)
-            wrapped = keymap.wrap_pairs(pairs, 80, max_rows=app._footer_rows())
             rendered = str(app.query_one("#hint-bar").render().plain)
             lines = rendered.splitlines()
-            assert len(lines) == len(wrapped), (len(lines), len(wrapped), rendered)
             assert len(lines) <= 2, rendered
-            last = wrapped[-1][-1]
-            assert last == ("?", "keys") or last[0].startswith("+"), last
-            # The bar keeps its whole height: the widget is tall enough for
-            # every wrapped row, so nothing is hidden behind a max-height.
-            assert app.query_one("#hint-bar").region.height >= len(wrapped)
+            # Every painted row is made of real pairs from the map, fits the
+            # width, and a page marker (2/3) rides on a full map.
+            known = {" ".join(pair) for pair in pairs}
             for line in lines:
                 assert cell_len(line) <= 80, line
+                cells = [cell for cell in line.split("   ") if cell]
+                for cell in cells:
+                    if "/" in cell and cell.replace("/", "").isdigit():
+                        continue  # the page marker
+                    assert cell in known, (cell, known)
+            # The bar keeps its whole height: nothing is hidden behind a max-height.
+            assert app.query_one("#hint-bar").region.height >= len(lines)
 
     run(check())
 
@@ -405,6 +428,26 @@ def test_a_click_on_a_tab_label_opens_that_tab() -> None:
             await pilot.click("#tab-bar", offset=(start + 1, 0))
             await pilot.pause()
             assert pilot.app.current_page == "settings"
+
+    run(check())
+
+
+def test_tab_hit_regions_are_the_painted_cells(monkeypatch) -> None:
+    """V-RSP-03: a wide glyph must not shift a click onto the next tab."""
+    monkeypatch.setitem(keymap.SCREEN_TITLES, "models", "\uff2d\uff4f\uff44\uff45\uff4c\uff53")
+
+    async def check() -> None:
+        async with HyperLab().run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            pilot.app._update_chrome()
+            bar = bar_text(pilot.app)
+            regions = {key: (start, end) for start, end, key in pilot.app.tab_positions()}
+            start, end = regions["models"]
+            assert cell_slice(bar, start, end) == " 2 \uff2d\uff4f\uff44\uff45\uff4c\uff53 "
+            # Each value is (start, end); the dict key already names the tab.
+            for _key, (start, end) in regions.items():
+                assert end <= cell_len(bar)
+                assert cell_slice(bar, start, end).strip()
 
     run(check())
 
@@ -429,11 +472,11 @@ def test_the_hint_bar_names_the_keys_that_actually_work() -> None:
             assert app.focus_level == "nav"
             assert app.hint_text() == keymap.hint("tab-row", 120)
             assert "open" in app.hint_text() and "build" not in app.hint_text()
-            # A digit opens its page and engages it, Settings' 0 included.
+            # A digit opens the tab and engages it in one key.
             await pilot.press("0")
             await pilot.pause()
-            assert app.focus_level == "page"
             assert app.current_page == "settings"
+            assert app.focus_level == "page"
             assert app.hint_text() == keymap.hint("settings", 120)
             await pilot.press("escape")
             await pilot.pause()

@@ -195,7 +195,8 @@ class CpuPanel(Section):
 
     def source_text(self) -> str:
         try:
-            exists = Path(self.store.base.settings_file).is_file()
+            # The effective path, not base: a LAB_HOME override moves the file.
+            exists = Path(self.store.paths().settings_file).is_file()
         except Exception:  # noqa: BLE001 - a status read never fails the page
             exists = False
         return (
@@ -215,8 +216,8 @@ class CpuPanel(Section):
                 "Selecting a thread switches to custom."
             )
         return (
-            "Custom pins exactly these logical processors with --cpu-threads and "
-            "keeps the system mask when you return to auto."
+            "Custom pins one logical mask: exactly these logical processors, with "
+            "--cpu-threads, and keeps the system mask when you return to auto."
         )
 
     # --- edit ----------------------------------------------------------
@@ -378,8 +379,28 @@ class CpuPanel(Section):
         except Exception:  # noqa: BLE001 - not mounted yet
             pass
 
+    def _repaint_map(self) -> None:
+        """Re-render the map at the current width from the cached topology."""
+        try:
+            width = int(self.size.width or 120)
+        except Exception:  # noqa: BLE001 - before the first layout
+            width = 120
+        try:
+            self.query_one("#settings-cpu-map", Static).update(
+                "\n".join(self.map_lines(width))
+            )
+        except Exception:  # noqa: BLE001 - not mounted yet
+            pass
+
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
-        self.reload()
+        """A resize is a repaint, not a reload: debounce, then redraw the map."""
+        if getattr(self, "_resize_timer", None) is not None:
+            self._resize_timer.stop()
+        self._resize_timer = self.set_timer(0.1, self._resize_done)
+
+    def _resize_done(self) -> None:
+        self._resize_timer = None
+        self._repaint_map()
 
 
 __all__ = [

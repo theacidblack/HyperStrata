@@ -235,15 +235,15 @@ def test_an_unchanged_log_is_read_once(tmp_path: Path) -> None:
 
 def test_the_log_folder_is_listed_once_until_it_changes(tmp_path: Path, monkeypatch) -> None:
     """The page asks for the files every tick; an unchanged folder is not listed again."""
-    from hyperlab.screens.logs import tail as tail_module
+    from hyperlab.pages.logs import tail as tail_module
 
     write_logs(tmp_path)
     calls: list[None] = []
     real = tail_module.list_logs
 
-    def counting(folder):
+    def counting(folder, extra_dirs=()):
         calls.append(None)
-        return real(folder)
+        return real(folder, extra_dirs)
 
     monkeypatch.setattr(tail_module, "list_logs", counting)
     follower = LogFollower(tmp_path)
@@ -253,6 +253,25 @@ def test_the_log_folder_is_listed_once_until_it_changes(tmp_path: Path, monkeypa
     (tmp_path / "new.log").write_text("line\n", encoding="utf-8")
     follower.files()
     assert len(calls) == 2
+
+
+def test_logs_in_the_run_log_folder_show_beside_the_logs_dir(tmp_path: Path) -> None:
+    """The server writes run logs to <lab home>/logs, not always logs_dir.
+
+    On a default install logs_dir is dev/logs while the run logs live in
+    hyper-lab/logs; the Logs page must still list a live run.
+    """
+    from hyperlab.pages.logs.tail import list_logs
+
+    home = tmp_path / "lab"
+    logs_dir = tmp_path / "dev" / "logs"
+    run_logs = home / "logs"
+    logs_dir.mkdir(parents=True)
+    run_logs.mkdir(parents=True)
+    (logs_dir / "old.log").write_text("old\n", encoding="utf-8")
+    (run_logs / "qwen-test.log").write_text("ready\n", encoding="utf-8")
+    names = {entry.name for entry in list_logs(logs_dir, (run_logs,))}
+    assert names == {"old.log", "qwen-test.log"}
 
 
 def test_each_file_has_its_own_read(tmp_path: Path) -> None:

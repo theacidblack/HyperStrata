@@ -100,12 +100,12 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_turns_mtp_on(tmp_path: Path) -
     assert fields["batch"] == 1024
     assert fields["tail_skip"] == 2
     assert fields["mtp"] is True
-    assert str(fields["mtp_guesses"]) == "2"
+    assert str(fields["mtp_guesses"]) == "auto"
     assert fields["window"] == 8
     # The repeat lookup fills the eight-row window, as the Qwen3.6 canon does; the PLE table is a
     # model weight and is not this switch.
-    assert fields["ngram"] is False
-    assert str(fields["ngram_guesses"]) == "7"
+    assert fields["ngram"] is True
+    assert str(fields["ngram_guesses"]) == "auto"
 
     path = write_gguf(
         tmp_path / "Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf", "qwen4exp", nextn=1
@@ -118,10 +118,10 @@ def test_qwen4_launcher_preset_mirrors_qwen36_and_turns_mtp_on(tmp_path: Path) -
     assert mapping["--expert-policy"] == "adaptive"
     assert mapping["--tail-skip"] == "2"
     assert mapping["--mtp"] == "on"
-    assert mapping["--mtp-guesses"] == "2"
+    assert mapping["--mtp-guesses"] == "auto"
     assert mapping["--window"] == "8"
-    assert mapping["--ngram"] == "off"
-    assert mapping["--ngram-guesses"] == "7"
+    assert mapping["--ngram"] == "on"
+    assert mapping["--ngram-guesses"] == "auto"
 
     # The three shipped presets that were already there keep their values.
     for family_key, window, match in (

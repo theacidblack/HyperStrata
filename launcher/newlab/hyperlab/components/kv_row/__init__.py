@@ -1,3 +1,3 @@
-from .widget import KvRow, LABEL_WIDTH
+from .widget import ElidedValue, KvRow, LABEL_WIDTH
 
-__all__ = ["KvRow", "LABEL_WIDTH"]
+__all__ = ["ElidedValue", "KvRow", "LABEL_WIDTH"]

@@ -67,7 +67,10 @@ def test_a_child_starts_in_its_own_process_group(monkeypatch) -> None:
     runner.start(["python", "script.py"])
     kwargs = recorded["kwargs"]
     if platform.host_os() == platform.WINDOWS:
-        assert kwargs.get("creationflags") == subprocess.CREATE_NEW_PROCESS_GROUP
+        flags = kwargs.get("creationflags") or 0
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        # No console window is allocated for a child that logs to a file.
+        assert flags & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     else:
         assert kwargs.get("start_new_session") is True
 
@@ -342,7 +345,9 @@ def test_the_server_child_gets_utf8_and_an_unbuffered_stream(monkeypatch) -> Non
     assert env["PYTHONUNBUFFERED"] == "1"
     assert recorded["kwargs"].get("shell") is None
     if platform.host_os() == platform.WINDOWS:
-        assert recorded["kwargs"].get("creationflags") == subprocess.CREATE_NEW_PROCESS_GROUP
+        flags = recorded["kwargs"].get("creationflags") or 0
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        assert flags & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     else:
         assert recorded["kwargs"].get("start_new_session") is True
 
@@ -537,4 +542,42 @@ def test_sensors_and_programs_ask_the_seam_for_the_host(
             encoding="utf-8"
         )
         assert "os.name" not in source, name
+
+
+# --------------------------------------------------------------------------
+# The UI pin asks the seam, and says why once
+# --------------------------------------------------------------------------
+def test_the_ui_pin_asks_the_seam_for_capability(monkeypatch) -> None:
+    from hyperlab.services import cpu_affinity
+
+    monkeypatch.delenv("HYPERLAB_NO_PIN", raising=False)
+    said: list[str] = []
+    monkeypatch.setattr(
+        cpu_affinity.platform, "pinning_available", lambda host=None: False
+    )
+    monkeypatch.setattr(
+        cpu_affinity.platform,
+        "pinning_reason",
+        lambda host=None: "pinning is not available here: test host",
+    )
+    assert cpu_affinity.pin_ui_thread(say=said.append) is False
+    assert said == ["pinning is not available here: test host"]
+
+
+def test_the_ui_pin_setter_follows_the_seam_not_os_name(monkeypatch) -> None:
+    """On a non-Windows host the POSIX setter is used, and a missing one is False."""
+    from hyperlab.services import cpu_affinity
+
+    monkeypatch.setattr(cpu_affinity.platform, "is_windows", lambda host=None: False)
+    calls: list[tuple[int, set[int]]] = []
+    assert (
+        cpu_affinity._set_thread_mask(
+            [0, 1], set_affinity=lambda pid, cpus: calls.append((pid, set(cpus)))
+        )
+        is True
+    )
+    assert calls == [(0, {0, 1})]
+
+    monkeypatch.delattr(cpu_affinity.os, "sched_setaffinity", raising=False)
+    assert cpu_affinity._set_thread_mask([0]) is False
 

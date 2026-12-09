@@ -27,6 +27,7 @@ PAGE_KEYS = (
 COMPONENT_NAMES = (
     "nav_item",
     "notices",
+    "panel_grid",
     "status_chip",
     "stat",
     "card",
@@ -86,12 +87,18 @@ def test_app_mounts_pages_only() -> None:
         assert (PAGES / key / "page.py").is_file(), key
 
 
+# design.md 8.10: Logs is a hidden tab, and the Server page hosts the Logs view
+# so the run log stays one key away inside the Server tab.  That one direction
+# is the only page-to-page import the design allows.
+HOSTS = {("server", "logs")}
+
+
 def test_no_page_imports_another_page() -> None:
     for key in PAGE_KEYS:
         for path in (PAGES / key).rglob("*.py"):
             text = path.read_text(encoding="utf-8")
             for other in PAGE_KEYS:
-                if other == key:
+                if other == key or (key, other) in HOSTS:
                     continue
                 forbidden = (
                     f"from hyperlab.pages.{other}",

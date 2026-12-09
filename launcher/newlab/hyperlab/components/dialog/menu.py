@@ -14,24 +14,13 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
+from .modal import modal_css
+
 
 class MenuScreen(ModalScreen[object]):
     """One action list: label, the letter it also has, and its value."""
 
-    DEFAULT_CSS = """
-    MenuScreen {
-        align: center middle;
-        background: $surface 80%;
-    }
-    MenuScreen .menu-box {
-        width: 90%;
-        max-width: 64;
-        height: auto;
-        max-height: 80%;
-        background: $surface-container-high;
-        border: $shape-hard $outline;
-        padding: $space-2 $space-3;
-    }
+    DEFAULT_CSS = modal_css("MenuScreen", ".menu-box") + """
     MenuScreen .menu-title {
         color: $on-surface;
         text-style: bold;

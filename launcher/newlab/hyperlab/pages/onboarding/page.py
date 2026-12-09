@@ -18,6 +18,38 @@ _DIGITS = tuple(str(number) for number in range(1, 10))
 _NEXT = ("tab", "d", "right")
 _PREVIOUS = ("shift+tab", "a", "left")
 
+# One table for the keys the card honours and the text it prints: a key that
+# is handled is named on the card, and a named key is handled.
+_KEY_GROUPS = (
+    (_DIGITS, "open a tab", "1-9"),
+    (_NEXT, "next tab", "tab/d/right"),
+    (_PREVIOUS, "previous tab", "shift+tab/a/left"),
+)
+# key -> (label, app calls after the card closes)
+_KEY_ACTIONS: dict[str, tuple[str, tuple[tuple[str, tuple], ...]]] = {
+    "e": ("engine", (("action_show_page", ("engine",)),)),
+    "o": ("setup", (("open_setup", ()),)),
+    "s": ("setup", (("open_setup", ()),)),
+    "B": (
+        "build now",
+        (("action_show_page", ("engine",)), ("_onboarding_build", ())),
+    ),
+    "t": ("Python", (("open_private_python", ()),)),
+    "escape": ("close", ()),
+    "backspace": ("close", ()),
+}
+
+
+def _keys_text() -> str:
+    """The card's key line, built from the same tables the handler reads."""
+    parts = [f"{name} {what}" for _keys, what, name in _KEY_GROUPS]
+    by_label: dict[str, list[str]] = {}
+    for key, (label, _calls) in _KEY_ACTIONS.items():
+        by_label.setdefault(label, []).append(key)
+    for label, keys in by_label.items():
+        parts.append(f"{'/'.join(keys)} {label}")
+    return "Keys: " + "   ".join(parts)
+
 
 def marker_path(lab: catalog.LabPaths | None = None) -> Path:
     lab = lab or catalog.paths()
@@ -114,10 +146,7 @@ class OnboardingScreen(Screen[None]):
     @property
     def keys_text(self) -> str:
         """The keys that really work here, named in one plain line."""
-        return (
-            "Keys: 1-9 open a tab   e engine   o setup   B build now   "
-            "t Python   esc close"
-        )
+        return _keys_text()
 
     @property
     def first_action_text(self) -> str:
@@ -177,17 +206,30 @@ class OnboardingScreen(Screen[None]):
 
     async def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
         key = event.key
-        event.stop()
+        # Esc is the named way out and is answered first: the card closes and
+        # nothing below it has to guess what Esc meant.
+        if key in ("escape", "backspace"):
+            event.stop()
+            if not getattr(self, "_closed", False):
+                self._closed = True
+                self.dismiss(None)
+            return
         # Only a key this card names may close it.  A stray letter used to
         # dismiss the whole checklist with no effect and no way back.
         handled = (
             key in _DIGITS
             or key in _NEXT
             or key in _PREVIOUS
-            or key in ("o", "s", "e", "B", "t", "escape", "backspace")
+            or key in _KEY_ACTIONS
         )
         if not handled:
+            # Never swallow a key the card does not name: Tab, a digit and a
+            # global binding keep working exactly as they do everywhere else.
             return
+        # A handled key is consumed here, as the tab bar consumes it: stop it
+        # and keep the focus system from also acting on Tab or a digit.
+        event.stop()
+        event.prevent_default()
         if not getattr(self, "_closed", False):
             self._closed = True
             self.dismiss(None)
@@ -200,21 +242,8 @@ class OnboardingScreen(Screen[None]):
         if key in _PREVIOUS:
             self._later("action_previous_tab")
             return
-        if key in ("o", "s"):
-            # "o" is the named Setup key; "s" is the key the Models step
-            # prints.  Both must open Setup or the card teaches a dead key.
-            self._later("open_setup")
-            return
-        if key == "e":
-            self._later("action_show_page", "engine")
-            return
-        if key == "B":
-            self._later("action_show_page", "engine")
-            self._later("_onboarding_build")
-            return
-        if key == "t":
-            self._later("open_private_python")
-            return
+        for method, args in _KEY_ACTIONS[key][1]:
+            self._later(method, *args)
 
 
 __all__ = [

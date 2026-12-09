@@ -50,21 +50,30 @@ class LogStreamPanel(Vertical):
     LogStreamPanel {
         height: 1fr;
         width: 1fr;
+        min-width: 0;
+        overflow-x: hidden;
         background: transparent;
     }
     LogStreamPanel #log-file-line {
         height: auto;
         width: 1fr;
+        min-width: 0;
+        text-wrap: wrap;
+        overflow-x: hidden;
     }
     LogStreamPanel #logs-view {
         height: 1fr;
         width: 1fr;
+        min-width: 0;
         background: transparent;
         padding: 0;
     }
     LogStreamPanel #log-status {
         height: auto;
         width: 1fr;
+        min-width: 0;
+        text-wrap: wrap;
+        overflow-x: hidden;
         color: $on-surface-variant;
     }
     """
@@ -81,10 +90,10 @@ class LogStreamPanel(Vertical):
         self.cut = False
         self._painted: list[str] | None = None
         self._total = -1
-        self._key: tuple[str, str, str, bool] | None = None
+        self._key: tuple[str, str, str, bool, bool] | None = None
         self._head = ""
         self._status_line = ""
-        self._source_last = ""
+        self._source_lines: list[str] = []
         self._empty_key: tuple | None = None
         self._traceback_open = False
 
@@ -95,7 +104,9 @@ class LogStreamPanel(Vertical):
             highlight=False,
             markup=False,
             wrap=False,
-            max_lines=MAX_LINES,
+            # The follower's window is the documented bound; trimming here
+            # keeps an append-only view exactly that window, not 4,000 rows.
+            max_lines=max(1, int(getattr(self.follower, "window", MAX_LINES))),
         )
         body.panel = self
         yield body
@@ -137,38 +148,53 @@ class LogStreamPanel(Vertical):
             self._repaint_once([self._empty_note(view)], None, 0)
             return
         lines = list(view.lines)
-        key = (str(view.path), view.level, view.search, self.wrap)
         following = view.follow and view.rows_back == 0
-        if not force and self._painted is not None and key == self._key and following:
-            fresh = self._delta(lines)
-            if fresh is not None:
-                if fresh:
-                    self._write(fresh)
+        # Follow is part of the identity: resuming must repaint the window,
+        # even when the file itself did not change.
+        key = (str(view.path), view.level, view.search, self.wrap, following)
+        if not force and self._painted is not None and key == self._key:
+            if following:
+                fresh = self._delta(lines)
+                if fresh is not None:
+                    if fresh:
+                        self._write(fresh)
+                    self._total = len(lines)
+                    self._source_lines = lines
+                    return
+            elif list(view.window) == self._painted:
+                # A paused view is not touched by a tick: the window on screen
+                # is the window that was painted, so there is nothing to do.
                 self._total = len(lines)
-                self._source_last = lines[-1] if lines else ""
+                self._source_lines = lines
                 return
-        self._repaint(list(view.window), key, len(lines), lines[-1] if lines else "")
+        self._source_lines = lines
+        self._repaint(list(view.window), key, len(lines))
 
     def _delta(self, lines: list[str]) -> list[str] | None:
         """The lines appended since the last paint, or None for a full repaint.
 
-        The window slides once it is full: the old last line is still in the
-        new window, so everything after it is the delta.  If it is gone the
+        The window slides once it is full: the oldest lines fall off the head
+        as new ones arrive at the tail.  A plain prefix check fails then, so
+        the shift is measured as the common suffix of the old window against
+        the common prefix of the new one.  Everything after that overlap is
+        the delta, and only those rows are written.  If nothing matches the
         file moved more than a window and the honest answer is a repaint.
         """
+        old = self._source_lines
         total = len(lines)
-        if total == self._total:
-            if not lines or lines[-1] == self._source_last:
-                return []
-            if not self._source_last:
-                return None
-            try:
-                at = lines.index(self._source_last)
-            except ValueError:
-                return None
-            return lines[at + 1:]
-        if total > self._total:
-            return lines[self._total:]
+        if not old:
+            return lines[:] if total else []
+        if old == lines:
+            return []
+        if total > len(old) and lines[: len(old)] == old:
+            return lines[len(old):]
+        shortest = min(3, len(old))
+        # Longest suffix of old that is also a prefix of new.
+        overlap = min(len(old), total)
+        while overlap >= shortest:
+            if old[-overlap:] == lines[:overlap]:
+                return lines[overlap:]
+            overlap -= 1
         return None
 
     def _head_text(self, view) -> str:  # noqa: ANN001 - a LogView
@@ -229,7 +255,7 @@ class LogStreamPanel(Vertical):
         if body_key == self._empty_key:
             return
         self._empty_key = body_key
-        self._repaint(lines, key, total, lines[-1] if lines else "")
+        self._repaint(lines, key, total)
 
     def _empty_note(self, view) -> str:  # noqa: ANN001 - a LogView
         path = view.path
@@ -301,9 +327,7 @@ class LogStreamPanel(Vertical):
             return None
         return width if width > 0 else None
 
-    def _repaint(
-        self, lines, key, total: int, source_last: str = ""
-    ) -> None:  # noqa: ANN001
+    def _repaint(self, lines, key, total: int) -> None:  # noqa: ANN001
         body = self._body()
         if body is None:
             return
@@ -329,7 +353,6 @@ class LogStreamPanel(Vertical):
         self._painted = shown
         self._total = total
         self._key = key
-        self._source_last = source_last
         self._empty_key = None
 
     def toggle_wrap(self) -> bool:

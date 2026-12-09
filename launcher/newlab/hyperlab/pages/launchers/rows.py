@@ -18,6 +18,7 @@ from typing import Any
 from hyperlab import catalog
 from hyperlab.services import archs
 from hyperlab.services import models as models_service
+from hyperlab.services import run_feed
 
 # The engine phase word becomes the row's state word; a loaded model is ready.
 RUNNING_STATES = {
@@ -29,16 +30,8 @@ RUNNING_STATES = {
     "failed": "failed",
 }
 
-STATE_WORDS = (
-    "ready",
-    "loading",
-    "prefill",
-    "answering",
-    "stopped",
-    "failed",
-    "missing file",
-    "not ready",
-)
+#: The one vocabulary, not a copy: the page shows run_feed's words.
+STATE_WORDS = run_feed.STATE_WORDS
 
 # How each state paints: a glyph, a word, and the palette role that carries it.
 # Accent is a cursor, never a state; only ``failed`` is the red role.

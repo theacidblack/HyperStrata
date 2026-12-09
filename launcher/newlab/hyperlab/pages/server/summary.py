@@ -113,9 +113,12 @@ def context_text(
     health_ctx: int | None,
     run_file: Path | None = None,
     facts: RunFacts | None = None,
+    fallback: int | None = None,
 ) -> str:
     facts = facts if facts is not None else run_facts(run_file)
     ctx = health_ctx if health_ctx else facts.context
+    if not ctx:
+        ctx = fallback
     return f"{int(ctx):,}" if ctx else "n/a"
 
 

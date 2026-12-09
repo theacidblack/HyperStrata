@@ -34,10 +34,10 @@ class Stat(Vertical):
         self.add_class("-stat")
 
     def compose(self) -> ComposeResult:
-        yield Static(tracked(self.label), classes="stat-label")
-        yield Static(self._value, classes="stat-value")
+        yield Static(tracked(self.label), classes="stat-label type-kicker")
+        yield Static(self._value, classes="stat-value type-numeric")
         if self._unit:
-            yield Static(self._unit, classes="stat-unit")
+            yield Static(self._unit, classes="stat-unit type-caption")
 
     def set_value(self, value: str, unit: str | None = None) -> None:
         self.query_one(".stat-value", Static).update(value)

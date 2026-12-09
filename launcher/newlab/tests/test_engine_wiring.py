@@ -20,6 +20,7 @@ if str(NEWLAB_DIR) not in sys.path:
 from hyperlab import catalog, plan  # noqa: E402
 from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.app import HyperLab  # noqa: E402
+from hyperlab.services import build as build_service  # noqa: E402
 from hyperlab.services import build_config  # noqa: E402
 from hyperlab.services.process import FakeRunner  # noqa: E402
 
@@ -267,6 +268,38 @@ def test_failed_build_is_named_and_keeps_the_old_lane(tmp_path: Path) -> None:
             assert saved["lane"] == "86"
 
     run(check())
+
+
+def test_a_fixture_lab_without_vision_still_builds_with_a_named_skip(
+    tmp_path: Path,
+) -> None:
+    """V-ENG-01: no tools/vision is a named skip, not a build failure.
+
+    A real PC has the picture encoder sources, so the owner-mandated stage
+    still runs there; the test tree does not, and the build must say why it
+    skipped instead of failing at the pictures stage.
+    """
+    import shutil
+
+    paths = make_paths(tmp_path)
+    shutil.rmtree(tmp_path / "tools")
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", floor="auto", dir="build-hyper", jobs="6"
+    )
+    current = expected_plan(settings)
+    lines: list[str] = []
+    outcome = build_service.execute_build(
+        current,
+        settings,
+        paths,
+        fake_host(),
+        good_runner(current),
+        lines.append,
+    )
+    assert outcome.ok, outcome
+    assert "pictures skipped" in outcome.warning
+    assert any(line.startswith("[skip] pictures skipped") for line in lines)
+    assert not any("picture encoder did not build" in line for line in lines)
 
 
 def test_start_and_stop_go_through_the_runner(tmp_path: Path) -> None:

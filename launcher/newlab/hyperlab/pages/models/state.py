@@ -10,17 +10,23 @@ word in the table and gets one sentence with the key that fixes it.
 from __future__ import annotations
 
 from hyperlab.services import models as service
+from hyperlab.services.run_feed import STATE_COLOUR, base_state
 
-#: The one word a table cell can carry.  A state always has a word, never a
-#: colour alone; ``ready`` is muted so it does not compete with the name.
-STATE_WORDS: dict[str, str] = {
+#: Presentation only: the canonical word -> the short label the table shows.
+#: The vocabulary and its meaning live in ``services/run_feed.py``; this map
+#: never adds a word or a state, it only shortens one for the column.
+STATE_LABELS: dict[str, str] = {
     "ready": "file ok",
     "reading": "reading",
     "missing": "missing",
+    "missing file": "missing",
     "no file": "no file",
     "not ready": "refused",
 }
 
+#: Presentation only: a word -> the palette role that paints it.  The base
+#: state (and so the meaning) still comes from run_feed; this only chooses the
+#: shade for a file problem, which is a warning rather than a hard error.
 STATE_ROLES: dict[str, str] = {
     "ready": "muted",
     "reading": "muted",
@@ -32,12 +38,13 @@ STATE_ROLES: dict[str, str] = {
 
 def state_word(state: service.ModelState) -> str:
     """The short state column word: ready, missing, no file or refused."""
-    return STATE_WORDS.get(state.word, "refused")
+    return STATE_LABELS.get(str(state.word or "").strip().lower(), "refused")
 
 
 def state_role(state: service.ModelState) -> str:
     """The palette role for the state word; a word carries the meaning."""
-    return STATE_ROLES.get(state.word, "bad")
+    word = str(state.word or "").strip().lower()
+    return STATE_ROLES.get(word) or STATE_COLOUR.get(base_state(word), "error")
 
 
 def state_sentence(state: service.ModelState) -> str:
@@ -59,8 +66,8 @@ def state_sentence(state: service.ModelState) -> str:
 
 
 __all__ = [
+    "STATE_LABELS",
     "STATE_ROLES",
-    "STATE_WORDS",
     "state_role",
     "state_sentence",
     "state_word",

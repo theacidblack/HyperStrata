@@ -60,6 +60,10 @@ class SetupPage(LabPage):
         self.mode = "folders"
         self.browse_path = ""
         self.last_message = ""
+        # A browse listing is read once per path on a worker and painted from
+        # this cache; a network folder never stalls the frame (V-MOD-22).
+        self._browse_cache: dict[str, list[tuple[str, str]]] = {}
+        self._browse_loading: set[str] = set()
         # Tests inject a picker; the shipped page asks the desktop.
         self._picker = None
         self.folders_panel = FoldersPanel(id="setup-folder-panel")
@@ -77,10 +81,11 @@ class SetupPage(LabPage):
     def reload(self) -> None:
         self.folders = scan_service.list_folders(self.lab)
         if self.mode == "browse":
-            rows = [
-                FolderRow(label, path)
-                for label, path in scan_service.browse_items(self.browse_path)
-            ]
+            items = self._browse_cache.get(self.browse_path)
+            if items is None:
+                items = []
+                self._load_browse(self.browse_path)
+            rows = [FolderRow(label, path) for label, path in items]
             self.folders_panel.set_mode("browse")
         else:
             rows = [FolderRow(folder, folder) for folder in self.folders]
@@ -256,18 +261,14 @@ class SetupPage(LabPage):
             pass
 
     def apply_scan(self, folder: str, findings: list[scan_service.Finding]) -> None:
-        """A finished scan is also the save: choose a folder, get launchers.
+        """A finished scan fills the findings; it never writes the catalog.
 
-        The user asked for one flow.  A background scan that finds new,
-        supported files now writes them as launchers itself; the explicit
-        Save key stays for a rescan or a file added later.
+        Save is the only write, and its message says how many rows it will
+        add, so the visible fourth step is never bypassed (V-MOD-16).
         """
         self.findings = findings
         self.findings_panel.set_findings(self.findings)
-        if scan_service.new_count(self.lab, self.findings):
-            self.save()
-        else:
-            self._scan_message(folder)
+        self._scan_message(folder)
 
     def scan_selected(self) -> list[scan_service.Finding]:
         folder = self.selected_folder()
@@ -300,12 +301,60 @@ class SetupPage(LabPage):
         return outcome
 
     # --- browse --------------------------------------------------------
+    def _load_browse(self, path: str) -> None:
+        """Read one folder listing off the UI thread, once per path."""
+        if path in self._browse_loading:
+            return
+        self._browse_loading.add(path)
+
+        def work():
+            return path, scan_service.browse_items(path)
+
+        try:
+            if not self.is_mounted:
+                raise RuntimeError("not mounted")
+            self.run_worker(
+                work,
+                thread=True,
+                name="browse",
+                group="browse",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - a bare page reads it inline
+            self._browse_loading.discard(path)
+            self._browse_ready(path, scan_service.browse_items(path))
+
+    def _browse_ready(self, path: str, items: list[tuple[str, str]]) -> None:
+        self._browse_loading.discard(path)
+        self._browse_cache[path] = list(items)
+        if self.mode == "browse" and self.browse_path == path:
+            self.reload()
+
+    def on_worker_state_changed(self, event) -> None:  # noqa: ANN001 - Textual event
+        from textual.worker import WorkerState
+
+        if str(getattr(event.worker, "name", "")) != "browse":
+            return
+        if event.state is WorkerState.SUCCESS and event.worker.result is not None:
+            path, items = event.worker.result
+            self._browse_ready(path, items)
+        else:
+            self._browse_loading.clear()
+
     def start_browse(self, path: str = "") -> None:
         self.mode = "browse"
         self.browse_path = str(Path(path).expanduser()) if path else ""
         self.last_message = (
             f"browsing {self.browse_path}" if self.browse_path else "browsing this PC"
         )
+        # The key that opens the browser reads its first listing once, so the
+        # user can act on the rows at once.  Every later reload of another
+        # path goes to the worker and paints from the cache (V-MOD-22).
+        if self.browse_path not in self._browse_cache:
+            self._browse_cache[self.browse_path] = scan_service.browse_items(
+                self.browse_path
+            )
         self.reload()
 
     def browse_enter(self) -> bool:

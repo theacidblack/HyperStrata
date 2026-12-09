@@ -2,7 +2,8 @@
 
 This is the legacy lab look: two cells of gutter, a 12-cell label column, a
 two-cell marker and a value at cell 19.  No borders, no backgrounds.  A value
-takes the rest of the line and wraps under its own column.
+takes the rest of the line; a long one keeps both ends and elides in the middle,
+so it never wraps mid-word.  A note wraps under its own column.
 
 The marker tells the owner what the row does before Enter is pressed:
 
@@ -18,6 +19,8 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Static
+
+from hyperlab.components import ElidedValue
 
 LABEL_WIDTH = 12
 KINDS = ("info", "toggle", "action", "choice", "danger")
@@ -83,7 +86,8 @@ class KvRow(Horizontal):
         width: 1fr;
         height: auto;
         color: $on-surface;
-        text-wrap: wrap;
+        text-wrap: nowrap;
+        overflow: hidden;
     }
     KvRow .hint {
         width: 1fr;
@@ -182,7 +186,7 @@ class KvRow(Horizontal):
         )
         yield Static(self.label, classes="label", markup=False)
         # A value is literal text: a path with square brackets is not markup.
-        yield Static(self._value, classes="value", id=self._value_id, markup=False)
+        yield ElidedValue(self._value, classes="value", id=self._value_id)
         hint = Static(self._note, classes="hint", markup=False)
         hint.display = bool(str(self._note or "").strip())
         yield hint
@@ -322,16 +326,4 @@ class Section(Vertical):
         return self
 
 
-def hint_line(key: str, text: str, tail: str = ""):
-    """A gutter line whose key is bold and whose words are muted."""
-    from rich.text import Text
-
-    line = Text("  ")
-    line.append(key, style="bold")
-    line.append(" " + text)
-    if tail:
-        line.append("   " + tail, style="dim")
-    return line
-
-
-__all__ = ["KINDS", "KvRow", "LABEL_WIDTH", "Section", "hint_line", "marker_text"]
+__all__ = ["ElidedValue", "KINDS", "KvRow", "LABEL_WIDTH", "Section", "marker_text"]

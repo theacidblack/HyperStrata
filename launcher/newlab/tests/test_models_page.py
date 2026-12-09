@@ -215,6 +215,31 @@ def test_a_failed_catalog_write_is_a_failure_not_a_success(tmp_path: Path, monke
     assert models.load_rows(lab).rows == []
 
 
+def test_one_catalog_object_serves_every_step_of_an_action(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """V-MOD-05: a caller passes the catalog down instead of re-reading it."""
+    from hyperlab.services import model_rows
+
+    lab = seed(tmp_path)
+    loaded = models.load_rows(lab)
+    row = dict(loaded.rows[0])
+    calls: list[int] = []
+
+    def counted(*_args, **_kwargs):
+        calls.append(1)
+        return loaded
+
+    monkeypatch.setattr(model_rows, "load_rows", counted)
+    assert model_rows.catalog_paths(lab, loaded)
+    assert models.find_row(lab, row["id"], loaded=loaded) is not None
+    models.store_row(lab, row, loaded=loaded)
+    models.add_row(lab, {**row, "id": f"{row['id']}-copy"}, loaded=loaded)
+    picked, reason = models.launcher_from_file(lab, row["gguf"], loaded=loaded)
+    assert picked is not None and reason == ""
+    assert calls == []
+
+
 def test_the_picker_enters_and_closes_with_backspace(tmp_path: Path) -> None:
     from hyperlab.pages.models.picker import GgufPickerScreen
 
@@ -286,8 +311,8 @@ def test_the_list_keeps_the_cursor_on_screen_to_the_last_row(tmp_path: Path) -> 
         async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
             await pilot.press("2")
             await pilot.pause(0.4)
-            await pilot.press("enter")  # engage; movement keys need the page level
-            await pilot.pause(0.2)
+            # A digit opens the tab and engages it (design.md 2.3); movement
+            # keys already act on the page, so Enter would open the row.
             table = pilot.app.query_one("#models-table")
             await pilot.press("down")
             await pilot.pause(0.2)
@@ -343,7 +368,7 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
             first = page.scan(str(folder))
             await pilot.pause(0.3)
             assert first.ok
-            # Three rows landed; the loop file is refused and is still counted,
+            # Three rows landed; the llama file is refused and is still counted,
             # with its reason, in the one summary line under the list.
             assert "added 3" in first.message
             assert "1 refused" in first.message
@@ -366,8 +391,11 @@ def test_a_scan_counts_every_file_and_says_why_one_was_refused(tmp_path: Path) -
             await pilot.pause()
             summary = str(page.query_one("#models-summary").render())
             detail = str(page.query_one("#models-detail").render())
-            assert "ctx" in summary
-            assert "128K" in summary
+            # The context is a table column, so the facts line under the table
+            # never repeats it (the same rule the 40-row test asserts).
+            assert "ctx" not in summary
+            table = page.query_one("#models-table")
+            assert "128K" in str(table.get_row_at(table.cursor_row)[3])
             # A ready file says nothing in the detail: the row is the fact.
             assert detail == ""
             assert page.query_one("#models-detail").display is False
@@ -835,6 +863,22 @@ def test_the_table_shows_a_state_word_for_every_row(tmp_path: Path) -> None:
             assert words == ["file ok", "file ok"]
 
     run(check())
+
+
+def test_the_models_state_view_keeps_no_second_vocabulary() -> None:
+    from hyperlab.pages.models import state as state_view
+    from hyperlab.services import run_feed
+
+    assert not hasattr(state_view, "STATE_WORDS")
+    for word in ("ready", "reading", "missing", "no file", "not ready"):
+        assert word in run_feed.STATE_BASE, word
+    assert state_view.state_word(models.ModelState("ready")) == "file ok"
+    assert state_view.state_word(models.ModelState("not ready")) == "refused"
+    # A word the page itself does not name still resolves through run_feed.
+    assert (
+        state_view.state_role(models.ModelState("running"))
+        == run_feed.STATE_COLOUR["warn"]
+    )
 
 
 def test_a_reload_updates_the_rows_in_place(tmp_path: Path) -> None:

@@ -5,8 +5,10 @@ then ``serve/server.py --engine hyper --config ...``.  Building keeps the
 engine path: the Build screen owns setup, and a source folder picked here is
 applied to the plan before the page builds it.
 
-Keys: B build, S start, x stop (the shell key), C setup, U update, F source
-folder, L/V versions, 1-9 restore, O lab folder, M migrate, R restart.
+Keys come from ``keymap.screen_keys("engine")``: B build, S start, o tuned,
+t target, p GPU picker, i CPU picker, c/C CUDA arch, k/K toolkit, g generator,
+j jobs, e extra, f folder, F source, v pictures (a note: they are always on),
+u update, l versions, m migrate, r restart, Enter/space act on the row.
 """
 
 from __future__ import annotations
@@ -471,7 +473,7 @@ class EnginePage(LabPage):
             "row-build-folder": self.action_folder,
             "row-build-extra": self.action_extra,
             "row-build-bundle": self._toggle_bundle,
-            "row-engine-pictures": self.action_pictures,
+            "row-build-sm60": self.action_sm60,
             "row-engine-dir": self._open_build_dir,
             "row-engine-installed": self.open_versions,
             "row-engine-install": self.open_versions,
@@ -484,6 +486,19 @@ class EnginePage(LabPage):
             "Bundle on: one binary per CUDA family from the ticked lanes."
             if settings.bundle == "1"
             else "Bundle off: one family per build.",
+        )
+
+    def action_sm60(self) -> None:
+        """Cycle the experimental sm_60 build: auto, on, off."""
+        settings = build_config.next_sm60(self._settings())
+        self._save_choice(
+            settings,
+            f"sm_60 build {settings.sm60}."
+            + (
+                " A Pascal card needs CUDA 12.x."
+                if settings.sm60 == "on"
+                else ""
+            ),
         )
 
     def _open_build_dir(self) -> None:
@@ -690,11 +705,16 @@ class EnginePage(LabPage):
             else:
                 note = "Enter rebuilds"
             self.query_one("#row-build-run", KvRow).set_value(built, note)
-            target_note = (
-                "Enter switches to this PC"
-                if target.startswith("linux")
-                else "Enter switches to a Linux test build"
-            )
+            choices = build_config.target_choices(settings, host)
+            values = [value for _label, value, _why in choices]
+            current = build_config.target_value(settings)
+            index = values.index(current) if current in values else 0
+            next_label = choices[(index + 1) % len(choices)][0]
+            target_note = f"Enter: {next_label}"
+            if build_config.resolved_target(settings, host) == "linux":
+                # The WSL distro is a stored setting with no row of its own:
+                # name it where the target is chosen.
+                target_note += f" (WSL {linux_build.configured_distro(self._lab_paths())})"
             self.query_one("#row-build-target", KvRow).set_value(target, target_note)
             cost_text = (
                 "First build: about 5 min"
@@ -759,7 +779,7 @@ class EnginePage(LabPage):
                 False,
             )
         if not build.exists and not build.engine_exists:
-            return ("No engine built yet  -  Enter builds for this PC.", False)
+            return ("Engine not built yet  -  Enter builds for this PC.", False)
         if build.exists and not build.engine_exists:
             return (
                 f"Built but not installed: no engine file at "
@@ -861,10 +881,13 @@ class EnginePage(LabPage):
         banner.update(text)
         banner.display = bool(text)
 
-    def apply_settings(self, settings: build_config.BuildSettings) -> None:
+    def apply_settings(
+        self, settings: build_config.BuildSettings, *, reload: bool = True
+    ) -> None:
         self.settings = settings
         build_config.save(self._lab_paths(), settings)
-        self.reload()
+        if reload:
+            self.reload()
 
     # --- server ---------------------------------------------------------
     def _server_alive(self) -> bool:
@@ -893,11 +916,26 @@ class EnginePage(LabPage):
         if callable(note):
             note("engine")
 
-    def action_stop(self) -> None:
-        self._ask_stop()
+    def engine_block(self) -> str:
+        """The one sentence when this PC cannot build or run the engine, else empty.
 
-    def action_open_build(self) -> None:
-        self.open_build()
+        The engine is CUDA only.  A Mac runs the lab but has no engine, so
+        every engine action asks this first instead of failing later.
+        """
+        _ok, sentence = platform.engine_build(platform.host_os())
+        return sentence
+
+    def _engine_refusal(self) -> ActionResult | None:
+        """A refused engine action with the one sentence, or None when allowed."""
+        sentence = self.engine_block()
+        if not sentence:
+            return None
+        message = _sentence(sentence)
+        self._set_note(message)
+        return ActionResult(False, message)
+
+    def _refuse_engine_action(self) -> bool:
+        return self._engine_refusal() is not None
 
     def action_update(self) -> None:
         self.ask_update()
@@ -908,17 +946,11 @@ class EnginePage(LabPage):
     def action_versions(self) -> None:
         self.open_versions()
 
-    def action_open_lab_folder(self) -> None:
-        self.open_lab_folder()
-
     def action_migrate(self) -> None:
         self.ask_migrate()
 
     def action_restart(self) -> None:
         self._ask_restart()
-
-    def action_restore_index(self, index: int) -> None:
-        self.restore(index)
 
     # --- the build choices the rows name (K, G, J, E, P, C, f, v) --------
     def _settings(self) -> build_config.BuildSettings:
@@ -1051,29 +1083,31 @@ class EnginePage(LabPage):
         self._save_choice(updated, f"CUDA arch {updated.arch_text}.")
 
     def action_pictures(self) -> None:
-        """v: the picture encoder, Windows only."""
+        """v: pictures are part of every engine build; nothing to switch."""
         if plan._host_os(self._host()) != "windows":
             self._set_note(
                 "The picture encoder is Windows only; the engine builds without it."
             )
             return
-        settings = build_config.toggle_vision(self._settings())
-        self._save_choice(
-            settings,
-            "Pictures on; they build with the engine."
-            if settings.vision == "1"
-            else "Pictures off.",
+        self._set_note(
+            "Pictures are always on for an engine build on Windows; "
+            "there is no off switch."
         )
 
     def action_target(self) -> None:
-        """Enter switches between this machine and the test build; two values, no menu."""
+        """Enter cycles the real target choices for this host."""
         settings = self._settings()
-        value = build_config.target_value(settings)
-        updated = replace(settings, target="auto" if value != "auto" else "linux")
-        self._save_choice(
-            updated,
-            f"Build target {build_config.target_label(updated, self._host())}.",
+        choices = build_config.target_choices(settings, self._host())
+        values = [value for _label, value, _note in choices]
+        current = build_config.target_value(settings)
+        index = values.index(current) if current in values else 0
+        value = values[(index + 1) % len(values)]
+        label, note = next(
+            ((label, note) for label, item, note in choices if item == value),
+            (value, ""),
         )
+        updated = replace(settings, target=value)
+        self._save_choice(updated, f"Build target {label}: {note}.")
 
     def action_focus_lanes(self) -> None:
         """Enter on gpu opens the lane picker; the list is not printed inline."""
@@ -1171,6 +1205,8 @@ class EnginePage(LabPage):
 
     # --- start, stop, restart ------------------------------------------
     def _ask_build(self) -> None:
+        if self._refuse_engine_action():
+            return
         current = self.current_plan
         if current is None:
             self.reload()
@@ -1194,6 +1230,8 @@ class EnginePage(LabPage):
         self.open_build(start=True)
 
     def _ask_start(self) -> None:
+        if self._refuse_engine_action():
+            return
         body = (
             "Build the tokenizer pack if it is missing, then start "
             "serve/server.py --engine hyper on this engine? "
@@ -1208,24 +1246,6 @@ class EnginePage(LabPage):
         if not answer:
             return
         result = self.start(confirm=True, background=True)
-        if not result.ok:
-            self._set_note(_sentence(result.message))
-
-    def _ask_stop(self) -> None:
-        self.app.push_screen(
-            Dialog(
-                "Stop the model?",
-                "The server and its engine stop. The model stays on disk.",
-                confirm="Stop",
-                cancel="Cancel",
-            ),
-            self._stop_answer,
-        )
-
-    def _stop_answer(self, answer: bool | None) -> None:
-        if not answer:
-            return
-        result = self.stop()
         if not result.ok:
             self._set_note(_sentence(result.message))
 
@@ -1248,11 +1268,37 @@ class EnginePage(LabPage):
     def _restart_answer(self, answer: bool | None) -> None:
         if not answer:
             return
+        # Stop, the port wait and start are blocking: run them off the UI
+        # thread so the page keeps painting while the model restarts.
+        self._set_note("restarting the model ...")
+        try:
+            self.run_worker(
+                self._restart_work,
+                thread=True,
+                exclusive=True,
+                name="engine-restart",
+            )
+        except Exception:  # noqa: BLE001 - no running app: do it here
+            self._restart_now()
+
+    def _restart_work(self) -> None:
+        try:
+            result = self.restart(confirm=True)
+        except Exception as exc:  # noqa: BLE001 - report, never raise into a key
+            self._ui(self._set_note, _sentence(f"the restart failed: {exc}"))
+            return
+        if not result.ok:
+            self._ui(self._set_note, _sentence(result.message))
+
+    def _restart_now(self) -> None:
         result = self.restart(confirm=True)
         if not result.ok:
             self._set_note(_sentence(result.message))
 
     def build(self, confirm: bool = False, background: bool = False) -> ActionResult:
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
         if not confirm:
             return ActionResult(False, "Build was not started; it needs confirmation.")
         if self.current_plan is None:
@@ -1278,6 +1324,9 @@ class EnginePage(LabPage):
 
         ``background`` runs that path on a worker so the page keeps painting.
         """
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
         if not confirm:
             return ActionResult(False, "Start needs confirmation.")
         if not background:
@@ -1344,8 +1393,11 @@ class EnginePage(LabPage):
                 _sentence(f"port {port} is still open; the model did not restart"),
             )
         result = self.server.start(model, on_line=self._log_line)
-        self._set_note(result.message if result.ok else _sentence(result.message))
-        self.reload()
+        self._ui(
+            self._set_note,
+            result.message if result.ok else _sentence(result.message),
+        )
+        self._ui(self.reload)
         return result
 
     def _wait_for_port(self, port: int) -> bool:
@@ -1360,6 +1412,8 @@ class EnginePage(LabPage):
 
     # --- engine update --------------------------------------------------
     def ask_update(self) -> None:
+        if self._refuse_engine_action():
+            return
         self.app.push_screen(
             AskScreen(
                 "Update the engine",
@@ -1396,6 +1450,9 @@ class EnginePage(LabPage):
 
     def update_from(self, path: str | Path) -> ActionResult:
         """Resolve the path, then ask before installing or building."""
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
         if self._server_alive():
             message = "the engine is running; stop the server before an update"
             self._set_note(message)
@@ -1526,6 +1583,8 @@ class EnginePage(LabPage):
         return ActionResult(True, f"source folder {folder.name} applied", data=folder)
 
     def ask_migrate(self) -> None:
+        if self._refuse_engine_action():
+            return
         self.app.push_screen(
             AskScreen(
                 "Migrate an old lab",
@@ -1540,6 +1599,9 @@ class EnginePage(LabPage):
             self.migrate_from(value)
 
     def migrate_from(self, path: str | Path) -> ActionResult:
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
         old = find_old_lab(_clean_path(str(path)))
         if old is None:
             message = "no models.json or packs found in that folder"

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .. import catalog
-from . import discovery, models, server
+from . import discovery, models, runconfig, server
 from . import flags as flag_service
 
 STAGE_KEYS: tuple[str, ...] = (
@@ -375,6 +375,15 @@ def _runconfig_stage(
         )
     if not isinstance(path, Path):
         path = Path(str(path))
+    # A config copied from another PC still parses, but its absolute roots do
+    # not exist here.  Name that now, before the engine is started with it.
+    foreign = runconfig.foreign_root_sentence(
+        runconfig.load_run_config(path), lab
+    )
+    if foreign:
+        return StageResult(
+            "runconfig", "run config", False, _sentence(foreign), str(path)
+        )
     return StageResult(
         "runconfig",
         "run config",

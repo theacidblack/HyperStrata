@@ -565,17 +565,19 @@ def _flag_changes_nothing(row: dict[str, Any], flag_row: flag_service.Flag) -> b
     return has_mtp_block(row) and service.is_on(row, "draft")
 
 
-def cpu_pin(lab: Any) -> tuple[str, str]:
-    """The Settings CPU pin as the engine will receive it, and its provenance.
+def cpu_pin(lab: Any, row: dict[str, Any] | None = None) -> tuple[str, str]:
+    """The CPU pin this launcher runs with, and its provenance.
 
-    The pin is a global choice in Settings, not a launcher field: runconfig
-    writes it on every run.  The editor shows it, read only, so the flag is
-    visible and the place that owns it is named.
+    The pin is a global choice in Settings, not a launcher field.  A launcher
+    on ``auto`` sends no flag, and a custom launcher resolves Settings' mask at
+    write time; the row is passed through so the editor shows the same answer
+    the run config will.  The editor shows it read only, so the flag is visible
+    and the place that owns it is named.
     """
     try:
         from hyperlab.services import runconfig
 
-        pin, threads_mode = runconfig._pin(lab)
+        pin, threads_mode = runconfig._pin(lab, row)
     except Exception:  # noqa: BLE001 - a missing lab keeps the row honest
         return "off (auto)", "set in Settings on the CPU row; it applies to every launcher"
     if not pin:
@@ -634,7 +636,7 @@ def right_rows(row: dict[str, Any], lab: Any = None) -> list[FlagRow]:
         )
     cores = flag_service.flag("--cpu-cores")
     if cores is not None and flag_service.test_flag_arch(cores, arch or ""):
-        value, reason = cpu_pin(lab)
+        value, reason = cpu_pin(lab, row)
         entries.append(
             (
                 flag_group(cores.name, False),

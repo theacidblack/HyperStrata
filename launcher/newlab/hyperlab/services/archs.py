@@ -17,6 +17,32 @@ from dataclasses import dataclass, field
 ARCH_KV_ACCEPTED: tuple[str, ...] = ("q4_0", "q8_0", "fp16")
 """The KV formats the engine accepts at all.  A row may offer a subset."""
 
+SEQUENCE_CHOICES: tuple[int, ...] = (1, 2, 3, 4, 6, 8)
+"""Answers written together a launcher may ask for.
+
+One is the engine's own default and emits no flag.  A value above one becomes
+``--batch (value - 1)``: the engine counts the extra sequences, not the total.
+"""
+SEQUENCE_DEFAULT: int = 1
+
+KV_SLAB_CHOICES: tuple[int, ...] = (0, 128, 256, 512, 1024)
+"""The VRAM KV slab one runner gets, in MiB.
+
+256 is the engine's shipped default and writes no flag.  A larger slab holds
+more KV rows in VRAM; a smaller one leaves room for the expert pool.
+"""
+KV_SLAB_DEFAULT: int = 0   # 0 = auto: the engine sizes the slab from free VRAM
+
+RAM_MARGIN_CHOICES: tuple[int, ...] = (256, 512, 1024)
+"""The buffer kept free beside the expert RAM pool, in MiB.
+
+The engine sizes the pool itself (``--ram-experts-mib -2``, the lab's ``auto``)
+and leaves this much RAM unused.  512 is the shipped default; 1024 is the
+engine's own default and writes no flag.
+"""
+RAM_MARGIN_DEFAULT: int = 512
+RAM_MARGIN_ENGINE_DEFAULT: int = 1024
+
 
 @dataclass(frozen=True)
 class ArchRow:
@@ -214,6 +240,9 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         vision=True,
         preserve_thinking=True,
         gdn_mma=True,
+        # The expert RAM pool is not capped: empty means auto, so the engine sizes it
+        # from free RAM minus the ram_margin buffer (RAM_MARGIN_CHOICES).  Owner order
+        # 2026-12-09 keeps the conductor, which only needs a pool above zero.
         ram_experts="",
         tail_skip="2",
         # Adaptive, per docs/ENGINE.md and RAW/plan/expert-cache-2026-12-03/PASS2.md.  The 2026-12-04 lab
@@ -239,16 +268,16 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         # A wide window costs about what a narrow one costs and returns more tokens a pass.
         window="8",
         ngram=True,
-        ngram_guesses="7",
+        ngram_guesses="auto",
         ngram_match="2",
         draft_on=False,
         mtp_ready=True,
-        mtp_guesses="2",
+        mtp_guesses="auto",
         guess=((r"(?i)qwen4", "qwen4"),),
         blurbs={
             "qwen4": (
                 ": Qwen4 35B A3B, hybrid GDN/attention; "
-                "its own MTP block drafts two tokens a round"
+                "its own MTP block picks one to seven guesses a pass"
             ),
         },
         match_words=("qwen4",),
@@ -286,6 +315,12 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
 )
 
 FAMILY_NAMES: tuple[str, ...] = tuple(row.family for row in ARCH_TABLE)
+
+# A lane is PROVEN only where a run was recorded.  dev/AGENTS.md: the build and
+# a run are proven on this rig for 86, on Windows x64 and Linux x64.  The page
+# reads this set instead of hardcoding one lane, so a new proven lane is one row
+# here and nowhere else.
+PROVEN_LANES: tuple[str, ...] = ("86",)
 
 
 def arch_table() -> tuple[ArchRow, ...]:
@@ -414,9 +449,12 @@ def refused_note(arch: str) -> str:
         if arch in row.refused:
             return row.refused_note
     if arch and not is_known_arch(arch):
+        # The family list is the registry's, never a literal: a family added to
+        # ARCH_TABLE is named here at once (Qwen4 was once left out).
+        families = list_text([row.name for row in ARCH_TABLE])
         return (
             f"{arch} is not one of the supported families "
-            "(Qwen3.6, Flint, Inkling 2); this engine will not load it"
+            f"({families}); this engine will not load it"
         )
     return ""
 
@@ -485,6 +523,14 @@ __all__ = [
     "ARCH_TABLE",
     "ArchRow",
     "FAMILY_NAMES",
+    "KV_SLAB_CHOICES",
+    "KV_SLAB_DEFAULT",
+    "PROVEN_LANES",
+    "RAM_MARGIN_CHOICES",
+    "RAM_MARGIN_DEFAULT",
+    "RAM_MARGIN_ENGINE_DEFAULT",
+    "SEQUENCE_CHOICES",
+    "SEQUENCE_DEFAULT",
     "arch_flag_name",
     "arch_row",
     "arch_table",

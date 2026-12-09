@@ -84,9 +84,9 @@ class HyperLab(
         Binding("enter", "nav_open", "Open", show=False),
         # Space is a page key (tick a toggle), never a second Enter.
         Binding("w", "cursor_up", "Up", show=False),
-        Binding("s", "cursor_down", "Down", show=False),
+        Binding("s", "cursor_down_only", "Down", show=False),
         Binding("up", "cursor_up", "Up", show=False),
-        Binding("down", "cursor_down", "Down", show=False),
+        Binding("down", "down", "Down", show=False),
         Binding("pageup", "page_up", "Page up", show=False),
         Binding("pagedown", "page_down", "Page down", show=False),
         Binding("home", "cursor_home", "First", show=False),
@@ -155,6 +155,9 @@ class HyperLab(
         self._lane_state = None
         self.lane = ExecutionLane(on_change=self._lane_changed)
         self.selection_hint = ""
+        # Which page of a long footer key map is shown; PgUp/PgDn roll it.
+        self._footer_offset = 0
+        self._footer_pairs_cache: object = None
         self._leave_engine_running = False
         # Always register: _stop_on_exit reads keep_running at close time, so a
         # setting turned on or off during the session is honoured either way.

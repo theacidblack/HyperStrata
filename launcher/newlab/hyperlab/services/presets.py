@@ -27,6 +27,16 @@ _PRESET_FIELDS: tuple[str, ...] = (
     "preserve_thinking",
     "batch",
     "window",
+    "sequences",
+    "kv_slab",
+    "draft",
+    "draft_vocab",
+    "mtp",
+    "mtp_guesses",
+    "ngram",
+    "ngram_guesses",
+    "ngram_match",
+    "idx_kv",
     "tail_skip",
     "swaps",
     "expert_policy",
@@ -44,6 +54,14 @@ _PRESET_FIELDS: tuple[str, ...] = (
     "pin",
     "ram_experts",
     "vram_reserve",
+    # The arch environment rows a preset may carry.  They reach the run config's env, never argv.
+    "HYPER_AUTOTUNE_EXPERTS",
+    "HYPER_KV_HOST",
+    "HYPER_BRAIN",
+    "HYPER_SCHEDULE",
+    "HYPER_EXPERT_PREFETCH",
+    "HYPER_EXPERT_PREFETCH_SLOTS",
+    "--ple-cache-mb",
     "phase_prefill",
     "phase_decode",
     "extra",
@@ -149,7 +167,13 @@ def arch_template(lab: Any = None, arch: str = "") -> dict[str, Any] | None:
 
 def preset_fields_from_model(row: dict[str, Any]) -> dict[str, Any]:
     """The tuning a launcher carries now, in the same shape presets.json uses."""
-    return {key: row.get(key, "") for key in _PRESET_FIELDS}
+    out = {key: row.get(key, "") for key in _PRESET_FIELDS}
+    # The env rows and the arch flags live in the row's args map, not on top.
+    mapping = args.convert_args_to_map(row) or {}
+    for key in _PRESET_FIELDS:
+        if key.startswith("--") or key.startswith("HYPER_"):
+            out[key] = mapping.get(key, "")
+    return out
 
 
 def apply_preset(row: dict[str, Any], preset: dict[str, Any] | None) -> None:
@@ -194,6 +218,30 @@ def apply_preset(row: dict[str, Any], preset: dict[str, Any] | None) -> None:
     for name, field in (("--kv-whole", "kv_whole"), ("--kv-rotate", "kv_rotate")):
         if row.get(field) is not None:
             mapping[name] = "on" if args.row_on(row.get(field)) else "off"
+    # A preset may also carry the arch environment rows and the arch flags the
+    # map owns by name (--ple-cache-mb and its kind).  They are not in
+    # ARG_FIELD_PAIRS: an env row never reaches argv, and an arch flag is set by
+    # name, so both are copied from the preset's own keys here.  An empty value
+    # clears the row, which is how an owner runs the control arm.
+    from . import flags as flag_service
+
+    for key, value in fields.items():
+        text = "" if value is None else str(value).strip()
+        flag_row = flag_service.flag(key)
+        if flag_row is not None and flag_row.env:
+            if text == "-":
+                text = ""
+            if text:
+                mapping[key] = text
+            else:
+                mapping.pop(key, None)
+        elif key.startswith("--"):
+            if text == "-":
+                text = ""
+            if text:
+                mapping[key] = text
+            else:
+                mapping.pop(key, None)
     row["extra"] = args.merge_extra_to_args(row, mapping)
     args.apply_caps(row, mapping)
     args.set_model_args(row, mapping)

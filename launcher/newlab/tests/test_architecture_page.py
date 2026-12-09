@@ -364,7 +364,10 @@ def test_dates_use_one_format_and_counts_have_no_separators(tmp_path: Path) -> N
     page.reload()
     facts = page.facts()
     assert facts["native ctx"] == "131072"
-    assert "," not in facts["routing"]
+    # No thousands separator inside a count.  The comma between the two
+    # clauses is grammar, so it is not banned (RAW/plan/lab-ux/DESIGN.md:
+    # "No thousands separators in tables").
+    assert not re.search(r"\d,\d", facts["routing"]), facts["routing"]
     modified = {row.label: row.value for row in page.architecture().file_rows}["modified"]
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", modified), modified
 
@@ -722,3 +725,19 @@ def test_a_long_label_is_cut_to_its_column_not_a_crash(tmp_path: Path) -> None:
     assert len(fitted) <= LABEL_WIDTH, fitted
     assert "\u2026" in fitted
     assert _fit("context", LABEL_WIDTH) == "context"
+
+
+def test_family_list_and_proven_lanes_come_from_the_registry(monkeypatch) -> None:
+    """V-ARCH-01/02: no literal family list, no hardcoded proven lane."""
+    from hyperlab.pages.architecture import facts
+    from hyperlab.services import archs
+
+    note = archs.refused_note("llama")
+    for row in archs.arch_table():
+        assert row.name in note, row.name
+
+    assert facts.verification("windows", archs.PROVEN_LANES[0])[0] == "PROVEN"
+    # Move the registry and the verdict follows it, so lane 86 is not a literal.
+    monkeypatch.setattr(archs, "PROVEN_LANES", ("89",))
+    assert facts.verification("windows", "89")[0] == "PROVEN"
+    assert facts.verification("windows", "86")[0] != "PROVEN"

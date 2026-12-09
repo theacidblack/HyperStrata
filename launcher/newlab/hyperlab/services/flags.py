@@ -184,14 +184,18 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        help="a file of the same model to take that block from"),
     _f("--mtp", "switch", "MTP", default="on", field="mtp",
        help="use the model's own MTP block as a drafter"),
-    _f("--mtp-guesses", "number", "MTP", default="3", field="mtp_guesses", step=1,
-       help="tokens the active block guesses each round"),
+    _f("--mtp-guesses", "number", "MTP", default="auto", field="mtp_guesses", step=1,
+       minimum=0, maximum=7,
+       help="tokens the block guesses each round: auto picks 1 to 7 every pass from the measured "
+            "keep rate (the gearbox); a number pins it; 0 is off"),
     _f("--draft-vocab", "number", "MTP", default="131072", step=4096,
        help="the block guesses among the vocabulary's first N (0 = all)"),
     _f("--ngram", "switch", "NGRAM", default="on", field="ngram",
        help="use the suffix or n-gram lookup drafter"),
-    _f("--ngram-guesses", "number", "NGRAM", default="7", field="ngram_guesses", step=1,
-       help="tokens the n-gram drafter guesses each round"),
+    _f("--ngram-guesses", "number", "NGRAM", default="auto", field="ngram_guesses", step=1,
+       minimum=0, maximum=7,
+       help="tokens the n-gram drafter fills each round: auto picks 1 to 7 every pass; a number "
+            "pins it; 0 is off"),
     _f("--ngram-match", "number", "NGRAM", default="3", field="ngram_match", step=1,
        help="shortest repeat the n-gram drafter trusts (0 = never)"),
     _f("--no-graphs", "switch", "DECODE", default="off",
@@ -269,9 +273,9 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        minimum=0, maximum=512,
        help="Qwen4: QSA blocks the indexer selects each layer; 0-512, 0 keeps the "
             "engine's default and 512 is the selection buffer's maximum"),
-    _f("--idx-kv", "text", "QWEN4", arch_flags=True, default="f16", field="idx_kv",
-       help="Qwen4: the QSA indexer cache storage, f16 (default, the only verified value), "
-            "q8_0 or q4_0; both smaller formats degrade the model (it loops on tool calls)"),
+    _f("--idx-kv", "text", "QWEN4", arch_flags=True, default="q4_0", field="idx_kv",
+       help="Qwen4: the QSA indexer cache storage: q4_0 (the default), q8_0 or f16; every "
+            "format is accepted, q8_0 and f16 cost more VRAM"),
 
     _f("--temperature", "number", "SAMPLING", default="greedy", field="temp", float_=True, step=0.05,
        help="sampling temperature for --tokens"),
@@ -318,12 +322,87 @@ ENV_REGISTRY: tuple[Flag, ...] = (
        help="print one expert-policy line per request: hit rate, staging, cost, swaps"),
     _f("HYPER_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
        help="also report card-routed experts to the policy; off, only when all experts are in VRAM"),
+    _f("HYPER_EXPERT_CACHE", "text", "ENVIRONMENT", default="unset", env=True,
+       help="v2 takes the second-generation cache (unset is v1); inside it "
+            "HYPER_EXPERT_CACHE_LAYER, HYPER_EXPERT_CACHE_CONTEXT and HYPER_EXPERT_CACHE_PARTNER "
+            "=0 each turn one predictor off"),
+    _f("HYPER_EXPERT_ADMIT", "text", "ENVIRONMENT", default="unset", env=True,
+       help="inside v2, admission is an expected-value decision in the engine's measured "
+            "units (unset keeps the margin)"),
+    _f("HYPER_EXPERT_PREFETCH", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="inside v2, predicted copies go through a fixed pool of pinned buffers, each with "
+            "its own copy stream (default off)"),
+    _f("HYPER_EXPERT_PREFETCH_SLOTS", "number", "ENVIRONMENT", default="unset", env=True, step=1,
+       minimum=1, maximum=8,
+       help="the prefetch pool's size (default 4, at most 8)"),
+    _f("HYPER_SPEC_FIXED", "switch", "ENVIRONMENT", default="unset", env=True,
+       help="make every speculative decision independent of measured time: every guess the "
+            "window allows is taken, for a repeatable answer"),
     _f("HYPER_QWEN4_PLE", "switch", "ENVIRONMENT", default="on", env=True,
        arch_flags=True, row_set=True,
        help="Qwen4: the per-layer embedding table; off runs block 1 without it (an A/B rollback)"),
     _f("HYPER_QWEN4_QSA", "number", "ENVIRONMENT", default="1", env=True,
        arch_flags=True, row_set=True, step=1, minimum=0, maximum=3,
        help="Qwen4: the QSA indexer: 0 off, 1 sparse above 2048 tokens, 2 mask at any length, 3 mask kernel with dense selection"),
+    # The tuning arms.  Each is automatic and on where it has won; setting =0 runs its
+    # control.  TUNING.md is the list: no flag makes the engine fast.
+    _f("HYPER_QWEN4_TAIL_FUSE", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: the layer tail's write-back and the next block's grouped norm in one launch"),
+    _f("HYPER_QWEN4_HC_FUSED", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: the fused hyper-connection read; 0 restores the five separate calls"),
+    _f("HYPER_QWEN4_SELECT_CAPTURE", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: one-CTA-per-row selector inside a captured graph"),
+    _f("HYPER_QWEN4_HEAD_TILE", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: one output row a block for the layer head"),
+    _f("HYPER_QWEN4_ADAPT_WINDOW", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: the draft window follows the measured keep rate; 0 fixes it"),
+    _f("HYPER_QWEN4_GRAPH_PRUNE", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: drop a captured graph exec the row band stops reaching"),
+    _f("HYPER_QWEN4_GRAPH_LOG", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: print one line a captured graph exec (new, replay, prune)"),
+    _f("HYPER_QWEN4_IDX_TC", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: score the indexer through tensor cores; 0 is the plain-dot control"),
+    _f("HYPER_QWEN4_ACTIVATION", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: build the activation signature the brain reads; 0 is the control"),
+    _f("HYPER_QWEN4_MTP_QSA", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: the MTP drafter's row selects through QSA; 0 keeps it dense"),
+    _f("HYPER_QWEN4_IDX_ROTATE", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: rotate the indexer keys by Hadamard for q4_0; 0 is the control"),
+    _f("HYPER_QWEN4_IDX_TIER", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: raw indexer keys in the host tier; 0 keeps them in VRAM"),
+    _f("HYPER_AUTOTUNE_EXPERTS", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="Qwen4: size the expert cache from the probe; 0 is the pre-autotune sizing, which keeps the KV in VRAM"),
+    _f("HYPER_PLE_WARM_ROWS", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: PLE rows filled only by the compute gather"),
+    _f("HYPER_EXPERT_OVERLAP", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: overlap an expert's copy with the CPU serve of another"),
+    _f("HYPER_EXPERT_LAYER_COMPLETE", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",),
+       help="Qwen4: admit a whole layer or none of it, so no shrink takes a piece"),
+    _f("HYPER_KV_HOST", "switch", "ENVIRONMENT", default="auto", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="Qwen4: let the solver keep the KV in the host tier; 0 forces the VRAM-only KV"),
+    _f("HYPER_BRAIN", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="Qwen4: the conductor drives the expert predictor; it needs --ram-experts-mib above 0"),
+    _f("HYPER_SCHEDULE", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="Qwen4: the transfer scheduler times each layer's moves and reorders them"),
     _f("HYPER_SSM_A_SIGN", "text", "ENVIRONMENT", default="unset", env=True,
        arch_flags=True, row_set=True,
        help="Qwen3.6: normal or flipped, when the file's Mamba A sign disagrees with the arch's convention"),
@@ -371,6 +450,22 @@ FIELD_FLAG_MAP: dict[str, str] = {
     "phase_prefill": PHASE_SWAP,
     "phase_decode": PHASE_SWAP,
 }
+
+
+def _reverse_field_map() -> dict[str, str]:
+    """One flag -> the field that edits it, first field wins.
+
+    Two fields can drive one flag (the phase-swap pair); the first one in
+    ``FIELD_FLAG_MAP`` is the canonical editor row for it.
+    """
+    out: dict[str, str] = {}
+    for field_name, flag_name in FIELD_FLAG_MAP.items():
+        out.setdefault(flag_name, field_name)
+    return out
+
+
+#: The only reverse map.  The editor panels read this; none keeps its own.
+FLAG_FIELD_MAP: dict[str, str] = _reverse_field_map()
 
 MTP_ONLY: tuple[str, ...] = ("--mtp", "--draft-vocab", "--draft-model", "--batch-mtp")
 
@@ -606,6 +701,10 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
         args_service.set_model_arg_value(row, flag_row.name, pick)
         return True, ""
     if flag_row.kind == "number":
+        # A depth switch the engine also picks for itself: "auto" is a value, not a number.
+        if flag_row.name in ("--threads", "--mtp-guesses", "--ngram-guesses") and str(value).strip().lower() == "auto":
+            args_service.set_model_arg_value(row, flag_row.name, "auto")
+            return True, ""
         try:
             number = float(value)
         except (TypeError, ValueError):
@@ -735,6 +834,7 @@ __all__ = [
     "BOOLEAN_FLAGS",
     "ENV_REGISTRY",
     "FIELD_FLAG_MAP",
+    "FLAG_FIELD_MAP",
     "FLAG_REGISTRY",
     "Flag",
     "KV_ROTATE",

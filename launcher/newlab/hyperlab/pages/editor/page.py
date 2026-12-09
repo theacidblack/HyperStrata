@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import Static
+from textual.worker import WorkerState
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
@@ -269,12 +272,13 @@ class EditorPage(LabPage):
         return self._panel().cursor_end()
 
     def selection_hint(self) -> str:
-        """Nothing to repeat: the page's own line carries a cut value whole.
+        """The full value under the cursor, only when its cell cuts it.
 
-        The shell's one row is left for the scroll position, which is the only
-        fact the list cannot show.
+        A short value is already whole in its cell, so the shell's one row stays
+        empty and can carry the scroll position.  A cut path or number is the
+        fact only this row can hold.
         """
-        return ""
+        return self._value_line()
 
     def action_cursor_up_local(self) -> None:
         self.move_cursor(-1)
@@ -666,16 +670,84 @@ class EditorPage(LabPage):
     def _save(self, message: str | None = None) -> bool:
         if self.model_row is None:
             return False
-        result = service.save_editor(self._lab(), self.model_row)
+        from hyperlab.services import runconfig
+
+        lab = self._lab()
+        engine = getattr(lab, "engine_file", None)
+        probe_ready = (
+            engine is None
+            or not Path(engine).is_file()
+            or runconfig.engine_probe_ready(engine)
+        )
+        # Save first.  An uncached engine probe can take seconds, so it runs on
+        # a worker after the row and its config are on disk.
+        result = service.save_editor(lab, self.model_row, probe=probe_ready)
         if not result.ok:
             self.notify(result.errors[0])
             self._show_status("not saved: " + "; ".join(result.errors[:3]))
             return False
-        self.model_row = service.find_row(self._lab(), str(self.model_row.get("id") or ""))
+        self.model_row = service.find_row(lab, str(self.model_row.get("id") or ""))
         self._saved_fp = self._fingerprint(self.model_row)
         self.notify(message or result.message)
         self.reload()
+        if not probe_ready and self.model_row is not None:
+            self._probe_after_save(dict(self.model_row))
         return True
+
+    def _probe_after_save(self, row: dict) -> None:
+        """Ask the engine for --help off the UI thread, then rewrite the config.
+
+        The saved config is already valid; this only refines it against the
+        engine's own flag list and reports what the probe said.
+        """
+        lab = self._lab()
+        engine = getattr(lab, "engine_file", None)
+        if engine is None or not Path(engine).is_file():
+            return
+
+        def work():
+            from hyperlab.services import runconfig
+
+            options = runconfig.probe_engine_options(engine)
+            notes: list[str] = []
+            try:
+                runconfig.write_run_config(lab, dict(row), notes=notes)
+            except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
+                return options, [str(exc)]
+            return options, notes
+
+        try:
+            self.run_worker(
+                work,
+                thread=True,
+                name="editor-probe",
+                group="editor-probe",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - a bare page has no worker
+            pass
+
+    def on_worker_state_changed(self, event) -> None:  # noqa: ANN001 - Textual event
+        if str(getattr(event.worker, "name", "")) != "editor-probe":
+            return
+        if event.state is WorkerState.SUCCESS and event.worker.result is not None:
+            options, notes = event.worker.result
+            if options is None:
+                text = (
+                    "the engine did not answer --help; the saved config keeps "
+                    "its flags"
+                )
+            else:
+                text = (
+                    "the engine answered --help; the run config was checked "
+                    f"against its {len(options)} options"
+                )
+            if notes:
+                text = f"{text}. " + "; ".join(notes)
+            self.notify(text)
+        elif event.state is WorkerState.ERROR:
+            self.notify(f"the engine probe did not run: {event.worker.error}")
 
     def action_save(self) -> ActionResult:
         ok = self._save()
@@ -726,10 +798,10 @@ class EditorPage(LabPage):
     def action_copy(self) -> None:
         if self.model_row is None:
             return
-        from hyperlab.pages.models.page import ModelsPage
-
         try:
-            page = self.app.query_one("#page-models", ModelsPage)
+            # Ask the mounted page by its id; importing another page would be a
+            # layering violation, and the Models page is the owner of a row.
+            page = self.app.query_one("#page-models")
         except Exception:  # noqa: BLE001 - the editor needs the Models page
             page = None
         if page is not None and page.is_running(self.model_row):
@@ -749,9 +821,7 @@ class EditorPage(LabPage):
     def _copy_answer(self, name: str | None) -> None:
         if not name or self.model_row is None:
             return
-        from hyperlab.pages.models.page import ModelsPage
-
-        page = self.app.query_one("#page-models", ModelsPage)
+        page = self.app.query_one("#page-models")
         result = page.copy(self.model_row, name)
         if not result.ok:
             self.notify(result.message)
@@ -820,9 +890,7 @@ class EditorPage(LabPage):
         if not answer or self.model_row is None:
             return
         model_id = str(self.model_row.get("id") or "")
-        from hyperlab.pages.models.page import ModelsPage
-
-        page = self.app.query_one("#page-models", ModelsPage)
+        page = self.app.query_one("#page-models")
         if page.is_running(self.model_row):
             self.notify(f"stop {self.model_row.get('name')} first: it is running")
             return

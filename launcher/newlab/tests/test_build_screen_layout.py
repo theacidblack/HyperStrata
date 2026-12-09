@@ -181,6 +181,16 @@ class _FailingRunner(FakeRunner):
         return super().run(command, on_line, cwd=cwd, env=env)
 
 
+class _RaisingRunner(FakeRunner):
+    """Configure raises instead of returning a code; every other command works."""
+
+    def run(self, command, on_line=None, cwd=None, env=None) -> int:
+        text = " ".join(str(part) for part in command)
+        if "cmake" in text and "-S" in text:
+            raise OSError("the compiler vanished")
+        return super().run(command, on_line, cwd=cwd, env=env)
+
+
 def test_a_reopened_build_screen_cannot_start_a_second_build(fake_world) -> None:
     """Esc then Enter started a second cmake in the same folder.
 
@@ -255,6 +265,44 @@ def test_a_failed_build_puts_its_reason_on_the_screen(fake_world) -> None:
             text = "\n".join(str(line) for line in log.lines)
             assert "[error] configure failed" in text.lower()
             assert page.build_running is False, "the page must not stay running"
+
+    asyncio.run(check())
+
+
+def test_a_raised_build_does_not_leave_the_page_building(fake_world) -> None:
+    """An exception in the worker used to leave the page on BUILDING forever.
+
+    The worker had only ``finally`` to clear its own flag, so ``_build_state``
+    stayed "running" and every later build was refused until the lab restarted.
+    """
+    from textual.widgets import RichLog
+
+    async def check() -> None:
+        page = EnginePage(server=None, id="page-engine", classes="page")
+        app = PageApp(page, fake_world)
+        app.current_page = "engine"
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            page.host = fake_host()
+            page.settings = build_config.BuildSettings(
+                lanes=(86,), toolkit="13.3", floor="auto", dir="build-hyper", jobs="6"
+            )
+            page.runner = _RaisingRunner()
+            page.reload()
+            page.open_build()
+            await pilot.pause()
+            screen = app.screen
+            screen.action_build()
+            for _ in range(200):
+                if page._build_state != "running":
+                    break
+                await pilot.pause(0.01)
+            assert page._build_state == "failed"
+            assert page.build_running is False
+            assert screen.progress.failed is True
+            log = screen.query_one("#build-log-screen", RichLog)
+            text = "\n".join(str(line) for line in log.lines)
+            assert "compiler vanished" in text.lower()
 
     asyncio.run(check())
 

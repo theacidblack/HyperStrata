@@ -527,9 +527,14 @@ class ModelsPage(LabPage):
             self.notify(result.message)
 
     def create_from_file(self, path: str) -> ActionResult:
-        """Create one complete launcher from a GGUF file, no form to fill."""
+        """Create one complete launcher from a GGUF file, no form to fill.
+
+        One catalog object is read here and handed to every step of the action
+        (build the row, find a blank row, write it), so the file is read once.
+        """
         lab = self._lab()
-        row, reason = service.launcher_from_file(lab, path)
+        loaded = service.load_rows(lab)
+        row, reason = service.launcher_from_file(lab, path, loaded=loaded)
         if row is None:
             return ActionResult(False, reason)
         # The user picked this file on purpose: its own context limit is the
@@ -541,7 +546,7 @@ class ModelsPage(LabPage):
             from hyperlab.services import args as args_service
 
             args_service.set_model_arg_value(row, "--max-context", str(value))
-        rows = service.load_rows(lab).rows
+        rows = loaded.rows
         blank = next(
             (
                 item
@@ -554,7 +559,11 @@ class ModelsPage(LabPage):
         if blank is not None:
             row["id"] = str(blank.get("id") or row.get("id") or "")
         try:
-            result = service.add_row(lab, row) if blank is None else service.store_row(lab, row)
+            result = (
+                service.add_row(lab, row, loaded=loaded)
+                if blank is None
+                else service.store_row(lab, row, loaded=loaded)
+            )
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
             self.reload()
             return ActionResult(False, str(exc))
@@ -633,14 +642,16 @@ class ModelsPage(LabPage):
             self.notify(result.message)
 
     def remove(self, id: str) -> ActionResult:  # noqa: A002 - the contract names it id
-        row = service.find_row(self._lab(), id)
+        lab = self._lab()
+        loaded = service.load_rows(lab)
+        row = service.find_row(lab, id, loaded=loaded)
         if self.is_running(row):
-            pid = running_model_pid(self._lab())
+            pid = running_model_pid(lab)
             where = f" (pid {pid})" if pid else ""
             message = f"stop {row.get('name') if row else id} first: it is running{where}"
             self.notify(message)
             return ActionResult(False, message)
-        removed, error = service.remove_row_result(self._lab(), id)
+        removed, error = service.remove_row_result(lab, id, loaded=loaded)
         self.reload()
         if error:
             return ActionResult(False, error)
@@ -708,12 +719,13 @@ class ModelsPage(LabPage):
         if self.is_running(row):
             return ActionResult(False, "stop it first: the launcher is running")
         lab = self._lab()
-        rows = service.load_rows(lab).rows
+        loaded = service.load_rows(lab)
+        rows = loaded.rows
         taken = [str(item.get("id") or "") for item in rows]
         taken += [str(item.get("name") or "") for item in rows]
         copy = service.copy_row(row, name, taken)
         try:
-            result = service.add_row(lab, copy)
+            result = service.add_row(lab, copy, loaded=loaded)
         except Exception as exc:  # noqa: BLE001 - one sentence, no traceback
             self.reload()
             return ActionResult(False, str(exc))

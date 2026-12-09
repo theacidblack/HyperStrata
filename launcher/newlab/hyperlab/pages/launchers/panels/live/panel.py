@@ -79,6 +79,8 @@ class LivePanel(Vertical):
         self.compact = False
         # (path, mtime, last profile line): a log is read once, not per tick.
         self._last_run_cache: tuple[str, float, str] | None = None
+        #: The page's already-read profile line; None means read it here.
+        self._profile_text: str | None = None
         # The last frame: an unchanged tick repaints nothing.
         self._painted: tuple[str, str] | None = None
 
@@ -97,8 +99,12 @@ class LivePanel(Vertical):
         logs_dir: Path | None = None,
         elapsed: str = "",
         row: LauncherRow | None = None,
+        profile_text: str | None = None,
     ) -> None:
         self.reading = reading
+        # The page's tick reads the log on a worker and hands the one line in.
+        # None means an explicit reload: only then may this panel read a file.
+        self._profile_text = profile_text
         self.snapshot = snapshot
         self.history = tuple(history)
         if heat is not None:
@@ -189,6 +195,9 @@ class LivePanel(Vertical):
         return lines
 
     def _last_run_text(self, model: dict) -> str:
+        if self._profile_text is not None:
+            # The tick's worker already read the log; paint its cache.
+            return self._profile_text or "no profile line yet"
         folder = self.logs_dir
         if folder is None:
             try:

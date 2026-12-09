@@ -106,8 +106,11 @@ def test_scan_adds_supported_families_only_and_persists(tmp_path: Path) -> None:
     result = models.scan_folder(lab, str(models_dir))
 
     names = sorted(Path(row["gguf"]).name for row in result.added)
+    # Owner rule 2026-12-07: every variant of a family runs, so the 24-layer
+    # loop file is accepted beside the 48-slot Inkling file.
     assert names == [
         "Flint-40B-A2.5B-UD-Q4_K_XL.gguf",
+        "Inkling-2-Mini-24L.gguf",
         "Inkling-2-Mini-UD-Q4_K_M.gguf",
         "Qwen3.6-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
         "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
@@ -115,7 +118,7 @@ def test_scan_adds_supported_families_only_and_persists(tmp_path: Path) -> None:
     assert result.unreadable == 0
     assert not (tmp_path / "repo-models.json").exists()
     saved = json.loads(lab.runtime_models_file.read_text(encoding="utf-8"))
-    assert len(saved["models"]) == 4
+    assert len(saved["models"]) == 5
     qwen = next(
         row
         for row in saved["models"]
@@ -148,9 +151,8 @@ def test_states_ready_missing_no_file_not_ready(tmp_path: Path) -> None:
     ]
     write_models(lab, rows)
     loaded = models.load_rows(lab).rows
-    # The 24-layer loop file is refused at import (folder scan, picker, auto
-    # launcher), not at readiness: an existing row is the same Inkling 2 family
-    # in its loop layout and runs, so its state is ready with no reason.
+    # Owner rule 2026-12-07: the 24-layer loop file is the same Inkling 2
+    # family in its loop layout and runs; readiness has no variant gate.
     assert [models.model_state(row).word for row in loaded] == [
         "ready",
         "missing",
@@ -425,7 +427,8 @@ def test_gguf_picker_filters_and_refuses_a_refused_arch(tmp_path: Path, monkeypa
     names = {item.name for item in files}
     assert {"Qwen-Q4.gguf", "Flint-Q4.gguf", "Inkling-2-Mini-24L.gguf", "Other-7B.gguf"} <= names
     loop_file = next(item for item in files if item.name == "Inkling-2-Mini-24L.gguf")
-    assert not loop_file.ok and "24-layer" in loop_file.reason
+    # Owner rule 2026-12-07: both Inkling layouts are accepted launchers.
+    assert loop_file.ok and loop_file.reason == ""
     other = next(item for item in files if item.name == "Other-7B.gguf")
     assert not other.ok and "four families" in other.reason
     assert next(item for item in files if item.name == "Flint-Q4.gguf").family == "flint"
@@ -452,13 +455,13 @@ def test_gguf_picker_filters_and_refuses_a_refused_arch(tmp_path: Path, monkeypa
             await pilot.pause()
             assert screen.filter_key == "qwen36"
             assert all(item.family == "qwen36" for item in screen.shown)
-            # A refused row cannot be added.
-            screen.shown = [loop_file]
+            # A file outside the four families cannot be added.
+            screen.shown = [other]
             screen.action_use()
             await pilot.pause()
             assert pilot.app.screen is screen
             # A typed path runs the same gate.
-            screen._typed_answer(str(loop))
+            screen._typed_answer(other.path)
             await pilot.pause()
             assert pilot.app.screen is screen
             screen._typed_answer(str(folder / "Flint-Q4.gguf"))
@@ -521,12 +524,21 @@ def test_auto_launchers_count_and_no_overwrite(tmp_path: Path) -> None:
     write_gguf(folder / "Flint-Q4.gguf", "flint")
     (lab.lab_home / "folders.txt").write_text(str(folder), encoding="utf-8")
     before = {row["gguf"]: dict(row) for row in models.load_rows(lab).rows}
-    assert len(before) == 1
-    name_before = next(iter(before.values()))["name"]
+    # Owner rule 2026-12-07: the Qwen file and the 24-layer Inkling file both
+    # became launchers in the first scan.
+    assert len(before) == 2
+    # Pick the row by identity, never by list position: three rows can be in
+    # the catalog, and the one this test means is the Qwen file.
+    qwen_before = next(
+        row for row in before.values() if str(row["gguf"]).endswith("Qwen-Q4.gguf")
+    )
+    name_before = qwen_before["name"]
+    args_before = dict(qwen_before.get("args") or {})
 
     made, skipped = models.auto_launchers(lab)
     assert [Path(row["gguf"]).name for row in made] == ["Flint-Q4.gguf"]
-    assert any("24-layer" in reason for reason in skipped)
+    # Owner rule 2026-12-07: the 24-layer loop file is a launcher, not a skip.
+    assert not any("24-layer" in reason for reason in skipped)
     assert made[0].get("args"), "the args layer fills the new launcher"
 
     async def check() -> None:
@@ -537,12 +549,13 @@ def test_auto_launchers_count_and_no_overwrite(tmp_path: Path) -> None:
             result = page.add_auto()
             assert result.ok and "1 launcher" in result.message
             rows = models.load_rows(lab).rows
-            assert len(rows) == 2
+            assert len(rows) == 3
             kept = next(row for row in rows if str(row.get("gguf")).endswith("Qwen-Q4.gguf"))
             assert kept["name"] == name_before
+            assert dict(kept.get("args") or {}) == args_before
             again = page.add_auto()
             assert again.ok is False
-            assert len(models.load_rows(lab).rows) == 2
+            assert len(models.load_rows(lab).rows) == 3
 
     asyncio.run(check())
 
@@ -592,31 +605,7 @@ def test_editor_flag_row_clears_applies_and_shows_its_sentence(tmp_path: Path) -
     asyncio.run(check())
 
 
-def test_kv_note_narrows_to_the_family_and_reads_the_lane(tmp_path: Path) -> None:
-    from hyperlab.pages.editor.panels.editor_fields import panel as fields_panel
-
-    lab = make_lab(tmp_path)
-    lab.build_file.parent.mkdir(parents=True, exist_ok=True)
-    lab.build_file.write_text(json.dumps({"lane": "61"}), encoding="utf-8")
-    qwen = write_gguf(tmp_path / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
-    ink = write_gguf(tmp_path / "Inkling-Q4.gguf", "inkling2")
-    qwen_row = row_for(lab, qwen)
-    ink_row = row_for(lab, ink)
-
-    assert fields_panel.kv_formats_for(ink_row) == ("q4_0",)
-    assert fields_panel.kv_formats_for(qwen_row) == ("q4_0", "q8_0", "fp16")
-    ink_text = fields_panel.kv_note_text(ink_row, lab)
-    assert ink_text.split(";")[0] == "accepts q4_0"
-    assert "q8_0" in fields_panel.kv_note_text(qwen_row, lab)
-    # Lane 61 has cache advice for q4_0.
-    assert "q8_0" in fields_panel.kv_lane_note(qwen_row, lab)
-    cell = fields_panel.kv_cell(qwen_row, lab, width=20)
-    assert len(cell) <= 20
-
-
 def test_editor_labels_and_pathyper_shorten_in_the_middle(tmp_path: Path) -> None:
-    from hyperlab.pages.editor.panels.editor_fields import panel as fields_panel
-
     long = "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_M-Extra-Long-Name-For-the-Middle.gguf"
     short = catalog.shorten_middle(long, 24)
     assert len(short) <= 24 and "\u2026" in short
@@ -841,6 +830,43 @@ def test_editor_enter_and_w_s_move_the_rows_and_enter_edits(tmp_path: Path) -> N
             await pilot.pause()
             assert table.cursor_row == index
             assert table.cursor_type == "row"
+
+    asyncio.run(check())
+
+
+def test_an_editor_reload_diffs_the_rows_and_keeps_the_cursor(tmp_path: Path) -> None:
+    """V-MOD-23: the same layout is updated in place, never cleared."""
+    lab = make_lab(tmp_path)
+    write_gguf(tmp_path / "models" / "Qwen-Q4.gguf", "qwen35moe", nextn=1)
+    models.scan_folder(lab, str(tmp_path / "models"))
+
+    async def check() -> None:
+        async with HyperLab(lab_paths=lab).run_test(size=(120, 36)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            await open_editor(pilot, lab)
+            await pilot.pause()
+            await pilot.pause()
+            editor = pilot.app.query_one("#page-editor")
+            table = editor.query_one("#editor-flags", DataTable)
+            panel = editor.query_one(FlagListPanel)
+            assert panel.select_key("ctx")
+            await pilot.pause()
+            # Settle the layout first: the first show after mount may still
+            # discover a row the editor has just loaded, and a real layout
+            # change is allowed to rebuild.  The invariant under test is the
+            # next reload, when nothing about the layout changed.
+            panel.show(panel.row)
+            await pilot.pause()
+            index = table.cursor_row
+
+            def no_clear(*_args, **_kwargs):
+                raise AssertionError("the flag table was cleared on a same-layout reload")
+
+            table.clear = no_clear
+            panel.show(panel.row)
+            await pilot.pause()
+            assert table.cursor_row == index
 
     asyncio.run(check())
 
@@ -1229,3 +1255,32 @@ def test_copy_of_a_row_keeps_the_file_and_context_and_gets_a_new_id(
             assert str(copy["ctx"]) == str(row["ctx"])
 
     asyncio.run(check())
+
+# --------------------------------------------------------------------------
+# Phase 4: one prompt, one flag map, one model facade
+# --------------------------------------------------------------------------
+def test_the_three_prompt_imports_are_one_component() -> None:
+    from hyperlab.components.dialog.prompt import PromptScreen
+    from hyperlab.pages.editor.prompt import PromptScreen as editor_prompt
+    from hyperlab.pages.models.screens import PromptScreen as models_prompt
+
+    assert editor_prompt is PromptScreen
+    assert models_prompt is PromptScreen
+
+
+def test_the_flag_to_field_map_has_one_owner() -> None:
+    from hyperlab.pages.editor.panels.flag_list.panel import FIELD_FOR_FLAG
+    from hyperlab.services import flags
+
+    assert FIELD_FOR_FLAG is flags.FLAG_FIELD_MAP
+    assert flags.FLAG_FIELD_MAP["--max-context"] == "ctx"
+    # Two fields share the phase-swap flag; the first one stays canonical.
+    assert flags.FLAG_FIELD_MAP["--phase-swap"] == "phase_prefill"
+
+
+def test_the_model_service_is_a_facade_over_focused_modules() -> None:
+    from hyperlab.services import model_families, model_rows, model_scan
+
+    assert models.FAMILIES is model_families.FAMILIES
+    assert models.load_rows is model_rows.load_rows
+    assert models.discovered_files is model_scan.discovered_files

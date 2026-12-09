@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from textual.app import ComposeResult
 from textual.widgets import DataTable
 
-from hyperlab.components import Panel
+from hyperlab.components import EmptyState, Panel
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,8 @@ class FoldersPanel(Panel):
     def compose(self) -> ComposeResult:
         yield from self.header()
         yield DataTable(id="setup-folders", cursor_type="row", zebra_stripes=False)
+        # An empty list is a message, never a row the keys can act on.
+        yield EmptyState("", id="setup-folders-empty")
 
     def on_mount(self) -> None:
         table = self.query_one("#setup-folders", DataTable)
@@ -52,11 +54,21 @@ class FoldersPanel(Panel):
         table.clear()
         for row in self.rows:
             table.add_row(row.label)
+        try:
+            empty = self.query_one("#setup-folders-empty", EmptyState)
+        except Exception:  # noqa: BLE001 - not composed yet
+            empty = None
+        table.display = bool(self.rows)
+        if empty is not None:
+            empty.display = not self.rows
+            if not self.rows:
+                empty.set_text(
+                    "No folder yet. Press a to add the folder that holds your model files.",
+                    "",
+                )
         if self.rows:
             index = max(0, min(self.cursor, len(self.rows) - 1))
             table.move_cursor(row=index)
-        else:
-            table.add_row("no folder yet")
 
     def selected(self) -> FolderRow | None:
         if not self.rows:

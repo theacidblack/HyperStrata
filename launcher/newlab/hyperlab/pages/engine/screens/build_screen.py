@@ -59,10 +59,9 @@ class BuildScreen(Screen[None]):
 
     BINDINGS = [
         *keymap.page_bindings("build"),
-        Binding("b", "build", "Build", show=True),
-        Binding("B", "build", "Build", show=False),
-        Binding("t", "tuned", "Tuned build", show=True),
-        Binding("T", "tuned", "Tuned build", show=False),
+        # b/B come from the page's own key map; repeating them here made two
+        # bindings for one action.  o is the tuned build; t is the target.
+        Binding("t", "target", "Target", show=True),
         Binding("c", "cancel", "Stop build", show=True),
         Binding("C", "cancel", "Stop build", show=False),
         Binding("escape", "close", "Close", show=False),
@@ -155,11 +154,8 @@ class BuildScreen(Screen[None]):
         )
 
     def _plan_for(self, settings: build_config.BuildSettings) -> plan.Plan:
-        request = build_config.to_request(settings)
-        source_root = getattr(self.page, "source_root", None)
-        if source_root is not None:
-            request = replace(request, root=str(source_root))
-        return plan.plan(request, self._host())
+        """The page's one plan, already resolved for the real target host."""
+        return self.page._plan(settings)
 
     def _refuse(self, current: plan.Plan, messages: list[str]) -> bool:
         if messages:
@@ -262,6 +258,23 @@ class BuildScreen(Screen[None]):
         self.page.apply_settings(settings)
         self.refresh_from_page()
 
+    def action_target(self) -> None:
+        """Cycle the real target choices for this host, naming the next one."""
+        settings = self._settings()
+        choices = build_config.target_choices(settings, self._host())
+        values = [value for _label, value, _note in choices]
+        current = build_config.target_value(settings)
+        index = values.index(current) if current in values else 0
+        value = values[(index + 1) % len(values)]
+        label, note = next(
+            ((label, note) for label, item, note in choices if item == value),
+            (value, ""),
+        )
+        updated = replace(settings, target=value)
+        self.page.apply_settings(updated)
+        self._log(f"[target] {label}: {note}.")
+        self._note(f"Build target {label}.")
+
     # --- scrolling ------------------------------------------------------
     def _scroll(self, delta: int, page: bool = False) -> None:
         """The log is the only scrollable pane on this screen."""
@@ -327,10 +340,12 @@ class BuildScreen(Screen[None]):
                 self.page.build_running = False
                 return
             current = self._plan_for(settings)
-        self.page.apply_settings(settings)
+        self.page.apply_settings(settings, reload=False)
         self.page.current_plan = current
         self.refresh_from_page()
         self.progress.begin()
+        # note_build_started reloads once, for the saved settings and the
+        # started note together; the old order reloaded twice.
         self._ui(self.page.note_build_started)
         self.run_worker(
             lambda: self._work(settings, current),
@@ -371,6 +386,16 @@ class BuildScreen(Screen[None]):
                 self._log,
                 venv_scripts=build.venv_tools(),
             )
+        except Exception as exc:  # noqa: BLE001 - the worker must always end the build
+            # Without this, a raised build leaves the page on BUILDING forever
+            # and refuses every later build until the lab restarts.
+            message = f"the build stopped with an error: {exc}"
+            self._ui(self.append_log, f"[ERROR] {message}")
+            self._ui(self.progress.finish, False, message)
+            self._ui(self.page.note_build_failed, message)
+            self._ui(self._clear_running)
+            return
+        try:
             if outcome.cancelled:
                 self._ui(
                     self.append_log,

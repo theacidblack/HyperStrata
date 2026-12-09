@@ -25,6 +25,10 @@ WhichFn = Callable[[str], str | None]
 RunFn = Callable[[Sequence[str]], "subprocess.CompletedProcess[str] | None"]
 
 TITLE = "Choose the folder that holds your models"
+# The PowerShell type namespace for the small Win32 helper.  It is a neutral
+# name, not the product name: the brand module is the only place a product
+# name may appear.
+PS_NAMESPACE = "LabConsole"
 
 
 def default_which(name: str) -> str | None:
@@ -60,16 +64,16 @@ def windows_argv(initial: str = "") -> list[str]:
     shell = "powershell.exe"
     script = (
         "Add-Type -AssemblyName System.Windows.Forms | Out-Null; "
-        "Add-Type -Namespace HyperStrata -Name Native -MemberDefinition "
+        f"Add-Type -Namespace {PS_NAMESPACE} -Name Native -MemberDefinition "
         "'[DllImport(\"kernel32.dll\")] public static extern IntPtr "
         "GetConsoleWindow(); [DllImport(\"user32.dll\")] public static extern "
         "bool SetForegroundWindow(IntPtr h);' | Out-Null; "
         "$owner = New-Object System.Windows.Forms.NativeWindow; "
         "$top = $false; "
-        "$hwnd = [HyperStrata.Native]::GetConsoleWindow(); "
+        f"$hwnd = [{PS_NAMESPACE}.Native]::GetConsoleWindow(); "
         "if ($hwnd -ne [IntPtr]::Zero) { "
         "try { $owner.AssignHandle($hwnd); $top = $true; "
-        "[HyperStrata.Native]::SetForegroundWindow($hwnd) | Out-Null } "
+        f"[{PS_NAMESPACE}.Native]::SetForegroundWindow($hwnd) | Out-Null }} "
         "catch { $top = $false } }; "
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
         f"$d.Description = {_ps_quote(TITLE)}; "

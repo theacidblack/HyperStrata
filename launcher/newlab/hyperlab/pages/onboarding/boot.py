@@ -137,8 +137,8 @@ class BootScreen(Screen[None]):
                     style=muted,
                 )
             )
-        else:
-            lines.append(Text(pad + version, style=muted))
+        # One version line, once: it used to be printed in the phase branch
+        # and again below it, so the finished card carried it twice.
         lines.append(Text(pad + version, style=muted))
 
         canvas = Text()

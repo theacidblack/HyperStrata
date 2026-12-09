@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import time
 from typing import Any, Iterable
 
 from hyperlab import catalog, platform
@@ -283,8 +284,17 @@ def browse_roots() -> list[tuple[str, str]]:
     return out
 
 
+#: A folder listing is a look, not a wait.  On a network or sleeping drive the
+#: worker stops after this and shows what it already has.
+BROWSE_TIMEOUT_SECONDS = 2.0
+
+
 def browse_items(path: str) -> list[tuple[str, str]]:
-    """The folders inside ``path``, with ``..`` before them."""
+    """The folders inside ``path``, with ``..`` before them.
+
+    The walk stops after ``BROWSE_TIMEOUT_SECONDS`` so a hung drive cannot pin
+    the browse worker; the page reads this on a worker, never the UI thread.
+    """
     if not path:
         return browse_roots()
     target = Path(path).expanduser()
@@ -297,8 +307,11 @@ def browse_items(path: str) -> list[tuple[str, str]]:
             items.append(("..", str(parent)))
     except OSError:
         pass
+    deadline = time.monotonic() + BROWSE_TIMEOUT_SECONDS
     try:
         for child in sorted(target.iterdir(), key=lambda item: item.name.lower()):
+            if time.monotonic() > deadline:
+                break
             try:
                 if child.is_dir() and child.name not in (
                     "System Volume Information",

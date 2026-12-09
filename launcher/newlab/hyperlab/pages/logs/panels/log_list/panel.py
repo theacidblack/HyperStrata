@@ -171,21 +171,26 @@ class LogListPanel(Vertical):
     LogListPanel {
         height: 1fr;
         width: 1fr;
+        min-width: 0;
+        overflow-x: hidden;
         background: transparent;
     }
     LogListPanel #log-list-count {
         height: 1;
         width: 1fr;
+        min-width: 0;
         color: $on-surface-variant;
     }
     LogListPanel #log-list-head {
         height: 1;
         width: 1fr;
+        min-width: 0;
         color: $on-surface-variant;
     }
     LogListPanel #logs-list {
         height: 1fr;
         width: 1fr;
+        min-width: 0;
         background: transparent;
         padding: 0;
     }
@@ -193,6 +198,9 @@ class LogListPanel(Vertical):
     LogListPanel #logs-empty-note {
         height: auto;
         width: 1fr;
+        min-width: 0;
+        text-wrap: wrap;
+        overflow-x: hidden;
     }
     LogListPanel #logs-empty-note {
         color: $on-surface-variant;
@@ -200,6 +208,9 @@ class LogListPanel(Vertical):
     LogListPanel #log-list-note {
         height: auto;
         width: 1fr;
+        min-width: 0;
+        text-wrap: wrap;
+        overflow-x: hidden;
         color: $on-surface-variant;
     }
     """
@@ -294,11 +305,18 @@ class LogListPanel(Vertical):
         selected = self.follower.index()
         width = self._width()
         failed = self._failed_set()
+        # What a row shows, not what the file does: the size is not a column
+        # and WHEN is minute-resolution.  Keying on the live size and mtime
+        # rebuilt every row each tick while a run grew; a row only changes
+        # when its minute, kind, peaks, context or the selection changes.
         signature = (
             width,
             selected,
             tuple(sorted(failed)),
-            tuple((entry.path, entry.size, entry.modified) for entry in entries),
+            tuple(
+                (entry.path, entry.kind, entry.log_id, int(entry.modified // 60))
+                for entry in entries
+            ),
         )
         if signature == self._signature:
             # Nothing moved: repaint nothing, so the page never blinks.

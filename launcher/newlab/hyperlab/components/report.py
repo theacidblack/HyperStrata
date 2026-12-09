@@ -60,12 +60,4 @@ class Report(Vertical):
                 continue
 
 
-def blank_lines(count: int = 1) -> str:
-    return "\n" * count
-
-
-def dash_rule(width: int) -> str:
-    return "-" * max(0, width)
-
-
-__all__ = ["Report", "blank_lines", "dash_rule"]
+__all__ = ["Report"]

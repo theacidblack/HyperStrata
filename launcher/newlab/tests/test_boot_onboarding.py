@@ -100,6 +100,8 @@ def test_splash_true_shows_the_boot_card_and_any_key_skips(tmp_path: Path) -> No
             art = [row for row in body.splitlines() if "\u2588" in row]
             assert 1 <= len(art) <= 5
             assert app.version_text() in body
+            # V-ONB-03: one version line, never the same line twice.
+            assert body.count(app.version_text()) == 1
             assert "[" not in body and "\u2591" not in body
             assert "core" not in body and "storage" not in body
             assert "loopback only" not in body
@@ -129,6 +131,17 @@ def test_boot_card_ends_by_itself_after_its_own_ticks(tmp_path: Path) -> None:
             assert app.screen.__class__.__name__ == "Screen"
 
     run(check())
+
+
+def test_onboarding_keys_text_names_every_key_the_handler_takes() -> None:
+    """V-ONB-01: the card's key line is generated from the handler table."""
+    from hyperlab.pages.onboarding.page import _KEY_ACTIONS, _keys_text
+
+    text = _keys_text()
+    for key in _KEY_ACTIONS:
+        assert key in text, key
+    for group in ("1-9", "tab/d/right", "shift+tab/a/left"):
+        assert group in text, group
 
 
 def test_boot_toggle_persists_and_disables_the_card(tmp_path: Path) -> None:
@@ -206,7 +219,9 @@ def test_checklist_says_done_names_the_key_and_says_what_to_do_first(
             assert "Esc closes this screen and nothing is lost" not in body
             assert "Three things make the lab ready" not in body
             assert "Start here: press e to " in body
-            assert "o setup" in body and "esc close" in body
+            # V-ONB-01: the key line is generated from the handler table, so
+            # the keys that share one label are named together.
+            assert "o/s setup" in body and "escape/backspace close" in body
             app.pop_screen()
             await pilot.pause()
 
@@ -285,6 +300,9 @@ def test_a_key_the_card_does_not_name_leaves_the_card_open(tmp_path: Path) -> No
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             assert isinstance(app.screen, OnboardingScreen)
+            # V-ONB-02: an unnamed key is no longer swallowed by the card; it
+            # reaches the shell.  The card still does not close on it, because
+            # only the keys the card names can dismiss it.
             await pilot.press("j")
             await pilot.pause()
             assert isinstance(app.screen, OnboardingScreen)
@@ -304,9 +322,11 @@ def test_the_card_names_the_keys_that_work_here(tmp_path: Path) -> None:
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             keys = str(app.screen.query_one("#onboard-keys").render())
-            assert "o setup" in keys
+            # V-ONB-01: the line is generated from the handler table, so both
+            # Setup keys and both close keys are named.
+            assert "o/s setup" in keys
             assert "e engine" in keys
-            assert "esc close" in keys
+            assert "escape/backspace close" in keys
 
     run(check())
 

@@ -21,14 +21,14 @@ from pathlib import Path
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Grid, Horizontal
+from textual.containers import Horizontal
 from textual.timer import Timer
 from textual.widgets import Static
 from textual.worker import WorkerState
 
 from hyperlab import catalog
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog, TextDialog
+from hyperlab.components import Dialog, PanelGrid, TextDialog
 from hyperlab.pages.base import LabPage
 from hyperlab.pages.task.load import LoadScreen
 from hyperlab.services.live import SAMPLE_SECONDS, LiveFeed
@@ -49,6 +49,19 @@ NARROW_COLUMNS = 100
 BLOCKED_STATES = ("missing file", "not ready")
 
 
+def _profile_line(lines) -> str:  # noqa: ANN001 - the run feed's own lines
+    """The newest profile line in a feed already read on a worker.
+
+    '' when the feed is empty so the panel can still read its own file on an
+    explicit reload; the one-second tick never touches the disk.
+    """
+    for line in reversed(list(lines)):
+        text = str(line).strip()
+        if text and "profile" in text.lower():
+            return text
+    return ""
+
+
 class LaunchersPage(LabPage):
     PAGE_NAME = "Launchers"
     DEFAULT_CSS = """
@@ -56,17 +69,13 @@ class LaunchersPage(LabPage):
         height: 1;
         margin-bottom: $space-1;
     }
+    /* PanelGrid owns the panels-per-row count; the page only says that the
+       pair fills the page and that the detail folds under the list when
+       narrow. */
     LaunchersPage .launcher-grid {
-        layout: grid;
         height: 1fr;
-        grid-size: 2 1;
-        grid-columns: 57fr 43fr;
-        grid-rows: 1fr;
-        grid-gutter: $space-1 $space-2;
     }
     LaunchersPage.-narrow .launcher-grid {
-        grid-size: 1 2;
-        grid-columns: 1fr;
         /* The list keeps the height; the detail folds to one summary row. */
         grid-rows: 1fr auto;
         grid-gutter: $space-1;
@@ -129,12 +138,16 @@ class LaunchersPage(LabPage):
         self._pending_start: LauncherRow | None = None
         self._load_screen: LoadScreen | None = None
         self._timer: Timer | None = None
+        # The one-second tick paints a cache.  A worker reads the logs and the
+        # catalog; the UI thread never touches the disk for them (V-MOD-20).
+        self._tick_busy = False
+        self._tick_profile: str | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
             yield Static("Launchers", classes="title")
             yield Static("", id="launchers-note", classes="subtitle")
-        with Grid(classes="launcher-grid"):
+        with PanelGrid(classes="launcher-grid"):
             yield self.list_panel
             yield self.live_panel
 
@@ -161,7 +174,20 @@ class LaunchersPage(LabPage):
         self.call_after_refresh(self._paint)
 
     def _apply_width(self) -> None:
-        self.set_class(self.size.width < NARROW_COLUMNS, "-narrow")
+        narrow = self.size.width < NARROW_COLUMNS
+        self.set_class(narrow, "-narrow")
+        # Two panels, two columns (one when the detail folds under the list).
+        # The width-class grid can open a third column on a wide screen; this
+        # page owns how many panels it has, so it fixes the count inline.
+        # The list takes the larger share: its title column is the row's
+        # identity, and an even split (plus the PICS column) left a long
+        # launcher name two cells short of fitting at 120 columns.
+        try:
+            grid = self.query_one(".launcher-grid", PanelGrid)
+        except Exception:  # noqa: BLE001 - not mounted yet
+            return
+        grid.styles.grid_size_columns = 1 if narrow else 2
+        grid.styles.grid_columns = "1fr" if narrow else "57fr 43fr"
 
     def _start_timer(self) -> None:
         if not self.is_page_visible():
@@ -203,8 +229,52 @@ class LaunchersPage(LabPage):
                 )
             except Exception:  # noqa: BLE001 - no worker in a bare test
                 pass
-        self._read(sample=alive)
-        self._paint()
+        self._tick_read(alive)
+
+    def _tick_read(self, alive: bool) -> None:
+        """Read the feed and the catalog on a worker; the tick only paints."""
+        if self._tick_busy:
+            return
+        self._tick_busy = True
+        service = self.service
+
+        def work():
+            try:
+                lines = service.feed_lines()
+            except Exception:  # noqa: BLE001 - a log read must never stop the page
+                lines = []
+            try:
+                rows = build_rows(service)
+            except Exception:  # noqa: BLE001 - the page keeps its last list
+                rows = None
+            try:
+                snapshot = service.snapshot()
+            except Exception:  # noqa: BLE001 - a fake service may have none
+                snapshot = None
+            return lines, rows, snapshot
+
+        try:
+            self.run_worker(
+                work,
+                thread=True,
+                name="launchers-tick",
+                group="launchers-tick",
+                exclusive=True,
+                exit_on_error=False,
+            )
+        except Exception:  # noqa: BLE001 - no worker in a bare test
+            self._tick_busy = False
+
+    def _tick_ready(self, result) -> None:  # noqa: ANN001 - (lines, rows, snapshot)
+        self._tick_busy = False
+        lines, rows, snapshot = result
+        self.feed.observe(lines, sample=bool(getattr(snapshot, "alive", False)))
+        self._tick_profile = _profile_line(lines)
+        if rows is None or snapshot is None:
+            # A failed read keeps the last painted list; never fall back to
+            # reading the disk on the UI thread.
+            return
+        self._paint(rows=rows, snapshot=snapshot)
 
     # --- data ----------------------------------------------------------
     def _read(self, sample: bool = False) -> None:
@@ -216,29 +286,34 @@ class LaunchersPage(LabPage):
 
     def reload(self) -> None:
         super().reload()
+        # An explicit reload reads the files; the tick's cached profile is only
+        # for the tick that produced it.
+        self._tick_profile = None
         self._read()
         self._paint()
 
-    def _paint(self) -> None:
-        try:
-            rows = build_rows(self.service)
-        except Exception as exc:  # noqa: BLE001 - a list read never blanks the page
-            note = f"the launcher list could not be read: {exc}"
-            self.rows = []
-            self.selected_index = 0
+    def _paint(self, rows=None, snapshot=None) -> None:  # noqa: ANN001 - cached values
+        if rows is None:
             try:
-                self.list_panel.set_rows([], 0, note)
-                self.query_one("#launchers-note", Static).update(note)
-            except Exception:  # noqa: BLE001 - not mounted yet
-                pass
-            return
+                rows = build_rows(self.service)
+            except Exception as exc:  # noqa: BLE001 - a list read never blanks the page
+                note = f"the launcher list could not be read: {exc}"
+                self.rows = []
+                self.selected_index = 0
+                try:
+                    self.list_panel.set_rows([], 0, note)
+                    self.query_one("#launchers-note", Static).update(note)
+                except Exception:  # noqa: BLE001 - not mounted yet
+                    pass
+                return
         self.rows = rows
         if not self.rows:
             self.selected_index = 0
         else:
             self.selected_index = max(0, min(self.selected_index, len(self.rows) - 1))
         self.list_panel.set_rows(self.rows, self.selected_index, self._note())
-        snapshot = self.service.snapshot()
+        if snapshot is None:
+            snapshot = self.service.snapshot()
         selected = self.rows[self.selected_index] if self.rows else None
         self.live_panel.compact = self.size.width < NARROW_COLUMNS
         self.live_panel.set_state(
@@ -251,6 +326,7 @@ class LaunchersPage(LabPage):
             logs_dir=self._logs_dir(),
             elapsed=self._elapsed(),
             row=selected,
+            profile_text=self._tick_profile,
         )
         try:
             self.query_one("#launchers-note", Static).update(self._note())
@@ -424,6 +500,17 @@ class LaunchersPage(LabPage):
 
     # --- actions -------------------------------------------------------
     def action_run(self) -> None:
+        # Enter is the engage key first: on the tab row it opens this page and
+        # stops there, and the next Enter runs the selected launcher.  A bare
+        # test app has no gearbox, so it keeps the one-press behaviour.
+        if str(getattr(self.app, "focus_level", "page")) != "page":
+            setter = getattr(self.app, "set_level", None)
+            if callable(setter):
+                try:
+                    setter("page")
+                except Exception:  # noqa: BLE001 - a page never needs a shell
+                    pass
+            return
         self.run_selected()
 
     def action_stop(self) -> None:
@@ -454,12 +541,12 @@ class LaunchersPage(LabPage):
         self.new_launcher()
 
     def action_cursor_up(self) -> None:
-        if self.at_first_row():
-            # The gearbox: leave the page for the tab row.
-            back = getattr(self.app, "action_cursor_up", None)
-            if callable(back):
-                back()
-                return
+        # The shell owns the ladder: Up at the first row returns to the tab
+        # row, one level down, never a silent clamp inside the page.
+        up = getattr(self.app, "action_cursor_up", None)
+        if callable(up):
+            up()
+            return
         self.move_cursor(-1)
 
     def action_cursor_down(self) -> None:
@@ -639,7 +726,14 @@ class LaunchersPage(LabPage):
                 self._launched(ActionResult(False, f"the start did not run: {inner}"))
 
     def on_worker_state_changed(self, event) -> None:  # noqa: ANN001 - Textual event
-        if str(getattr(event.worker, "name", "")) != "launch":
+        name = str(getattr(event.worker, "name", ""))
+        if name == "launchers-tick":
+            if event.state is WorkerState.SUCCESS and event.worker.result is not None:
+                self._tick_ready(event.worker.result)
+            else:
+                self._tick_busy = False
+            return
+        if name != "launch":
             return
         if event.state is WorkerState.SUCCESS and event.worker.result is not None:
             self._launched(event.worker.result)

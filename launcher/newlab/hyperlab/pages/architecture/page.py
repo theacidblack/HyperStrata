@@ -52,6 +52,8 @@ class ArchitecturePage(LabPage):
         self.models: list[catalog.ModelInfo] = []
         self.selected = 0
         self.panel = ArchFactsPanel(id="arch-facts")
+        # One report per selection: height and row mapping read the same text.
+        self._text_cache: tuple[int, object] | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
@@ -92,11 +94,25 @@ class ArchitecturePage(LabPage):
         Switching models must not read the catalog from disk again: h/l is a
         selection, not a refresh.  ``r`` and a mount still load the files.
         """
+        self._text_cache = None
         self.panel.set_architecture(
             self.architecture(),
             f"{self.selected + 1} / {len(self.models)}" if self.models else "",
         )
         self._publish_hint()
+
+    def _report_text(self, width: int | None = None):
+        """The report text, built once per width and selection.
+
+        ``_report_height`` and ``selection_row`` used to build it twice for one
+        key, which was double work and two chances to measure different text.
+        """
+        room = int(width if width is not None else self.panel._width())
+        if self._text_cache is not None and self._text_cache[0] == room:
+            return self._text_cache[1]
+        text = self.panel.build_text(room)
+        self._text_cache = (room, text)
+        return text
 
     def _publish_hint(self) -> None:
         """Hand the shell the one line it may show above the keys."""
@@ -152,7 +168,7 @@ class ArchitecturePage(LabPage):
         if width <= 0:
             return 0
         try:
-            lines = len(self.panel.build_text(width).plain.splitlines())
+            lines = len(self._report_text(width).plain.splitlines())
             margin = int(self.panel.styles.margin.bottom)
         except Exception:  # noqa: BLE001 - a report that cannot build
             return 0
@@ -195,7 +211,7 @@ class ArchitecturePage(LabPage):
     def selection_row(self) -> int:
         """The report line that carries the ``>`` mark of the selected model."""
         try:
-            lines = self.panel.build_text().plain.splitlines()
+            lines = self._report_text().plain.splitlines()
         except Exception:  # noqa: BLE001 - not mounted yet
             return 0
         for index, line in enumerate(lines):

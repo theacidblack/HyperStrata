@@ -265,17 +265,18 @@ def test_a_running_row_follows_the_engine_phase(tmp_path: Path) -> None:
     assert row.reason
 
 
-def test_the_state_words_are_the_legacy_set() -> None:
-    assert set(STATE_WORDS) == {
-        "ready",
-        "loading",
-        "prefill",
-        "answering",
-        "stopped",
-        "failed",
-        "missing file",
-        "not ready",
-    }
+def test_the_state_words_are_the_one_vocabulary() -> None:
+    # V-DS-03: a page keeps no second state table.  The old expectation pinned
+    # a private legacy set; the rule is that the page shows run_feed's words.
+    from hyperlab.pages.launchers.rows import STATE_MARKS
+    from hyperlab.services import run_feed
+
+    assert STATE_WORDS is run_feed.STATE_WORDS
+    for word in ("ready", "loading", "prefill", "answering", "stopped", "failed"):
+        assert word in STATE_WORDS
+    # Every word the page paints is one of the vocabulary's, never a new one.
+    for _glyph, word, _role in STATE_MARKS.values():
+        assert word in STATE_WORDS, word
 
 
 # --------------------------------------------------------------------------
@@ -1548,8 +1549,16 @@ def test_delete_on_the_launcher_row_asks_through_the_shell_key(tmp_path: Path) -
                 page = app.query_one("#page-launchers")
                 assert page.selected_row() is not None
                 title = page.selected_row().title
-                await pilot.press("delete")
-                await pilot.pause(0.3)
+                for _ in range(50):
+                    if type(app.screen).__name__ == "Dialog":
+                        break
+                    # A keypress before the page has focus is lost under load;
+                    # delete only opens the confirm dialog, so a retry is safe.
+                    await pilot.press("delete")
+                    for _ in range(20):
+                        if type(app.screen).__name__ == "Dialog":
+                            break
+                        await pilot.pause(0.01)
                 screen = app.screen
                 assert type(screen).__name__ == "Dialog"
                 assert title in str(screen.query_one(".dialog-title").render())
@@ -1654,7 +1663,10 @@ def test_launchers_draw_the_list_and_the_summary_at_tab_level(tmp_path: Path) ->
             async with app.run_test(size=(120, 36)) as pilot:
                 await pilot.press("3")
                 await pilot.pause(0.4)
-                assert app.focus_level == "nav"
+                # A digit opens a tab and engages it (design.md 2.3), so the
+                # page level is the documented state here; the tab row is
+                # reached with Esc, not by pressing the digit.
+                assert app.focus_level == "page"
                 text = "\n".join(
                     strip.text.rstrip() for strip in app.screen._compositor.render_strips()
                 )
@@ -1791,7 +1803,11 @@ def test_the_launcher_grid_keeps_two_panels_at_160_columns(tmp_path: Path) -> No
     async def check() -> None:
         async with mount(page, (160, 48)) as pilot:
             await pilot.pause(0.3)
+            from hyperlab.components import PanelGrid
+
             grid = page.query_one(".launcher-grid")
+            # V-RSP-02: the one layout component owns the panels-per-row count.
+            assert isinstance(grid, PanelGrid)
             assert grid.styles.grid_size_columns == 2
             assert page.list_panel.region.width > 70, page.list_panel.region
             assert page.live_panel.region.width > 50, page.live_panel.region

@@ -14,22 +14,11 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from ..action_chip import ActionChip
+from .modal import modal_css
 
 
 class TextDialog(ModalScreen[str | None]):
-    DEFAULT_CSS = """
-    TextDialog {
-        align: center middle;
-        background: $surface 80%;
-    }
-    TextDialog .text-dialog {
-        width: 90%;
-        max-width: 70;
-        height: auto;
-        background: $surface-container-high;
-        border: $shape-hard $outline;
-        padding: $space-2 $space-3;
-    }
+    DEFAULT_CSS = modal_css("TextDialog", ".text-dialog") + """
     TextDialog .text-title {
         color: $on-surface;
         text-style: bold;

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from hyperlab.services import runconfig
+
 SKIP_SUFFIXES = (".bak", ".tmp", ".gate.json", ".log", ".old", ".runtime.json")
 
 
@@ -56,6 +58,17 @@ def shown_run_file(lab, snap) -> Path | None:
     return newest_run_config(lab)
 
 
+def foreign_note(lab, run: Path | None) -> str:
+    """One sentence when the shown run config was written on another PC.
+
+    The config is read once here; a local config is the empty string, so the
+    page prints nothing when there is nothing wrong.
+    """
+    if run is None:
+        return ""
+    return runconfig.foreign_root_sentence(runconfig.load_run_config(run), lab)
+
+
 def run_log_path(lab, run: Path | None, snap) -> Path | None:
     """The log that belongs to the shown run, when it exists."""
     if snap is not None:
@@ -70,6 +83,7 @@ def run_log_path(lab, run: Path | None, snap) -> Path | None:
 
 __all__ = [
     "SKIP_SUFFIXES",
+    "foreign_note",
     "is_run_config",
     "newest_run_config",
     "run_log_path",

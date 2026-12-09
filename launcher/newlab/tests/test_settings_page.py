@@ -27,6 +27,7 @@ from hyperlab.pages.settings import store as store_module  # noqa: E402
 from hyperlab.pages.settings import SettingsPage  # noqa: E402
 from hyperlab.pages.settings.panels.lab import ops  # noqa: E402
 from hyperlab.pages.settings.panels.lab.panel import LabPanel  # noqa: E402
+from hyperlab.components import ElidedValue  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 from hyperlab.tokens.theme import build_themes  # noqa: E402
 from hyperlab.services import cpu_topology as topo  # noqa: E402
@@ -142,8 +143,8 @@ def test_every_settings_block_renders(lab: catalog.LabPaths) -> None:
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("enter")  # the digit shows the page; Enter engages it
-            await pilot.pause()
+            # design.md 2.3: a digit opens the tab *and* engages the page.  The
+            # old test pressed Enter afterwards; that now acts on the first row.
             page = app.query_one("#page-settings", SettingsPage)
             # Build and Models own the engine and the library; Settings shows
             # neither, so no fact is stated twice.
@@ -295,8 +296,7 @@ def test_tick_cycles_and_the_app_refreshes_with_it(lab: catalog.LabPaths) -> Non
             assert app.refresh_tick == 2
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("enter")  # the digit shows the page; Enter engages it
-            await pilot.pause()
+            # design.md 2.3: the digit already engages the page, so no Enter.
             await pilot.press("t")
             await pilot.pause()
             assert app.refresh_tick == 3
@@ -325,8 +325,7 @@ def test_run_logs_toggle_hides_the_tab_and_keeps_the_page(lab: catalog.LabPaths)
             assert app.current_page == "engine"
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("enter")  # the digit shows the page; Enter engages it
-            await pilot.pause()
+            # design.md 2.3: the digit already engages the page, so no Enter.
             page = app.query_one("#page-settings", SettingsPage)
             assert page.toggle_run_logs().ok
             await pilot.pause()
@@ -528,7 +527,9 @@ def test_settings_status_is_a_sentence_not_the_tab_name(lab: catalog.LabPaths) -
     sentence = page.status
     assert sentence != "SETTINGS"
     assert sentence.startswith("settings from settings.json")
-    assert "1 folder" in sentence
+    # V-SET-06: Settings shows only its own state; model counts belong to
+    # Models, so the sentence points there instead of counting folders.
+    assert "model folders are on the Models tab" in sentence
 
 
 def test_settings_has_the_old_sections_in_order(lab: catalog.LabPaths) -> None:
@@ -551,8 +552,16 @@ def test_settings_has_the_old_sections_in_order(lab: catalog.LabPaths) -> None:
                 "PERFORMANCE",
                 "MAINTENANCE",
             ]
-            # The engine path is whole, not cut to its first twelve cells.
-            assert text(page, "settings-path-engine_file") == str(lab.engine_file)
+            # The engine path is whole in the row, not cut to its first twelve
+            # cells; the painted line may elide the middle to fit its column.
+            value = page.query_one("#settings-path-engine_file", ElidedValue)
+            assert value.full_text == str(lab.engine_file)
+            painted = str(value.render())
+            assert len(painted) <= int(value.size.width)
+            if len(str(lab.engine_file)) > int(value.size.width):
+                assert "\u2026" in painted
+                assert painted.startswith(str(lab.engine_file)[:2])
+                assert painted.endswith(str(lab.engine_file)[-4:])
 
     run(check())
 
@@ -631,9 +640,15 @@ def test_enter_opens_the_cpu_picker_and_the_mask_is_saved(
             await pilot.press("enter")  # the digit shows the page; Enter engages it
             await pilot.pause()
             page = app.query_one("#page-settings", SettingsPage)
-            # With no row chosen, Enter opens the CPU picker (legacy).  S
-            # selected the first row on the way in, so clear it here.
+            # Enter acts on the selected row only (V-SET-03): with no row
+            # selected it says so and opens nothing.
             page.selected_row = ""
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert type(app.screen).__name__ != "CpuPicker"
+            assert "no row is selected" in page.last_message
+            # Select the CPU row, then Enter opens the picker.
+            page.selected_row = "settings-cpu-kind"
             await pilot.press("enter")
             await pilot.pause(0.2)
             assert type(app.screen).__name__ == "CpuPicker"
@@ -667,8 +682,7 @@ def test_space_toggles_the_selected_row_and_plus_minus_step_the_tick(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("enter")  # the digit shows the page; Enter engages it
-            await pilot.pause()
+            # design.md 2.3: the digit already engages the page, so no Enter.
             page = app.query_one("#page-settings", SettingsPage)
             # Space acts on the row under the cursor, not on a fixed setting.
             target = next(
@@ -716,8 +730,7 @@ def test_the_tick_cycle_confirms_on_the_status_line(lab: catalog.LabPaths) -> No
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
-            await pilot.press("enter")  # the digit shows the page; Enter engages it
-            await pilot.pause()
+            # design.md 2.3: the digit already engages the page, so no Enter.
             await pilot.press("t")
             await pilot.pause()
             assert "refresh every 3 s" in app.toast_text()
@@ -1095,19 +1108,26 @@ def test_tab_level_enter_opens_the_page_and_never_runs_a_row(
             await pilot.pause()
             await pilot.press(str(app.page_number("settings")))
             await pilot.pause()
+            # design.md 2.3: a digit opens the tab *and* engages the page.  This
+            # used to assert "nav" and wait for an Enter to open it.
+            assert app.focus_level == "page"
+            page = app.query_one("#page-settings", SettingsPage)
+            # Escape climbs back to the tab row without changing a row.
+            await pilot.press("escape")
+            await pilot.pause()
             assert app.focus_level == "nav"
+            before_tick = page.store.values.tick
             await pilot.press("enter")
             await pilot.pause()
-            page = app.query_one("#page-settings", SettingsPage)
-            # Nothing was pushed over the page and the screens settled.
+            # Nothing was pushed over the page and the screens settled; Enter
+            # at the tab row opens the page and never runs the selected row.
             assert type(app.screen).__name__ == "Screen"
             assert app.focus_level == "page"
             assert page.selected_row == page.row_id(page.rows()[0])
-            assert "settings open" in app.toast_text()
+            assert page.store.values.tick == before_tick
 
-            # The second Enter is the one that acts on the selected row.  The
+            # The next Enter is the one that acts on the selected row.  The
             # first row is the refresh choice, so it steps the tick.
-            before_tick = page.store.values.tick
             await pilot.press("enter")
             await pilot.pause()
             assert type(app.screen).__name__ == "Screen"

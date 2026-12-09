@@ -992,8 +992,11 @@ def test_each_arch_draws_only_its_own_family_rows(tmp_path: Path) -> None:
 
 def test_the_cpu_cores_flag_is_offered_and_names_settings(tmp_path: Path) -> None:
     lab, row = seed(tmp_path)
+    # The pin is one key now: a custom launcher with no mask of its own follows
+    # the Settings mask, so that mask is what the read-only row must name.
+    row["pin"] = {"kind": "custom", "logical": []}
     lab.settings_file.write_text(
-        '{"mode": "cores", "cores": [2, 3, 4, 5, 6, 7]}', encoding="utf-8"
+        '{"pin": {"kind": "custom", "logical": [2, 3, 4, 5, 6, 7]}}', encoding="utf-8"
     )
     right = layout.right_rows(row, lab)
     cores = next(item for item in right if item.flag.name == "--cpu-cores")

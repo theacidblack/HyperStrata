@@ -22,7 +22,7 @@ from gguf_stub import write_gguf  # noqa: E402
 from hyperlab import catalog  # noqa: E402
 from hyperlab.pages.settings.panels.lab.panel import LabPanel  # noqa: E402
 from hyperlab.pages.settings.store import SettingsStore  # noqa: E402
-from hyperlab.services.server import ServerService, prune_run_logs  # noqa: E402
+from hyperlab.services.server import ServerService, keep_running_on_exit, prune_run_logs  # noqa: E402
 
 
 class FakeProcess:
@@ -305,3 +305,10 @@ def test_live_status_is_cached_so_a_tick_does_not_block_on_http(
     svc.live_status()
     svc.live_status()
     assert len(reads) == 1, "a second read inside the TTL must not hit the server"
+
+def test_keep_running_on_exit_reads_the_setting(tmp_path: Path) -> None:
+    """The "keep running" switch is what makes the server outlive the lab."""
+    lab = make_lab(tmp_path)
+    assert keep_running_on_exit(lab) is False
+    lab.settings_file.write_text(json.dumps({"keep_running_on_exit": True}), encoding="utf-8")
+    assert keep_running_on_exit(lab) is True

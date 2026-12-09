@@ -83,9 +83,9 @@ CANON: dict[str, dict[str, str]] = {
         "--window": "8",
         "--draft": "off",
         "--mtp": "on",
-        "--mtp-guesses": "2",
+        "--mtp-guesses": "auto",
         "--ngram": "on",
-        "--ngram-guesses": "7",
+        "--ngram-guesses": "auto",
         "--ngram-match": "2",
         "--tail-skip": "2",
         "--expert-swaps": "64",
@@ -94,7 +94,9 @@ CANON: dict[str, dict[str, str]] = {
         "--expert-stage-mib": "128",
         "--expert-adapt-every": "64",
         "--expert-hit-target": "70",
-        "--ram-experts-mib": "",
+        # Owner order 2026-12-09: the live system ships on.  The RAM pool is what
+        # the conductor drives, so a created Qwen4 launcher carries one.
+        "--ram-experts-mib": "12288",
     },
 }
 
@@ -121,9 +123,9 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert fields["kv"] == "q4_0", family
         assert fields["kv_rotate"] is True, family
         if family == "qwen4":
-            # The QSA indexer cache storage: f16 is the shipped default.  q4_0 is
-            # smaller but its selection error looped an agent session; f16 fixed it.
-            assert fields["idx_kv"] == "f16", family
+            # The QSA indexer cache storage: q4_0 is the engine's default; q8_0 and f16 are
+            # opt-in and cost more VRAM.
+            assert fields["idx_kv"] == "q4_0", family
             # Thinking is the default and the owner's mode, so the shipped sampling is the
             # card's thinking profile: temperature 1.0, top_p 0.95, top_k 20, no penalties.
             # 0.7/0.8 is the non-thinking pair (the card pairs it with presence_penalty 1.5)
@@ -146,7 +148,7 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert str(fields["window"]) == canon["--window"], family
         assert fields["draft"] is (canon["--draft"] == "on"), family
         assert fields["mtp"] is (canon["--mtp"] == "on"), family
-        assert fields["ngram"] is (family != "qwen4"), family   # Qwen4 has its own engram
+        assert fields["ngram"] is (canon["--ngram"] == "on"), family
         assert str(fields["mtp_guesses"]) == canon["--mtp-guesses"], family
         assert str(fields["ngram_guesses"]) == canon["--ngram-guesses"], family
         assert str(fields["ngram_match"]) == canon["--ngram-match"], family

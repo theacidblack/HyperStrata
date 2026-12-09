@@ -132,6 +132,7 @@ class VersionsScreen(Screen[None]):
 
     BINDINGS = [
         Binding("escape", "close", "Close"),
+        Binding("backspace", "close", "Close", show=False),
         Binding("enter", "activate", "Activate"),
         Binding("delete", "remove", "Delete"),
         Binding("k", "keep", "Keep count"),

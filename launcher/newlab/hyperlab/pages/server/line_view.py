@@ -17,15 +17,12 @@ two short rows (what came in, how fast) rather than one clipped one.
 
 from __future__ import annotations
 
-import re
-
 from rich.text import Text
 
 from ...tokens import palette
 
 ELLIPSIS = "\u2026"
 DOT = " \u00b7 "
-ARROW = " \u2192 "
 
 STAMP_WIDTH = 8
 KIND_WIDTH = 6
@@ -43,7 +40,6 @@ CELLS: tuple[tuple[str, str, int, str], ...] = (
     ("drafts", "DRAFTS", 8, "right"),
     ("stop", "STOP", 11, "left"),
 )
-WIDE_CELLS = ("prompt", "prefill", "output", "decode", "total", "cache")
 DRAFT_MIN = 170
 STOP_MIN = 190
 
@@ -58,8 +54,6 @@ _ROLE = {
     "soft": "text-soft",
 }
 assert set(_ROLE.values()) <= set(palette.ROLE_NAMES), _ROLE
-
-_SLOW_RE = re.compile(r"^\s*$")
 
 
 def role(name: str) -> str:
@@ -287,13 +281,11 @@ def footer_note(
 
 
 __all__ = [
-    "ARROW",
     "CELLS",
     "DOT",
     "ELLIPSIS",
     "KIND_WIDTH",
     "STAMP_WIDTH",
-    "WIDE_CELLS",
     "WIDE_MIN",
     "clip",
     "count_text",

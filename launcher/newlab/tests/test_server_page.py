@@ -414,6 +414,9 @@ def test_a_stopped_server_keeps_its_requests_on_the_page(tmp_path: Path) -> None
                 "stopped"
             )
             assert not page.query_one("#server-empty-wrap").display
+            empty = str(page.query_one("#server-empty").render())
+            assert "not running" in empty, empty
+            assert "Press S" in empty, empty
             note = str(page.query_one("#server-stream-note").render())
             assert "end of the recorded run" in note, note
 
@@ -446,6 +449,8 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.view == "files"
             assert page.query_one("#server-files").display
             assert page.files_page.display
+            # One timer: the host's tick, never the child's own (V-SRV-28).
+            assert page.files_page._timer is None  # noqa: SLF001
 
             # A Server-page key does not fire while Files owns the screen.
             await pilot.press("S")
@@ -582,6 +587,39 @@ def test_the_run_helper_skips_bak_tmp_and_hidden_files(tmp_path: Path) -> None:
     assert newest_run_config(Lab()) == real
 
 
+def test_a_run_config_from_another_pc_is_one_plain_note(tmp_path: Path) -> None:
+    """V-OS-02: the foreign root is named under the facts, with the fix."""
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    run_file = svc.snapshot().run_file
+    assert run_file is not None
+    config = json.loads(Path(run_file).read_text(encoding="utf-8"))
+    other = tmp_path / "other-pc" / "HyperStrata" / "dev"
+    config["cwd"] = str(other)
+    Path(run_file).write_text(json.dumps(config), encoding="utf-8")
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            note = page.query_one("#server-foreign-note")
+            for _ in range(80):
+                if note.display:
+                    break
+                await pilot.pause(0.05)
+            text = str(note.render())
+            assert note.display, text
+            assert "another PC" in text, text
+            assert str(other) in text, text
+            assert "this PC" in text, text
+            # It is a note, not a gate: the run and its stream still read.
+            assert page.query_one("#server-serving").display
+            assert page.stream.display
+
+    run(check())
+
+
 # --------------------------------------------------------------------------
 # Keys
 # --------------------------------------------------------------------------
@@ -675,6 +713,7 @@ def test_page_bindings_keep_o_and_l_and_do_not_take_the_global_keys() -> None:
     assert bindings["r"] == "refresh"
     assert bindings["R"] == "restart"
     assert bindings["S"] == "start"
+    assert bindings["W"] == "wrap"
     assert {"1", "2", "3", "4", "5", "6", "t", "q", "x", "b", "s", "delete"} .isdisjoint(bindings)
 
 
@@ -725,6 +764,35 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
             result = narrow.open_run_log()
             assert result.ok is False
             assert str(log) in result.message, result.message
+
+    run(check())
+
+
+def test_reload_reads_the_log_in_a_worker_not_on_the_ui_thread(
+    tmp_path: Path,
+) -> None:
+    """V-SRV-04: the tick paints the cache; the file read has its own thread."""
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    svc.task_lines = [request_line(0)]
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page) as pilot:
+            await pilot.pause(0.3)
+            threads: list[str] = []
+            real = page.stream.lines
+
+            def spy():
+                threads.append(threading.current_thread().name)
+                return real()
+
+            page.stream.lines = spy  # type: ignore[method-assign]
+            page.reload()
+            await pilot.pause(0.3)
+            assert threads, "the read never ran"
+            assert all(name != "MainThread" for name in threads), threads
+            assert page.stream.rows(), "the worker answer was never painted"
 
     run(check())
 
@@ -874,6 +942,7 @@ def test_a_full_stream_tick_appends_and_keeps_the_paused_view(tmp_path: Path) ->
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(request_line(1500) + "\n")
             page.reload()
+            await pilot.pause(0.2)
             # Incremental: one appended row, never a full repaint.
             assert len(written) == 1, len(written)
             assert "15,759" in written[0].plain, written[0].plain
@@ -886,6 +955,7 @@ def test_a_full_stream_tick_appends_and_keeps_the_paused_view(tmp_path: Path) ->
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(request_line(1501) + "\n")
             page.reload()
+            await pilot.pause(0.2)
             # The paused view did not move.
             assert body.scroll_y == scroll
             assert page.stream.rows_back > rows_back
@@ -1133,7 +1203,7 @@ def test_a_failed_start_shows_retry_clear_exit_code_and_the_last_line(
             actions = page.query_one("#server-actions")
             assert actions.display
             assert "S retry" in str(actions.render())
-            assert "k clear" in str(actions.render())
+            assert "x clear" in str(actions.render())
             assert page.stream.display
             assert not page.query_one("#server-empty-wrap").display
 

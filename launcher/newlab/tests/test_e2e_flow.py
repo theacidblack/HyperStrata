@@ -993,15 +993,14 @@ def test_launch_unload_on_server_and_b_back_to_the_task(
             assert app.query_one("#page-models").scan(str(folder)).ok
             await pilot.pause()
 
-            # 3. Launchers: one ready row; Enter engages, Enter runs it.
+            # 3. Launchers: one ready row.  A digit opens the tab and engages
+            # it (design.md 2.3), so Enter runs the row at once.
             await pilot.press(str(app.page_number("launchers")))
             await pilot.pause()
             launchers = app.query_one("#page-launchers")
             assert [(row.title, row.state) for row in launchers.rows] == [
                 (title, "ready")
             ]
-            await pilot.press("enter")
-            await pilot.pause()
             assert app.focus_level == "page"
             await pilot.press("enter")
             for _ in range(60):

@@ -6,7 +6,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.widgets import DataTable
 
-from hyperlab.components import Panel
+from hyperlab.components import EmptyState, Panel
 from hyperlab.tokens import palette
 from ...scan import Finding
 
@@ -22,6 +22,8 @@ class FindingsPanel(Panel):
     def compose(self) -> ComposeResult:
         yield from self.header()
         yield DataTable(id="setup-findings", cursor_type="row", zebra_stripes=False)
+        # An empty list is a message, never a row the keys can act on.
+        yield EmptyState("", id="setup-findings-empty")
 
     def on_mount(self) -> None:
         table = self.query_one("#setup-findings", DataTable)
@@ -29,8 +31,17 @@ class FindingsPanel(Panel):
         self.render_rows()
 
     def set_findings(self, findings: list[Finding]) -> None:
+        # Keep the cursor on the same file across a background scan: the row
+        # key is the path, not the index (V-MOD-18).
+        keep = ""
+        selected = self.selected()
+        if selected is not None:
+            keep = selected.path
         self.findings = findings
-        self.cursor = 0
+        self.cursor = next(
+            (index for index, item in enumerate(findings) if item.path == keep),
+            0,
+        )
         self.render_rows()
 
     def render_rows(self) -> None:
@@ -58,9 +69,19 @@ class FindingsPanel(Panel):
                 item.name,
                 result,
             )
-        if not self.findings:
-            table.add_row("--", "--", "no scan yet", "enter a folder to scan")
-        else:
+        try:
+            empty = self.query_one("#setup-findings-empty", EmptyState)
+        except Exception:  # noqa: BLE001 - not composed yet
+            empty = None
+        table.display = bool(self.findings)
+        if empty is not None:
+            empty.display = not self.findings
+            if not self.findings:
+                empty.set_text(
+                    "No scan yet. Press enter on a folder to read its model files.",
+                    "",
+                )
+        if self.findings:
             table.move_cursor(row=max(0, min(self.cursor, len(self.findings) - 1)))
 
     def selected(self) -> Finding | None:

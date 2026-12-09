@@ -149,6 +149,76 @@ def test_R_restarts_last_stage_and_escape_leaves() -> None:
     asyncio.run(check())
 
 
+def test_R_restarts_only_a_failed_or_running_stage() -> None:
+    """V-SRV-29: a finished task is not restarted by accident."""
+    finished = running_model()
+    finished.finish(True)
+    page = TaskPage(finished, id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            page.focus()
+            await pilot.press("R")
+            await pilot.pause()
+            assert finished.done is True
+            assert "finished" in page.last_message
+
+            failed = running_model()
+            failed.fail("the stage failed")
+            page.set_model(failed)
+            await pilot.pause()
+            await pilot.press("R")
+            await pilot.pause()
+            assert failed.done is False
+            assert failed.stages[-1].state == "running"
+
+    asyncio.run(check())
+
+
+def test_the_animation_timer_runs_only_while_a_running_stage_is_visible() -> None:
+    """V-SRV-11: no 12 fps repaint on an idle or finished page."""
+    page = TaskPage(running_model(), id="page-task", classes="page")
+
+    async def check() -> None:
+        async with Host(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            assert page._anim_timer is None  # noqa: SLF001 - no load panel
+            model = TaskModel.for_server("Starting Qwen", {"title": "Qwen"})
+            page.set_model(model)
+            await pilot.pause()
+            assert page._anim_timer is not None  # noqa: SLF001
+            model.finish(True)
+            page.reload()
+            await pilot.pause()
+            assert page._anim_timer is None  # noqa: SLF001 - nothing animates
+
+    asyncio.run(check())
+
+
+def test_a_tab_digit_leaves_the_task_view_when_the_shell_can_move() -> None:
+    """V-SRV-29: the load view's navigation rule applies here too."""
+    class TabHost(Host):
+        def __init__(self, widget) -> None:
+            super().__init__(widget)
+            self.tabs: list[int] = []
+
+        def action_show_index(self, number: int) -> None:
+            self.tabs.append(int(number))
+
+    page = TaskPage(running_model(), id="page-task", classes="page")
+
+    async def check() -> None:
+        async with TabHost(page).run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            page.focus()
+            await pilot.press("3")
+            await pilot.pause()
+            assert page.app.tabs == [3]
+
+    asyncio.run(check())
+
+
 def test_task_page_renders_at_both_sizes() -> None:
     async def check(size: tuple[int, int]) -> None:
         page = TaskPage(running_model(), id="page-task", classes="page")

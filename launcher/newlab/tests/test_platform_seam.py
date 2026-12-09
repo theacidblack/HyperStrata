@@ -33,6 +33,40 @@ def test_engine_name_follows_the_constructed_host() -> None:
     assert platform.binary_suffix(platform.LINUX) == ""
 
 
+def test_process_group_is_detached_for_the_server() -> None:
+    # The server child must survive the lab's console: DETACHED_PROCESS, plus
+    # the process group so Ctrl+C still never reaches it.
+    flags = platform.process_group_kwargs(platform.WINDOWS, detached=True)["creationflags"]
+    assert flags & 0x00000008  # DETACHED_PROCESS
+    assert flags & 0x00000200  # CREATE_NEW_PROCESS_GROUP
+    # POSIX already has no controlling terminal in a new session.
+    assert platform.process_group_kwargs(platform.LINUX, detached=True) == {"start_new_session": True}
+
+
+def test_a_console_child_gets_no_window() -> None:
+    # Revert: without CREATE_NO_WINDOW the server opens an empty console
+    # window when the lab runs it from a console-less parent.
+    flags = platform.process_group_kwargs(platform.WINDOWS)["creationflags"]
+    assert flags & 0x08000000  # CREATE_NO_WINDOW
+    assert flags & 0x00000200  # and still its own Ctrl+C group
+
+
+def test_a_venv_launcher_is_skipped_for_python_children() -> None:
+    # Revert: starting the venv launcher lets its child open a console window,
+    # because the child does not inherit CREATE_NO_WINDOW.
+    exe = r"C:\lab\venv\Scripts\python.exe"
+    base = r"C:\Python312\python.exe"
+    assert platform.python_split(exe, base, windows=True) == (base, exe)
+    assert platform.python_split(exe, base, windows=False) == (exe, "")
+    assert platform.python_split(exe, exe, windows=True) == (exe, "")
+
+
+def test_child_env_marks_the_venv_when_the_launcher_is_skipped(monkeypatch) -> None:
+    exe = r"C:\lab\venv\Scripts\python.exe"
+    monkeypatch.setattr(platform, "python_split", lambda *a, **k: (r"C:\Python312\python.exe", exe))
+    assert platform.child_env({"A": "b"})["__PYVENV_LAUNCHER__"] == exe
+
+
 def test_engine_path_and_venv_python_follow_the_host() -> None:
     assert platform.engine_path("root", platform.WINDOWS) == Path(
         "root", "build", "hyper.exe"
@@ -42,6 +76,33 @@ def test_engine_path_and_venv_python_follow_the_host() -> None:
         "venv", "Scripts", "python.exe"
     )
     assert platform.venv_python("venv", platform.LINUX) == Path("venv", "bin", "python")
+
+
+def test_a_run_config_from_another_pc_is_named() -> None:
+    """V-OS-02: a config's absolute root is recognised across both systems."""
+    from types import SimpleNamespace
+
+    from hyperlab.services import runconfig
+
+    lab = SimpleNamespace(
+        dev_root=Path("/work/HyperStrata"),
+        lab_home=Path("/home/owner/hyper-lab"),
+    )
+    local = {
+        "cwd": "/work/HyperStrata",
+        "exe": "/work/HyperStrata/build/hyper",
+        "tokenizer": "/home/owner/hyper-lab/packs/m/tokenizer",
+        "log": "/home/owner/hyper-lab/logs/m.log",
+        # The model file is the user's own: never called foreign.
+        "args": ["--model", "/models/m.gguf"],
+    }
+    assert runconfig.foreign_root_sentence(local, lab) == ""
+
+    foreign = dict(local, cwd="D:\\Other\\HyperStrata")
+    roots = runconfig.foreign_roots(foreign, lab)
+    assert roots == [("cwd", "D:\\Other\\HyperStrata")]
+    sentence = runconfig.foreign_root_sentence(foreign, lab)
+    assert "another PC" in sentence and "cwd" in sentence
 
 
 def test_display_path_is_forward_slashes_for_both_inputs() -> None:
@@ -113,6 +174,28 @@ def test_a_mac_cannot_build_the_engine() -> None:
     assert platform.engine_buildable(platform.MACOS) is False
     for host in (platform.WINDOWS, platform.LINUX):
         assert platform.engine_build(host) == (True, "")
+
+
+def test_cpu_pinning_follows_the_host() -> None:
+    """Windows and Linux can pin; a Mac is told once, in one sentence."""
+    for host in (platform.WINDOWS, platform.LINUX):
+        assert platform.pinning_available(host) is True
+        assert platform.pinning_reason(host) == ""
+    assert platform.pinning_available(platform.MACOS) is False
+    assert platform.pinning_reason(platform.MACOS).startswith(
+        "pinning is not available here:"
+    )
+
+
+def test_keeping_the_pc_awake_follows_the_host() -> None:
+    """Only Windows has the sleep call; the others get the reason, not silence."""
+    assert platform.sleep_block_available(platform.WINDOWS) is True
+    assert platform.sleep_block_reason(platform.WINDOWS) == ""
+    for host in (platform.LINUX, platform.MACOS):
+        assert platform.sleep_block_available(host) is False
+        assert platform.sleep_block_reason(host).startswith(
+            "keeping the PC awake is not available here:"
+        )
 
 
 def test_the_lab_entry_name_follows_the_host() -> None:

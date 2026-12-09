@@ -66,9 +66,7 @@ class TaskPage(LabPage):
         self.load_panel = LoadPanel(id="task-load-panel")
 
     def on_mount(self) -> None:
-        self._anim_timer = self.set_interval(
-            intro.ANIM_SECONDS, self._animate, name="task-anim"
-        )
+        self._sync_anim()
 
     def on_unmount(self) -> None:
         if self._anim_timer is not None:
@@ -78,9 +76,35 @@ class TaskPage(LabPage):
                 pass
             self._anim_timer = None
 
+    def _running_stage_visible(self) -> bool:
+        """A load panel with a live stage is the only thing that animates."""
+        if not self.load_panel.display or self.model is None:
+            return False
+        if self.model.done or not self.model.load:
+            return False
+        return self.model.current is not None
+
+    def _sync_anim(self) -> None:
+        """Own the 12 fps timer: run it only while a running stage is shown."""
+        wanted = self._running_stage_visible()
+        if wanted and self._anim_timer is None:
+            try:
+                self._anim_timer = self.set_interval(
+                    intro.ANIM_SECONDS, self._animate, name="task-anim"
+                )
+            except Exception:  # noqa: BLE001 - a page before mount has no timer
+                self._anim_timer = None
+        elif not wanted and self._anim_timer is not None:
+            try:
+                self._anim_timer.stop()
+            except Exception:  # noqa: BLE001 - a dead timer is fine
+                pass
+            self._anim_timer = None
+
     def _animate(self) -> None:
         """Move the inline load indicator; the log and stages never per frame."""
-        if not self.load_panel.display:
+        if not self._running_stage_visible():
+            self._sync_anim()
             return
         self._anim_frame += 1
         try:
@@ -134,6 +158,7 @@ class TaskPage(LabPage):
         self.load_panel.display = loading
         self.stage_panel.display = not loading
         self.log_panel.display = not loading
+        self._sync_anim()
         # One state: the stage glyphs carry each step, and this line carries
         # the overall word and the elapsed time.  No chip, no second word.
         try:
@@ -169,9 +194,20 @@ class TaskPage(LabPage):
             self.reload()
 
     def action_restart(self) -> None:
-        if self.model is None:
+        """R only restarts a stage that failed or is still running (V-SRV-29)."""
+        model = self.model
+        if model is None:
             return
-        self.model.restart_last_stage()
+        failed = any(stage.state == "failed" for stage in model.stages)
+        if model.done and not failed:
+            self.last_message = "the task is finished; there is no stage to restart"
+            self.reload()
+            return
+        if model.current is None and not failed:
+            self.last_message = "no stage is running or failed; nothing to restart"
+            self.reload()
+            return
+        model.restart_last_stage()
         self.last_message = "restarted the last stage"
         self.reload()
 
@@ -223,21 +259,50 @@ class TaskPage(LabPage):
 
 
     # --- the keys a pushed screen swallows ----------------------------
-    _TAB_KEYS = ("tab", "shift+tab", "a", "d", "left", "right")
+    _TAB_KEYS = {
+        "tab": ("action_next_tab",),
+        "shift+tab": ("action_previous_tab",),
+        "left": ("action_previous_tab",),
+        "right": ("action_next_tab",),
+    }
 
     def on_key(self, event) -> None:  # noqa: ANN001 - Textual key event
-        """A tab key never disappears here: it says what to press instead."""
+        """Tab and a digit leave this non-blocking view, as the load view does.
+
+        The task keeps running.  When the app has no tab action (a bare test
+        host), the key is answered with one sentence instead of vanishing.
+        """
         key = str(event.key)
-        digit = len(key) == 1 and key.isdigit()
-        if not digit and key not in self._TAB_KEYS:
+        if len(key) == 1 and key.isdigit():
+            event.stop()
+            event.prevent_default()
+            if key == "0":
+                self._leave_to("action_show_settings")
+            else:
+                self._leave_to("action_show_index", int(key))
             return
-        self.last_message = (
-            "the tab bar returns when you leave; esc leaves the task and it "
-            "keeps running"
-        )
+        names = self._TAB_KEYS.get(key)
+        if names is None:
+            return
         event.stop()
         event.prevent_default()
-        self.reload()
+        self._leave_to(*names)
+
+    def _leave_to(self, action: str, *args) -> None:  # noqa: ANN002
+        move = getattr(self.app, action, None)
+        if not callable(move):
+            self.last_message = (
+                "the tab bar returns when you leave; esc leaves the task and it "
+                "keeps running"
+            )
+            self.reload()
+            return
+        screen = getattr(self, "screen", None)
+        if screen is not None and getattr(screen, "page", None) is self:
+            self.action_leave()
+            self.call_after_refresh(move, *args)
+        else:
+            move(*args)
 
 
 __all__ = ["LoadScreen", "TaskPage"]

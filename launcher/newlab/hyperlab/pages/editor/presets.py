@@ -16,7 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static
 
 from hyperlab import catalog
-from hyperlab.components import Dialog
+from hyperlab.components import Dialog, PromptScreen
 from hyperlab.services import archs
 from hyperlab.services import models as service
 from hyperlab.services import presets as preset_service
@@ -338,7 +338,11 @@ class PresetScreen(ModalScreen[bool]):
 
     def action_save_as(self) -> None:
         self.app.push_screen(
-            _NamePrompt("New preset name", f"{self.row.get('name') or 'preset'} copy"),
+            PromptScreen(
+                "New preset name",
+                f"{self.row.get('name') or 'preset'} copy",
+                confirm="Save",
+            ),
             self.save_current,
         )
 
@@ -662,54 +666,3 @@ def _truthy(value: Any) -> bool:
         return value
     return str(value or "").strip().lower() in ("on", "true", "1", "yes")
 
-
-class _NamePrompt(ModalScreen[str | None]):
-    """One typed name."""
-
-    DEFAULT_CSS = """
-    _NamePrompt {
-        align: center middle;
-        background: $surface 80%;
-    }
-    _NamePrompt .name-box {
-        width: 60;
-        max-width: 90%;
-        height: auto;
-        background: $surface-container-high;
-        border: $shape-hard $outline;
-        padding: $space-2 $space-3;
-    }
-    _NamePrompt .name-title {
-        color: $on-surface;
-        text-style: bold;
-        height: 1;
-    }
-    """
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
-
-    def __init__(self, title: str, value: str = "", **kwargs) -> None:
-        super().__init__(**kwargs)
-        self._title = title
-        self._value = value
-
-    def compose(self) -> ComposeResult:
-        from textual.widgets import Input
-
-        with Vertical(classes="name-box"):
-            yield Static(self._title, classes="name-title")
-            yield Input(value=self._value, id="name-input")
-
-    def on_mount(self) -> None:
-        from textual.widgets import Input
-
-        self.query_one("#name-input", Input).focus()
-
-    def on_input_submitted(self, event) -> None:  # noqa: ANN001 - Textual event
-        from textual.widgets import Input
-
-        event.stop()
-        self.dismiss(self.query_one("#name-input", Input).value.strip() or None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)

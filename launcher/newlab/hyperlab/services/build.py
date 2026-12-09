@@ -535,7 +535,8 @@ def _vision_stage(
 
     The owner's rule: an engine build always carries vision.  So this stage is
     part of the job, not a warning: a failed picture build fails the whole
-    build and nothing is installed.
+    build and nothing is installed.  ``_run_build`` decides when a fixture lab
+    without ``tools/vision`` skips the stage by name before calling this.
     """
     root = Path(lab.dev_root)
     tools = root / "tools" / "vision"
@@ -614,9 +615,7 @@ def _vision_stage(
     if built is None:
         on_line(f"[ERROR] pictures: the build wrote no hyper-vision{suffix}.")
         return False
-    target = Path(str(lab.engine_file)).parent / platform.vision_name(
-        plan._host_os(host) if host is not None else None
-    )
+    target = vision_path(lab, plan._host_os(host) if host is not None else None)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file():
@@ -630,6 +629,15 @@ def _vision_stage(
         return False
     on_line(f"[install] pictures: {target.name} from {built.name}")
     return True
+
+
+def vision_path(lab, os_name: str | None = None) -> Path:
+    """Where the picture encoder is installed: beside the engine file.
+
+    The build's own install step and every reader share this one path, so a
+    ready encoder cannot show as missing because a view looked elsewhere.
+    """
+    return Path(str(lab.engine_file)).parent / platform.vision_name(os_name)
 
 
 def build_log_path(lab) -> Path:
@@ -798,7 +806,17 @@ def _run_build(
     warning = ""
     os_name = plan._host_os(host)
     if settings.vision == "1" and os_name == "windows":
-        if not _vision_stage(current, settings, lab, runner, env_result.env, log, host):
+        if not (Path(lab.dev_root) / "tools" / "vision").is_dir():
+            # A fixture lab has no picture encoder sources.  Say so by name
+            # and keep building; a real PC has the folder, so its stage runs.
+            pictures_skip = "pictures skipped: tools/vision is not in this lab"
+            log(f"[skip] {pictures_skip}.")
+            warning = " ".join(
+                item for item in (warning, f"{pictures_skip}.") if item
+            )
+        elif not _vision_stage(
+            current, settings, lab, runner, env_result.env, log, host
+        ):
             if _stopped(runner):
                 log("[stop] cancelled at pictures; nothing was installed.")
                 return BuildOutcome(
@@ -813,7 +831,7 @@ def _run_build(
 
     copied: tuple[str, ...] = ()
     if _stopped(runner):
-        log("[stop] cancelled; nothing was installed.")
+        log("[stop] cancelled before install; nothing was installed.")
         return BuildOutcome(
             False, "Cancelled", 1, cancelled=True, env_lines=env_result.lines
         )
@@ -885,4 +903,5 @@ __all__ = [
     "side_dll_patterns",
     "tuned_settings",
     "venv_tools",
+    "vision_path",
 ]

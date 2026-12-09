@@ -77,9 +77,9 @@ _REFUSED_ACTION_DEFAULT = (
 def verification(host: str, lane: str) -> tuple[str, str]:
     """(status word, one line why) for a lane on a host.
 
-    Only lane 86 has a run record, on Windows x64 and Linux x64.  Another
-    Linux lane compiles at most.  Another Windows lane is unmeasured.  A lane
-    this tree never made is refused.  Nothing here invents a run.
+    A lane is PROVEN only when it is in ``archs.PROVEN_LANES`` (a recorded run).
+    Another Linux lane compiles at most.  Another Windows lane is unmeasured.  A
+    lane this tree never made is refused.  Nothing here invents a run.
     """
     host = str(host or host_platform.host_os())
     if host == host_platform.MACOS:
@@ -99,8 +99,8 @@ def verification(host: str, lane: str) -> tuple[str, str]:
             "PENDING",
             "no lane recorded yet; the Build page picks one from this card.",
         )
-    if digits == "86":
-        return ("PROVEN", "lane 86 has a run record on this rig.")
+    if digits in archs.PROVEN_LANES:
+        return ("PROVEN", f"lane {digits} has a run record on this rig.")
     if host == host_platform.WINDOWS:
         return (
             "PENDING",

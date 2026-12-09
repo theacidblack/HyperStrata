@@ -10,13 +10,15 @@ mask, and the server child must keep the whole mask so the engine's own
 ``--cpu-threads`` pin is still inside it.  A thread mask is not inherited.
 
 Set ``HYPERLAB_NO_PIN=1`` to leave the scheduler alone.  Nothing here raises:
-an unreadable topology or a refused mask simply leaves the thread as it was.
+an unreadable topology, a host without CPU pinning or a refused mask simply
+leaves the thread as it was, and the caller is told once why.
 """
 
 from __future__ import annotations
 
 import os
 
+from .. import platform
 from . import cpu_topology
 
 # The physical cores kept for the owner, the OS and the lab.
@@ -35,9 +37,9 @@ def ui_thread_mask(topology: cpu_topology.Topology) -> list[int]:
     return sorted({thread for core in topology.cores[:count] for thread in core.threads})
 
 
-def _set_thread_mask(mask: list[int]) -> bool:
+def _set_thread_mask(mask: list[int], set_affinity=None) -> bool:
     """Pin the calling thread only.  True when the system accepted it."""
-    if os.name == "nt":
+    if platform.is_windows():
         import ctypes
 
         bits = 0
@@ -45,16 +47,28 @@ def _set_thread_mask(mask: list[int]) -> bool:
             bits |= 1 << int(cpu)
         kernel32 = ctypes.windll.kernel32
         return bool(kernel32.SetThreadAffinityMask(kernel32.GetCurrentThread(), ctypes.c_size_t(bits)))
-    os.sched_setaffinity(0, set(mask))
+    setter = set_affinity or getattr(os, "sched_setaffinity", None)
+    if setter is None:                      # a POSIX host without CPU sets, such as macOS
+        return False
+    setter(0, set(mask))
     return True
 
 
 def pin_ui_thread(
     topology: cpu_topology.Topology | None = None,
     set_mask=None,
+    say=None,
 ) -> bool:
-    """Pin this thread to the reserved cores.  False when it was left alone."""
+    """Pin this thread to the reserved cores.  False when it was left alone.
+
+    ``say`` gets the one sentence when pinning is not possible on this host, so
+    the reason is shown once instead of a silent failure.
+    """
     if os.environ.get("HYPERLAB_NO_PIN"):
+        return False
+    if not platform.pinning_available():
+        if say is not None:
+            say(platform.pinning_reason())
         return False
     try:
         topo = topology if topology is not None else cpu_topology.read_topology()

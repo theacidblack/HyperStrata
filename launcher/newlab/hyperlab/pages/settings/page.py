@@ -33,11 +33,9 @@ from hyperlab.tokens import palette
 from .editor import PathsEditor, SearchPrompt, SourcePrompt
 from .install import EngineUpdater, UpdateResult
 from .panels.cpu.panel import CpuPanel
-from .panels.engine.panel import EnginePanel
 from .panels.lab import ops
 from .panels.lab.panel import LabPanel
 from .panels.maintenance.panel import MaintenancePanel
-from .panels.models.panel import ModelsPanel
 from .panels.paths.panel import PathsPanel
 from .report import KvRow
 from .store import PATH_KEYS, SettingsStore, clamp_tick
@@ -110,17 +108,13 @@ class SettingsPage(LabPage):
         self.running_check = is_running or (lambda: get_service().is_alive())
         self.running_model = running_model or self._service_model
         self.updater = EngineUpdater(self.store.paths(), is_running=self.running_check)
-        self.engine_panel = EnginePanel(
-            self.updater, default_engine=self.store.defaults().engine_file
-        )
         self.lab_panel = LabPanel(self.store, path_value=path_value, bin_dir=shim_bin)
         self.pathyper_panel = PathsPanel(self.store)
-        self.models_panel = ModelsPanel(self.store)
         self.cpu_panel = CpuPanel(self.store, topology=topology or cpu_topology.read_topology())
         self.maintenance_panel = MaintenancePanel()
         # One home per truth: the engine binary is Build's, the model library
-        # is Models'.  Both panels stay constructed because the page's keys and
-        # public actions still use them, but neither is shown here.
+        # is Models'.  Their panels are not built here, so their rows cannot
+        # receive a key while nothing is mounted to show the change.
         self.panels = (
             self.lab_panel,
             self.pathyper_panel,
@@ -157,13 +151,10 @@ class SettingsPage(LabPage):
     @property
     def status(self) -> str:
         """One legacy sentence for the shell status line, never the tab name."""
-        try:
-            folders = len(self.models_panel.folders())
-        except Exception:  # noqa: BLE001 - a status read never fails the shell
-            folders = 0
+        # Settings reports only its own state; model folders belong to Models.
         sentence = (
-            f"settings from {self.store.config_file.name}, "
-            f"{folders} folder{'s' if folders != 1 else ''}"
+            f"settings from {self.store.config_file.name}; "
+            "model folders are on the Models tab"
         )
         return f"unsaved changes - {sentence}" if self.store.dirty else sentence
 
@@ -433,28 +424,6 @@ class SettingsPage(LabPage):
         if row_id == "settings-lab-paths":
             self.action_edit_paths("lab_home")
             return None
-        if row_id in (
-            "settings-engine-path",
-            "settings-engine-built",
-            "settings-engine-size",
-        ):
-            self.action_edit_paths("engine_file")
-            return None
-        if row_id in ("settings-engine-kept", "settings-engine-versions"):
-            self.action_versions()
-            return None
-        if row_id in ("settings-engine-version", "settings-engine-probe"):
-            self.action_probe_engine()
-            return None
-        if row_id == "settings-engine-update":
-            self.action_update_engine()
-            return None
-        if row_id == "settings-engine-build":
-            self.action_source_build()
-            return None
-        if row_id == "settings-engine-restore":
-            self.action_restore_engine()
-            return None
         if row_id == "settings-lab-tick":
             return self.action_tick()
         if row_id == "settings-lab-theme":
@@ -478,12 +447,6 @@ class SettingsPage(LabPage):
             return None
         if row_id == "settings-reset-data":
             self.action_reset_lab()
-            return None
-        if row_id == "settings-models-open":
-            self.open_models()
-            return None
-        if row_id.startswith("settings-models"):
-            self._announce(ActionResult(True, "model folders are edited on the Models tab"))
             return None
         return None
 
@@ -692,13 +655,18 @@ class SettingsPage(LabPage):
         )
 
     def save(self) -> ActionResult:
+        """Write the file and answer; the caller repaints once.
+
+        This used to reload through ``_record`` and then the caller reloaded
+        again for its own sentence: two repaints and two disk reads per key.
+        """
         reason = self.store.save()
         if reason == "no change to save":
-            return self._record(
+            return self._announce(
                 ActionResult(True, f"nothing to save; {self.store.config_file.name} is current")
             )
         if reason:
-            return self._record(ActionResult(False, f"settings not saved: {reason}"))
+            return self._announce(ActionResult(False, f"settings not saved: {reason}"))
         lab = self.store.paths()
         self.updater.lab = lab
         try:
@@ -720,7 +688,7 @@ class SettingsPage(LabPage):
         message = f"settings saved to {self.store.config_file.name}"
         if not applied:
             message += "; the running server keeps the old paths until it stops"
-        return self._record(ActionResult(True, message))
+        return self._announce(ActionResult(True, message))
 
     # --- engine --------------------------------------------------------
     def action_probe_engine(self) -> None:
@@ -760,7 +728,6 @@ class SettingsPage(LabPage):
         if probe is None:
             self._announce(ActionResult(False, reason or "the probe failed"))
             return
-        self.engine_panel.probe = probe
         if not probe.ok:
             self._record(ActionResult(False, probe.reason or "the probe failed"))
             return
@@ -768,7 +735,6 @@ class SettingsPage(LabPage):
 
     def probe(self) -> ActionResult:
         probe = self.updater.probe(self.updater.lab.engine_file)
-        self.engine_panel.probe = probe
         try:
             self.reload()
         except Exception:  # noqa: BLE001 - an unmounted page has nothing to paint
@@ -786,7 +752,6 @@ class SettingsPage(LabPage):
 
     def update_from(self, path: str) -> ActionResult:
         result = self.updater.update(path)
-        self.engine_panel.probe = None
         return self._engine_result(result)
 
     @staticmethod
@@ -855,12 +820,10 @@ class SettingsPage(LabPage):
     def restore(self, index: int = 1) -> ActionResult:
         refusal = self._running_refusal("restore")
         if refusal:
-            self.engine_panel.message = refusal
             return self._record(ActionResult(False, refusal))
         return self._engine_result(self.updater.restore(index))
 
     def _engine_result(self, result: UpdateResult) -> ActionResult:
-        self.engine_panel.message = result.message
         return self._record(ActionResult(result.ok, result.message, data=result))
 
     def backups(self):
@@ -1044,7 +1007,11 @@ class SettingsPage(LabPage):
             self.open_page()
             return
         if not self.selected_row:
-            self.action_cpu_picker()
+            # Enter acts on a row and nothing else; an empty selection is a
+            # hint, not a shortcut into the CPU picker (V-SET-03).
+            self._announce(
+                ActionResult(True, "no row is selected; move with w/s, then press Enter")
+            )
             return
         if not self.row_visible(self.selected_row):
             visible = self.rows()

@@ -10,7 +10,8 @@ The law, inherited from the PowerShell lab:
   current screen.  A screen without a cursor accepts the key and does nothing.
   ``a``/``d`` are page movement keys, never a second way to change tabs.
 * ``tab``/``shift+tab`` and the left/right arrows cycle the tabs while the keys
-  are on the tab row.  Digits open a tab and engage it, so no page may claim one.
+  are on the tab row.  A digit opens a tab and engages it, so no page may claim
+  one; Esc climbs back to the tab row.
 * ``esc`` backs out of a modal first, then leaves a screen.
 * ``q``, ``ctrl+c``, ``x``, ``b`` and ``del`` belong to the shell.
 * A page never binds an app key.  The two soft shadows that remain (``r``
@@ -279,6 +280,7 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("R", "R", "restart", "restart"),
         KeyRow("r", "r", "refresh", "refresh"),
         KeyRow("S", "S", "start", "start", "primary"),
+        KeyRow("W", "W", "wrap", "wrap"),
     ),
     "architecture": (
         # The shell's cursor keys scroll the report; h/l move the model list.
@@ -430,7 +432,7 @@ TAB_SCREEN = "tab-row"
 # The tab row's keys are the ones that really work there: Tab and the arrows
 # move, a digit opens, Enter opens.  ``a``/``d`` are page movement only.
 TAB_PAIRS: tuple[tuple[str, str], ...] = (
-    ("tab", "tabs"),
+    ("tab/left/right", "tabs"),
     ("1-9", "tab"),
     ("enter", "open"),
     ("?", "keys"),
@@ -567,50 +569,54 @@ def wrap_pairs(
 ) -> list[list[tuple[str, str]]]:
     """Pack whole pairs into rows that fit ``width``; never split a pair.
 
-    With ``max_rows`` > 0 the list is capped to that many rows.  The rows that
-    do not fit collapse into one ``+N in ?`` marker on the last row, so the
-    footer still says that ``?`` holds the rest instead of hiding keys.
+    With ``max_rows`` > 0 the list is capped to that many rows, starting at the
+    first.  Use :func:`footer_view` when the rows should roll: this function
+    never mutates a row to jam a marker in, so a key and its word always stay
+    together.
+    """
+    rows, _page = footer_view(pairs, width, max_rows)
+    return rows
+
+
+def footer_view(
+    pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+    width: int = 0,
+    max_rows: int = 3,
+    offset: int = 0,
+) -> tuple[list[list[tuple[str, str]]], tuple[int, int]]:
+    """One page of whole footer rows, and the ``(page, pages)`` it came from.
+
+    Every pair is laid out first; the footer then shows ``max_rows`` of those
+    rows at a time.  ``offset`` (any row index) picks the page, so PgUp/PgDn can
+    roll through a long key map instead of the last row being trimmed to fit a
+    ``+N in ?`` marker.  ``(page, pages)`` lets the shell show ``2/3``.
     """
     from rich.cells import cell_len
 
     items = list(pairs)
     if not items:
-        return []
+        return [], (0, 1)
     if width <= 0:
-        return [items]
-    rows: list[list[tuple[str, str]]] = [[]]
-    used = 0
-    for pair in items:
-        cost = cell_len(pair[0]) + 1 + cell_len(pair[1])
-        extra = 3 if rows[-1] else 0
-        if rows[-1] and used + extra + cost > width:
-            # Wrap, never drop: a narrow window gets more rows, not fewer keys.
-            rows.append([pair])
-            used = cost
-            continue
-        rows[-1].append(pair)
-        used += extra + cost
+        rows: list[list[tuple[str, str]]] = [items]
+    else:
+        rows = [[]]
+        used = 0
+        for pair in items:
+            cost = cell_len(pair[0]) + 1 + cell_len(pair[1])
+            extra = 3 if rows[-1] else 0
+            if rows[-1] and used + extra + cost > width:
+                # Wrap, never drop: a narrow window gets more rows, not fewer.
+                rows.append([pair])
+                used = cost
+                continue
+            rows[-1].append(pair)
+            used += extra + cost
     if max_rows <= 0 or len(rows) <= max_rows:
-        return rows
-    kept = rows[:max_rows]
-    dropped = sum(len(row) for row in rows[max_rows:])
-    # Fit the marker by trading the last whole pairs on the final kept row.
-    while True:
-        marker = (f"+{dropped}", "in ?")
-        line = kept[-1]
-        room = width - (cell_len("   ".join(f"{k} {w}" for k, w in line))
-                        + (3 if line else 0)
-                        + cell_len(marker[0]) + 1 + cell_len(marker[1]))
-        if room >= 0:
-            kept[-1] = [*line, marker]
-            return kept
-        if line:
-            kept[-1] = line[:-1]
-            dropped += 1
-            continue
-        # A width narrower than the marker itself: show the marker alone.
-        kept[-1] = [marker]
-        return kept
+        return rows, (0, 1)
+    pages = (len(rows) + max_rows - 1) // max_rows
+    page = (max(0, int(offset)) // max_rows) % pages
+    start = page * max_rows
+    return rows[start:start + max_rows], (page, pages)
 
 
 def hint(screen: str, width: int = 0) -> str:

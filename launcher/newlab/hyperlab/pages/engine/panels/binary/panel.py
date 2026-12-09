@@ -28,8 +28,8 @@ class BinaryPanel(Section):
     ROWS = (
         ("dir", "engine-dir"),
         ("installed", "engine-installed"),
-        ("pictures", "engine-pictures"),
         ("install", "engine-install"),
+        ("pictures", "engine-pictures"),
     )
 
     def __init__(self, **kwargs) -> None:
@@ -82,12 +82,20 @@ class BinaryPanel(Section):
     def _pictures_text(self, vision_on: bool, host) -> str:
         """The old page's words: off, builds with the engine, ready, Windows only."""
         from hyperlab import plan
+        from hyperlab.services import build
 
         if host is not None and plan._host_os(host) != "windows":
             return "Windows only"
         if not vision_on:
             return "off"
-        root = Path(str(getattr(self._lab(), "dev_root", "") or "."))
+        os_name = plan._host_os(host) if host is not None else None
+        # The encoder is installed beside the engine; the old build-vision
+        # folder is only a leftover from an earlier build and is read second.
+        lab = self._lab()
+        real = build.vision_path(lab, os_name)
+        if real.is_file():
+            return "ready"
+        root = Path(str(getattr(lab, "dev_root", "") or "."))
         for relative in (
             "build-vision/bin/Release/hyper-vision.exe",
             "build-vision/bin/hyper-vision.exe",

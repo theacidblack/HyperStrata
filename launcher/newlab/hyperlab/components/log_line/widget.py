@@ -50,13 +50,14 @@ class LogLine(Static):
     DEFAULT_CSS = """
     LogLine {
         height: 1;
-        color: $on-surface;
+        color: $log;
     }
     """
 
     def __init__(self, line: str = "", theme: str = palette.DEFAULT_THEME, **kwargs) -> None:
         super().__init__(colour_line(line, theme), **kwargs)
         self.add_class("-log-line")
+        self.add_class("type-code")
 
     def set_line(self, line: str, theme: str = palette.DEFAULT_THEME) -> None:
         self.update(colour_line(line, theme))

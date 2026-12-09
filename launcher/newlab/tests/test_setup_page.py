@@ -391,8 +391,14 @@ def test_the_setup_panels_teach_no_keys_in_their_subtitles(tmp_path: Path) -> No
     assert callable(page.action_save)
 
 
-def test_a_finished_scan_saves_the_launchers_it_found(tmp_path: Path) -> None:
-    """One flow: choose a folder and the launchers exist; S only rescans."""
+def test_a_finished_scan_fills_findings_and_save_is_the_only_write(
+    tmp_path: Path,
+) -> None:
+    """The visible fourth step is real: a scan never writes, Save does.
+
+    The old flow saved inside the scan worker, so the Save step the page
+    showed was bypassed and the user never consented to the write (V-MOD-16).
+    """
     lab = make_lab(tmp_path)
     folder = tmp_path / "models"
     write_gguf(folder / "Qwen-One.gguf", "qwen35moe", nextn=1)
@@ -400,6 +406,10 @@ def test_a_finished_scan_saves_the_launchers_it_found(tmp_path: Path) -> None:
     page.add_folder(str(folder))
     findings = scan_service.scan(lab, str(folder))
     page.apply_scan(str(folder), findings)
+    assert models.load_rows(lab).rows == []
+    assert "press s to add them" in page.last_message
+    outcome = page.save()
+    assert outcome.ok and len(outcome.added) == 1
     names = {Path(str(row.get("gguf"))).name for row in models.load_rows(lab).rows}
     assert names == {"Qwen-One.gguf"}
     assert "added 1 launcher" in page.last_message

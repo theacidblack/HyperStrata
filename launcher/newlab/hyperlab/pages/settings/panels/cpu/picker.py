@@ -98,7 +98,8 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
             if kind
             else pin_selection.KIND_AUTO
         )
-        self.threads = _mask_of(selection) if self.is_custom() else set()
+        self.remembered = _mask_of(selection)
+        self.threads = set(self.remembered) if self.is_custom() else set()
         self.index = 0
         self.message = ""
 
@@ -206,7 +207,14 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
     def _to_custom(self) -> None:
         if not self.is_custom():
             self.kind = pin_selection.KIND_CUSTOM
-            self.threads = set()
+            # Start from the mask that was remembered, not from empty: the
+            # first tick used to discard the earlier choice.
+            self.threads = set(self.remembered)
+            if self.threads:
+                self.message = (
+                    "starting from the remembered mask; it is not applied "
+                    "until Ctrl+S"
+                )
 
     def action_toggle(self) -> None:
         listing = self.query_one("#cpu-options", OptionList)
@@ -220,16 +228,14 @@ class CpuPicker(ModalScreen[tuple[str, list[int], list[int]] | None]):
         _kind, thread = order[index]
         self.message = ""
         if not self.is_custom():
-            # The first selection leaves auto and starts a custom mask.
+            # The first selection leaves auto; the remembered mask is the base.
             self._to_custom()
-            self.threads.add(thread)
-        elif thread in self.threads:
+        if thread in self.threads:
             self.threads.discard(thread)
+        elif len(self.threads) >= MAX_THREADS:
+            self.message = f"at most {MAX_THREADS} logical processors"
         else:
-            if len(self.threads) >= MAX_THREADS:
-                self.message = f"at most {MAX_THREADS} logical processors"
-            else:
-                self.threads.add(thread)
+            self.threads.add(thread)
         self._refresh()
 
     def action_core(self) -> None:

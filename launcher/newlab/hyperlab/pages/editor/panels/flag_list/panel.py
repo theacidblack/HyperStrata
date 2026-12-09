@@ -16,6 +16,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal
+from textual.coordinate import Coordinate
 from textual.widgets import DataTable, Static
 
 from hyperlab.components import Panel
@@ -39,34 +40,8 @@ from ...layout import (
 )
 
 #: The editor field each flag is drawn beside, so a flag edit can reach it.
-FIELD_FOR_FLAG: dict[str, str] = {
-    "--max-context": "ctx",
-    "--kv": "kv",
-    "--kv-whole": "kv_whole",
-    "--kv-rotate": "kv_rotate",
-    "--threads": "threads",
-    "--prompt-batch": "batch",
-    "--expert-swaps": "swaps",
-    "--ram-experts-mib": "ram_experts",
-    "--vram-reserve-mib": "vram_reserve",
-    "--stage-mib": "stage_mib",
-    "--stage-read-mib": "stage_read_mib",
-    "--phase-swap": "phase_prefill",
-    "--window": "window",
-    "--draft": "draft",
-    "--mtp": "mtp",
-    "--mtp-guesses": "mtp_guesses",
-    "--ngram": "ngram",
-    "--ngram-guesses": "ngram_guesses",
-    "--ngram-match": "ngram_match",
-    "--draft-model": "draft_model",
-    "--draft-vocab": "draft_vocab",
-    "--batch-mtp": "batch_mtp",
-    "--temperature": "temp",
-    "--top-k": "top_k",
-    "--top-p": "top_p",
-    "--min-p": "min_p",
-}
+#: The service owns the map; this panel never keeps a second copy.
+FIELD_FOR_FLAG: dict[str, str] = flag_service.FLAG_FIELD_MAP
 
 
 @dataclass(frozen=True)
@@ -87,6 +62,32 @@ class ListRow:
     shown: str = ""
     #: What the status line shows under the cursor (the full path for a file).
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """One painted line: its stable key, its cells and the row behind it.
+
+    Every line has a key, including a header, a spacer and a note, so a reload
+    can match the old table to the new one line by line instead of clearing it.
+    """
+
+    kind: str
+    key: str
+    cells: tuple
+    item: ListRow | None = None
+
+
+def _stamp(value) -> tuple:  # noqa: ANN001 - a DataTable cell
+    """A comparable value for one cell, so an unchanged row is not repainted."""
+    if isinstance(value, Text):
+        return (
+            "text",
+            value.plain,
+            str(value.style),
+            tuple(str(span.style) for span in value.spans),
+        )
+    return ("str", str(value))
 
 
 def clip_words(text: str, width: int) -> str:
@@ -120,6 +121,11 @@ class _FlagListPanelBase(Panel):
         self._with_value = True
         self._width_used = 0
         self._last_selectable = 0
+        # The painted table, line by line, so a reload can diff instead of clear.
+        self._layout: tuple[int, int, int, bool] | None = None
+        self._column_keys: list = []
+        self._row_keys: list[str] = []
+        self._cell_stamps: list[tuple] = []
 
     def compose(self) -> ComposeResult:
         yield from self.header()
@@ -196,17 +202,35 @@ class _FlagListPanelBase(Panel):
         self._width_used = self.size.width or self._width_used
 
     def show(self, row: dict | None) -> None:
-        """Draw every field and flag for one model, keeping the cursor."""
+        """Draw every field and flag for one model, keeping the cursor.
+
+        A reload diffs the painted lines by their stable key and only rebuilds
+        the table when the column layout changes, so the cursor and the scroll
+        position survive an edit (V-MOD-23).
+        """
         keep = self.current_key()
-        self.row = row
         table = self.query_one("#editor-flags", DataTable)
-        table.clear(columns=True)
-        self.rows = []
-        self.keys = []
-        self.kinds = []
-        self._entries = []
+        scroll_y = int(table.scroll_y)
+        self.row = row
         if row is None:
+            table.clear(columns=True)
+            self._layout = None
+            self._sync([])
             return
+        layout, entries = self._build(row)
+        if layout != self._layout or not table.columns:
+            self._rebuild(layout, entries)
+        else:
+            self._diff(entries)
+        self._layout = layout
+        self._restore(keep)
+        if scroll_y:
+            table.scroll_to(y=min(scroll_y, int(table.max_scroll_y)), animate=False)
+        self._last_selectable = table.cursor_row
+        self._width_used = table.size.width or self._width_used
+
+    def _build(self, row: dict) -> tuple[tuple[int, int, int, bool], list[_Entry]]:
+        """Every line for one model, with no table write yet."""
         fields = {item.key: item for item in left_rows(row, self._lab())}
         flags = {entry.flag.name: entry for entry in right_rows(row, self._lab())}
         notes = left_notes(row, self._lab())
@@ -222,33 +246,85 @@ class _FlagListPanelBase(Panel):
         self._value_width = value_col
         self._what_width = what_col
         self._with_value = with_value
-        table.add_column(self._header_text("FLAG"), width=flag_col)
-        if with_value:
-            table.add_column(self._header_text("VALUE"), width=value_col)
-        table.add_column(self._header_text("WHAT IT DOES"), width=what_col)
+        layout = (flag_col, value_col, what_col, with_value)
         self._drawn_fields: set[str] = set()
         self._drawn_flags: set[str] = set()
+        entries: list[_Entry] = []
         first = True
         for group in LIST_GROUP_ORDER:
             group_rows = self._rows_for_group(group, fields, flags)
             if not group_rows:
                 continue
             if not first:
-                self._add_spacer()
+                entries.append(self._spacer_entry(group, with_value))
             # The ADVANCED header already says ADVANCED; a divider row would
             # print the same word twice, one line apart.
-            self._add_header(group, editor_layout.group_title(group, self.row))
+            entries.append(
+                self._header_entry(
+                    group, editor_layout.group_title(group, row), with_value
+                )
+            )
             for item in group_rows:
-                self._add_row(item)
+                entries.append(self._row_entry(item))
             note = str(notes.get(group) or "").strip()
             if note and not any(str(item.reason or "") == note for item in group_rows):
                 # A capability the family or file cannot offer; only drawn
                 # when a row does not already carry the same sentence.
-                self._add_note(note)
+                entries.append(self._note_entry(group, note, with_value))
             first = False
-        self._restore(keep)
-        self._last_selectable = table.cursor_row
-        self._width_used = table.size.width or self._width_used
+        return layout, entries
+
+    def _rebuild(
+        self, layout: tuple[int, int, int, bool], entries: list[_Entry]
+    ) -> None:
+        """A layout change: new columns, then every line from scratch."""
+        flag_col, value_col, what_col, with_value = layout
+        table = self.query_one("#editor-flags", DataTable)
+        table.clear(columns=True)
+        self._column_keys = [table.add_column(self._header_text("FLAG"), width=flag_col)]
+        if with_value:
+            self._column_keys.append(
+                table.add_column(self._header_text("VALUE"), width=value_col)
+            )
+        self._column_keys.append(
+            table.add_column(self._header_text("WHAT IT DOES"), width=what_col)
+        )
+        for entry in entries:
+            table.add_row(*entry.cells, key=entry.key)
+        self._sync(entries)
+
+    def _diff(self, entries: list[_Entry]) -> None:
+        """Keep the common prefix, update changed cells, touch the tail only."""
+        table = self.query_one("#editor-flags", DataTable)
+        current = self._row_keys
+        desired = [entry.key for entry in entries]
+        prefix = 0
+        while (
+            prefix < len(current)
+            and prefix < len(desired)
+            and current[prefix] == desired[prefix]
+        ):
+            prefix += 1
+        for index in range(prefix):
+            for column, cell in enumerate(entries[index].cells):
+                if self._cell_stamps[index][column] != _stamp(cell):
+                    table.update_cell_at(Coordinate(index, column), cell)
+        for key in reversed(current[prefix:]):
+            table.remove_row(key)
+        for entry in entries[prefix:]:
+            table.add_row(*entry.cells, key=entry.key)
+        self._sync(entries)
+
+    def _sync(self, entries: list[_Entry]) -> None:
+        """Make the public row books match the lines now in the table."""
+        self._row_keys = [entry.key for entry in entries]
+        self._cell_stamps = [
+            tuple(_stamp(cell) for cell in entry.cells) for entry in entries
+        ]
+        self._entries = [entry.item for entry in entries]
+        self.kinds = [entry.kind for entry in entries]
+        self.keys = [entry.key if entry.kind == "row" else None for entry in entries]
+        self.rows = [entry.item for entry in entries if entry.item is not None]
 
     def _rows_for_group(
         self,
@@ -336,8 +412,7 @@ class _FlagListPanelBase(Panel):
             detail=self._shown_value(entry.value, name, ""),
         )
 
-    def _add_header(self, group: str, title: str = "") -> None:
-        table = self.query_one("#editor-flags", DataTable)
+    def _header_entry(self, group: str, title: str, with_value: bool) -> _Entry:
         purpose = GROUP_PURPOSE.get(group, "")
         # The group name is the one bright bold word; its purpose is a caption
         # in the wide column, where it cannot be cut.  The value stays empty.
@@ -345,36 +420,19 @@ class _FlagListPanelBase(Panel):
         label = title or LIST_GROUP_TITLES[group]
         title_text = Text(label, style=f"bold {self._colour('text')}")
         caption = Text(purpose, style=self._colour("muted"))
-        if self._with_value:
-            cells = (title_text, "", caption)
-        else:
-            cells = (title_text, caption)
-        table.add_row(*cells, key=None)
-        self.keys.append(None)
-        self.kinds.append("header")
-        self._entries.append(None)
+        cells = (title_text, "", caption) if with_value else (title_text, caption)
+        return _Entry("header", f"h:{group}", cells)
 
-    def _add_note(self, text: str) -> None:
+    def _note_entry(self, group: str, text: str, with_value: bool) -> _Entry:
         """One muted line under the rows it explains; never selectable."""
-        table = self.query_one("#editor-flags", DataTable)
         shown = clip_words(str(text), self._what_width)
         note = Text(shown, style=self._colour("muted"))
-        if self._with_value:
-            cells = ("", "", note)
-        else:
-            cells = ("", note)
-        table.add_row(*cells, key=None)
-        self.keys.append(None)
-        self.kinds.append("note")
-        self._entries.append(None)
+        cells = ("", "", note) if with_value else ("", note)
+        return _Entry("note", f"n:{group}", cells)
 
-    def _add_spacer(self) -> None:
-        table = self.query_one("#editor-flags", DataTable)
-        cells = ("", "", "") if self._with_value else ("", "")
-        table.add_row(*cells, key=None)
-        self.keys.append(None)
-        self.kinds.append("spacer")
-        self._entries.append(None)
+    def _spacer_entry(self, group: str, with_value: bool) -> _Entry:
+        cells = ("", "", "") if with_value else ("", "")
+        return _Entry("spacer", f"s:{group}", cells)
 
     @staticmethod
     def _reason_cell(text: str) -> str:
@@ -389,8 +447,7 @@ class _FlagListPanelBase(Panel):
                 line = line.split(mark, 1)[0]
         return line.rstrip(" .,;:")
 
-    def _add_row(self, item: ListRow) -> None:
-        table = self.query_one("#editor-flags", DataTable)
+    def _row_entry(self, item: ListRow) -> _Entry:
         # A refused or read-only row says why, not what it would do: the reason
         # is the only fact the owner needs from that line.
         colour = "muted"
@@ -414,11 +471,7 @@ class _FlagListPanelBase(Panel):
                 1,
                 Text(shown, style=self._value_style(item)),
             )
-        table.add_row(*cells, key=item.key)
-        self.rows.append(item)
-        self.keys.append(item.key)
-        self.kinds.append("row")
-        self._entries.append(item)
+        return _Entry("row", item.key, tuple(cells), item)
 
     def on_data_table_row_highlighted(self, event: events.Event) -> None:
         if getattr(event.data_table, "id", "") != "editor-flags":

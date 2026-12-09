@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     # Keep the UI thread on the reserved low cores while the engine has the rest.
     from .services import cpu_affinity
 
-    cpu_affinity.pin_ui_thread()
+    cpu_affinity.pin_ui_thread(say=print)
     # Ask the terminal for its own background once, before the first frame, so
     # a white or pale host gets the dark-on-light ramp instead of invisible
     # white text.  A silent terminal keeps the shipped dark ramp.

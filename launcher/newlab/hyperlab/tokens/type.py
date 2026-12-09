@@ -11,8 +11,11 @@ from __future__ import annotations
 TYPE_SCALE: tuple[str, ...] = (
     "caption",
     "label",
+    "kicker",
     "subtitle",
     "body",
+    "numeric",
+    "code",
     "title",
     "stat",
     "display",
@@ -30,6 +33,12 @@ TYPE_STYLE: dict[str, tuple[str, str]] = {
     "body": ("", "on-surface"),
     "caption": ("dim", "on-surface-variant"),
     "label": ("", "on-surface-variant"),
+    # A table or telemetry number: right-aligned so digits line up in a column.
+    "numeric": ("bold", "on-surface"),
+    # A log line, a path or a verbatim value: the log role, never body copy.
+    "code": ("", "log"),
+    # A section head above a block: tracked and stronger than a field label.
+    "kicker": ("bold", "on-surface-variant"),
 }
 
 # Role -> the class base.tcss paints.  One class per role, no page-local copy.

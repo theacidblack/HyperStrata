@@ -17,21 +17,16 @@ from textual.widgets import Static
 
 from hyperlab import keymap
 
+from .modal import modal_css
+
 
 class HelpScreen(ModalScreen[None]):
-    DEFAULT_CSS = """
-    HelpScreen {
-        align: center middle;
-        background: $surface 80%;
-    }
+    DEFAULT_CSS = modal_css("HelpScreen", ".help-box", fill_height=True) + """
+    /* The body is a list that scrolls: one row of vertical padding instead of
+       two buys two more visible rows at 80x24, so a page's whole key set (and
+       the shell keys under it) is on the first screen, not scrolled away. */
     HelpScreen .help-box {
-        width: 90%;
-        max-width: 78;
-        height: 90%;
-        max-height: 100%;
-        background: $surface-container-high;
-        border: $shape-hard $outline;
-        padding: $space-1 $space-2;
+        padding: $space-1 $space-3;
     }
     HelpScreen .help-title {
         color: $on-surface;

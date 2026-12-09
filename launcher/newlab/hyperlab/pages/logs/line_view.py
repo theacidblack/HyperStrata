@@ -1,10 +1,12 @@
 """One streaming log row: a quiet clock, a fixed kind word, then the message.
 
-Five kinds cover every line the engine and the server write:
-``info``, ``load``, ``ready``, ``chat`` and ``error``.  Each kind owns one
-palette role, so the marker reads the same in every theme and colour is never
-used as decoration.  The clock is always eight cells wide and the marker is
-always five, so a row never shifts sideways as the log grows.
+Four kinds cover the load, ready and error states: ``info``, ``load``,
+``ready`` and ``error``.  Each kind owns one palette role, so the marker reads
+the same in every theme and colour is never used as decoration.  A request or
+chat line carries no kind word of its own - the gutter stays for states a
+reader acts on - but its body keeps the request role and its numbers are
+painted.  The clock is always eight cells wide and the marker is always five,
+so a row never shifts sideways as the log grows.
 
 The body keeps its own width: a long line is cut once, with one ellipsis, at
 the caller's width.  Nothing wraps into a second row.
@@ -18,7 +20,7 @@ from rich.text import Text
 
 from ...tokens import palette
 
-KINDS: tuple[str, ...] = ("info", "load", "ready", "chat", "error")
+KINDS: tuple[str, ...] = ("info", "load", "ready", "error")
 KIND_WIDTH = 5
 STAMP_WIDTH = 8
 GUTTER_WIDTH = 2
@@ -29,7 +31,6 @@ KIND_ROLE = {
     "info": "text-soft",
     "load": "accent",
     "ready": "ok",
-    "chat": "text",
     "error": "bad",
 }
 
@@ -38,7 +39,6 @@ BODY_ROLE = {
     "info": "text-soft",
     "load": "log",
     "ready": "log",
-    "chat": "text",
     "error": "log",
 }
 
@@ -66,7 +66,11 @@ _CHAT_RE = re.compile(
     r"|^\s*\[hyper\]|reading the prompt|generated in|prompt \d+ tokens"
 )
 _HYPER_RE = re.compile(r"^\[hyper\]")
-_HYPER_NUMBER_RE = re.compile(r"(?<![\w.:/-])(\d[\d,]*(?:\.\d+)?%?)(?=(?:t/s|s)?(?![\w.:/-]))")
+# One number, kept whole: a comma inside a grouped count (20,932) belongs to
+# the number, never a boundary, so it is painted as one run and not "20" + "932".
+_HYPER_NUMBER_RE = re.compile(
+    r"(?<![\w.:/,-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?)(?=(?:t/s|s)?(?![\w.:/,-]))"
+)
 _TRACEBACK_START_RE = re.compile(r"traceback \(most recent call last\)", re.IGNORECASE)
 
 
@@ -83,7 +87,11 @@ def clip(text: object, width: int) -> str:
 
 
 def kind_of(line: str) -> str:
-    """The one kind word a line carries; error wins, info is the fallback."""
+    """The one kind word a line carries; error wins, info is the fallback.
+
+    A request or chat line has no kind of its own: it reads as ``info`` in the
+    gutter, while ``is_request`` still gives its body the request treatment.
+    """
     text = str(line or "")
     if _ERROR_RE.search(text.lower()):
         return "error"
@@ -91,9 +99,12 @@ def kind_of(line: str) -> str:
         return "ready"
     if _LOAD_RE.search(text):
         return "load"
-    if _CHAT_RE.search(text):
-        return "chat"
     return "info"
+
+
+def is_request(line: str) -> bool:
+    """True for a request or chat line: the body a reader scans for."""
+    return bool(_CHAT_RE.search(str(line or "")))
 
 
 def split_stamp(line: str) -> tuple[str, str]:
@@ -159,6 +170,7 @@ def line_text(
     """One row: gutter, clock, kind word, message.  Stable widths throughout."""
     stamp, rest = split_stamp(line)
     resolved = kind if kind in KIND_ROLE else kind_of(rest)
+    request = is_request(rest)
     body_source = rest.lstrip()
     gutter = "> " if newest else " " * GUTTER_WIDTH
     clock = f"{stamp:>{STAMP_WIDTH}}  " if stamp else ""
@@ -178,7 +190,11 @@ def line_text(
     )
     text.append(" ")
     _append_body(
-        text, body, theme, numbers=resolved == "chat", role=BODY_ROLE[resolved]
+        text,
+        body,
+        theme,
+        numbers=request,
+        role="text" if request and resolved == "info" else BODY_ROLE[resolved],
     )
     return text
 
@@ -213,6 +229,7 @@ __all__ = [
     "KIND_WIDTH",
     "STAMP_WIDTH",
     "clip",
+    "is_request",
     "kind_of",
     "line_text",
     "newest_note",

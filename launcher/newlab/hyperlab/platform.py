@@ -85,6 +85,37 @@ def engine_buildable(host: str | None = None) -> bool:
     return engine_build(host)[0]
 
 
+def pinning_available(host: str | None = None) -> bool:
+    """Whether this host lets a process choose its CPUs.
+
+    Windows sets a thread mask, Linux sets a process mask.  macOS has no
+    per-process CPU selection, so a pin there is refused, not half applied.
+    """
+    return _host(host) != MACOS
+
+
+def pinning_reason(host: str | None = None) -> str:
+    """The one sentence when pinning is unavailable, else empty."""
+    if _host(host) == MACOS:
+        return "pinning is not available here: macOS does not let a program choose its CPUs"
+    return ""
+
+
+def sleep_block_available(host: str | None = None) -> bool:
+    """Whether this host can be kept awake while a request runs."""
+    return _host(host) == WINDOWS
+
+
+def sleep_block_reason(host: str | None = None) -> str:
+    """The one sentence when keeping the PC awake is unavailable, else empty."""
+    if _host(host) == WINDOWS:
+        return ""
+    return (
+        'keeping the PC awake is not available here: it needs the Windows '
+        'SetThreadExecutionState call'
+    )
+
+
 def venv_dir(host: str | None = None, env: dict[str, str] | None = None) -> Path:
     """The lab's Python venv, inside the package and outside the repository.
 
@@ -189,15 +220,24 @@ def display_path(path: str | Path) -> str:
     return str(path).replace("\\", "/")
 
 
-def process_group_kwargs(host: str | None = None) -> dict[str, object]:
+def process_group_kwargs(host: str | None = None, detached: bool = False) -> dict[str, object]:
     """Popen keyword arguments that give a child its own process group.
 
     Windows uses ``CREATE_NEW_PROCESS_GROUP`` so a Ctrl+C in the lab's console
-    never reaches the child.  POSIX uses ``start_new_session`` so the lab can
+    never reaches the child.  With ``detached`` it also sets
+    ``DETACHED_PROCESS``: the child has no console to lose, so closing the lab
+    or its terminal does not end it (the server outlives the lab and is adopted
+    again on the next start).  POSIX uses ``start_new_session`` so the lab can
     signal the whole tree and a closed terminal does not stop a build halfway.
     """
     if _host(host) == WINDOWS:
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        # No console window: the child's words go to a log file or a pipe, so
+        # a console Windows would allocate for it is just an empty black
+        # window on screen.  It is ignored when DETACHED_PROCESS is set.
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if detached:
+            flags |= getattr(subprocess, "DETACHED_PROCESS", 0x8)
         return {"creationflags": flags} if flags else {}
     return {"start_new_session": True}
 
@@ -254,6 +294,42 @@ def end_process_tree(
         return False
 
 
+def end_process(
+    pid: int,
+    *,
+    force: bool = False,
+    host: str | None = None,
+    run=None,
+) -> bool:
+    """End one process by pid, and on Windows the tree it started.  Never raises.
+
+    This is the pid-only twin of :func:`end_process_tree`, for a process the lab
+    did not spawn (an adopted server).  Windows uses ``taskkill /T`` (and ``/F``
+    when ``force``); POSIX sends SIGTERM, or SIGKILL when ``force``.
+    """
+    try:
+        number = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if number <= 0:
+        return False
+    try:
+        if _host(host) == WINDOWS:
+            command = ["taskkill", "/PID", str(number), "/T"]
+            if force:
+                command.append("/F")
+            caller = run or subprocess.run
+            caller(command, capture_output=True, timeout=10, check=False)
+            return True
+        os.kill(
+            number,
+            getattr(signal, "SIGKILL", 9) if force else getattr(signal, "SIGTERM", 15),
+        )
+        return True
+    except Exception:  # noqa: BLE001 - a dead process is already gone
+        return False
+
+
 def open_folder(
     folder: str | Path,
     host: str | None = None,
@@ -283,6 +359,26 @@ def open_folder(
         return False
 
 
+def python_split(executable: str, base: str, *, windows: bool) -> tuple[str, str]:
+    """(the interpreter to start, the venv launcher it replaces or "").
+
+    On Windows a venv's ``python.exe`` is a launcher: it starts the real interpreter as a child, and
+    that child does not inherit the launcher's creation flags.  A windowless parent (CREATE_NO_WINDOW)
+    therefore still gets a console window for the child.  Starting the base interpreter directly skips
+    the middle process; the launcher path is handed on as ``__PYVENV_LAUNCHER__`` so it still runs the
+    venv's packages with the venv's prefix.
+    """
+    if windows and base and os.path.normcase(base) != os.path.normcase(executable):
+        return base, executable
+    return executable, ""
+
+
+def python_executable(host: str | None = None) -> str:
+    """The interpreter to start a Python child with: the real one, not a Windows venv launcher."""
+    return python_split(sys.executable, getattr(sys, "_base_executable", "") or "",
+                        windows=is_windows(host))[0]
+
+
 def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for a Python child: UTF-8 and unbuffered on every OS.
 
@@ -296,6 +392,11 @@ def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    launcher = python_split(sys.executable, getattr(sys, "_base_executable", "") or "",
+                            windows=is_windows())[1]
+    if launcher:
+        # The launcher would have set this itself before starting the real interpreter.
+        env["__PYVENV_LAUNCHER__"] = launcher
     return env
 
 
@@ -306,6 +407,7 @@ __all__ = [
     "binary_suffix",
     "child_env",
     "display_path",
+    "end_process",
     "end_process_tree",
     "engine_build",
     "engine_buildable",
@@ -318,7 +420,13 @@ __all__ = [
     "launcher_name",
     "launcher_path",
     "open_folder",
+    "python_executable",
+    "python_split",
+    "pinning_available",
+    "pinning_reason",
     "process_group_kwargs",
+    "sleep_block_available",
+    "sleep_block_reason",
     "user_bin_dir",
     "venv_dir",
     "venv_fallback_dir",

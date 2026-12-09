@@ -15,6 +15,11 @@ Use Python 3.11 or newer. Install `requirements.txt` first. The `newlab.bat`, `n
 On macOS, double-click `dev/hyper_lab.command`; it hands over to `launcher/newlab.command`. The
 Linux entry is `dev/hyper_lab.sh`.
 
+Windows and Linux run the lab and build the engine; macOS runs the lab and cannot build the
+engine (no CUDA), and the lab says so in one sentence. The platform branches are tested on
+either host by injecting it, and a real Linux UI run belongs to the release gate where a Linux
+machine is available.
+
 ## Tests
 
 ```sh

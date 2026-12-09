@@ -175,6 +175,24 @@ Screen * {
     color: $on-surface-variant;
 }
 
+/* A number in a table or a telemetry row: one column, right-aligned. */
+.type-numeric {
+    text-style: bold;
+    color: $on-surface;
+    text-align: right;
+}
+
+/* A path, a log line or a verbatim value. */
+.type-code {
+    color: $log;
+}
+
+/* A block head: stronger than a field label, tracked by the caller. */
+.type-kicker {
+    text-style: bold;
+    color: $on-surface-variant;
+}
+
 /* A name that is too long ends in one ellipsis, never a second line. */
 .ellipsis {
     text-wrap: nowrap;

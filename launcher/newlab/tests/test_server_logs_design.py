@@ -20,6 +20,7 @@ from hyperlab.pages.logs.line_view import (  # noqa: E402
     ELLIPSIS,
     KINDS,
     KIND_ROLE,
+    is_request,
     kind_of,
     line_text,
     newest_note,
@@ -79,12 +80,16 @@ def test_every_kind_has_a_sample_and_a_theme_token() -> None:
         "info": "an ordinary line",
         "load": " load   experts loaded: in 8.4 s",
         "ready": " ready  http://127.0.0.1:8080/v1",
-        "chat": " read      8,192 /   8,192     12.4 s     661 tok/s",
         "error": "fatal: out of memory",
     }
     assert set(samples) == set(KINDS)
     for kind, sample in samples.items():
         assert kind_of(sample) == kind, sample
+    # A request line carries no kind word of its own; its body is the request
+    # treatment instead, so the gutter stays for states a reader acts on.
+    request = " read      8,192 /   8,192     12.4 s     661 tok/s"
+    assert kind_of(request) == "info"
+    assert is_request(request)
     assert set(KIND_ROLE) == set(KINDS)
     for role in KIND_ROLE.values():
         assert role in palette.ROLE_NAMES, role
@@ -313,6 +318,19 @@ def test_a_long_line_is_cut_once_with_an_ellipsis_at_the_panel_width() -> None:
     assert len(line_text("2026-12-02 23:41:02  INFO hello").plain[:18]) == 18
 
 
+def test_a_grouped_number_is_painted_whole_never_split_at_its_comma() -> None:
+    """A count like 20,932 is never painted as "20" + "932" in two pieces."""
+    theme = "sand"
+    accent = palette.colour(theme, "accent")
+    text = line_text("[hyper] prefill 1,108t/s 20,932/28,040", theme)
+    runs = [text.plain[span.start:span.end] for span in text.spans if span.style == accent]
+    assert "1,108" in runs, runs
+    # A grouped count is all-or-nothing: never a bare fragment of it.
+    assert not ({"20", "932", "28", "040"} & set(runs)), runs
+    for run in runs:
+        assert not run.startswith(",") and not run.endswith(","), runs
+
+
 # --------------------------------------------------------------------------
 # n/a, never a zero
 # --------------------------------------------------------------------------
@@ -428,7 +446,7 @@ def test_the_log_viewer_marks_kinds_and_wraps_a_long_line(
             # Wrapping is the default: evidence is read in full.
             assert body.wrap is True
             joined = "\n".join(strip.text for strip in body.lines)
-            assert "READY" in joined and "CHAT" in joined
+            assert "READY" in joined and "CHAT" not in joined
             assert "z" * 50 in joined
             for strip in body.lines:
                 assert len(strip.text) <= body.size.width, strip.text

@@ -797,9 +797,11 @@ def test_a_digit_engages_the_page_and_escape_returns_to_the_nav() -> None:
             assert app.focus_level == "nav"
             await pilot.press("0")  # Settings is pinned at the right
             await pilot.pause()
-            # A digit opens its page and engages it: one press, not two.
+            # A digit opens the tab and engages it in one key, so the page's
+            # own letters work at once; Esc climbs back to the tab row.
             assert app.focus_level == "page"
             assert app.current_page == "settings"
+            assert app.selected_tab == "settings"
             page = app.query_one("#page-settings")
             assert page.selected_row == page.row_id(page.rows()[0])
             await pilot.press("escape")
@@ -846,6 +848,8 @@ def test_a_click_on_the_tab_bar_stays_in_nav_and_a_click_in_the_body_engages() -
             await pilot.press("0")
             await pilot.pause()
             assert the_app.current_page == "settings"
+            # A digit opens and engages the page; a click in the body still
+            # selects the row it lands on.
             assert the_app.focus_level == "page"
             await pilot.click("#settings-lab-tick")
             await pilot.pause()
@@ -986,14 +990,12 @@ def test_switching_tabs_shows_the_page_and_enter_opens_it() -> None:
                 # The tab row keeps the keys: no page may steal focus on show.
                 assert app.focus_level == "nav"
                 assert app.focused is None
-            # Down is movement; on the tab row it does nothing at all.
+            # Down is the one key that enters a page: no separate Enter first.
             await pilot.press("down")
-            await pilot.pause()
-            assert app.focus_level == "nav"
-            await pilot.press("enter")
             await pilot.pause()
             assert app.focus_level == "page"
             assert app.focused is not None
+            # Up from the page's first row climbs back to the tab row.
             await pilot.press("up")
             await pilot.pause()
             assert app.focus_level == "nav"

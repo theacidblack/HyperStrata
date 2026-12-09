@@ -127,6 +127,15 @@ def test_too_small_shows_one_message() -> None:
             await pilot.resize_terminal(60, 20)
             assert await wait_for(pilot, lambda: app.screen.has_class("-too-small"))
             assert app.query_one("#too-small").display
+            # One message only: the hint row is owned by code, not CSS, so it
+            # must hide itself too instead of painting over the message.
+            assert not app.query_one("#hint-row").display
+            shown = [
+                strip.text.strip()
+                for strip in app.screen._compositor.render_strips()
+                if strip.text.strip()
+            ]
+            assert shown == ["HyperStrata needs at least 80x24."], shown
             stop_shell_timers(app)
 
     run(check())

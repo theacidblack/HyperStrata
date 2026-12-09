@@ -17,7 +17,7 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab.pages.editor import layout  # noqa: E402
-from hyperlab.services import archs, args, flags, runconfig  # noqa: E402
+from hyperlab.services import archs, args, flags, presets, runconfig  # noqa: E402
 
 FAMILIES: dict[str, str] = {
     "qwen35moe": "qwen36",
@@ -159,6 +159,42 @@ def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> Non
     assert not [token for token in cfg["args"] if token.startswith("HYPER_")]
 
 
+def test_the_shipped_qwen4_preset_carries_the_live_system(tmp_path: Path) -> None:
+    """The preset an owner applies must arm the pool, the conductor and the scheduler.
+
+    The live self-adjusting system is opt-in: the conductor needs a RAM pool
+    (--ram-experts-mib above 0), and the scheduler and the brain are environment
+    arms.  The KV tier and the expert sizing stay the solver's: owner order
+    2026-12-09 is an offloaded KV with the attention working set in VRAM.
+    A preset without the pool and the arms is the run that measured 396 t/s.
+    """
+    shipped = Path(__file__).resolve().parents[2] / "presets.json"
+    entries, _note = presets.read_presets(shipped)
+    preset = next(entry for entry in entries if entry.get("family") == "qwen4")
+    row = make_row("qwen4exp")
+    presets.apply_preset(row, preset)
+
+    cfg = runconfig.build_run_config(row, make_lab(tmp_path))
+    env = cfg["env"]
+    assert env["HYPER_BRAIN"] == "1"
+    assert env["HYPER_SCHEDULE"] == "1"
+    # The KV and the expert sizing stay the solver's: owner order 2026-12-09 is an
+    # offloaded KV with the attention working set in VRAM, not a hand-set tier.
+    assert "HYPER_AUTOTUNE_EXPERTS" not in env
+    assert "HYPER_KV_HOST" not in env
+    argv = cfg["args"]
+    # The pool is not capped: auto writes no --ram-experts-mib so the engine
+    # sizes it from free RAM.  The 512 MiB buffer is an env var, not a flag, and
+    # is written because it differs from the engine default of 1024.
+    assert "--ram-experts-mib" not in argv
+    assert "--ram-margin-mib" not in argv
+    assert cfg["env"]["HYPER_RAM_MARGIN_MIB"] == "512"
+    # The PLE row cache stays at the engine default (608 MiB): the 17k prompt
+    # touches ~190k rows and the 608 MiB cache holds 8M, so its misses are first
+    # touch, not capacity.  A bigger cache buys nothing and costs the pool.
+    assert "--ple-cache-mb" not in argv
+
+
 def test_every_family_turns_reasoning_recovery_on(tmp_path: Path) -> None:
     """A repeated passage is not a Qwen4-only failure: every reasoning family gets the recovery."""
     lab = make_lab(tmp_path)
@@ -213,13 +249,79 @@ def test_the_qwen4_knobs_write_as_flags_and_an_empty_value_emits_nothing() -> No
     assert "--qsa-top" not in settled
 
 
-def test_the_qwen4_mtp_drafter_is_ready_and_asks_two_tokens() -> None:
+def test_the_qwen4_mtp_drafter_is_ready_and_asks_auto() -> None:
     row = archs.arch_row("qwen4exp")
     assert row is not None
     assert row.mtp is True
     assert row.mtp_ready is True
-    assert row.mtp_guesses == "2"
+    # The gearbox: one to seven guesses, picked every pass from the measured keep rate.
+    assert row.mtp_guesses == "auto"
     assert "MTP" in archs.blurb("qwen4")
     ok, why = flags.availability(make_row("qwen4exp"), flags.flag("--mtp"))
     assert ok, why
+
+
+def test_the_ram_pool_is_auto_and_the_buffer_is_written(tmp_path: Path) -> None:
+    """An empty ram_experts emits no cap; the buffer is 512 unless it is the default.
+
+    The expert RAM pool follows free RAM: --ram-experts-mib is written only for a
+    pinned value, so an empty field sizes the pool itself.  The buffer is an env var,
+    not a flag (the engine has no --ram-margin-mib parser): written for 256 and 512,
+    elided for 1024 because that is the engine default.
+    """
+    lab = make_lab(tmp_path)
+    for ram_margin, expected in ((512, "512"), (256, "256"), (1024, None)):
+        row = make_row("qwen4exp")
+        row["ram_experts"] = ""
+        row["ram_margin"] = ram_margin
+        cfg = runconfig.build_run_config(row, lab)
+        argv, env = cfg["args"], cfg["env"]
+        assert "--ram-experts-mib" not in argv, ram_margin
+        assert "--ram-margin-mib" not in argv, ram_margin
+        if expected is None:
+            assert "HYPER_RAM_MARGIN_MIB" not in env, ram_margin
+        else:
+            assert env["HYPER_RAM_MARGIN_MIB"] == expected, ram_margin
+
+
+def test_the_sequence_ladder_writes_concurrency_and_one_writes_nothing(tmp_path: Path) -> None:
+    """1 keeps the default run flag-free; N > 1 writes --concurrency N.
+
+    --batch counts the *extra* sequences, so the owner's worker count is written as
+    --concurrency N.  The ladder 1/2/3/4/6/8 becomes no flag, then --concurrency
+    2/3/4/6/8.  1 must stay bit-identical to today's run.
+    """
+    lab = make_lab(tmp_path)
+    for sequences, expected in ((1, None), (4, "4"), (8, "8")):
+        row = make_row("qwen4exp")
+        row["sequences"] = sequences
+        argv = runconfig.build_run_config(row, lab)["args"]
+        if expected is None:
+            assert "--concurrency" not in argv, sequences
+        else:
+            assert argv[argv.index("--concurrency") + 1] == expected, sequences
+
+
+def test_the_kv_slab_writes_only_when_it_differs_from_the_default(tmp_path: Path) -> None:
+    """256 MiB is the engine default and writes no flag; 512 writes --kv-slab-mib 512.
+
+    The slab is the second Concurrency field and is independent of the worker
+    count, so both are checked at one runner and at three.
+    """
+    lab = make_lab(tmp_path)
+    for sequences in (1, 3):
+        for kv_slab, expected in ((0, None), (512, "512")):
+            row = make_row("qwen4exp")
+            row["sequences"] = sequences
+            row["kv_slab"] = kv_slab
+            argv = runconfig.build_run_config(row, lab)["args"]
+            if expected is None:
+                assert "--kv-slab-mib" not in argv, (sequences, kv_slab)
+            else:
+                assert argv[argv.index("--kv-slab-mib") + 1] == expected, (sequences, kv_slab)
+            if sequences > 1:
+                assert argv[argv.index("--concurrency") + 1] == str(sequences), sequences
+            else:
+                assert "--concurrency" not in argv, sequences
+
 

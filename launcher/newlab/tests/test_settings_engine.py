@@ -99,6 +99,30 @@ def test_update_backs_up_probes_and_restores(tmp_path: Path) -> None:
     assert restored.ok, restored.message
     assert lab.engine_file.read_bytes() == b"old-engine"
     assert calls[-1] == [str(lab.engine_file), "--version"]
+    # V-SET-05: a restore is verified like an update, so the parsed version is
+    # part of the reported success, not just the fact that a copy happened.
+    assert restored.version == "0.2.0"
+    assert "0.2.0" in restored.message
+
+
+def test_restore_refuses_a_backup_that_does_not_run(tmp_path: Path) -> None:
+    """V-SET-05: a failed probe keeps the present engine, byte for byte."""
+    lab = base_lab(tmp_path)
+    lab.engine_file.parent.mkdir(parents=True)
+    lab.engine_file.write_bytes(b"good-engine")
+    backup_dir = lab.lab_home / "backup"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "hyper-2026-11-01-1000.exe").write_bytes(b"broken-backup")
+
+    def runner(argv, timeout):
+        return 1, "", "not a valid engine\n"
+
+    updater = EngineUpdater(lab, runner=runner)
+    result = updater.restore(1)
+    assert result.ok is False
+    assert "not a valid engine" in result.message
+    assert "the present engine was kept" in result.message
+    assert lab.engine_file.read_bytes() == b"good-engine"
 
 
 def test_update_refuses_a_running_engine_and_a_source_tree(tmp_path: Path) -> None:

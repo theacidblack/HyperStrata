@@ -32,11 +32,30 @@ IMAGE_FLAGS = ("--mmproj", "--images", "--image-pad")
 _IMAGE_REASON = "this engine has no vision encoder"
 _FALLBACK_REASON = "the engine did not answer --help, so an unknown flag is not sent"
 _PROBE_CACHE: dict[tuple[str, int, int], frozenset[str] | None] = {}
+#: The cache has not answered for this engine yet.  A cached failure is None.
+_UNPROBED = object()
 
 
 def _engine_key(engine: Path) -> tuple[str, int, int]:
     stat = engine.stat()
     return (str(engine), int(stat.st_size), int(stat.st_mtime_ns))
+
+
+def cached_engine_options(
+    engine: str | Path,
+) -> frozenset[str] | None | object:
+    """The help options already known for this engine, or ``_UNPROBED``."""
+    target = Path(str(engine or ""))
+    try:
+        key = _engine_key(target)
+    except OSError:
+        return _UNPROBED
+    return _PROBE_CACHE.get(key, _UNPROBED)
+
+
+def engine_probe_ready(engine: str | Path) -> bool:
+    """True when a probe of this engine is already cached (no subprocess)."""
+    return cached_engine_options(engine) is not _UNPROBED
 
 
 def probe_engine_options(engine: str | Path) -> frozenset[str] | None:
@@ -84,11 +103,14 @@ def _filter_engine_args(
     engine_args: list[str],
     allowed: frozenset[str] | None,
     notes: list[str],
+    keep_unproven: bool = False,
 ) -> list[str]:
     """Drop every flag the engine does not list, with one sentence each.
 
     With no probe result the current flag set is kept, except the image flags:
-    a missing flag is safer than one the engine may not know.
+    a missing flag is safer than one the engine may not know.  ``keep_unproven``
+    is the save-first path: the config is written now and the probe rewrites it
+    when it answers, so nothing is dropped before the answer exists.
     """
     kept: list[str] = []
     index = 0
@@ -101,7 +123,9 @@ def _filter_engine_args(
             continue
         takes_value = index + 1 < total and not engine_args[index + 1].startswith("--")
         unsupported = allowed is not None and token not in allowed
-        unproven_image = allowed is None and token in IMAGE_FLAGS
+        unproven_image = (
+            allowed is None and not keep_unproven and token in IMAGE_FLAGS
+        )
         if unsupported or unproven_image:
             if token in IMAGE_FLAGS:
                 why = _IMAGE_REASON
@@ -115,6 +139,96 @@ def _filter_engine_args(
         kept.append(token)
         index += 1
     return kept
+
+
+#: Run-config keys whose value is a path this lab owns.  A config copied from
+#: another machine points them at a root this lab does not have; the model file
+#: is the user's own and is deliberately not checked.
+_ROOT_KEYS: tuple[str, ...] = ("cwd", "exe", "tokenizer", "log")
+_ROOT_ARG_KEYS: tuple[str, ...] = ("--expert-profile",)
+_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _absolute_text(text: str) -> bool:
+    """True for an absolute path written by either system.
+
+    On Windows a POSIX path is rooted but not ``is_absolute`` (it has no
+    drive), and on Linux a Windows path is not absolute either.  A run config
+    from the other system must still be recognised.
+    """
+    if not text:
+        return False
+    if Path(text).is_absolute():
+        return True
+    return text.startswith(("/", "\\")) or bool(_DRIVE_RE.match(text))
+
+
+def _under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def foreign_roots(config: Any, lab: Any = None) -> list[tuple[str, str]]:
+    """Every lab-owned absolute path in a run config that is outside this lab.
+
+    Returns ``(key, path)`` pairs in reading order.  A relative path is fine
+    (it is read from the run's own folder), and so is a path under this lab's
+    ``dev_root`` or ``lab_home``.
+    """
+    if not isinstance(config, dict):
+        return []
+    base = _lab(lab)
+    roots = [
+        Path(str(value))
+        for value in (
+            getattr(base, "dev_root", ""),
+            getattr(base, "lab_home", ""),
+        )
+        if value
+    ]
+    found: list[tuple[str, str]] = []
+
+    def check(key: str, value: Any) -> None:
+        text = str(value or "").strip()
+        if not _absolute_text(text):
+            return
+        path = Path(text)
+        if any(_under(path, root) for root in roots):
+            return
+        found.append((key, text))
+
+    for key in _ROOT_KEYS:
+        check(key, config.get(key))
+    args = config.get("args")
+    if isinstance(args, list):
+        for index, item in enumerate(args):
+            if str(item) in _ROOT_ARG_KEYS and index + 1 < len(args):
+                check(str(item), args[index + 1])
+    return found
+
+
+def foreign_root_sentence(config: Any, lab: Any = None) -> str:
+    """One plain sentence naming the first foreign path, or "" when all local."""
+    found = foreign_roots(config, lab)
+    if not found:
+        return ""
+    key, path = found[0]
+    return (
+        f"this run config was written on another PC: its {key} is {path}, "
+        f"which is outside this lab; pick or write a config for this PC"
+    )
+
+
+def load_run_config(path: str | Path) -> dict[str, Any]:
+    """Read one run config JSON, or {} when it cannot be read."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _lab(lab: Any = None) -> Any:
@@ -145,6 +259,24 @@ def _whole(value: Any, default: int) -> int:
         return int(float(str(value).strip()))
     except (TypeError, ValueError):
         return default
+
+
+def sequences_for(row: dict[str, Any] | None) -> int:
+    """The concurrency ladder value; anything else is one answer at a time."""
+    value = _whole((row or {}).get("sequences"), archs.SEQUENCE_DEFAULT)
+    return value if value in archs.SEQUENCE_CHOICES else archs.SEQUENCE_DEFAULT
+
+
+def kv_slab_for(row: dict[str, Any] | None) -> int:
+    """The VRAM KV slab one runner gets, in MiB; anything else is the shipped default."""
+    value = _whole((row or {}).get("kv_slab"), archs.KV_SLAB_DEFAULT)
+    return value if value in archs.KV_SLAB_CHOICES else archs.KV_SLAB_DEFAULT
+
+
+def ram_margin_for(row: dict[str, Any] | None) -> int:
+    """The expert-pool buffer in MiB; anything else is the shipped default."""
+    value = _whole((row or {}).get("ram_margin"), archs.RAM_MARGIN_DEFAULT)
+    return value if value in archs.RAM_MARGIN_CHOICES else archs.RAM_MARGIN_DEFAULT
 
 
 def tick_seconds(lab: Any = None) -> int:
@@ -220,8 +352,14 @@ def build_run_config(
     preset: str = "",
     build_facts: dict[str, Any] | None = None,
     notes: list[str] | None = None,
+    probe: bool = True,
 ) -> dict[str, Any]:
-    """The config dict for one row; no file is written."""
+    """The config dict for one row; no file is written.
+
+    ``probe=False`` is the save-first path: it uses the cached help answer when
+    there is one and never starts the engine on the caller's thread.  The
+    caller probes on a worker and rewrites the config when it answers.
+    """
     base = _lab(lab)
     # The row's own fields are the truth a user just edited; copy them into
     # the map before the argv is built, exactly as a save does.
@@ -254,13 +392,64 @@ def build_run_config(
     else:
         engine_args.extend(["--expert-profile", str(profile)])
 
+    # The concurrency ladder (1, 2, 3, 4, 6, 8) is answers served at once.  The engine flag is
+    # ``--concurrency N`` and it is the worker count itself; one writes nothing and the default
+    # run is unchanged.  A preset written before the flag existed may still carry ``--batch``,
+    # which the engine reads as the extra sequences, so it is replaced rather than left behind.
+    sequences = sequences_for(row)
+    if sequences > 1:
+        workers = str(sequences)
+        for index in range(len(engine_args) - 1):
+            if engine_args[index] in ("--batch", "--slots", "--concurrency"):
+                engine_args[index] = "--concurrency"
+                engine_args[index + 1] = workers
+                break
+        else:
+            engine_args.extend(["--concurrency", workers])
+
+    # The KV slab per runner is the second Concurrency field: 256 MiB is the engine's own
+    # default and writes no flag, so the default run is unchanged.  A preset may still carry
+    # a stale pair, so any existing ``--kv-slab-mib`` is dropped and the row's value written
+    # once; at the default nothing is written.
+    kv_slab = kv_slab_for(row)
+    slab_args: list[str] = []
+    index = 0
+    total_args = len(engine_args)
+    while index < total_args:
+        if engine_args[index] == "--kv-slab-mib":
+            index += 1
+            if index < total_args and not engine_args[index].startswith("--"):
+                index += 1
+            continue
+        slab_args.append(engine_args[index])
+        index += 1
+    if kv_slab != archs.KV_SLAB_DEFAULT:
+        slab_args.extend(["--kv-slab-mib", str(kv_slab)])
+    engine_args = slab_args
+
+    # The expert RAM pool is not capped: an empty ram_experts writes no
+    # ``--ram-experts-mib``, so the engine sizes it from free RAM itself.  The buffer is the
+    # engine's own env var (HYPER_RAM_MARGIN_MIB): there is no --ram-margin-mib parser in the
+    # engine, so a flag here would be rejected as an unknown option.  It is written only when
+    # it differs from the engine default of 1024 MiB.
+    ram_margin = ram_margin_for(row)
+
     argv = ["--model", str(row.get("gguf") or "")] + engine_args
     ident = str(row.get("id") or "")
     stem = model_stem(row)
     engine = Path(str(getattr(base, "engine_file", "") or ""))
-    allowed = probe_engine_options(engine) if str(engine) and engine.is_file() else None
+    has_engine = bool(str(engine)) and engine.is_file()
+    keep_unproven = False
+    if probe:
+        allowed = probe_engine_options(engine) if has_engine else None
+    else:
+        known = cached_engine_options(engine) if has_engine else _UNPROBED
+        keep_unproven = known is _UNPROBED
+        allowed = None if keep_unproven else known
     dropped: list[str] = []
-    filtered = _filter_engine_args(engine_args, allowed, dropped)
+    filtered = _filter_engine_args(
+        engine_args, allowed, dropped, keep_unproven=keep_unproven
+    )
     if dropped:
         argv = ["--model", str(row.get("gguf") or "")] + filtered
 
@@ -310,6 +499,14 @@ def build_run_config(
         # 2026-12-05 at an 11,430-token prompt: they lift the expert-cache hit rate from 46-48% to 52-60% and
         # take about 1,000 CPU serves off a request.  They change placement only, never routing or results.
         env["HYPER_EXPERT_CACHE"] = "v2"
+        # The heat map is only flushed at unload or every HYPER_HEATMAP_EVERY written tokens, and no run has ever
+        # reached either, so no .heat file exists and HYPER_EXPERT_PRELOAD reads an empty prior.  4096 written
+        # tokens costs one small atomic write and makes the load-time preload real from the second run on.
+        env["HYPER_HEATMAP_EVERY"] = "4096"
+    # The RAM buffer: the engine reads HYPER_RAM_MARGIN_MIB (no flag parser exists for it), and the
+    # shipped 512 MiB is below the engine default of 1024, so the row's value is written here.
+    if ram_margin != archs.RAM_MARGIN_ENGINE_DEFAULT:
+        env["HYPER_RAM_MARGIN_MIB"] = str(ram_margin)
     # The Qwen4 diagnostic pair (HYPER_POLICY_STATS, HYPER_HOLD_TRACE) was an owner test on 2026-12-04.  It has no
     # speed flag in it and the numbers it measured are in docs/memory/runs.md, so a normal Qwen4 run no longer sets
     # it: the lab keeps its own switch for both.
@@ -370,6 +567,7 @@ def write_run_config(
     preset: str = "",
     build_facts: dict[str, Any] | None = None,
     notes: list[str] | None = None,
+    probe: bool = True,
 ) -> Path | catalog_store.WriteFailure:
     """Write ``run/<id>.json`` and return its path, or a refused-write result."""
     base = _lab(lab)
@@ -391,7 +589,12 @@ def write_run_config(
         except OSError:
             pass
         cfg = build_run_config(
-            row, base, preset=preset, build_facts=build_facts, notes=notes
+            row,
+            base,
+            preset=preset,
+            build_facts=build_facts,
+            notes=notes,
+            probe=probe,
         )
         catalog_store.atomic_write(path, json.dumps(cfg, indent=2) + "\n")
     except OSError as exc:
@@ -416,8 +619,16 @@ def rotate_run_log(log: str | Path) -> Path | None:
 
 __all__ = [
     "build_run_config",
+    "cached_engine_options",
+    "engine_probe_ready",
+    "foreign_root_sentence",
+    "foreign_roots",
+    "load_run_config",
     "model_stem",
     "rotate_run_log",
     "run_config_path",
+    "kv_slab_for",
+    "ram_margin_for",
+    "sequences_for",
     "write_run_config",
 ]

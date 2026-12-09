@@ -50,6 +50,7 @@ class PageSettingsPanel(Section):
         ("folder", "build-folder"),
         ("extra", "build-extra"),
         ("bundle", "build-bundle"),
+        ("sm60", "build-sm60"),
         ("plan", "build-note"),
     )
 
@@ -100,6 +101,7 @@ class PageSettingsPanel(Section):
             "build-folder": folder,
             "build-extra": settings.extra.strip() or "none",
             "build-bundle": "on" if str(settings.bundle) == "1" else "off",
+            "build-sm60": str(settings.sm60 or "auto"),
             "build-note": "\n".join(current.notes),
         }
         notes = {
@@ -111,6 +113,7 @@ class PageSettingsPanel(Section):
             "build-folder": "Enter edits",
             "build-extra": "Enter edits, - clears",
             "build-bundle": "Enter toggles",
+            "build-sm60": "Enter cycles",
             "build-note": "",
         }
         for row_id, row in self._rows.items():

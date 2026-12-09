@@ -38,6 +38,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
+from hyperlab.services.live import rate_text
+
 STAMP = re.compile(
     r"^\[hyper\]\s+(?:\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\s*"
 )
@@ -128,7 +130,7 @@ class Request:
     def cache_percent(self) -> float:
         if not self.prompt:
             return 0.0
-        return 100.0 * self.reused / self.prompt
+        return self.reused / self.prompt * 100.0
 
     @property
     def total_ms(self) -> float:
@@ -137,7 +139,8 @@ class Request:
     def __str__(self) -> str:
         return (
             f"{self.at} {self.kind or 'req'} {self.prompt:,} in, {self.output:,} out, "
-            f"prefill {self.prefill:g} t/s, decode {self.decode:g} t/s, "
+            f"prefill {rate_text(self.prefill)} t/s, "
+            f"decode {rate_text(self.decode)} t/s, "
             f"{self.total_ms / 1000:.1f} s"
         )
 
@@ -167,7 +170,7 @@ class Current:
         label = LIVE_WORD.get(self.word, self.word or "working")
         if self.rate is None:
             return label
-        return f"{label} {self.rate:,.0f} t/s"
+        return f"{label} {rate_text(self.rate)} t/s"
 
 
 @dataclass(frozen=True)
@@ -189,7 +192,7 @@ class Summary:
     def cache_percent(self) -> float | None:
         if not self.prompt_tokens:
             return None
-        return 100.0 * self.reused_tokens / self.prompt_tokens
+        return self.reused_tokens / self.prompt_tokens * 100.0
 
     @property
     def draft_percent(self) -> float | None:
@@ -288,7 +291,13 @@ def scan(lines, kind: str = "") -> Scan:
             records.append(Event(at=at, word="SERVING", text="accepting requests"))
             events += 1
             continue
-        if ERROR.search(WINDOWS_NOTICE.sub("", text)):
+        probe = WINDOWS_NOTICE.sub("", text)
+        if WINDOWS_NOTICE.search(text):
+            # "(error 1453)" names a Windows fallback that worked; the words
+            # around it ("refused the rest") describe that fallback, not a
+            # failure.  A real error word elsewhere on the line still counts.
+            probe = re.sub(r"\b(refused|rejected)\b", "", probe, flags=re.IGNORECASE)
+        if ERROR.search(probe):
             records.append(Event(at=at, word="FAILED", text=text))
             events += 1
     return Scan(tuple(records), current, kind, requests, events)
@@ -402,7 +411,8 @@ def newest_summary(records) -> str:
     last = items[-1]
     return (
         f"{last.prompt:,} in, {last.output:,} out, "
-        f"prefill {last.prefill:,.0f} t/s, decode {last.decode:,.1f} t/s, "
+        f"prefill {rate_text(last.prefill)} t/s, "
+        f"decode {rate_text(last.decode)} t/s, "
         f"{last.total_ms / 1000:.1f} s"
     )
 

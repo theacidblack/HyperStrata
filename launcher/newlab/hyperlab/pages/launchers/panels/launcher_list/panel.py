@@ -30,6 +30,7 @@ NO_ROWS = (
 
 STATE_WIDTH = 12
 CTX_WIDTH = 8
+PICS_WIDTH = 6
 MARKER_WIDTH = 4
 # The context column appears only when the list is genuinely wide.  Below this
 # the row keeps its name and state, and the detail block still carries the
@@ -53,6 +54,17 @@ def _display_state(row: LauncherRow) -> str:
 def _display_title(row: LauncherRow) -> str:
     """The launcher's own name; the GGUF file belongs to the detail block."""
     return row.title
+
+
+def _pics_text(row: LauncherRow) -> str:
+    """Pictures: on, off, or -- when no projector is paired."""
+    model = row.model or {}
+    if not str(model.get("mmproj") or ""):
+        return "--"
+    on = model.get("vision")
+    if isinstance(on, str):
+        on = on.strip().lower() in ("on", "true", "1", "yes")
+    return "on" if on else "off"
 
 
 def _fit_end(text: str, width: int) -> str:
@@ -182,9 +194,17 @@ class LauncherListPanel(Vertical):
     def _title_width(self, width: int) -> int:
         # The title is the row's identity: it takes every column the fixed
         # fields leave.  It ends in one ellipsis, never a cut inside a word.
-        extra = (2 + CTX_WIDTH) if self._show_ctx(width) else 0
+        extra = 2 + PICS_WIDTH
+        if self._show_ctx(width):
+            extra += 2 + CTX_WIDTH
         room = max(8, width - MARKER_WIDTH - 2 - STATE_WIDTH - extra)
-        return min(room, max(8, self._longest_label()))
+        # The state word is the one field that is never cut.  A long title may
+        # borrow the PICS (then CTX) columns before it may push STATE off.
+        keep_state = max(8, width - MARKER_WIDTH - 2 - STATE_WIDTH)
+        wanted = max(8, self._longest_label())
+        if wanted <= room:
+            return wanted
+        return min(wanted, keep_state)
 
     def _section_line(self, width: int, window: str = "") -> str:
         note = f"  {self.note}" if self.note else ""
@@ -204,6 +224,7 @@ class LauncherListPanel(Vertical):
             + "  "
             + "STATE".ljust(STATE_WIDTH)
         )
+        line += "  " + "PICS".ljust(PICS_WIDTH)
         if self._show_ctx(width):
             line += "  " + "CTX".ljust(CTX_WIDTH)
         return line[:width]
@@ -224,6 +245,7 @@ class LauncherListPanel(Vertical):
         else:
             marker = EMPTY_MARKER
         line = marker + title.ljust(title_width) + "  " + state.ljust(STATE_WIDTH)
+        line += "  " + _pics_text(row).ljust(PICS_WIDTH)
         if self._show_ctx(width):
             line += "  " + _fit_end(self._ctx_text(row), CTX_WIDTH).ljust(CTX_WIDTH)
         return line[:width]
@@ -359,6 +381,7 @@ class LauncherListPanel(Vertical):
                         row.file_ok,
                         row.reason,
                         self._ctx_text(row),
+                        _pics_text(row),
                     )
                     for row in self.rows
                 ),

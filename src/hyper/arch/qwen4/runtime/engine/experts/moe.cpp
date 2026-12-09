@@ -259,25 +259,41 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // thread awake for the microseconds the queue needs, then yields after 20,000 pauses.  HYPER_ROUTER_SPIN=0 is
     // the control arm that goes back to the blocking wait.
     static const bool router_spin = hyper::flag_on_by_default(std::getenv("HYPER_ROUTER_SPIN"));
-    if (router_spin) {
-        for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
-            if (spins < 20000ul) {
-                _mm_pause();
-            } else {
-                SwitchToThread();
+    // HYPER_ROUTER_JOIN=0 is the control: the fence is taken here, at the top of moe(), as it always was.  On (the
+    // default) it is taken at the first host read of what ev_ ordered - h_rl_ for the route, h_ahead_ for the
+    // read-ahead - because nothing in between reads a card result: the drain of the layer before, the prompt
+    // re-seed and the policy's prediction are host work, and the router's copy to the host lands under them.  The
+    // arm moves when the host blocks, never what it reads: same scores, same ids, same weights.
+    static const bool router_join = hyper::flag_on_by_default(std::getenv("HYPER_ROUTER_JOIN"));
+    bool fenced = false;
+    const auto fence = [&]() {
+        if (fenced) return;
+        fenced = true;
+        if (router_spin) {
+            for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
+                if (spins < 20000ul) {
+                    _mm_pause();
+                } else {
+                    SwitchToThread();
+                }
             }
+            (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
         }
-        (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
-    } else {
-        ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
-    }
-    const double fence_ms = ms_since(t0);
-    ++stats_.router_fences;   // a fence taken: with HYPER_QWEN4_CARD_ROUTE this is the count a pass keeps
-    stats_.route_wait_ms += fence_ms;
-    if (timed) {
-        const int slot = il >= 0 && il < 128 ? il : 127;
-        g_fence_ns[slot].fetch_add((long long) (fence_ms * 1e6), std::memory_order_relaxed);
-    }
+        // Measured from the top of moe(), not from this call, so the wait figure stays comparable between the
+        // arm and its control: both report how long the host was stalled after the router's copy was enqueued.
+        const double fence_ms = ms_since(t0);
+        ++stats_.router_fences;   // a fence taken: with HYPER_QWEN4_CARD_ROUTE this is the count a pass keeps
+        stats_.route_wait_ms += fence_ms;
+        if (timed) {
+            const int slot = il >= 0 && il < 128 ? il : 127;
+            g_fence_ns[slot].fetch_add((long long) (fence_ms * 1e6), std::memory_order_relaxed);
+        }
+    };
+    // block_pass_ is the one caller that reads the scores in its very next statement; the arm off keeps the old
+    // place for a same-binary A/B, and every other path defers the fence to the read that needs it.
+    if (!router_join || block_pass_) fence();
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
@@ -290,6 +306,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // HYPER_EXPERT_OVERLAP=0 is the control: the block is skipped, so no layer's bytes move until the layer that
     // needs them asks, and the host read and the card compute stay serial as they were.
     if (prefetch_k_ > 0 && !block_pass_ && n <= 16 && expert_overlap_on()) {   // as moe_router() asked for it
+        // brain_prefetch() and pool_ahead() read h_ahead_, which was copied after the scores on the same stream,
+        // so this is the first read that needs ev_: the host work above ran while the copy was landing.
+        fence();
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
@@ -310,6 +329,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     if (policy_ && cache_gen_ >= 2 && pred_layer_ && !block_pass_ && n <= hyper::core::kPolicyLayerRows)
         policy_->layer_predict(il);
 
+    // route() reads h_rl_ from here on, so this is the last point the fence can wait: everything between ev_ and
+    // this line is host work, and the scores landed under it, so the wait is usually already satisfied.
+    fence();
     const float limit = clamp_exp_[(size_t) il];
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
     bool any_host = false;

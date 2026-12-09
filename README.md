@@ -253,6 +253,79 @@ table is in [docs/BUILD.md](docs/BUILD.md).
 
 The manual path, the Linux commands and the failure cases are in [docs/BUILD.md](docs/BUILD.md).
 
+## Update the engine, and go back
+
+An update here is a new engine build, kept beside the old ones. Nothing updates itself. There is
+no automatic check and no polling: the lab and the engine reach the network only when you press
+something, and only for the release check, the download you confirmed, or the pull.
+
+A build is identified by its version and its CUDA lane, such as `0.2.0 cu13`. The version is the
+one compiled into the binary; two builds with the same version and lane are the same engine.
+
+**A source on this PC.** On Build press `u`, or on Settings press `u`. The prompt takes a path:
+paste it or type it. It may point at a source folder, a source `.zip`, or one built engine file.
+A folder is read where it is; a `.zip` is inspected before anything is written. The lab shows the
+version, the file count and the size it found, then asks one line:
+
+```
+update to 0.2.1 from 0.2.0 (newer); build <root> (812 files, 4.1 MB) y/n
+```
+
+`y` unpacks the source into the lab's updates folder and makes it the source the Build screen
+builds; `n` writes nothing. `B` on the Build screen builds it, and the present engine is saved
+first. A rebuilt version reads `rebuild 0.2.0 from 0.2.0`; an older one reads `install 0.2.0
+instead of 0.2.1`, so an old tree is never shown as a new engine. A file dropped into a terminal
+arrives as pasted text, so "drag and drop" means dropping the path into this prompt, not onto a
+window.
+
+**The release check.** On Settings, move to `check for update` in the Update group and press
+`Enter`. Only then does the lab read the public repository's newest release and compare its
+version with the running engine's. It answers `new version 0.2.1, download and update`, `engine
+0.2.0 is up to date`, or `update check unavailable` with the reason. `download and update` asks
+first, saves the release archive in the lab's updates folder, and does not build, install or
+replace the running engine.
+
+**This clone.** On Settings, move to `pull and rebuild` and press `Enter`. The lab prints the
+branch, how many commits behind it is and whether the tree is clean, then runs `git pull
+--ff-only`. Pressing the row is the confirmation. It refuses, with one sentence, a path that is
+not a clone, a tree with uncommitted changes, a detached head, or a branch with no upstream. On
+success it says how many commits arrived and names the next step: open the Build tab and press
+Enter to build the new engine.
+
+**Three engines kept.** Each build lands in `hyper-lab/engines/<version>-<lane>/`, for example
+`0.2.0-cu13`, and holds the binary and the side files a launch reads. `hyper-lab/current.json`
+names the build the lab launches. Up to three are kept. A fourth removes the oldest one that is
+not current, and says which. The Settings Update group lists them, newest first, with version,
+lane and build date, and marks the current one. `Enter` on a kept row makes that build current,
+and the next server start uses it. A folder is listed, replaced or deleted only when it holds the
+store's marker, `.hyper-engine.json`; a directory the lab did not create is never touched.
+
+**An old engine under a new lab.** An old engine can meet a newer lab, with flags and presets it
+was not built for. So the engine carries its own launcher defaults, compiled in, and prints them
+on request:
+
+```
+hyper --defaults
+version=0.2.0        # the engine version this binary was built from
+lane=cu13            # the CUDA lane this binary was built for
+```
+
+Every row is read from the same parser a run uses. The lab has a reader for this table; wiring it
+into the launch path is PENDING.
+
+**Two CUDA lanes.** A build is named for its lane and its version: `hyper-cu12-0.2.0.exe` on a
+CUDA 12 toolkit and `hyper-cu13-0.2.0.exe` on a CUDA 13 toolkit. `cu12` serves every card up to
+`sm_90` on drivers 525 to 579. `cu13` serves `sm_75` to `sm_120` on driver 580 and newer, and is
+the lane that carries Blackwell. The lane is read from the toolkit that compiled the binary,
+never chosen by hand. The plain `hyper.exe` the lab launches is a copy of the lane just built.
+
+**What is not proven yet.** No engine build has been made since `--defaults` and the lane-named
+binaries landed, so that output and those file names are PENDING. The lab's `--defaults` reader is
+tested with a fake only, and the launch path does not call it yet. The update services and their
+screens have unit tests, but no recorded lab-suite run and no end-to-end update, download, pull or
+engine switch through a live lab exists. The release check has no recorded run against the live
+public repository. All PENDING.
+
 ## CPU threads and pinning
 
 The engine runs CPU work on a fixed pool: expert compute, the indexer and the reader threads.

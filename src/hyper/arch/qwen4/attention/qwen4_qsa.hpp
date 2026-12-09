@@ -366,7 +366,11 @@ void qsa_score_f16(const float* q_heads, const uint16_t* pooled, float* score, i
 // hold one format value and never branch.  These kernels keep the arithmetic of the f16 ones: the raw key is
 // quantised once, the pool dequantises, means, norms, ropes and requantises, and the score dequantises a value
 // at a time.  The two default score arms (a warp a row above 8 rows, a CTA a row at or below) carry every
-// format; the f16-only A/B arms stay f16.
+// format; the f16-only A/B arms stay f16.  One packed arm chooses its kernel by flag: HYPER_QWEN4_SCORE_KEYS=1
+// puts a prompt (more than 8 rows) on the key-stationary kernel, which reads a block's key once for a tile of
+// 8 rows instead of once a row (26.5 GB a 1024-row chunk at 1M against 212 GB); unset or 0 is today's kernel,
+// and a decode window or any shape the tile cannot serve falls back to it.  The scores are bit-identical to
+// the default: same per-dot products, same shuffle steps, same head order, same scale.
 void qsa_store_raw_fmt(const float* raw, void* cache, int64_t pos0, int rows, int dim, QsaCacheFmt fmt,
                        void* stream, const long long* at = nullptr);
 void qsa_pool_fmt(const void* cache, size_t pooled_off, int ratio, int rotary, const float* gamma,
@@ -408,6 +412,11 @@ void qsa_score_tc_force(int v);
 /// 1 when the last qsa_score_fmt call launched the tensor-core kernel, else 0.  The test asserts it, so removing
 /// the arm fails rather than passing a self-comparison.
 int qsa_score_tc_last_path();
+
+/// HYPER_QWEN4_SCORE_KEYS, read once, off by default: 1 takes the packed key-stationary prompt kernel, so a
+/// block's pooled key is read once for a tile of 8 rows instead of once a row.  Read once and exposed, so a
+/// test pins the arm the engine really runs.
+bool qsa_score_keys_arm();
 
 enum QsaScoreArm {
     kQsaScoreSplitRow = 0,

@@ -385,6 +385,89 @@ __global__ void qsa_score_f16_keystat_kernel(const float* __restrict__ q, const 
     }
 }
 
+// A prompt chunk's key-stationary score for a packed cache.  The warp kernel below gives every warp one row and
+// walks that row's blocks, so a block's pooled key is read again for every row of the chunk: at 1M a 1024-row
+// chunk re-reads 262144 keys x 72 B x 11 layers = 212 GB.  Here a warp holds one block's key in registers and
+// scores the tile's kQsaScoreRowTile (8) rows against it: a key-stationary tile, one key read for 8 rows, so
+// the same chunk reads 262144 x 72 B x 128 tiles x 11 layers = 26.5 GB.
+//
+// The tile's queries sit in shared once a CTA and are read only afterwards, so there is NO barrier inside the
+// block loop.  A barrier a block is what made an earlier key-stationary tile lose (2.3-2.7x at 512 rows x 3500
+// blocks, where a 252 KiB key pool still fits L2 and the re-reads were cache hits).  At 1M the pooled keys are
+// 18.9 MB a layer, well past L2, so the re-read is DRAM traffic and the trade is the other way round.  That is
+// arithmetic, not a measurement: the arm is off by default and a run decides.
+//
+// The per-dot arithmetic is the warp kernel's exactly: the same (q0k0 + q2k2) + (q1k1 + q3k3), the same shfl
+// steps 16..1 with __fmul_rn/__fadd_rn, ReLU a head, the head sum in head order, then the scale, so the scores
+// are bit-identical to the default.  Warp w takes blocks blk_lo + w, blk_lo + w + warps, ..., so every
+// (row, block) of the chunk is written exactly once; a chunk never reads past n_blocks, and a block a row has
+// not completed gets the default's -INFINITY sentinel.
+template <bool At, int Fmt>
+__global__ void qsa_score_packed_keystat_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
+                                                float* __restrict__ score, int score_stride, int rows,
+                                                long long pos0, int n_blocks, float scale, int chunk,
+                                                const long long* __restrict__ p, bool rot) {
+    const int blk_lo = blockIdx.x * chunk;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + chunk;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+    const int row_lo = blockIdx.y * kQsaScoreRowTile;
+    if (row_lo >= rows) return;
+    int row_hi = row_lo + kQsaScoreRowTile;
+    if (row_hi > rows) row_hi = rows;
+    const int row_n = row_hi - row_lo;  // rows this tile really holds (the last tile is not padded out)
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int warps = (int) (blockDim.x >> 5);
+    __shared__ float qsh[kQsaScoreRowTile * kQsaHeads * kQsaDim];
+    __shared__ float scratch[kQsaDim];
+
+    // The tile's queries in shared once; the zero fill keeps the out-of-range rows' dots defined.
+    for (int t = tid; t < kQsaScoreRowTile * kQsaHeads * kQsaDim; t += blockDim.x) {
+        const int rr = t / (kQsaHeads * kQsaDim);
+        const int off = t - rr * (kQsaHeads * kQsaDim);
+        const int row = row_lo + rr;
+        qsh[t] = row < row_hi ? q[(size_t) row * (size_t) (kQsaHeads * kQsaDim) + (size_t) off] : 0.f;
+    }
+    __syncthreads();
+    if (rot) {
+        // Rotate each tile row's heads once, before the block loop, so every block dot is in the same basis.
+        for (int rr = 0; rr < row_n; ++rr)
+            for (int h = 0; h < kQsaHeads; ++h)
+                hyper::fwht_head_shared(qsh + ((size_t) rr * (size_t) kQsaHeads + (size_t) h) * (size_t) kQsaDim,
+                                        scratch, kQsaDim);
+        __syncthreads();
+    }
+
+    const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
+    for (int b = blk_lo + warp; b < blk_hi; b += warps) {
+        // One key read a tile: four values a lane, held in registers, then the whole row tile scores against it.
+        const uint8_t* key = pooled + (size_t) b * kb;
+        const float k0 = qsa_packed_elem<Fmt>(key, lane);
+        const float k1 = qsa_packed_elem<Fmt>(key, lane + 32);
+        const float k2 = qsa_packed_elem<Fmt>(key, lane + 64);
+        const float k3 = qsa_packed_elem<Fmt>(key, lane + 96);
+        for (int rr = 0; rr < row_n; ++rr) {
+            const float* qh = qsh + (size_t) rr * (size_t) (kQsaHeads * kQsaDim);
+            float acc = 0.f;
+            for (int h = 0; h < kQsaHeads; ++h) {
+                const float* qr = qh + (size_t) h * (size_t) kQsaDim;
+                const float lo = __fadd_rn(__fmul_rn(qr[lane], k0), __fmul_rn(qr[lane + 64], k2));
+                const float hi = __fadd_rn(__fmul_rn(qr[lane + 32], k1), __fmul_rn(qr[lane + 96], k3));
+                float s = __fadd_rn(lo, hi);
+                for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+                acc += s > 0.f ? s : 0.f;   // lane 0 holds the whole dot; the head sum is in head order
+            }
+            if (lane == 0) {
+                const int row = row_lo + rr;
+                float* out = score + (size_t) row * (size_t) score_stride;
+                const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+                out[b] = b < nc ? acc * scale : -INFINITY;  // the same sentinel the row kernel writes
+            }
+        }
+    }
+}
+
 // A decode window's kernel, the f16 window kernel with a packed key load.
 template <bool At, int Fmt>
 __global__ void qsa_score_packed_window_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
@@ -679,6 +762,17 @@ void qsa_score_tc_force(int v) {
 
 int qsa_score_tc_last_path() { return g_tc_last_path; }
 
+// HYPER_QWEN4_SCORE_KEYS: the prompt key-stationary arm, read once and off by default.  1 takes the packed
+// key-stationary kernel for a prompt (more than a decode window) and falls back to today's kernel for every
+// other shape; unset or 0 is today's kernel.  Exposed so a test can pin the arm the engine really runs.
+bool qsa_score_keys_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_SCORE_KEYS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // Linked by select.cu's qsa_select_rows_prepare() to warm the score probe before a graph is captured.
 void qsa_score_probe(int dev) {
     if (dev == g_score_dev) return;
@@ -853,6 +947,28 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
         }
     }
     g_tc_last_path = 0;
+    // HYPER_QWEN4_SCORE_KEYS=1: a prompt chunk's keys are read once a row tile instead of once a row.  The
+    // shape it serves is the packed prompt path (rows > kQsaWindowRows, any packed fmt); every other shape,
+    // and an unset or 0 flag, takes the kernels below unchanged.
+    if (rows > kQsaWindowRows && qsa_score_keys_arm()) {
+        const int tiles = (rows + kQsaScoreRowTile - 1) / kQsaScoreRowTile;
+        int chunks = (2 * g_score_sms + tiles - 1) / tiles;
+        if (chunks < 1) chunks = 1;
+        if (chunks > kQsaScoreChunks) chunks = kQsaScoreChunks;
+        if (chunks > n_blocks) chunks = n_blocks;
+        int chunk = (n_blocks + chunks - 1) / chunks;
+        if (chunk < kQsaScoreChunkMin) chunk = kQsaScoreChunkMin;
+        const int grid_x = (n_blocks + chunk - 1) / chunk;
+        const dim3 grid((unsigned) grid_x, (unsigned) tiles);
+        if (fmt == QsaCacheFmt::kQ8_0) {
+            if (at) qsa_score_packed_keystat_kernel<true, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at, rot);
+            else qsa_score_packed_keystat_kernel<false, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr, rot);
+        } else {
+            if (at) qsa_score_packed_keystat_kernel<true, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at, rot);
+            else qsa_score_packed_keystat_kernel<false, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr, rot);
+        }
+        return;
+    }
     // A decode window uses the window kernel; a prompt uses the warp kernel.  Both carry every packed format;
     // the f16-only A/B arms (split row, one CTA, key stationary) stay f16, and a packed run is one of these two.
     if (rows <= kQsaWindowRows) {

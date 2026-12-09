@@ -1,0 +1,12 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.170.bf4; cc_entrypoint=sdk-cli; cch=b145e;"},
+             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+  "tools": [
+    {"name": "Bash", "description": "Run a shell command.",
+     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
+  ],
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "Count the tokens of this conversation."}]}
+  ]
+}

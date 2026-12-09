@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
+import sys
 import threading
 
 _PR_SET_PDEATHSIG = 1               # Linux prctl: the signal this process gets when its parent thread dies
@@ -104,12 +106,41 @@ def contain(proc) -> bool:
         return False
 
 
+def python_split(executable: str, base: str, *, windows: bool) -> tuple[str, str]:
+    """(the interpreter to start, the venv launcher it replaces or "").
+
+    On Windows a venv's ``python.exe`` is a launcher: it starts the real interpreter as a child, and
+    that child does not inherit the launcher's creation flags.  A windowless parent (CREATE_NO_WINDOW)
+    therefore still gets a console window for the child.  Starting the base interpreter directly skips
+    the middle process; the launcher path is handed on as ``__PYVENV_LAUNCHER__`` so it still runs the
+    venv's packages with the venv's prefix.
+    """
+    if windows and base and os.path.normcase(base) != os.path.normcase(executable):
+        return base, executable
+    return executable, ""
+
+
+def python_executable() -> str:
+    """The interpreter to start a Python child with: the real one, not a Windows venv launcher."""
+    return python_split(sys.executable, getattr(sys, "_base_executable", "") or "", windows=os.name == "nt")[0]
+
+
+def launcher_env(env: dict[str, str]) -> dict[str, str]:
+    """Add the venv marker the launcher would have set, when python_executable() is the base interpreter."""
+    launcher = python_split(sys.executable, getattr(sys, "_base_executable", "") or "", windows=os.name == "nt")[1]
+    if launcher:
+        env["__PYVENV_LAUNCHER__"] = launcher
+    return env
+
+
 def child_keys(preexec=None) -> dict:
     """Popen keywords that keep a child with the server where there is no job object. On POSIX the child opens its own
     session (so it and what it starts can be ended together) and the kernel sends it SIGTERM when this process dies;
-    `preexec`, when given, still runs in the child first. On Windows this is {} - the job object does the work."""
+    `preexec`, when given, still runs in the child first. On Windows the job object does the lifetime work, and the
+    child gets no console window: its words go to pipes and its log, so a console the OS would allocate for it is an
+    empty black window on screen."""
     if os.name == "nt":
-        return {}
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
 
     def _setup():
         try:

@@ -232,6 +232,14 @@ def stages(ids):
 
     timed("openai_chunks + json.dumps", encode_work)
 
+    def encode_orjson():
+        from serve.server import json_bytes
+        svc = ReplayService(events)
+        for c in openai_chunks(svc, {}, ids, False, None, n, threading.Event()):
+            json_bytes(c)
+
+    timed("openai_chunks + json_bytes (orjson)", encode_orjson)
+
     payload = b"data: " + json.dumps({"choices": [{"delta": {"content": "word "}}]}).encode() + b"\n\n"
 
     def write_work():
@@ -247,6 +255,32 @@ def stages(ids):
 
     timed("wfile.write + flush (one send per token)", write_work)
     out["_bytes_per_token"] = len(payload)
+
+    def batch_work():
+        """Coalesce a turn's chunks into one send: the same bytes, fewer syscalls.
+
+        A turn is the chunks one loop iteration produced.  The bench batches in
+        groups of 4: a small answer token often arrives with its neighbours in
+        the same iteration, and the real writer sends whatever is ready.
+        """
+        w, r, th, seen = _pair()
+        wf = w.makefile("wb", 0)
+        group = b""
+        for i, _ in enumerate(ids, 1):
+            group += payload
+            if i % 4 == 0:
+                wf.write(group)
+                wf.flush()
+                group = b""
+        if group:
+            wf.write(group)
+            wf.flush()
+        wf.close()
+        w.close()
+        th.join(1.0)
+        r.close()
+
+    timed("wfile.write batched (one send per 4 tokens)", batch_work)
 
     def combined_work():
         w, r, th, seen = _pair()

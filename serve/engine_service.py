@@ -28,6 +28,21 @@ CTX_SLACK = 8               # `hyper --serve` rejects prompt + max_new + 8 > con
 RATE_WINDOW_S = 2.0
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 ENGINE_SILENCE_S = 300.0
+# #2062: a request's idle guard (server.RequestGuard) and generate()'s STOP drain need a finite deadline even when
+# "engine_silence_s" is 0 ("wait forever"): an unbounded drain holds the request's FIFO for good, and no watchdog
+# on the request could ever end it.
+REQUEST_IDLE_FALLBACK_S = 300.0
+
+
+def request_idle_s(engine) -> float:
+    """#2062: one request's idle deadline, from the engine's own silence budget (0: the finite fallback)."""
+    try:
+        silence = float(getattr(engine, "silence_s", 0) or 0)
+    except (TypeError, ValueError):
+        silence = 0.0
+    return silence if silence > 0 else REQUEST_IDLE_FALLBACK_S
+
+
 SESSION_WAIT_MAX_S = 3600
 PP_CHUNK_MAX = 32768
 PP_FLOOR_TOK_S = 50.0
@@ -762,7 +777,7 @@ class HyperEngine:
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/VecSzn/PolyStrata/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/theacidblack/HyperStrata/issues.")
         proc = self.proc                                 # None while a restart has not started the next one yet
         rc = proc.poll() if proc is not None else None
         # Linux ends a program short of RAM with SIGKILL; any other signal is a crash or another program's doing
@@ -773,14 +788,14 @@ class HyperEngine:
                 sig = f"signal {-rc}"
             line = next((x.strip() for x in reversed(tail.splitlines()) if x.strip()), "(none)")
             return (f"The engine was ended by {sig}: a crash, or a signal from another program. Its last log line: "
-                    f"{line} - please report it at github.com/VecSzn/PolyStrata/issues with the log.")
+                    f"{line} - please report it at github.com/theacidblack/HyperStrata/issues with the log.")
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
-                    "github.com/VecSzn/PolyStrata/issues with the log.")
+                    "github.com/theacidblack/HyperStrata/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("hyper", "ERR"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
-                    "report it at github.com/VecSzn/PolyStrata/issues with the log.")
+                    "report it at github.com/theacidblack/HyperStrata/issues with the log.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -1832,15 +1847,18 @@ class HyperEngine:
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
                 # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
                 heard = time.monotonic()
+                # #2062: bounded even when engine_silence_s is 0 ("wait forever"), where `allow` stays 0.  An
+                # unbounded drain holds the request FIFO, so neither the request nor its guard could ever end it.
+                limit = allow if allow > 0 else REQUEST_IDLE_FALLBACK_S
                 while True:
-                    left = allow - (time.monotonic() - heard) if allow > 0 else None
+                    left = limit - (time.monotonic() - heard)
                     try:
-                        if left is not None and left <= 0:
+                        if left <= 0:
                             raise queue.Empty
                         line = self.lines.get(timeout=left)
                     except queue.Empty:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
-                                           f"within {allow:.0f} s") from None
+                                           f"within {limit:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("DONE"):

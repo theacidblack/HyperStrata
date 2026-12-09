@@ -620,6 +620,31 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
+def openai_tools(req: dict) -> list[dict] | None:
+    """A request's tools in the OpenAI shape.  The legacy `functions` array (pre-2024 clients) is the same list
+    without the {"type": "function"} wrapper, so it is read as tools rather than dropped."""
+    raw = req.get("tools")
+    if not raw and req.get("functions"):
+        raw = [{"type": "function", "function": f}
+               for f in _object_list(req["functions"], "functions")]
+    return [t.get("function", t) if t.get("type") == "function" else t
+            for t in _tool_list(raw, "function")] or None
+
+
+def openai_tool_choice(req: dict):
+    """The request's `tool_choice`, or the legacy `function_call` in its place: "auto" / "none" /
+    {"name": N} (or a bare function name) become the OpenAI shapes the rest of the server reads."""
+    choice = req.get("tool_choice")
+    if choice is not None:
+        return choice
+    legacy = req.get("function_call")
+    if isinstance(legacy, str):
+        return legacy                                   # "auto" / "none"
+    if isinstance(legacy, dict) and isinstance(legacy.get("name"), str):
+        return {"type": "function", "function": {"name": legacy["name"]}}
+    return None
+
+
 def openai_to_messages(req: dict, spec=None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
@@ -627,6 +652,8 @@ def openai_to_messages(req: dict, spec=None) -> tuple[list[dict], list[dict] | N
         role = m.get("role")
         if role == "developer":
             role = "system"
+        if role == "function":                          # legacy: a function's answer is a tool's answer
+            role = "tool"
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
@@ -636,6 +663,8 @@ def openai_to_messages(req: dict, spec=None) -> tuple[list[dict], list[dict] | N
             out["reasoning_content"] = m["reasoning_content"]
         if role == "tool" and m.get("tool_call_id"):    # which call it answers: a template may name the tool by it
             out["tool_call_id"] = m["tool_call_id"]
+        elif role == "tool" and m.get("name"):          # legacy function answer: the call below is named after it
+            out["tool_call_id"] = "call_" + str(m["name"])
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
@@ -645,9 +674,13 @@ def openai_to_messages(req: dict, spec=None) -> tuple[list[dict], list[dict] | N
                 calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))},
                               **({"id": c["id"]} if c.get("id") else {})})
             out["tool_calls"] = calls
+        elif m.get("function_call"):                   # legacy: the one call this message made
+            fn = m["function_call"] if isinstance(m["function_call"], dict) else {}
+            out["tool_calls"] = [{"id": "call_" + str(fn.get("name")),
+                                  "function": {"name": fn.get("name"),
+                                               "arguments": tool_arguments(fn.get("arguments"))}}]
         messages.append(out)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    tools = openai_tools(req)
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}

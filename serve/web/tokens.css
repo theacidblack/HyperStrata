@@ -53,6 +53,31 @@
   --st-sh-bar:0 54px 21px rgba(0,0,0,.01),0 30px 18px rgba(0,0,0,.03),0 13px 13px rgba(0,0,0,.05),0 3px 7px rgba(0,0,0,.06);
   --st-sh-pop:0 10px 40px rgba(15,23,42,.08),0 1px 3px rgba(15,23,42,.06);
   color-scheme:light;
+
+  /* The TUI role vocabulary, verbatim.  The web has its own values, but it
+     names a role exactly as hyperlab/tokens/palette.py does, so one design
+     word means the same thing in both UIs.  Values follow the theme because
+     every alias points at a --st-* token that the dark block overrides. */
+  --text:var(--st-ink);
+  --text-soft:var(--st-ink-soft);
+  --muted:var(--st-ink-muted);
+  --dim:var(--st-ink-muted);
+  --disabled:color-mix(in srgb, var(--st-ink-muted) 65%, var(--st-bg));
+  --rule:var(--st-line);
+  --accent:var(--st-accent);
+  --accent2:var(--st-focus);
+  --ok:var(--st-accent);
+  --warn:var(--st-warn);
+  --bad:var(--st-danger);
+  --log:var(--st-code-ink);
+  --heat-1:color-mix(in srgb, var(--st-accent) 8%, var(--st-bg));
+  --heat-2:color-mix(in srgb, var(--st-accent) 20%, var(--st-bg));
+  --heat-3:color-mix(in srgb, var(--st-accent) 35%, var(--st-bg));
+  --heat-4:color-mix(in srgb, var(--st-accent) 55%, var(--st-bg));
+  --heat-5:color-mix(in srgb, var(--st-accent) 75%, var(--st-bg));
+  --heat-6:var(--st-accent);
+  --sel-bg:var(--st-accent-tint);
+  --hover-bg:var(--st-surface-2);
 }
 
 /* color — dark (all derived) */

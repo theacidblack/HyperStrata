@@ -1,0 +1,14 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 32000,
+  "stream": true,
+  "system": [
+    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.170.bf4; cc_entrypoint=sdk-cli; cch=b145e;"},
+    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+    {"type": "text", "text": "You are an interactive agent that helps users with software engineering tasks. Use the tools available to you to assist the user."}
+  ],
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "List the files in this folder."}]}
+  ],
+  "metadata": {"user_id": "user_01"}
+}

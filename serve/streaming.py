@@ -11,6 +11,11 @@ from serve.structured import validated_json
 
 
 OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
+def include_usage(req: dict) -> bool:
+    """The request's `stream_options.include_usage`, OpenAI's opt-in for a final usage-only chunk.  A client that does
+    not ask still gets the usage on the last chunk (llama.cpp's shape), so nothing changes for it."""
+    options = (req or {}).get("stream_options")
+    return bool(isinstance(options, dict) and options.get("include_usage"))
 def stop_strings(req: dict) -> list[str]:
     """The request's stop strings: OpenAI's `stop` (a string or a list of up to 4) or Anthropic's `stop_sequences`
     (a list).  Empty strings are left out.  A bad value is a ValueError, so a 400 before anything is generated."""
@@ -132,13 +137,23 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
-                             "total_tokens": pt + x["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
-            if x.get("timings"):
-                last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
-            yield last
+            usage = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
+                     "total_tokens": pt + x["completion_tokens"],
+                     # the part of the prompt the conversation cache already held (OpenAI's field)
+                     "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+            if include_usage(req):
+                # OpenAI's own shape: the finish chunk carries no usage, then one chunk with no choices does
+                yield last
+                tail = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                        "choices": [], "usage": usage}
+                if x.get("timings"):
+                    tail["timings"] = x["timings"]      # llama.cpp's field: the speed its clients show
+                yield tail
+            else:
+                last["usage"] = usage
+                if x.get("timings"):
+                    last["timings"] = x["timings"]      # llama.cpp's field: the speed its clients show
+                yield last
 def _is_json(text: str) -> bool:
     try:
         json.loads(text)
@@ -147,11 +162,16 @@ def _is_json(text: str) -> bool:
         return False
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
+    finish, usage, timings = None, None, None
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
         if c.get("hyper_mcp"):
             mcp.append(c["hyper_mcp"])
+        if not c.get("choices"):                    # OpenAI's usage-only chunk (stream_options.include_usage)
+            usage = c.get("usage") or usage
+            timings = c.get("timings") or timings
+            continue
         d = c["choices"][0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
@@ -163,8 +183,11 @@ def openai_collect(chunks) -> dict:
             cur["function"]["name"] += fn.get("name") or ""
             cur["function"]["arguments"] += fn.get("arguments") or ""
         last = c
+        finish = c["choices"][0].get("finish_reason") or finish
+        usage = c.get("usage") or usage
+        timings = c.get("timings") or timings
     calls = [by_index[i] for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
+    if finish != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     msg = {"role": "assistant", "content": "".join(content) or None}
     if "".join(reasoning):
@@ -174,10 +197,10 @@ def openai_collect(chunks) -> dict:
     if mcp:
         msg["hyper_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
-    if last.get("timings"):
-        out["timings"] = last["timings"]
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+           "usage": usage}
+    if timings:
+        out["timings"] = timings
     return out
 def structured_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content."""

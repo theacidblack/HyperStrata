@@ -92,6 +92,11 @@ async function refresh() {
     text("loaded", loading ? "Loading…" : inflight ? "In use" : status.loaded ? "Loaded" : "Unloaded");
     $("model-state").className = `value ${inflight || loading ? "busy" : status.loaded ? "loaded" : ""}`;
     text("model", status.model); text("count", records.length);
+    // The monitor is opt-in: say plainly that prompts are retained here, how
+    // many, and offer one export control.  The export is the server's bounded
+    // copy (<= 100 records and <= 8 MiB, newest first), never the whole log.
+    text("retention", history.prompts_retained ? `Monitor on · prompts retained (last ${history.retention ?? 100})` : "Monitor off · prompts are not retained");
+    $("export").disabled = !history.prompts_retained || !records.length;
     text("active", inflight ? `${inflight} active / queued` : status.auto_load ? "Loads automatically on the next request" : "No active requests");
     const last = records.find(r => !active(r));
     text("wall", last ? seconds(last.wallclock_s) : "—"); text("speed", speed(last?.timings?.predicted_per_second));
@@ -110,6 +115,17 @@ async function control(load) {
   finally { operating = false; await refresh(); }
 }
 $("load").onclick = () => control(true); $("unload").onclick = () => control(false);
+$("export").onclick = async () => {
+  try {
+    const response = await fetch("/api/requests?export=1", {cache:"no-store", headers: apiKey ? {Authorization:`Bearer ${apiKey}`} : {}});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob); link.download = "monitor-requests.jsonl";
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  } catch (error) { notice(`The export failed: ${error.message}`); }
+};
 $("key").onclick = () => { $("auth").hidden = !$("auth").hidden; if (!$("auth").hidden) $("api-key").focus(); };
 $("auth").onsubmit = async event => { event.preventDefault(); apiKey = $("api-key").value.trim(); sessionStorage.setItem("strata.monitor.key", apiKey); $("auth").hidden = true; await refresh(); };
 $("theme").onclick = () => { const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = theme; localStorage.setItem("strata.theme", theme); };

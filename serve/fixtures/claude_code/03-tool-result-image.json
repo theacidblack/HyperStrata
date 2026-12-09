@@ -1,0 +1,25 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 16000,
+  "stream": true,
+  "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+  "tools": [
+    {"name": "Read", "description": "Read a file from the local filesystem.",
+     "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}},
+                      "required": ["file_path"]}}
+  ],
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "What does this screenshot show?"}]},
+    {"role": "assistant", "content": [
+      {"type": "text", "text": "Let me read it."},
+      {"type": "tool_use", "id": "toolu_01AbCdEf", "name": "Read", "input": {"file_path": "shot.png"}}
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_01AbCdEf", "content": [
+        {"type": "text", "text": "The image is 1x1."},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="}}
+      ]}
+    ]}
+  ]
+}

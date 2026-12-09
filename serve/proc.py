@@ -5,7 +5,33 @@ import ctypes
 import errno
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+# The OS seam for this file: one answer for "is this Windows" and one for
+# "can a process choose its CPUs here", so no caller repeats the test.
+def is_windows() -> bool:
+    """True on Windows, from the one name this file reads."""
+    return os.name == "nt"
+
+
+def pinning_available() -> bool:
+    """True when this OS lets a process choose its CPUs (Windows, Linux).
+
+    macOS has no per-process CPU selection, so a pin there is refused up front
+    instead of raising from deep inside psutil.
+    """
+    return is_windows() or hasattr(os, "sched_setaffinity")
+
+
+def pinning_note() -> str:
+    """The one plain sentence when pinning is unavailable, else empty."""
+    if pinning_available():
+        return ""
+    return "pinning is not available here: this OS does not let a program choose its CPUs"
+
+
+_PIN_NOTE_SHOWN = False
 
 
 def popen(what: str, args: list, **kw):
@@ -20,9 +46,9 @@ def popen(what: str, args: list, **kw):
                           "not let a program that is not signed run. Turn Smart App Control off (Windows Security > App "
                           "& browser control > Smart App Control settings), or - for the image encoder only - run setup "
                           "with --vision no (see docs/INSTALL.md, If something goes wrong)") from e
-        if os.name != "nt" and e.errno == errno.EACCES:
+        if not is_windows() and e.errno == errno.EACCES:
             raise OSError(f"cannot run {what} ({args[0]}): not executable: chmod +x") from e
-        if os.name != "nt" and e.errno == errno.ENOEXEC:
+        if not is_windows() and e.errno == errno.ENOEXEC:
             raise OSError(f"cannot run {what} ({args[0]}): wrong binary format for this system") from e
         raise
 _engine_pid = 0                   # the model's process, so the encoder reads the set it really holds now
@@ -87,15 +113,21 @@ def pin_cpus(proc, cpus: list[int]) -> list[int]:
     """Pin a started process to these logical processors and give the set it reports afterwards, or [] when the OS
     refused.  The readback is what counts: a user's own tool (Process Lasso, a launcher) can pin the same program
     again, and a line that printed the request instead of the result would be a lie."""
+    global _PIN_NOTE_SHOWN
     pid = getattr(proc, "pid", None)
     if not cpus or not pid:
+        return []
+    if not pinning_available():
+        if not _PIN_NOTE_SHOWN:
+            print(f"[hyper] {pinning_note()}", file=sys.stderr)
+            _PIN_NOTE_SHOWN = True
         return []
     try:
         import psutil
         p = psutil.Process(pid)
         p.cpu_affinity(cpus)
         return sorted(p.cpu_affinity())
-    except (ImportError, OSError, ValueError):
+    except (ImportError, NotImplementedError, OSError, ValueError):
         return []
 def below_normal_priority(proc) -> bool:
     """Windows: drop a started process to below normal so the model's threads win the CPU.  True when it was set, and
@@ -106,7 +138,7 @@ def below_normal_priority(proc) -> bool:
     try:
         import psutil
         p = psutil.Process(pid)
-        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if is_windows() else 10)
         return True
     except Exception:                                  # noqa: BLE001 - psutil missing or no permission: not set
         return False

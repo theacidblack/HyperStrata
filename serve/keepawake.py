@@ -15,6 +15,21 @@ ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 
 
+def available() -> bool:
+    """True only where SetThreadExecutionState exists: Windows."""
+    return sys.platform.startswith("win")
+
+
+def unavailable_reason() -> str:
+    """The one plain sentence for a host that cannot keep the PC awake."""
+    if available():
+        return ""
+    return (
+        'the "prevent_sleep" setting is not available here: it needs the '
+        "Windows SetThreadExecutionState call"
+    )
+
+
 def _windows_call():
     import ctypes
     fn = ctypes.windll.kernel32.SetThreadExecutionState
@@ -36,7 +51,7 @@ class KeepAwake:
         """None when off.  On a system without SetThreadExecutionState: one line, and None."""
         if not enabled:
             return None
-        if not sys.platform.startswith("win"):
+        if not available():
             say('[hyper] "prevent_sleep" is for Windows only: ignored here', flush=True)
             return None
         try:

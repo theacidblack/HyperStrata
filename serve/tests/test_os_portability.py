@@ -128,6 +128,31 @@ class EngineAffinity(unittest.TestCase):
 
 
 class ChildKeys(unittest.TestCase):
+    def test_a_venv_launcher_is_skipped_for_python_children(self):
+        """Revert: starting the launcher lets its child open a console window, since CREATE_NO_WINDOW is not inherited."""
+        from serve import winjob
+        exe, base = r"C:\lab\venv\Scripts\python.exe", r"C:\Python312\python.exe"
+        self.assertEqual(winjob.python_split(exe, base, windows=True), (base, exe))
+        self.assertEqual(winjob.python_split(exe, base, windows=False), (exe, ""))
+        self.assertEqual(winjob.python_split(exe, exe, windows=True), (exe, ""))
+
+    def test_launcher_env_marks_the_venv_the_launcher_would_have(self):
+        from serve import winjob
+        exe, base = r"C:\lab\venv\Scripts\python.exe", r"C:\Python312\python.exe"
+        with mock.patch.object(winjob, "python_split", return_value=(base, exe)):
+            env = winjob.launcher_env({"A": "b"})
+        self.assertEqual(env["__PYVENV_LAUNCHER__"], exe)
+        with mock.patch.object(winjob, "python_split", return_value=(base, "")):
+            self.assertNotIn("__PYVENV_LAUNCHER__", winjob.launcher_env({"A": "b"}))
+
+    def test_windows_children_get_no_console_window(self):
+        """Revert: without CREATE_NO_WINDOW the detached server's engine opens an empty console window."""
+        from serve import winjob
+        if os.name != "nt":
+            self.skipTest("Windows only: elsewhere child_keys opens a session")
+        flags = winjob.child_keys().get("creationflags", 0)
+        self.assertTrue(flags & 0x08000000)  # CREATE_NO_WINDOW
+
     def test_the_vision_encoder_spawn_carries_child_keys(self):
         """Revert: without **child_keys() the encoder does not open its own session on POSIX."""
         import serve.server as server
@@ -374,6 +399,38 @@ class BuildJsonAndModelIdentity(unittest.TestCase):
                 mock.patch.object(os.path, "normcase", str.lower):
             got = svc.models()
         self.assertEqual([e["id"] for e in got if e["current"]], ["lower"])
+
+
+class PinningCapability(unittest.TestCase):
+    def test_a_host_without_cpu_selection_is_named_once(self):
+        """Revert: pin_cpus swallowed the refusal, or said it on every call."""
+        saved = proc._PIN_NOTE_SHOWN
+        proc._PIN_NOTE_SHOWN = False
+        err = io.StringIO()
+        try:
+            with mock.patch.object(proc, "pinning_available", lambda: False), \
+                    contextlib.redirect_stderr(err):
+                self.assertEqual(proc.pin_cpus(SimpleNamespace(pid=1), [0]), [])
+                self.assertEqual(proc.pin_cpus(SimpleNamespace(pid=1), [0]), [])
+        finally:
+            proc._PIN_NOTE_SHOWN = saved
+        self.assertEqual(err.getvalue().count("pinning is not available here"), 1)
+
+    def test_pinning_capability_is_read_from_this_host(self):
+        self.assertEqual(proc.pinning_available(),
+                         proc.is_windows() or hasattr(os, "sched_setaffinity"))
+        self.assertEqual(proc.pinning_note() == "", proc.pinning_available())
+
+
+class KeepAwakeCapability(unittest.TestCase):
+    def test_the_reason_is_named_only_off_windows(self):
+        from serve import keepawake
+        with mock.patch.object(keepawake.sys, "platform", "linux"):
+            self.assertFalse(keepawake.available())
+            self.assertIn("not available here", keepawake.unavailable_reason())
+        with mock.patch.object(keepawake.sys, "platform", "win32"):
+            self.assertTrue(keepawake.available())
+            self.assertEqual(keepawake.unavailable_reason(), "")
 
 
 class ProcMessages(unittest.TestCase):

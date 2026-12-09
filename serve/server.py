@@ -29,19 +29,15 @@ import contextlib
 import collections
 import base64
 import hashlib
-import hmac
-import ipaddress
 import codecs
 import ctypes
 import json
-import math
 import os
 import queue
 import re
 import select
 import signal
 import socket
-import struct
 import shutil
 import subprocess
 import sys
@@ -55,7 +51,7 @@ import uuid
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterator, Protocol
+from typing import Iterator
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,8 +60,8 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve.native_template import gguf_chat_template  # noqa: E402
 from serve.frontend import (THINK_END, INK_TEXT_OPEN, ChatTemplate, Event, InklingOutputParser, OutputParser,  # noqa: E402
                             anthropic_to_messages, forced_call, images_of, inkling_forced_call,
-                            literal_tags, mark_think_literals, openai_to_messages, tool_choice_of,
-                            unmark_think_literals)
+                            literal_tags, mark_think_literals, openai_to_messages, openai_tool_choice,
+                            tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -78,6 +74,7 @@ from serve.winjob import child_keys, contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve.dialects import auth_required, api_of, error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
 from serve.proc import (  # noqa: E402
     _int_env, _timeout_env, below_normal_priority, cpu_list_text, encoder_args_with_threads,
@@ -99,14 +96,14 @@ from serve.streaming import (  # noqa: E402
     openai_collect, prompt_progress, stop_strings, structured_chunks)
 from serve.engine_service import (  # noqa: E402
     ADMIT_MAX_WAIT_S, ADMIT_SHORT_FIRST, CTX_SLACK, DRAFT_HEAD_FAIL, DRAFT_HEAD_HINT, ENGINE_READY_S, ENGINE_REQUEST,
-    ENGINE_SILENCE_S, ENGINE_STALL_S, EOS_IDS, FATAL_PREFIXES, KEEPALIVE_S, PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK,
+    ENGINE_SILENCE_S, ENGINE_STALL_S, REQUEST_IDLE_FALLBACK_S, EOS_IDS, FATAL_PREFIXES, KEEPALIVE_S, PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK,
     QUEUE_BEAT_S, RATE_MIN_SPAN_S, RATE_WINDOW_S, SESSION_WAIT_MAX_S, START_RETRIES, STALL_CPU_EPS_S, STALL_IO_EPS_B,
     TRANSIENT_START_MARKS, VISION_ENCODE_S, VISION_READY_S, ClientGone, ConvCacheLog, Engine, EngineDied,
     EngineNonFinite, EngineSilent, EngineStarting, EngineStuck, GpuBusy, ModelBusy, SessionRefused, HyperEngine,
     SwitchFailed, _BTRACE, _WIN_CRASH, _echoing, add_carry, btrace, carry_leg, conversation_cache_view,
     conversation_slots, cpu_isa_words, echo_requests, engine_crashed, engine_exit_words, engine_frozen,
     experts_loading_words, narrate_start, hyper_engine, start_exit_note, start_failure_hint, start_log_marks,
-    start_log_tail, transient_start_failure, unload_wait)
+    start_log_tail, transient_start_failure, request_idle_s, unload_wait)
 
 from serve import engine_gate as gate  # noqa: E402
 from serve.console import (console, note_line, phase_line, read_line,  # noqa: E402
@@ -140,6 +137,24 @@ IMAGE_PAD = "<|image_pad|>"
 
 
 
+
+
+try:  # orjson is ~11x faster than json on the per-token SSE frames; it stays optional
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - the stdlib path is the fallback
+    _orjson = None
+
+
+def json_bytes(obj) -> bytes:
+    """One SSE payload as bytes: orjson when installed, else the stdlib.
+
+    Both produce valid JSON; orjson is compact (no spaces) and encodes UTF-8
+    directly, which is exactly what goes on the wire.  Nothing parses these
+    bytes back on this side, so the format difference is invisible to a client.
+    """
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False).encode()
 
 
 def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
@@ -211,79 +226,10 @@ def closed_with(text: str, think_end: str) -> str:
 # low-effort instruction in place of the xhigh one.  Both off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
-LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
-LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
-LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
-LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
-LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
-# #606 sees one token repeated; a loop can also cycle a whole phrase (a paragraph, a tool call, a table row).
-# Every LOOP_CYCLE_CHECK ids the tail is checked for a block of at most LOOP_CYCLE_PERIOD ids repeated
-# LOOP_CYCLE_REPEATS times and spanning at least LOOP_CYCLE_MIN ids.  That ends the reply as "length".
-LOOP_CYCLE_PERIOD = 512           # a whole paragraph repeated can be 200 ids; 128 missed it (#widen)
-LOOP_CYCLE_REPEATS = 3
-LOOP_CYCLE_MIN = 96
-LOOP_CYCLE_LEAST = 3            # 2 would match "abab" runs; 3 still needs a span of LOOP_CYCLE_MIN ids
-LOOP_CYCLE_CHECK = 16
-LOOP_RECOVERY_LIMIT = 1          # one resume of a repeated reasoning; after it the cycle guard ends the reply
-
-
-def repeated_cycle(ids, period=LOOP_CYCLE_PERIOD, repeats=LOOP_CYCLE_REPEATS, least=LOOP_CYCLE_MIN):
-    """The length of the shortest block repeated at the end of ids, or 0 when the tail is not a cycle.
-
-    Only whole repeats count, and a single token is left to repeat_stop_tokens.  ``least`` keeps a short
-    block from matching on a handful of ids: it must cover that many ids in total.  The comparison reads
-    the ids by index and stops at the first mismatch, so a long period costs almost nothing on a tail that
-    does not repeat.
-    """
-    n = len(ids)
-    for p in range(LOOP_CYCLE_LEAST, min(period, n) + 1):
-        need = max(repeats, -(-least // p))          # ceil(least / p)
-        span = p * need
-        if span > n:
-            continue                                # a longer period needs an even longer tail
-        start = n - span
-        # A cycle of period p lines the tail up with itself: the last ids equal the ids p back, which is
-        # the last term of the final check below (k = n-1 and k = n-2).  Reading those two pairs first
-        # skips almost every period on a tail that does not cycle and cannot change what is returned.
-        if n >= p + 2 and (ids[n - 1] != ids[n - 1 - p] or ids[n - 2] != ids[n - 2 - p]):
-            continue
-        if all(ids[start + i] == ids[start] for i in range(1, p)):
-            continue                                # one token repeated: repeat_stop_tokens' job
-        short = next((q for q in range(2, int(p ** 0.5) + 1) if p % q == 0
-                      and (all(ids[start + i] == ids[start + (i % q)] for i in range(p))
-                           or all(ids[start + i] == ids[start + (i % (p // q))] for i in range(p)))), None)
-        if short is not None:
-            continue                                # the block is itself a shorter cycle ("abab")
-        if all(ids[k] == ids[k - p] for k in range(start + p, n)):
-            return p
-    return 0
-
-
-def reasoning_repeat_coverage(text):
-    """Coverage of recent words by 12-word passages seen at least three times.
-
-    Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS words) detects repeated verification passes
-    separated by long code drafts; the recent window excludes old repetitions.  #1753: a loop can also be one long
-    word (a 24k-digit string cycling an 11-digit pattern): the word split makes it a single word and no word count
-    grows, and #606's token run never grows either (the tokenizer has no multi-digit tokens), so before the word
-    count the last LOOP_TAIL_CHARS chars are checked for a period of at most LOOP_TAIL_PERIOD, and a periodic tail
-    reads as full coverage: it is all of the recent output, repeated.
-    """
-    tail = text[-LOOP_TAIL_CHARS:].lower()
-    if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
-        return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
-    width, window = 12, 2000
-    if len(words) < window:
-        return 0.0
-    grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
-    counts = collections.Counter(grams)
-    start = max(0, len(words) - window)
-    covered = set()
-    for i in range(start, len(grams)):
-        if counts[grams[i]] >= 3:
-            covered.update(range(i, i + width))
-    return len(covered) / (len(words) - start)
+from serve.loops import (LOOP_CHECK_EVERY, LOOP_COVERAGE, LOOP_HISTORY_WORDS, LOOP_TAIL_CHARS,  # noqa: E402
+                         LOOP_TAIL_PERIOD, LOOP_CYCLE_PERIOD, LOOP_CYCLE_REPEATS, LOOP_CYCLE_MIN,
+                         LOOP_CYCLE_LEAST, LOOP_CYCLE_CHECK, LOOP_RECOVERY_LIMIT, repeated_cycle,
+                         reasoning_repeat_coverage)
 
 
 def focused_recovery_prompt(tok, ids, generated):
@@ -1068,73 +1014,8 @@ class EngineVision:
 
 
 
-class ByteTokenizer:
-    """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
-    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-
-    ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
-
-    @property
-    def max_special_len(self):
-        return max(len(s) for s in self.SPECIALS)
-
-    @property
-    def control_tokens(self):
-        return [s for s in self.SPECIALS if s not in self.ALWAYS]
-
-    def encode(self, text, parse_special=False, plain=()):
-        return self.encode_marked(text, parse_special, plain)[0]
-
-    def encode_marked(self, text, parse_special=False, plain=()):
-        """encode() and its resume points (after each special), as hyper_tokenizer's for PromptEncoder."""
-        out, marks, i = [], [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    marks.append((i, len(out)))
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
-        return out, marks
-
-    def decode(self, ids, errors="replace"):
-        raw = bytearray()
-        for t in ids:
-            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
-        return raw.decode("utf-8", errors=errors)
-
-
 # ------------------------------------------------------------------------------------------------ core
-class Detokenizer:
-    """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
-    characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
-    U+FFFD, as a whole decode with errors="replace" makes them).  Constant time per token - the old re-decode of
-    every generated id cost 2 ms per token after 8K tokens and 4 ms after 16K (perf-review F-1).  A tokenizer
-    without `token_bytes` (the tests' byte tokenizer) keeps the re-decode."""
-
-    def __init__(self, tok):
-        self.tok, self.ids, self.sent = tok, [], 0
-        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
-
-    def pending(self) -> bool:
-        """A character is split across the tokens so far: its first bytes are held."""
-        if self.inc is not None:
-            return bool(self.inc.getstate()[0])
-        return self.tok.decode(self.ids).endswith("\ufffd")
-
-    def push(self, t: int) -> str:
-        if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
-        self.ids.append(t)
-        text = self.tok.decode(self.ids)
-        if text.endswith("\ufffd"):
-            return ""
-        delta, self.sent = text[self.sent:], len(text)
-        return delta
+from serve.tokenizing import ByteTokenizer, Detokenizer  # noqa: E402  (defined in serve/tokenizing.py)
 
 
 
@@ -1342,6 +1223,9 @@ class Service:
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
         self.status_lock = threading.Lock()
+        self._said_lock = threading.Lock()               # one owner for the once-only notices below
+        self._loose_names: set[str] = set()               # model names already reported as not installed
+        self.hosted_tools_noted: set[str] = set()         # MCP tools already reported as hosted
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
@@ -1764,11 +1648,10 @@ class Service:
         models = self.models()
         if registry.resolve(models, name) is not None:
             return None
-        seen = getattr(self, "_loose_names", None)
-        if seen is None:
-            seen = self._loose_names = set()
-        if low not in seen:
-            seen.add(low)
+        with self._said_lock:
+            first = low not in self._loose_names
+            self._loose_names.add(low)
+        if first:
             console.event(status_line("info", f"model {name.strip()!r} is not installed: {self.model!r} answers it",
                                       console.rich()))
         return None
@@ -1820,7 +1703,11 @@ class Service:
         use (like llama-server's router), and the image model.  #38: with switch_on_request every installed model that
         can run, the loaded one first."""
         loaded = self.loaded()
-        model = {"id": self.model, "object": "model", "status": {"value": "loaded"},
+        # created/owned_by are OpenAI's standard model fields; a client that only reads them keeps working.
+        # Router extras (status, meta, architecture, aliases, source) stay beside them, for llama.cpp clients.
+        created, owner = int(self.started_at), "hyper"
+        model = {"id": self.model, "object": "model", "created": created, "owned_by": owner,
+                 "status": {"value": "loaded"},
                  "meta": {"n_ctx": self.reported_ctx()},
                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None else ["text"],
                                   "output_modalities": ["text"]}}
@@ -1834,7 +1721,8 @@ class Service:
             for e in self.models():
                 if e["current"] or e["status"] == "unavailable":
                     continue
-                other = {"id": e["id"], "object": "model", "source": "preset",   # llama-server's router: loads on use
+                other = {"id": e["id"], "object": "model", "created": created, "owned_by": owner,
+                         "source": "preset",                    # llama-server's router: loads on use
                          "status": {"value": "loading" if e["status"] == "loading" else "unloaded"},
                          **({"meta": {"n_ctx": e["context"]}} if e["context"] else {}),
                          "architecture": {"input_modalities": ["text", "image"] if e["multimodal"] else ["text"],
@@ -1844,7 +1732,8 @@ class Service:
                     other["aliases"] = names
                 data += [other, *({**other, "id": x, "alias_of": e["id"]} for x in names)]
         if self.images is not None:                       # the image model: POST /v1/images/generations
-            data.append({"id": self.images.model, "object": "model", "status": {"value": "loaded"},
+            data.append({"id": self.images.model, "object": "model", "created": created, "owned_by": owner,
+                         "status": {"value": "loaded"},
                          "architecture": {"input_modalities": ["text"], "output_modalities": ["image"]}})
         return data
 
@@ -2411,6 +2300,22 @@ class Service:
                      if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
+
+    def export_requests(self, max_bytes: int = 8 << 20) -> tuple[str, int, bool]:
+        """The retained request records as JSON Lines, newest first, at most max_bytes: -> (text, records, truncated).
+        Bounded by the monitor's 100-record deque and by max_bytes, so an export can never grow without a limit."""
+        with self.status_lock:
+            records = list(self.api_requests)
+        lines, total = [], 0
+        for record in reversed(records):
+            clean = {k: v for k, v in record.items() if not k.startswith("_")}
+            line = json.dumps(clean, ensure_ascii=False)
+            size = len(line.encode()) + 1
+            if total + size > max_bytes:
+                return "\n".join(lines) + ("\n" if lines else ""), len(lines), True
+            lines.append(line)
+            total += size
+        return "\n".join(lines) + ("\n" if lines else ""), len(lines), False
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
@@ -3094,16 +2999,22 @@ class Service:
         """
         if not thinking:
             return sampling
+        # None is not zero: a field nobody set falls back to the card's default downstream, and
+        # claiming "temperature 0" for it was a false report. Only an explicit number <= 0 is greedy.
+        raw = (sampling or {}).get("temperature")
+        if raw is None:
+            return sampling
         try:
-            if float((sampling or {}).get("temperature") or 0.0) > 0.0:
-                return sampling
+            asked = float(raw)
         except (TypeError, ValueError):
+            return sampling
+        if asked > 0.0:
             return sampling
         floor = float(model_card_sampling(self.model_arch, True).get("temperature") or 0.0)
         if floor <= 0.0:
             return sampling
-        print(f"[hyper] temperature 0 in thinking mode: using {floor:g}; greedy decoding repeats and cannot "
-              f"leave a loop", flush=True)
+        print(f"[hyper] temperature {asked:g} in thinking mode: using {floor:g}; greedy decoding repeats and "
+              f"cannot leave a loop", flush=True)
         return {**(sampling or {}), "temperature": floor}
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
@@ -3718,145 +3629,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
-def mcp_call_key(call) -> tuple[str, str]:
-    """An MCP call's identity for the repeat guard: its name and its arguments, order and spacing ignored.
-
-    The in-request guard and the transcript guard both key on this, so a call a client repeats across requests
-    meets the same key the round before it made.  A value that does not serialise (it never comes from a parsed
-    tool block) falls back to its repr."""
-    return str(call.name), _args_key(call.arguments)
-
-
-def mcp_calls_in_history(messages) -> dict[tuple[str, str], int]:
-    """How many times each MCP call already ran in this conversation: {(name, arguments): count}.
-
-    An MCP client sends every round as a fresh request carrying the whole transcript, so round 4's repeat of
-    round 3 never meets round 3 inside one call to run_with_mcp: the loop survives every per-request guard and the
-    client hangs.  Reading the transcript back is what lets the guard see the loop the user sees.
-
-    Only calls a tool message really answered count.  A call with no answer never ran here (the client's own tools
-    end the turn instead).  An answer that is an error counts too: the 2026-12-06 pi session looped because the
-    model wrote `{"action": "status"}` against a blender schema that wanted `{"tool": ...}`, every call came back
-    `Validation failed`, the guard skipped every one of them as "not a repeat", and the turn never ended.  A model
-    that keeps retrying one broken call is exactly the loop this guard exists to stop."""
-    counts: dict[tuple[str, str], int] = {}
-    if not messages:
-        return counts
-    answers: dict[str, str] = {}                  # call id -> its tool message's text
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "tool":
-            continue
-        text = message.get("content")
-        if isinstance(text, list):
-            text = " ".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
-        answers[str(message.get("tool_call_id") or "")] = str(text or "")
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        for call in message.get("tool_calls") or ():
-            if not isinstance(call, dict):
-                continue
-            fn = (call or {}).get("function")
-            if not isinstance(fn, dict):
-                continue
-            answer = answers.get(str((call or {}).get("id") or ""))
-            if answer is None:
-                continue
-            key = (str(fn.get("name") or ""), _args_key(fn.get("arguments")))
-            counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
-def _args_key(arguments) -> str:
-    """A call's arguments as the guard's key text: JSON with sorted keys when it parses, else the raw text."""
-    if isinstance(arguments, str):
-        try:
-            return json.dumps(json.loads(arguments), sort_keys=True, ensure_ascii=False)
-        except ValueError:
-            return arguments
-    try:
-        return json.dumps(arguments, sort_keys=True, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return repr(arguments)
-
-
-FAILED_TOOL_ANSWER = re.compile(
-    r"^\s*(error|failed|failure|invalid|refused|rejected)\b"
-    r"|validation failed|failed to connect|not listening|fetch failed"
-    r"|does not appear to speak mcp|is not a valid",
-    re.IGNORECASE,
-)
-
-
-def _answer_key(message: dict) -> tuple:
-    """An assistant answer as one comparable key: its text and every call it wrote."""
-    calls = tuple(sorted(
-        (str((call.get("function") or {}).get("name") or ""),
-         _args_key((call.get("function") or {}).get("arguments")))
-        for call in message.get("tool_calls") or () if isinstance(call, dict)
-    ))
-    return (str(message.get("content") or "").strip(), calls)
-
-
-def stuck_in_a_loop(messages) -> bool:
-    """True when the conversation tail is a tool loop that must end in words.
-
-    Two shapes, both seen on 2026-12-06 with Qwen4:
-    * the same answer twice in a row - the model copies itself verbatim instead of
-      reading the new tool result, so the next round cannot go anywhere else;
-    * three failed tool answers in a row - each error feeds the next attempt
-      (blender validation, a dead MCP server) and the turn never ends.
-
-    Only the tail counts: a failure early in a long session is normal work.
-    """
-    # One exact call repeated three times is the exact-repeat guard's case: it drops that tool and keeps the
-    # rest.  Ending every tool here would starve a model that is only stuck on one broken call.
-    if any(n >= 3 for n in mcp_calls_in_history(messages).values()):
-        return False
-    answers = [m for m in messages or []
-               if isinstance(m, dict) and m.get("role") == "assistant"]
-    if len(answers) >= 2 and _answer_key(answers[-1]) == _answer_key(answers[-2]):
-        return True
-    failed = 0
-    for message in reversed(messages or []):
-        if not isinstance(message, dict):
-            continue
-        role = message.get("role")
-        if role == "tool":
-            text = message.get("content")
-            if isinstance(text, list):
-                text = " ".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
-            if FAILED_TOOL_ANSWER.search(str(text or "")):
-                failed += 1
-                if failed >= 3:
-                    return True
-            else:
-                return False
-        elif role in ("assistant", "system"):
-            continue
-        else:
-            break
-    return False
-
-
-def looping_tools(messages, tools) -> list:
-    """The request's own tools whose exact call already came back three times in this conversation.
-
-    The 2026-12-06 pi loop was a *client* MCP tool: the blender proxy ran it, so run_with_mcp never saw a
-    call and the guard above never fired.  The one place the server can end such a loop is the offer: a tool
-    the model has already called three times with the same arguments is not put in front of it again, so the
-    next answer is words.  Only an exact repeat counts; the same tool with new arguments is not a loop.
-
-    A stuck tail (see ``stuck_in_a_loop``) drops every tool, not just one: a model that
-    copies its own answer or keeps retrying failed calls will not leave the loop while
-    any tool is still offered."""
-    if stuck_in_a_loop(messages):
-        return []
-    counts = mcp_calls_in_history(messages)
-    looping = {name for (name, _args), n in counts.items() if n >= 3}
-    if not looping:
-        return tools
-    return [t for t in tools or [] if str(t.get("name") or "") not in looping]
+from serve.loops import mcp_call_key, mcp_calls_in_history, stuck_in_a_loop, looping_tools  # noqa: E402
 
 
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
@@ -4038,10 +3811,114 @@ class BadBody(Exception):
         self.status = status
 
 
+# ------------------------------------------------------------------------------------------------ request guard
+_TRACEBACK_LOCK = threading.Lock()
+_TRACEBACK_DEPTH = 0
+_TRACEBACK_ARMED = False
+
+
+def _traceback_watch_arm(seconds: float) -> None:
+    """#2062: arm faulthandler's repeating stack dump for the life of a request.
+
+    The dump goes to sys.stderr (the server's and the engine's log), never to a client.  It is one process-wide
+    timer, so it is armed once for the first live request and cancelled with the last one."""
+    global _TRACEBACK_DEPTH, _TRACEBACK_ARMED
+    with _TRACEBACK_LOCK:
+        _TRACEBACK_DEPTH += 1
+        if _TRACEBACK_ARMED:
+            return
+        try:
+            import faulthandler
+            faulthandler.dump_traceback_later(max(30.0, float(seconds)), repeat=True, file=sys.stderr)
+            _TRACEBACK_ARMED = True
+        except (ImportError, AttributeError, RuntimeError, ValueError):
+            pass
+
+
+def _traceback_watch_disarm() -> None:
+    global _TRACEBACK_DEPTH, _TRACEBACK_ARMED
+    with _TRACEBACK_LOCK:
+        _TRACEBACK_DEPTH = max(0, _TRACEBACK_DEPTH - 1)
+        if _TRACEBACK_DEPTH or not _TRACEBACK_ARMED:
+            return
+        try:
+            import faulthandler
+            faulthandler.cancel_dump_traceback_later()
+        except (ImportError, AttributeError, RuntimeError):
+            pass
+        _TRACEBACK_ARMED = False
+
+
+class RequestGuard:
+    """#2062: one request's idle deadline, from the moment its answer starts until the handler lets it go.
+
+    The request thread can wedge in a place the engine's own watchdogs cannot see: the finalize path (STOP drain,
+    parser flush, FIFO release) and the response write.  A client that stops reading makes `wfile.write` block
+    while the streaming consumer is suspended at a `yield`, still inside the engine's single turn: no engine line
+    is read again and no watchdog fires.  This guard watches the request as a whole: every event handed to the
+    writer is a progress mark (`tick`), so a slow client that keeps reading is never cut off, and a client that
+    accepts nothing, or a finalize step that never returns, fires after engine_silence_s of no progress.
+
+    On fire it logs one sentence, cancels the request and shuts the connection down, which makes a blocked write
+    raise OSError at once.  The streaming consumer then closes its generator (STOP + drain), releases the FIFO and
+    opens its slots, so the next request runs with no manual restart.  A bounded write/deadline is preferred to a
+    thread kill: the process, the engine and its GPU state stay untouched."""
+
+    def __init__(self, handler, idle_s: float):
+        self.handler = handler
+        self.idle_s = max(0.5, float(idle_s))
+        self._last = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = None
+        self.fired = False
+
+    def tick(self) -> None:
+        self._last = time.monotonic()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._watch, name="hyper-request-guard", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _watch(self) -> None:
+        interval = min(1.0, self.idle_s / 4.0)
+        while not self._stop.wait(interval):
+            if time.monotonic() - self._last < self.idle_s:
+                continue
+            self.fired = True
+            self._fire()
+            return
+
+    def _fire(self) -> None:
+        print(f"[hyper] the request made no progress for {self.idle_s:.0f} s - its client stopped reading, or the "
+              "server stalled while finishing it. The request is ended now and the engine's turn is freed for the "
+              "next one.", flush=True)
+        cancel = getattr(self.handler, "cancel", None)
+        if cancel is not None:
+            cancel.set()
+        self.handler.close_connection = True
+        connection = getattr(self.handler, "connection", None)
+        if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)   # unblocks a write that is already waiting on the client
+            except OSError:
+                pass
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
-        timeout = 30                                        # P1-2: a stalled read or write ends after 30 s
+        protocol_version = "HTTP/1.1"                       # a connection is kept for the client's next request
+        # The read timeout: how long a kept-alive connection may sit quiet between
+        # requests before it is closed.  A request in progress is guarded separately
+        # (RequestGuard), so this only bounds an idle pooled connection: long enough
+        # that an agent thinking between calls keeps its connection, short enough
+        # that abandoned ones do not pile up (HYPER_HTTP_IDLE_S changes it).
+        timeout = max(30, _int_env("HYPER_HTTP_IDLE_S", 600))
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -4050,11 +3927,31 @@ def make_handler(svc: Service):
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
+        def setup(self):
+            # Nagle holds a small write until the last frame is acknowledged: an SSE
+            # token is small, so it cost up to 40 ms of latency per frame on both
+            # Windows and Linux.  TCP_NODELAY sends each write at once; the SSE
+            # coalescing above already keeps the write count low, so this only
+            # removes the delay.  Best effort: a socket option never fails a request.
+            # setup runs before self.connection exists, so the socket is self.request.
+            try:
+                self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            super().setup()
+
         def log_message(self, fmt, *args):
             pass
 
         def handle_one_request(self):
+            # Everything a request sets must be cleared here: a kept-alive
+            # connection serves many requests on one handler.
             self.answer_started = False
+            self._streaming = False
+            self.record = None
+            self.cancel = None
+            self.watch_done = None
+            self.body_read = False
             self.held = contextlib.ExitStack()
             super().handle_one_request()
             self._drain_body()
@@ -4076,6 +3973,8 @@ def make_handler(svc: Service):
             and drops it (the drain); `deadline` (monotonic) ends the read early; `chat_cap` says the limit is a chat
             body's own cap, for the sentence."""
             parts, total = [], 0
+            if deadline is not None and keep:
+                raise ValueError("a deadline is only for a drain: a kept body must be complete")
             while True:
                 if deadline is not None:
                     wait = deadline - time.monotonic()
@@ -4212,11 +4111,13 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
-            # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
-            # before the close reaches it, and that request fails with "response ended prematurely" without the
-            # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
-            self.send_header("Connection", "close")
+            # A stream (SSE) has no length and ends by closing, so it says close; a
+            # plain response keeps the connection for the client's next request
+            # (HTTP/1.1 keep-alive), so an agent harness reuses one socket instead of
+            # a TCP handshake per call.  Either way the client is told up front, so a
+            # pooled client never puts a request on a socket that is about to close.
+            if self.close_connection or getattr(self, "_streaming", False):
+                self.send_header("Connection", "close")
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
@@ -4249,6 +4150,31 @@ def make_handler(svc: Service):
             if self.record is not None:
                 with svc.status_lock:
                     self.record.update(values)
+
+        def _arm_guard(self):
+            """#2062: start this request's idle guard and the stack-dump timer once its answer is about to start.
+
+            Armed here, after the model is loaded and the prompt prepared, so a slow load is not mistaken for a
+            stalled request; disarmed in _post's finally on every path, normal or error."""
+            if getattr(self, "_guard", None) is not None:
+                return
+            idle = request_idle_s(getattr(svc, "engine", None))
+            self._guard = RequestGuard(self, idle)
+            self._guard.start()
+            _traceback_watch_arm(idle)
+
+        def _tick_guard(self):
+            guard = getattr(self, "_guard", None)
+            if guard is not None:
+                guard.tick()
+
+        def _disarm_guard(self):
+            guard = getattr(self, "_guard", None)
+            if guard is None:
+                return
+            self._guard = None
+            guard.stop()
+            _traceback_watch_disarm()
 
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
@@ -4297,6 +4223,16 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _bytes(self, code, body: bytes, ctype: str, headers=None):
+            """A raw-body answer (a file, HTML, prometheus text): the one place the header order lives."""
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            for k, v in (headers or {}).items():
+                self.send_header(k, str(v))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def _authorized(self) -> bool:
             if not svc.api_key:
                 return True
@@ -4304,11 +4240,21 @@ def make_handler(svc: Service):
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
             if key_matches(given, svc.api_key):
                 return True
-            self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
+            # Each dialect answers a 401 in its own shape (dev/docs/API.md); OpenAI's type is authentication_error.
+            api = api_of(self.path)
+            self._json(401, error_body(api, 401, "missing or wrong API key",
+                                       kind="authentication_error" if api == "openai" else None))
             return False
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            # The route table (serve/dialects/routes.py) says what is keyed: one check here, before any branch.
+            # /api/requests exists only with the monitor on, so it is not keyed (it answers 404) when it is off.
+            need = auth_required("GET", path)
+            if path == "/api/requests" and not svc.api_monitor:
+                need = False
+            if need and not self._authorized():
+                return
             if path.startswith("/fonts/"):
                 # the web app's font (Outfit, OFL: serve/web/fonts); the page falls back to the system font
                 name = path[len("/fonts/"):]
@@ -4316,13 +4262,7 @@ def make_handler(svc: Service):
                 if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "font/woff2")
-                self.send_header("Cache-Control", "max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._bytes(200, f.read_bytes(), "font/woff2", {"Cache-Control": "max-age=86400"})
                 return
             if path.startswith("/web/"):
                 # the web app's own files (serve/web): styles, script, icon sprite - same origin, no CDN
@@ -4334,33 +4274,18 @@ def make_handler(svc: Service):
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._bytes(200, f.read_bytes(), types[ext], {"Cache-Control": "no-cache"})
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
-                    body = svc.prometheus().encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._bytes(200, svc.prometheus().encode(), "text/plain; version=0.0.4; charset=utf-8")
                 return
             if path == "/metrics":
                 from serve import prometheus
                 if prometheus.wants_prometheus(self.headers.get("Accept", ""), urlsplit(self.path).query):
                     if self._authorized():   # a scraper: the text format, vLLM's names (serve/prometheus.py)
-                        body = prometheus.render(svc.metrics(), svc.latencies.snapshot()).encode()
-                        self.send_response(200)
-                        self.send_header("Content-Type", prometheus.CONTENT_TYPE)
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
+                        self._bytes(200, prometheus.render(svc.metrics(), svc.latencies.snapshot()).encode(),
+                                    prometheus.CONTENT_TYPE)
                     return
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
@@ -4368,11 +4293,22 @@ def make_handler(svc: Service):
                 return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
-                    request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
+                    query = parse_qs(urlsplit(self.path).query)
+                    if query.get("export", [""])[0] in ("1", "jsonl"):
+                        # a bounded copy of what is retained: <= 100 records and <= 8 MiB, newest first
+                        text, count, truncated = svc.export_requests()
+                        self._bytes(200, text.encode(), "application/x-ndjson",
+                                    {"Content-Disposition": f'attachment; filename="hyper-monitor-{int(time.time())}.jsonl"',
+                                     "X-Monitor-Records": count, "X-Monitor-Truncated": "true" if truncated else "false"})
+                        return
+                    request_id = query.get("id", [None])[0]
                     records = svc.request_records(request_id)
                     self._json(404 if records is None else 200,
                                {"error": {"message": "request no longer retained"}} if records is None else
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
+                                                          # the monitor is on: prompts and answers are kept in memory
+                                                          "prompts_retained": True,
+                                                          "export": "/api/requests?export=1",
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
                 return
             if path == "/settings":
@@ -4390,11 +4326,7 @@ def make_handler(svc: Service):
                 return
             if path == "" or (path == "/api-monitor" and svc.api_monitor):
                 body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._bytes(200, body, "text/html; charset=utf-8")
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
@@ -4407,13 +4339,7 @@ def make_handler(svc: Service):
                 if f is None:
                     self._json(404, {"error": {"message": "not found (the server keeps the newest images only)"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Cache-Control", "private, max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._bytes(200, f.read_bytes(), "image/png", {"Cache-Control": "private, max-age=86400"})
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -4471,19 +4397,22 @@ def make_handler(svc: Service):
             try:
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
-                self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                self._json(e.status, error_body(api_of(self.path), e.status, str(e)))
             except TimeoutError:                              # P1-2: a body that stalled past Handler.timeout
                 self.close_connection = True
                 try:
-                    self._json(408, {"error": {"type": "invalid_request_error",
-                                               "message": "the request body was not sent in time (30 s)"}})
+                    self._json(408, error_body(api_of(self.path), 408, "the request body was not sent in time (30 s)"))
                 except OSError:
                     pass
 
         def _post(self):
-            if not self._authorized():
-                return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
+            api = api_of(path)                          # whose error shape this route answers in (dev/docs/API.md)
+            # The route table says what is keyed.  An unlisted POST keeps the old default: keyed (the check
+            # came before the path was known), then 404.
+            need = auth_required("POST", path)
+            if (need is None or need) and not self._authorized():
+                return
             if path.startswith("/v1/") and self._foreign_page():
                 return
             if path == "/settings":
@@ -4584,11 +4513,7 @@ def make_handler(svc: Service):
                     problem = svc.unknown_model(req.get("model"))
                     if problem:
                         print(f"[hyper] 404 unknown model: {req.get('model')!r}", flush=True)
-                        if path == "/v1/responses":
-                            self._json(404, responses_error_body(problem, code="model_not_found"))
-                        else:
-                            self._json(404, {"error": {"type": "invalid_request_error", "code": "model_not_found",
-                                                       "message": problem}})
+                        self._json(404, error_body(api_of(path), 404, problem, code="model_not_found"))
                         return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
@@ -4618,28 +4543,25 @@ def make_handler(svc: Service):
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
-                    self._json(404, {"error": {"message": "not found"}})
+                    self._json(404, error_body(api, 404, "not found"))
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[hyper] 503: {e}", flush=True)
-                self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
-                           else {"error": {"type": "server_error", "message": str(e)}})
+                self._json(503, error_body(api, 503, str(e)))
             except ValueError as e:
                 print(f"[hyper] 400 invalid request: {e}", flush=True)
-                if path == "/v1/responses":
-                    self._json(400, responses_error_body(str(e)))
-                else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                self._json(400, error_body(api, 400, str(e)))
             except ModelBusy as e:
-                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                self._json(409, error_body(api, 409, str(e),
+                                           kind={"openai": "model_busy", "responses": "server_error"}.get(api),
+                                           code="model_busy" if api == "responses" else None))
             except StructuredOutputError as e:
-                self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
-                                          "message": str(e)}})
+                self._json(502, error_body(api, 502, str(e), kind="structured_output_failed" if api != "anthropic" else None,
+                                           code="structured_output_failed" if api != "anthropic" else None))
             except SwitchFailed as e:                        # #38: the model the request named did not start
-                self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
-                           else {"error": {"type": "server_error", "message": str(e)}})
+                self._json(503, error_body(api, 503, str(e)))
             except (GpuBusy, EngineStarting) as e:
                 ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}},
+                self._json(503, error_body(api, 503, str(e)),
                            headers={"Retry-After": int(ra)} if ra else None)
             except (TypeError, KeyError, AttributeError, IndexError, UnicodeError) as e:
                 # a body that is JSON but the wrong shape ("messages": 5, a content part that is a number): a 400 that
@@ -4649,13 +4571,11 @@ def make_handler(svc: Service):
                 import traceback
                 print(f"[hyper] 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
                       flush=True)
-                body = {"error": {"type": "invalid_request_error",
-                                  "message": f"the request is malformed ({type(e).__name__}: {e})"}}
-                self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
+                self._json(400, error_body(api, 400, f"the request is malformed ({type(e).__name__}: {e})"))
             except EngineDied as e:                          # before the answer started (not streamed)
-                self._json(503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}})
+                self._json(503, error_body(api, 503, f"{e}; the next request restarts it"))
             except EngineStuck as e:                         # an unload or restart that could not end the engine
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                self._json(503, error_body(api, 503, str(e)))
 
             except ClientGone:                               # #1999: the client left while the request was prepared
                 self._note(outcome="disconnected")
@@ -4663,6 +4583,7 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
             finally:
+                self._disarm_guard()                         # #2062: cancel this request's guard and stack dump
                 if self.held is not None:
                     self.held.close()                        # #38: the model is free to switch
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
@@ -4904,6 +4825,7 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            self._streaming = True                        # an SSE stream ends by closing (end_headers says close)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -4911,12 +4833,43 @@ def make_handler(svc: Service):
             self._cors()
             self.end_headers()
 
+        # The SSE write path.  wfile is unbuffered (one write is one send()), so a
+        # frame leaves in one syscall and flush() is a no-op.  Frames are written
+        # through, never held: a token must reach the client the moment the engine
+        # yields it, and holding it for a later frame would stall the last token of
+        # a burst when the engine goes quiet.
+        def _sse_out(self, data: bytes | None) -> None:
+            """Write one SSE frame (None is a keep-alive comment, already a frame)."""
+            if data is not None:
+                self.wfile.write(data)
+
+        def _sse_flush(self) -> None:
+            """Kept for the stream tails: the write path is unbuffered, nothing is held."""
+            self.wfile.flush()
+
+        def _sse_event(self, name: str, obj) -> None:
+            """One named SSE event: `event: <name>` then its JSON payload."""
+            self._sse_out(f"event: {name}\n".encode() + b"data: " + json_bytes(obj) + b"\n\n")
+
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
             are when the monitor is off)."""
+            items = self._guarded(items)
             if self.record is None:
                 return items
             return self._captured(items, api)
+
+        def _guarded(self, items):
+            """#2062: a progress mark for the request guard on every event handed to the writer.
+
+            A stalled response write suspends this iterator, so no further mark arrives and the guard's idle
+            deadline runs out.  A client that is merely slow keeps pulling events and is never cut off."""
+            try:
+                for item in items:
+                    self._tick_guard()
+                    yield item
+            finally:
+                items.close()
 
         def _captured(self, items, api):
             try:
@@ -4936,16 +4889,19 @@ def make_handler(svc: Service):
                             delta = event.get("delta", {})
                             content, reasoning = delta.get("text", ""), delta.get("thinking", "")
                             usage, timings = event.get("usage"), None
-                        with svc.status_lock:
-                            for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    combined = self.record[name] + value
-                                    self.record[name] = combined[:262144]
-                                    self.record[name + "_truncated"] |= len(combined) > 262144
-                            if usage:
-                                self.record["usage"] = usage
-                            if timings:
-                                self.record["timings"] = timings
+                        updates = {}
+                        for name, value in (("output", content), ("reasoning", reasoning)):
+                            if value:
+                                combined = self.record[name] + value
+                                updates[name] = combined[:262144]
+                                updates[name + "_truncated"] = self.record[name + "_truncated"] | (len(combined) > 262144)
+                        if usage:
+                            updates["usage"] = usage
+                        if timings:
+                            updates["timings"] = timings
+                        if updates:
+                            with svc.status_lock:
+                                self.record.update(updates)
                     yield item
             finally:
                 items.close()
@@ -4956,9 +4912,13 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, svc.template.effort)
             self._no_local_images(messages)
             tools = looping_tools(messages, tools)   # a call already answered three times is not offered again
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+            choice = openai_tool_choice(req)         # tool_choice, or a legacy function_call
+            if tool_choice_of(choice)[0] == "none":  # as the Responses route: no tools are offered
                 tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # a bad value is a 400 before anything is sent
+            force = svc.force_text(forced_call(choice, tools))   # a bad value is a 400 before anything is sent
+            n = req.get("n")
+            if isinstance(n, int) and n > 1:
+                raise ValueError("n > 1 is not supported: one completion is returned")
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("hyper_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
@@ -4988,17 +4948,18 @@ def make_handler(svc: Service):
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
+            self._arm_guard()
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self._sse_out(b": keep-alive\n\n")      # an SSE comment: clients ignore it
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                        self._sse_out(b"data: " + json_bytes(c) + b"\n\n")
+                self._sse_out(b"data: [DONE]\n\n")
+                self._sse_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 cancel.set()                                 # client went away: stop the engine
@@ -5006,15 +4967,18 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._sse_out(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
+                self._sse_flush()
             except StructuredOutputError as e:
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._sse_out(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
+                self._sse_flush()
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._sse_out(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
+                self._sse_flush()
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
@@ -5023,9 +4987,8 @@ def make_handler(svc: Service):
             self._sse()
             try:
                 for e in events:
-                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                    self._sse_event(e['type'], e)
+                self._sse_flush()
             except OSError:
                 self._note(outcome="disconnected")
 
@@ -5070,6 +5033,7 @@ def make_handler(svc: Service):
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                     yield from asm.finish(done, check)
             items = self._capture(events(), "responses")
+            self._arm_guard()
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
@@ -5088,8 +5052,8 @@ def make_handler(svc: Service):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_event(e['type'], e)
+                self._sse_flush()
 
             try:
                 for e in items:
@@ -5100,11 +5064,11 @@ def make_handler(svc: Service):
                             send(asm.in_progress())
                             last = time.monotonic()
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
+                            self._sse_out(b": keep-alive\n\n")
                     else:
                         send(e)
                         last = time.monotonic()
-                    self.wfile.flush()
+                self._sse_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 cancel.set()                                 # client went away: stop the engine
@@ -5121,7 +5085,7 @@ def make_handler(svc: Service):
             self._note(error=e["response"]["error"])
             try:
                 send(e)
-                self.wfile.flush()
+                self._sse_flush()
             except OSError:
                 pass
 
@@ -5140,11 +5104,12 @@ def make_handler(svc: Service):
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
-            if set(skipped) - noted:
-                print(f"[hyper] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
+            with svc._said_lock:                              # said once per tool, not per request
+                fresh = set(skipped) - svc.hosted_tools_noted
+                svc.hosted_tools_noted.update(fresh)
+            if fresh:
+                print(f"[hyper] /v1/responses: left out the hosted tools {', '.join(sorted(fresh))} "
                       f"(this server cannot run them)", flush=True)
-                noted.update(skipped)
             if req.get("max_output_tokens") is None and "max_tokens" in svc.shared:   # the shared Chat settings
                 req = {**req, "max_output_tokens": svc.shared["max_tokens"]}
             try:
@@ -5217,18 +5182,18 @@ def make_handler(svc: Service):
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force, note=self._note)
             events = self._capture(events, "anthropic")
+            self._arm_guard()
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._sse_out(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._sse_event(name, e)
+                self._sse_flush()
             except OSError:
                 self._note(outcome="disconnected")
                 cancel.set()
@@ -5236,11 +5201,13 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_out(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
+                self._sse_flush()
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_out(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
+                self._sse_flush()
 
     return Handler
 
@@ -5441,6 +5408,31 @@ def _lock_windows(path: str):
         k32.CloseHandle(handle)
         raise OSError(error, "the lock file is held by another start")
     return _OsLock(handle, k32.CloseHandle)
+
+
+def foreign_config_root(cfg: dict) -> str:
+    """The first absolute root a run config names that this PC does not have.
+
+    A config written on another machine keeps that machine's absolute paths.
+    The model file is the user's own and is not checked; the lab-owned keys are.
+    Returns ``"<key> <path>"`` or "" when every named root is local.
+    """
+    values = [(key, cfg.get(key)) for key in ("cwd", "exe")]
+    for key, value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        windows_style = bool(re.match(r"^[A-Za-z]:[\\/]", text))
+        if not (
+            os.path.isabs(text)
+            or windows_style
+            or text.startswith(("/", "\\"))
+        ):
+            continue
+        if os.path.exists(text):
+            continue
+        return f"{key} {text}"
+    return ""
 
 
 def lock_run_config(path: str):
@@ -5868,6 +5860,13 @@ def main() -> int:
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
+    ap.add_argument("--detach", action="store_true",
+                    help="start in the background, outside this shell's process tree, print its pid and exit; the "
+                         "server keeps running after the terminal closes (Windows: it leaves the console's job "
+                         "where the job allows it)")
+    ap.add_argument("--detach-log", default=None, metavar="FILE",
+                    help="with --detach: where the background server writes its output (default: "
+                         "server-detached-<port>.log in the current directory)")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
@@ -5894,12 +5893,26 @@ def main() -> int:
     ap.add_argument("--tick", type=int, default=None, metavar="SECONDS",
                     help="seconds between live progress lines, 1 to 5 (also \"tick\" in the config; default 1)")
     a = ap.parse_args()
+    if a.detach and os.environ.get("HYPER_DETACHED_CHILD") != "1":
+        from serve.detach import detach_self
+        return detach_self(a.port, sys.argv, a.detach_log, a.config)
     cfg_overrides = {}                                  # #37: written into every model's config, this one's and a switch's
     if a.replicas is not None:
         cfg_overrides["replicas"] = a.replicas
     if a.gpu is not None:
         cfg_overrides["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     cfg = run_config(a.config, cfg_overrides) if a.config else dict(cfg_overrides)
+    if a.config and isinstance(cfg, dict):
+        # V-OS-02: a config copied from another PC parses, but its absolute
+        # roots are not on this one.  Name the first one in plain words.
+        foreign = foreign_config_root(cfg)
+        if foreign:
+            print(
+                f"[hyper] this run config was written on another PC: {foreign} "
+                f"is not on this one; pick or write a config for this PC",
+                file=sys.stderr,
+                flush=True,
+            )
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     a.host = literal_host(a.host)                       # a name: bind the one address it resolves to, and print it
     if ("HYPER_API_KEY" in os.environ and not os.environ["HYPER_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="

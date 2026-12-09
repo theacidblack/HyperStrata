@@ -1,0 +1,20 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 16000,
+  "stream": true,
+  "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+  "tools": [
+    {"name": "Bash", "description": "Run a shell command in the working directory.",
+     "input_schema": {"type": "object", "properties": {"command": {"type": "string", "description": "The command to run."},
+                                                       "timeout": {"type": "number"}},
+                      "required": ["command"]}},
+    {"name": "Read", "description": "Read a file from the local filesystem.",
+     "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"},
+                                                       "limit": {"type": "number"}},
+                      "required": ["file_path"]}}
+  ],
+  "tool_choice": {"type": "auto"},
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "What is in server.py?"}]}
+  ]
+}

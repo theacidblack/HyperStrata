@@ -54,6 +54,13 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
     // A recorded launch reads the rows' place from the card (at_), so a replayed graph stores at the token it is
     // replayed for and not at the one it was recorded at.
     const long long* at = recording_ ? at_ : nullptr;
+    // A batched head's rows may belong to different sequences (Engine::rows_of_): a row's KV row belongs to that
+    // row's own sequence, at that row's own position, and one call must not pour every row into the sequence the
+    // engine happens to have bound.  The route is taken only when the engine published exactly this call's rows;
+    // a prompt chunk, an unbatched step row and a draft step publish no table (or a longer one), and the bound
+    // path below then runs unchanged.  seq_buf(bound(), p) is p itself, so a one-row call with the row's sequence
+    // bound lands on the same pointer at the same place as the bound path, launch for launch.
+    const bool per_row = rows_of_ != nullptr && n > 0 && n_rows_of_ == n;
     lin(B.wk, xn_, kraw_, n, xq_);
     // --kv-rotate: K leaves head_norm_rope already in the orthonormal Hadamard basis (its own fused pass), so
     // the store writes it as it lies.  V is projected plain and the store's fused pass rotates it on the way
@@ -65,11 +72,42 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
     lin(B.wv, xn_, v_, n, xq_);
     const int kv = n_kv_ * head_dim_;
     if (kv_host_.on()) {
+        // The host tier appends one contiguous run of rows at one position under the bound sequence, and places
+        // its blocks through the bound sequence's slab.  A per-row route that crossed sequences would write the
+        // wrong arena (and kv_place_block() reads bound() too), so it is refused by name here rather than
+        // silently quoted from the wrong conversation; a one-row call, or a run that is the bound sequence's own,
+        // passes and keeps today's store exactly.
+        if (per_row) {
+            for (int r = 0; r < n; ++r)
+                if (rows_of_[r].seq != bound() || rows_of_[r].pos != pos + r)
+                    throw std::runtime_error(
+                        "hyper: qwen4exp: the host KV tier stores one sequence's contiguous rows; the batched "
+                        "head's rows cross sequences (HYPER_KV_HOST=0 runs them)");
+        }
         // The host planes are authoritative: the store packs the rows into the stage, append() writes every
         // row there, and only rows whose block already holds a slab slot are copied to the slab.
         kv_store_host(B, pos, n, vrot);
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
-        if (at) {
+        if (per_row) {
+            // Each row through its own sequence's cache at its own position; the source row moves with it, so the
+            // same kernel sees the same bytes it would have seen as row r of the bound call.
+            for (int r = 0; r < n; ++r) {
+                const int s = rows_of_[r].seq;
+                const float* rk = k_ + (size_t) r * (size_t) kv;
+                const float* rv = v_ + (size_t) r * (size_t) kv;
+                auto* kc = (int8_t*) seq_buf(s, B.k_codes);
+                auto* ks = (uint16_t*) seq_buf(s, B.k_scales);
+                auto* vc = (int8_t*) seq_buf(s, B.v_codes);
+                auto* vs = (uint16_t*) seq_buf(s, B.v_scales);
+                if (at) {
+                    store_q8_at(rk, kc, ks, kv, at + 2 * (size_t) r, 1, 0, st_);
+                    store_q8_at(rv, vc, vs, kv, at + 2 * (size_t) r, 1, 0, st_, vrot);
+                } else {
+                    store_q8(rk, kc, ks, kv, rows_of_[r].pos, 1, st_);
+                    store_q8(rv, vc, vs, kv, rows_of_[r].pos, 1, st_, vrot);
+                }
+            }
+        } else if (at) {
             store_q8_at(k_, B.k_codes, B.k_scales, kv, at, n, 0, st_);
             store_q8_at(v_, B.v_codes, B.v_scales, kv, at, n, 0, st_, vrot);
         } else {
@@ -77,12 +115,44 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_
             store_q8(v_, B.v_codes, B.v_scales, kv, pos, n, st_, vrot);
         }
     } else if (opt_.kv_format == KvFmt::kQ4_0) {
-        if (at) {
+        if (per_row) {
+            for (int r = 0; r < n; ++r) {
+                const int s = rows_of_[r].seq;
+                const float* rk = k_ + (size_t) r * (size_t) kv;
+                const float* rv = v_ + (size_t) r * (size_t) kv;
+                auto* kq = (uint8_t*) seq_buf(s, B.k_quants);
+                auto* ks = (uint16_t*) seq_buf(s, B.k_qscales);
+                auto* vq = (uint8_t*) seq_buf(s, B.v_quants);
+                auto* vs = (uint16_t*) seq_buf(s, B.v_qscales);
+                if (at) {
+                    store_q4_at(rk, kq, ks, kv, at + 2 * (size_t) r, 1, 0, st_);
+                    store_q4_at(rv, vq, vs, kv, at + 2 * (size_t) r, 1, 0, st_, vrot);
+                } else {
+                    store_q4(rk, kq, ks, kv, rows_of_[r].pos, 1, st_);
+                    store_q4(rv, vq, vs, kv, rows_of_[r].pos, 1, st_, vrot);
+                }
+            }
+        } else if (at) {
             store_q4_at(k_, B.k_quants, B.k_qscales, kv, at, n, 0, st_);
             store_q4_at(v_, B.v_quants, B.v_qscales, kv, at, n, 0, st_, vrot);
         } else {
             store_q4(k_, B.k_quants, B.k_qscales, kv, pos, n, st_);
             store_q4(v_, B.v_quants, B.v_qscales, kv, pos, n, st_, vrot);
+        }
+    } else if (per_row) {
+        for (int r = 0; r < n; ++r) {
+            const int s = rows_of_[r].seq;
+            const float* rk = k_ + (size_t) r * (size_t) kv;
+            const float* rv = v_ + (size_t) r * (size_t) kv;
+            auto* kc = (uint16_t*) seq_buf(s, B.keys);
+            auto* vc = (uint16_t*) seq_buf(s, B.vals);
+            if (at) {
+                store_f16_at(rk, kc, kv, at + 2 * (size_t) r, 1, 0, st_);
+                store_f16_at(rv, vc, kv, at + 2 * (size_t) r, 1, 0, st_, vrot);
+            } else {
+                store_f16(rk, kc, kv, rows_of_[r].pos, 1, st_);
+                store_f16(rv, vc, kv, rows_of_[r].pos, 1, st_, vrot);
+            }
         }
     } else if (at) {
         store_f16_at(k_, B.keys, kv, at, n, 0, st_);

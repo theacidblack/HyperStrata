@@ -166,6 +166,9 @@ private:
     void attn_store(Block& B, int64_t pos, int n);
     /// The same store with the call's rotary positions already built (turns()): `first` is the position the
     /// call's first row turns at, `axes` its rows' three axis values on the card, or null for text alone.
+    /// When Engine::rows_of_ holds exactly this call's rows (a batched head), each row's KV row is written to
+    /// that row's own sequence (seq_buf()) at that row's own position; every other call, including m = 1, uses
+    /// the bound sequence and `pos` as before.
     void attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64_t first);
     /// The host KV tier's store: pack the rows into the device stage, copy them to the pinned host stage,
     /// append them to the authoritative host planes and place the rows the slab already holds.

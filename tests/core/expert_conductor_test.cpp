@@ -11,13 +11,38 @@
 //   5. every preload precedes every evict in the output;
 //   6. no (layer, expert) appears as both kinds; the conflicting preload wins;
 //   7. cap is respected: preloads + evicts <= cap;
-//   8. a huge copy_ms clamps the depth to 4 and to n_views.
+//   8. a huge copy_ms clamps the depth to 4 and to n_views;
+//   9. the per-step probability EWMA moves by alpha a hit and (1-alpha) a miss, and touches only routed experts;
+//  10. the precision window decays before it adds;
+//  11. the lead time bounds the live depth and precision cuts/raises it with hysteresis;
+//  12. the per-step update allocates nothing and touches exactly n_used experts;
+//  13. the budget never falls when mass, reader threads or lead time rise.
 #include "experts/brain/conductor.hpp"
 
 #include "experts/brain/preload.hpp"
 #include "experts/brain/tiers.hpp"
 
 #include "../lib/check.hpp"
+
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+
+// Allocation accounting for the hot-path test: the per-step correction must allocate nothing.
+namespace {
+std::size_t g_allocations = 0;
+}
+
+void* operator new(std::size_t n) {
+    ++g_allocations;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -366,6 +391,163 @@ void test_depth_clamp() {
     check_eq(c.last_depth(), 1, "no copy time is depth 1");
 }
 
+// 9. The per-step EWMA: two updates of a known value, and only the routed experts move.
+void test_prob_ewma() {
+    const int ids[] = {5};
+    unsigned char resident[8 * 16] = {0};
+    resident[0 * 16 + 5] = 1;   // expert 5 of layer 0 is resident
+
+    Tick t;
+    t.layer = 0;
+    t.rows = 1;
+    t.ids = ids;
+    t.per_row = 1;
+    t.resident = resident;
+    t.n_expert = 16;
+    t.n_layer = 8;
+
+    Conductor c(8, 16);
+    Action out[4];
+    c.step(t, out, 4);
+    check_near(c.brain().prob_of(0, 5), 1.0 / 64.0, 1e-6, "a hit moves the EWMA by alpha");
+
+    resident[5] = 0;
+    c.step(t, out, 4);
+    check_near(c.brain().prob_of(0, 5), (63.0 / 64.0) * (1.0 / 64.0), 1e-6,
+               "a miss pulls it down by (1 - alpha)");
+    check_near(c.brain().prob_of(0, 6), 0.0, 1e-6, "an unrouted expert is untouched");
+}
+
+// 10. The precision window decays: one hit then one miss is 15/16 over (15/16 + 1).
+void test_precision_window() {
+    const int ids[] = {5};
+    unsigned char resident[8 * 16] = {0};
+    resident[5] = 1;
+
+    Tick t;
+    t.layer = 0;
+    t.rows = 1;
+    t.ids = ids;
+    t.per_row = 1;
+    t.resident = resident;
+    t.n_expert = 16;
+    t.n_layer = 8;
+
+    Conductor c(8, 16);
+    Action out[4];
+    c.step(t, out, 4);
+    check_near(c.brain().precision(), 1.0, 1e-6, "one hit of one prediction is precision 1");
+
+    resident[5] = 0;
+    c.step(t, out, 4);
+    const double hit = 15.0 / 16.0;
+    const double pred = 15.0 / 16.0 + 1.0;
+    check_near(c.brain().precision(), hit / pred, 1e-6, "the window decays a layer before it adds");
+}
+
+// 11. The depth controller: the lead time bounds it, precision cuts and raises with hysteresis.
+void test_depth_controller() {
+    const int ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    unsigned char resident[8 * 16] = {0};
+
+    Tick t;
+    t.layer = 0;
+    t.rows = 1;
+    t.ids = ids;
+    t.per_row = 8;
+    t.resident = resident;
+    t.n_expert = 16;
+    t.n_layer = 8;
+    t.layer_ms = 0.6;   // floor(0.6 / 0.25) = 2
+
+    Conductor c(8, 16);
+    Action out[16];
+    c.step(t, out, 16);
+    check_eq(c.live_depth(), 2, "the lead time bounds depth at 2");
+
+    c.step(t, out, 16);
+    check_eq(c.live_depth(), 1, "low precision cuts depth by one");
+
+    for (int e = 0; e < 8; ++e) resident[e] = 1;
+    for (int i = 0; i < 2; ++i) c.step(t, out, 16);
+    const float mid = c.brain().precision();
+    check(mid > 0.5f && mid < 0.8f, "mid precision lands in the hysteresis band");
+    check_eq(c.live_depth(), 1, "hysteresis holds depth between the bands");
+
+    for (int i = 0; i < 64; ++i) c.step(t, out, 16);
+    check(c.brain().precision() > 0.8f, "precision rises with hits");
+    check_eq(c.live_depth(), 2, "high precision raises depth to the lead bound");
+
+    for (int i = 0; i < 64; ++i) c.step(t, out, 16);
+    check_eq(c.live_depth(), 2, "depth never passes the lead bound");
+}
+
+// 12. The per-step update allocates nothing and touches exactly the routed experts.
+void test_touches_only_routed() {
+    const int ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    Tick t;
+    t.layer = 0;
+    t.rows = 1;
+    t.ids = ids;
+    t.per_row = 8;
+    t.n_expert = 16;
+    t.n_layer = 8;
+
+    Conductor c(8, 16);
+    Action out[16];
+    c.step(t, out, 16);   // settle any lazy state
+
+    const std::size_t before = g_allocations;
+    c.step(t, out, 16);
+    const std::size_t after = g_allocations;
+
+    check_eq((long long) (after - before), 0, "the per-step update allocates nothing");
+    check_eq(c.brain().last_touched(), 8, "exactly the routed experts are touched");
+    check_near(c.brain().prob_of(0, 9), 0.0, 1e-6, "an unrouted expert is untouched");
+}
+
+// 13. The budget never falls when mass, threads or lead time rise.
+void test_budget_monotonic() {
+    const int ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    unsigned char resident[8 * 16];
+    for (int i = 0; i < 8 * 16; ++i) resident[i] = 1;
+
+    Tick t;
+    t.layer = 0;
+    t.rows = 1;
+    t.ids = ids;
+    t.per_row = 8;
+    t.resident = resident;
+    t.n_expert = 16;
+    t.n_layer = 8;
+    t.layer_ms = 1.0;
+
+    Conductor c(8, 16);
+    Action out[16];
+    c.set_reader_threads(16);
+    c.step(t, out, 16);
+    const int b0 = c.budget();
+    check(b0 >= 0, "budget is never negative");
+
+    for (int i = 0; i < 32; ++i) c.step(t, out, 16);
+    const int b1 = c.budget();
+    check(b1 >= b0, "more predicted mass never lowers the budget");
+
+    const int b_many_threads = c.budget();
+    c.set_reader_threads(1);
+    const int b_one_thread = c.budget();
+    check(b_many_threads >= b_one_thread, "more reader threads never lowers the budget");
+
+    t.layer_ms = 0.25;
+    c.step(t, out, 16);
+    const int b_short_lead = c.budget();
+    t.layer_ms = 1.0;
+    c.step(t, out, 16);
+    const int b_long_lead = c.budget();
+    check(b_long_lead >= b_short_lead, "more lead time never lowers the budget");
+}
+
 }  // namespace
 
 int main() {
@@ -377,5 +559,10 @@ int main() {
     test_no_conflict();
     test_cap_respected();
     test_depth_clamp();
+    test_prob_ewma();
+    test_precision_window();
+    test_depth_controller();
+    test_touches_only_routed();
+    test_budget_monotonic();
     return hyper::test::report("expert_conductor_test");
 }

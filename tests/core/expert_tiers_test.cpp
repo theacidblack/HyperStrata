@@ -26,6 +26,7 @@ using hyper::test::check_eq;
 using hyper::test::check_text;
 using hyper::expert_brain::Brain;
 using hyper::expert_brain::Decision;
+using hyper::expert_brain::ObservedRow;
 using hyper::expert_brain::Sub;
 using hyper::expert_brain::Weights;
 
@@ -208,6 +209,211 @@ void test_replay() {
     check(same_decisions(c, d), "same stream and default seed => identical decisions");
 }
 
+// 9. The C/W/B/P ladder (T103-T105): a hit promotes exactly one level, a miss demotes one level, floored at B.
+void test_tiered_ladder() {
+    Weights w;
+    w.probation = 10;
+    Brain b(1, 8, w);
+    b.set_enabled(true);
+    const int id = 3;
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Buffer, "hit promotes Out -> B");
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Working, "hit promotes B -> W");
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Corpus, "hit promotes W -> C");
+
+    b.observe(0, nullptr, 0, 11);   // a full window with no hit
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Working, "miss demotes C -> W, not C -> B");
+    b.observe(0, nullptr, 0, 11);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Buffer, "miss demotes W -> B");
+    b.observe(0, nullptr, 0, 11);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Buffer, "miss is floored at B, never Out");
+}
+
+// 10. A missed prediction set is replaced as a whole (T106): under half its expected hits drops every member,
+// while a set that reaches half keeps the hit members and expires the rest.
+void test_prediction_set_whole() {
+    Weights w;
+    w.probation = 10;
+
+    Brain miss(1, 8, w);
+    miss.set_enabled(true);
+    const int set[4] = {1, 2, 3, 4};
+    miss.predict(0, set, 4);
+    const int one_hit = 1;
+    miss.observe(0, &one_hit, 1, 1);      // 1 hit of 4, under half
+    miss.observe(0, nullptr, 0, 11);      // past the promise window
+    adapt_all(miss);
+    for (int k = 0; k < 4; ++k)
+        check(miss.tier_of(0, set[k]) == Sub::Out, "under half drops the whole set, even the hit member");
+
+    Brain keep(1, 8, w);
+    keep.set_enabled(true);
+    const int half[2] = {1, 2};
+    keep.predict(0, set, 4);
+    keep.observe(0, half, 2, 1);          // 2 hits of 4, at half
+    keep.observe(0, nullptr, 0, 11);
+    adapt_all(keep);
+    check(keep.tier_of(0, 1) == Sub::Buffer, "a set at half keeps its hit members");
+    check(keep.tier_of(0, 2) == Sub::Buffer, "a set at half keeps every hit member");
+    check(keep.tier_of(0, 3) == Sub::Out, "an unhit member of a kept set expires alone");
+    check(keep.tier_of(0, 4) == Sub::Out, "the second unhit member expires alone");
+}
+
+// 11. The UCB share is 5 percent by default and the choice is deterministic from the stored seed (T107).
+void test_explore_default() {
+    Weights w;
+    w.probation = 8;
+    Brain a(1, 100, w);
+    Brain b(1, 100, w);
+    a.set_enabled(true);
+    b.set_enabled(true);
+    a.set_seed(424242ull);
+    b.set_seed(424242ull);
+    check_near(a.explore_share(), 0.05, 1e-6, "the default exploration share is 5 percent");
+    check_eq((long long) a.seed(), (long long) b.seed(), "same seed before the stream");
+
+    int set[100];
+    for (int e = 0; e < 100; ++e) set[e] = e;
+    a.predict(0, set, 100);
+    b.predict(0, set, 100);
+    a.observe(0, nullptr, 0, 9);          // expire the zero-hit set as a whole
+    b.observe(0, nullptr, 0, 9);
+    const std::vector<Decision> da = adapt_all(a);
+    const std::vector<Decision> db = adapt_all(b);
+    check_eq((long long) explore_count(da), 5, "5 percent of 100 candidates is 5 explores");
+    check_eq((long long) explore_count(db), 5, "the second brain explores the same count");
+    check_eq((long long) a.seed(), (long long) b.seed(), "the same stream advances the seed identically");
+    bool same = true;
+    for (std::size_t i = 0; i < da.size(); ++i) {
+        if (da[i].explore != db[i].explore) same = false;
+        if (da[i].layer != db[i].layer || da[i].expert != db[i].expert) same = false;
+    }
+    check(same, "the exploration choice is deterministic from the stored seed");
+}
+
+// 12. An in-flight prefetch ranks above C and is never demoted or evicted (T108).
+void test_in_flight() {
+    Weights w;
+    w.probation = 10;
+    Brain b(1, 8, w);
+    b.set_enabled(true);
+    const int id = 2;
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    b.observe(0, &id, 1, 1);
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Corpus, "the expert reaches C");
+    check_eq((long long) b.priority_of(0, id), 4, "C ranks 4");
+    check(!b.in_flight(0, id, b.clock()), "nothing is in flight yet");
+
+    const long long until = b.clock() + 100000;
+    b.mark_in_flight(0, id, until);
+    check(b.in_flight(0, id, b.clock()), "the prefetch is in flight");
+    check_eq((long long) b.priority_of(0, id), 5, "an in-flight prefetch outranks C");
+    check_eq((long long) b.priority_of(0, 7), 0, "an unseen expert still ranks Out");
+
+    b.observe(0, nullptr, 0, 1000);       // a long window with no hit
+    adapt_all(b);
+    check(b.tier_of(0, id) == Sub::Corpus, "an in-flight prefetch is not demoted");
+    check(!b.in_flight(0, id, until), "the mark expires at its epoch");
+}
+
+// 13. The layer bias is monotone, positive early and negative late (T109); zero while the arm is off.
+void test_layer_bias() {
+    Brain off(8, 16);
+    check_near(off.layer_bias(0), 0.0, 1e-6, "the arm off leaves the bias at its default");
+    check_eq((long long) off.priority_of(0, 0), 0, "the arm off leaves priority at its default");
+
+    Brain b(8, 16);
+    b.set_enabled(true);
+    check(b.layer_bias(0) > 0.f, "an early layer keeps resident");
+    check(b.layer_bias(7) < 0.f, "a late layer prefers prefetch");
+    bool monotone = true;
+    for (int l = 0; l + 1 < 8; ++l)
+        if (!(b.layer_bias(l) >= b.layer_bias(l + 1))) monotone = false;
+    check(monotone, "the bias is monotone in the layer index");
+}
+
+std::vector<ObservedRow> make_replay_stream() {
+    std::vector<ObservedRow> rows;
+    ObservedRow r;
+    r.layer = 0;
+    r.rows = 2;
+    r.predict = {1, 3, 5};
+    r.ids = {1, 3};
+    r.adapt = true;
+    rows.push_back(r);
+
+    ObservedRow a;
+    a.layer = 1;
+    a.rows = 2;
+    a.ids = {2, 4, 6};
+    a.adapt = true;
+    rows.push_back(a);
+
+    ObservedRow c;
+    c.layer = 2;
+    c.rows = 2;
+    c.ids = {7};
+    c.adapt = true;
+    rows.push_back(c);
+
+    ObservedRow e;
+    e.layer = 0;
+    e.rows = 6;   // past the probation window
+    e.ids = {3};
+    e.adapt = true;
+    rows.push_back(e);
+
+    ObservedRow f;
+    f.layer = 1;
+    f.rows = 6;
+    f.adapt = true;
+    rows.push_back(f);
+    return rows;
+}
+
+// 14. Replay (T110) applies the same stream to the same state; arm off is a no-op (T112).
+void test_tiered_replay() {
+    Weights w;
+    w.probation = 4;
+    const std::vector<ObservedRow> stream = make_replay_stream();
+
+    Brain a(3, 16, w);
+    Brain b(3, 16, w);
+    a.set_enabled(true);
+    b.set_enabled(true);
+    a.set_seed(0xABCDEFull);
+    b.set_seed(0xABCDEFull);
+    check_eq((long long) a.replay(stream), (long long) stream.size(), "replay applies every row");
+    check_eq((long long) b.replay(stream), (long long) stream.size(), "the second replay applies every row");
+    check_eq(a.clock(), b.clock(), "same stream => same clock");
+
+    bool same = true;
+    for (int l = 0; l < 3; ++l)
+        for (int e = 0; e < 16; ++e)
+            if (a.tier_of(l, e) != b.tier_of(l, e)) same = false;
+    check(same, "same stream and seed => identical tier state");
+
+    Brain off(3, 16, w);
+    check_eq((long long) off.replay(stream), 0, "arm off: replay applies nothing");
+    bool all_out = true;
+    for (int l = 0; l < 3; ++l)
+        for (int e = 0; e < 16; ++e)
+            if (off.tier_of(l, e) != Sub::Out) all_out = false;
+    check(all_out, "arm off: every expert stays at its default Out");
+}
+
 }  // namespace
 
 int main() {
@@ -218,5 +424,11 @@ int main() {
     test_evict();
     test_explore();
     test_replay();
+    test_tiered_ladder();
+    test_prediction_set_whole();
+    test_explore_default();
+    test_in_flight();
+    test_layer_bias();
+    test_tiered_replay();
     return hyper::test::report("expert_tiers_test");
 }

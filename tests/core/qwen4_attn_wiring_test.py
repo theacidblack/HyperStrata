@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from suite import Suite  # noqa: E402
 
 DEV = Path(__file__).resolve().parents[2]
-SOURCE = DEV / "src/hyper/arch/qwen4/model/qwen4.cpp"
+# attn() moved to model/attend.cpp when model/qwen4.cpp was split (2026-12-09).
+SOURCE = DEV / "src/hyper/arch/qwen4/model/attend.cpp"
 
 
 def function_body(text: str, signature: str) -> str:

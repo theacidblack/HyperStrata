@@ -36,8 +36,9 @@ int main() {
     check(!flag_on_by_default("no"), "=no is off");
 
     // The fence asks this rule.  A revert to getenv() != nullptr would make =0 turn the spin on.
-    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
-    check(!engine.empty(), "engine.cpp is readable");
+    // The router fence moved to runtime/engine/experts/moe.cpp when runtime/engine.cpp was split (2026-12-09).
+    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine/experts/moe.cpp");
+    check(!engine.empty(), "engine/experts/moe.cpp is readable");
     check(engine.find("static const bool router_spin = hyper::flag_on_by_default(std::getenv(\"HYPER_ROUTER_SPIN\"));") !=
               std::string::npos,
           "the router fence defaults the spin on");

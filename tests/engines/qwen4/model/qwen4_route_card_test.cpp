@@ -5,8 +5,14 @@
 // checked against the repeated search it replaced on a fixed vector with a tie at the top-8 boundary, on a
 // flat scoreboard, and on a non-finite score (which must take the general search, not the fast one).  Source
 // half: the override is declared, defined, and passes route_rows() the gate 0 / scale 1 / no-bias / norm /
-// no-w_scale argument set that is the same rule.  Reverting the override fails the source half.  Host only.
+// no-w_scale argument set that is the same rule.  Reverting the override fails the source half.
+//
+// The second law is HYPER_QWEN4_CARD_ROUTE's gate, qwen4::card_route_layer() (experts/card_route.hpp): a layer
+// whose every routed expert is in VRAM routes on the card and takes no fence, a layer one expert short keeps the
+// host route and its fence, and the arm off is today's path exactly.  Held as a truth table over mixed residency,
+// with the source half pinning the arm, the old gate and the fence counter.  Host only, no card, no model.
 #include "model/qwen4_layout.hpp"
+#include "runtime/engine/experts/card_route.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -129,14 +135,68 @@ int main() {
     check(all_cached_sim(40, 39 * 256, 39 * 256),
           "predicate: an ineligible layer's experts are outside the denominator");
 
+    // HYPER_QWEN4_CARD_ROUTE: the rule that keeps a decode layer's routing on the card.  A layer whose every
+    // routed expert has a VRAM slot cannot send one to the host, so it needs no ids there; a layer one expert
+    // short can, so it keeps the host route and the fence.  The arm off is today's path, exactly.
+    {
+        constexpr int kN = 4;
+        std::vector<const uint8_t*> slot((size_t) kN, (const uint8_t*) 1);   // four resident experts
+        const auto on_card = [&](bool arm, int rows, int used, int rows_cap, bool table) {
+            return qwen4::card_route_layer(arm, kN, slot.data(), rows, used, rows_cap, table);
+        };
+        check(on_card(true, 2, 8, 32, true), "card route: every expert resident, arm on, room in the sum buffer: card");
+        check(!on_card(false, 2, 8, 32, true),
+              "card route: arm off is today's path, a resident layer still routes on the host");
+        slot[2] = nullptr;
+        check(!on_card(true, 2, 8, 32, true),
+              "card route: one expert outside VRAM sends the layer back to the host route and its fence");
+        slot[2] = (const uint8_t*) 1;
+        check(!on_card(true, 2, 8, 8, true), "card route: more rows than the sum buffer holds stays on the host");
+        check(!on_card(true, 0, 8, 32, true), "card route: no rows is not a card route");
+        check(!on_card(true, 2, 8, 32, false), "card route: no slot table on the card is not a card route");
+        check(!qwen4::card_route_layer(true, 0, slot.data(), 2, 8, 32, true), "card route: no experts is not a card route");
+        check(!qwen4::card_route_layer(true, kN, nullptr, 2, 8, 32, true), "card route: no slot array is not a card route");
+        // A layer at the cap is the card's: 4 tokens x 8 experts is 32 rows, the whole sum buffer.
+        check(on_card(true, 4, 8, 32, true), "card route: a layer exactly at the sum buffer's rows routes on the card");
+    }
+
+    // Source half: the gate and its counter must still be wired exactly this way.
+    {
+        const std::filesystem::path here2 = __FILE__;
+        const std::filesystem::path root2 =
+            here2.parent_path().parent_path().parent_path().parent_path().parent_path();   // -> dev
+        const std::filesystem::path engine2 = root2 / "src" / "hyper" / "arch" / "qwen4";
+        const std::string moe_cpp = read_source(engine2 / "runtime" / "engine" / "experts" / "moe.cpp");
+        const std::string gate_hpp = read_source(engine2 / "runtime" / "engine" / "experts" / "card_route.hpp");
+        const std::string engine_hpp2 = read_source(engine2 / "runtime" / "engine.hpp");
+        check(!gate_hpp.empty() && gate_hpp.find("inline bool card_route_layer(") != std::string::npos,
+              "source: the decision function is the one host header card_route.hpp documents");
+        check(moe_cpp.find("HYPER_QWEN4_CARD_ROUTE") != std::string::npos,
+              "source: the arm has a name (HYPER_QWEN4_CARD_ROUTE)");
+        check(moe_cpp.find("v[0] == '1' && v[1] == '\\0'") != std::string::npos,
+              "source: the arm opens only on exactly 1, so unset is today's path");
+        check(moe_cpp.find("(!all_cached() && !arm)") != std::string::npos,
+              "source: card_moe()'s old gate is all_cached() alone when the arm is off");
+        check(moe_cpp.find("qwen4::card_route_layer(card_route_arm(), n_expert_, L.slot.data(), n, n_used_,") !=
+                  std::string::npos,
+              "source: moe_card() asks the decision function before it launches anything");
+        check(moe_cpp.find("++stats_.router_fences;") != std::string::npos,
+              "source: every fence taken is counted");
+        check(engine_hpp2.find("int64_t router_fences = 0;") != std::string::npos &&
+                  engine_hpp2.find("int64_t card_layers = 0;") != std::string::npos,
+              "source: the pass's fences and its card-routed layers are both reported");
+    }
+
     // Source half: the override and the counter it wakes must still be wired exactly this way.
     const std::filesystem::path here = __FILE__;
     const std::filesystem::path root = here.parent_path().parent_path().parent_path().parent_path().parent_path();   // .../tests/engines/qwen4/model -> dev
     const std::filesystem::path engine = root / "src" / "hyper" / "arch" / "qwen4";
     const std::string model_hpp = read_source(engine / "qwen4.hpp");
-    const std::string model_cpp = read_source(engine / "model" / "qwen4.cpp");
+    // The model split (2026-12-09): route_card() is in model/block.cpp.
+    const std::string model_cpp = read_source(engine / "model" / "block.cpp");
     const std::string engine_hpp = read_source(engine / "runtime" / "engine.hpp");
-    const std::string engine_cpp = read_source(engine / "runtime" / "engine.cpp");
+    // The engine split (2026-12-09): fill_expert_cache() is in runtime/engine/load/experts_fill.cpp.
+    const std::string engine_cpp = read_source(engine / "runtime" / "engine" / "load" / "experts_fill.cpp");
 
     check(model_hpp.find("bool route_card(int il, int n, int32_t* ids, float* w) override;") != std::string::npos,
           "source: Qwen4 declares the route_card() override");

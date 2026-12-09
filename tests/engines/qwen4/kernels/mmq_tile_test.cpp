@@ -6,7 +6,7 @@
 //
 // Pure host code: no card, no CUDA context, no ggml headers.
 
-#include "kernels/mmq_tile.hpp"
+#include "kernels/mmq/mmq_tile.hpp"
 
 #include <cstdint>
 #include <cstdio>

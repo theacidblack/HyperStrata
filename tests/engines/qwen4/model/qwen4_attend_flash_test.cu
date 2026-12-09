@@ -1,6 +1,7 @@
 // tests/engines/qwen4/model/qwen4_attend_flash_test.cu - the tiled QSA attention kernel against attend_mask_q4 (the fp32 oracle)
-// on the same synthetic q4_0 cache and the same per-row selection, the tile cut against the walk it is cut from,
-// the MMA fragment layout against a host matrix product, and the kernel's time against the oracle's on a scattered
+// on the same synthetic q4_0 cache and the same per-row selection, a hand-built cache that pins which cache's
+// block scale the staged values are dequantised with, the tile cut against the walk it is cut from, the MMA
+// fragment layout against a host matrix product, and the kernel's time against the oracle's on a scattered
 // 131072-position selection.  Needs a card; skips with 77 without one.
 //
 // usage: qwen4_attend_flash_test  (exit 0: every check passed; 1: a check failed; 77: no card)
@@ -464,6 +465,86 @@ int split_check(uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs, int cache_
     return bad;
 }
 
+// ---- the pin: the staged value row is dequantised with the VALUE cache's block scale, never the key's ----
+// The same hand pattern qwen4_attend_mask_test uses: byte m of a 32-value block carries value m in its low
+// nibble and value 15 - m in its high one, so value j is ((j & 31) < 16 ? low : high) - 8, times that block's
+// scale.  The key blocks are scaled 0.5 and the value blocks 0.25, so one visible position must answer the
+// value row itself.  Every value here is a multiple of 0.25 up to 2, exact in fp16, so the tile's staging costs
+// nothing and the check is a real 1e-7 one: a kernel that reads V with the key's scales answers 1.0 wide, and
+// one that dequantises V from the key cache's bytes answers a different row's values.
+float hand_value(int j, float scale, bool swap) {
+    const int m = j & 15;
+    const int low = swap ? 15 - m : m, high = swap ? m : 15 - m;
+    return (float) (((j & 31) < 16 ? low : high) - 8) * scale;
+}
+
+int scale_pin() {
+    const float scale = 1.f / 16.f;
+    constexpr int rows = 1;
+    Cache K, V;
+    K.quants.assign(size_t(rows) * (kWidth / 2), 0);
+    K.scales.assign(size_t(rows) * (kWidth / 32), 0);
+    V.quants.assign(size_t(rows) * (kWidth / 2), 0);
+    V.scales.assign(size_t(rows) * (kWidth / 32), 0);
+    for (int b = 0; b < kWidth / 32; ++b)
+        for (int m = 0; m < 16; ++m) {
+            K.quants[size_t(b) * 16 + m] = (uint8_t) (m | ((15 - m) << 4));
+            // V uses the other nibble order, so a kernel that reads the key cache's bytes for V is caught too.
+            V.quants[size_t(b) * 16 + m] = (uint8_t) ((15 - m) | (m << 4));
+        }
+    for (int i = 0; i < kWidth / 32; ++i) {
+        K.scales[size_t(i)] = __half_as_ushort(__float2half(0.5f));
+        V.scales[size_t(i)] = __half_as_ushort(__float2half(0.25f));
+    }
+    const std::vector<float> q(size_t(kHeads) * kD, 1.f);
+    float* dq = upload(q);
+    uint8_t* kq = upload(K.quants);
+    uint16_t* ks = upload(K.scales);
+    uint8_t* vq = upload(V.quants);
+    uint16_t* vs = upload(V.scales);
+    std::vector<int32_t> neg(512, -1), tail = {0, -1};
+    int32_t* dsel = upload(neg);
+    int32_t* dtail = upload(tail);
+    float* aout = nullptr;
+    float* fout = nullptr;
+    cudaMalloc(&aout, q.size() * sizeof(float));
+    cudaMalloc(&fout, q.size() * sizeof(float));
+    cudaMemset(aout, 0, q.size() * sizeof(float));
+    cudaMemset(fout, 0, q.size() * sizeof(float));
+    attend_mask_q4(dq, kq, ks, vq, vs, 0, 1, kD, kHeads, kKv, scale, dsel, 512, dtail, aout, nullptr);
+    attend_flash_q4(dq, kq, ks, vq, vs, 0, 1, kD, kHeads, kKv, scale, dsel, 512, dtail, fout, nullptr);
+    int bad = 0;
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL scale pin: CUDA %s\n", cudaGetErrorString(e));
+        bad = 1;
+    } else {
+        const std::vector<float> oracle = download(aout, q.size());
+        const std::vector<float> got = download(fout, q.size());
+        float most = 0.f, most_o = 0.f;
+        for (int h = 0; h < kHeads; ++h)
+            for (int j = 0; j < kD; ++j) {
+                const float want = hand_value(j, 0.25f, true);
+                most = std::max(most, std::fabs(got[size_t(h) * kD + j] - want));
+                most_o = std::max(most_o, std::fabs(oracle[size_t(h) * kD + j] - want));
+            }
+        const bool ok = most <= 1e-7f && most_o <= 1e-7f;
+        bad += !ok;
+        std::printf("%s scale pin one position: tiled %.3e, mask %.3e against the hand value row (1.0e-07\n"
+                    "     room; the key's 0.5 scale instead of the value's 0.25 would answer 1.0 wide)\n",
+                    ok ? "ok  " : "FAIL", (double) most, (double) most_o);
+    }
+    cudaFree(dq);
+    cudaFree(kq);
+    cudaFree(ks);
+    cudaFree(vq);
+    cudaFree(vs);
+    cudaFree(dsel);
+    cudaFree(dtail);
+    cudaFree(aout);
+    cudaFree(fout);
+    return bad;
+}
+
 int run() {
     std::setbuf(stdout, nullptr);
     int devices = 0;
@@ -481,6 +562,7 @@ int run() {
     int bad = 0;
     bad += tile_cut_check();
     bad += mma_selftest();
+    bad += scale_pin();
 
     std::mt19937 rng(20261210u);
     const int cache_rows = 4096;

@@ -12,8 +12,8 @@
 //   * step()'s replay keys ran past the slot block that was sized for 3*window + batch + 1, so with guesses and a
 //     batch they overlapped the next head's recordings.  The block is now sized for step()'s rows.
 //
-// The last section reads engine.cpp, as qwen4_state_test.cpp does, so the fix cannot be reverted in the source while
-// these laws still pass.
+// The last section reads the engine's split sources, as qwen4_state_test.cpp does, so the fix cannot be
+// reverted in the source while these laws still pass.
 #include "hyper/core/window_budget.hpp"
 
 #include <cstdio>
@@ -138,17 +138,21 @@ int main() {
     }
 
     // The engine must use these rules; a revert to the old literals fails here.
+    // The engine split (2026-12-09): snapshot/logit sizing is in runtime/engine/load/alloc.cpp,
+    // the replay slots in runtime/engine/graphs.cpp and keep() in runtime/engine/decode.cpp.
     {
-        const std::string cpp = read_source("engine.cpp");
-        check(has(cpp, "window_snap_places(opt_.window"), "engine.cpp sizes the snapshots by the window rule");
-        check(has(cpp, "window_logit_rows(opt_.window"), "engine.cpp sizes the logits by the window rule");
-        check(has(cpp, "window_replay_slots(opt_.window"), "engine.cpp sizes the replay slots by the window rule");
-        check(has(cpp, "window_keep_from(win_, n") && has(cpp, "window_keep_slot(win_, n"),
+        const std::string alloc = read_source("engine/load/alloc.cpp");
+        const std::string graphs = read_source("engine/graphs.cpp");
+        const std::string decode = read_source("engine/decode.cpp");
+        check(has(alloc, "window_snap_places(opt_.window"), "load/alloc.cpp sizes the snapshots by the window rule");
+        check(has(alloc, "window_logit_rows(opt_.window"), "load/alloc.cpp sizes the logits by the window rule");
+        check(has(graphs, "window_replay_slots(opt_.window"), "graphs.cpp sizes the replay slots by the window rule");
+        check(has(decode, "window_keep_from(win_, n") && has(decode, "window_keep_slot(win_, n"),
               "keep() restores through the snapshot rule");
-        check(!has(cpp, "std::min(opt_.window - 1, kSnapPlaces)"),
-              "engine.cpp no longer sizes the snapshots by --window");
-        check(!has(cpp, "3 * wn + (size_t) opt_.batch + 1"),
-              "engine.cpp no longer sizes the replay slots by batch + 1");
+        check(!has(alloc, "std::min(opt_.window - 1, kSnapPlaces)"),
+              "load/alloc.cpp no longer sizes the snapshots by --window");
+        check(!has(graphs, "3 * wn + (size_t) opt_.batch + 1"),
+              "graphs.cpp no longer sizes the replay slots by batch + 1");
     }
 
     if (failures == 0) std::printf("window_budget_test: ok\n");

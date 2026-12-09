@@ -6,6 +6,7 @@
 // table through the production checks, reads three rows and asserts the byte count is three 4 KiB pages.
 #include "ple/qwen4_ple.hpp"
 #include "ple/qwen4_ple_block.hpp"
+#include "model/qwen4_layout.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -305,6 +306,103 @@ void test_formats() {
         check(tq.find("ternary") != std::string::npos && tq.find("TQ1_0") != std::string::npos,
               "a ternary block type is refused by name");
         check(un.find("99") != std::string::npos, "an unknown type is refused by number");
+    }
+}
+
+/// T154: the PLE row is sized from the tensor's own type, never the trunk's quant type.  A synthetic header
+/// whose trunk is Q4_K and whose PLE tensor is Q8_0 must load with a 136-byte row; a PLE type with no row
+/// decoder is refused by its id and its tensor name; IQ4_NL stays 72 bytes a row (10.73 GiB in total).
+void test_ple_tensor_type(const fs::path& dir) {
+    std::printf("PLE row sized from its tensor, not the trunk\n");
+    hyper::Qwen4Shape s;
+
+    hyper::TensorInfo trunk;
+    trunk.name = "per_layer_token_embd.weight";
+    trunk.type = 12;  // Q4_K: a plausible trunk quant, and no PLE row decoder
+    trunk.shape = {128, (uint64_t) kPleRows};
+    hyper::read_qwen4_ple_tensor(trunk, s);
+    check(s.ple_type == 12 && s.ple_row_bytes == 0,
+          "a Q4_K PLE tensor records type 12 and no stride (the trunk type does not size the row)");
+
+    hyper::TensorInfo q8;
+    q8.name = "per_layer_token_embd.weight";
+    q8.type = kPleQ8_0;
+    q8.shape = {128, (uint64_t) kPleRows};
+    hyper::read_qwen4_ple_tensor(q8, s);
+    check(s.ple_type == kPleQ8_0 && s.ple_row_bytes == 136,
+          "a Q8_0 PLE tensor sizes its row at 136 bytes, not the trunk's");
+
+    hyper::TensorInfo iq;
+    iq.name = "per_layer_token_embd.weight";
+    iq.type = kPleIQ4_NL;
+    iq.shape = {128, (uint64_t) kPleRows};
+    hyper::read_qwen4_ple_tensor(iq, s);
+    check(s.ple_type == kPleIQ4_NL && s.ple_row_bytes == kPleRowBytes &&
+              s.ple_row_bytes * (int64_t) kPleRows == 11520258048ll,
+          "IQ4_NL stays 72 bytes a row: 160003584 rows x 72 is 11520258048 bytes (10.73 GiB)");
+
+    // The refusal names the type id and the tensor, before a file is touched.
+    const std::string refused = ple_type_refusal(12, "per_layer_token_embd.weight");
+    check(refused.find("12") != std::string::npos && refused.find("per_layer_token_embd.weight") != std::string::npos,
+          "an unsupported PLE type is refused by id and tensor name: " + refused);
+    {
+        PleTableMeta bad = PleTableMeta::facts();
+        bad.type = 12;
+        std::string err;
+        PleTable t;
+        const bool r = !t.open((dir / "ple-q4k.bin").string(), bad, 1 << 20, err);
+        check(r && err.find("per_layer_token_embd.weight") != std::string::npos &&
+                  err.find("12") != std::string::npos,
+              "the opener refuses a Q4_K PLE type by name" + (r ? std::string() : (": " + err)));
+    }
+
+    // A Q8_0 table at the tensor's 136-byte stride loads, and its row is read at that stride.
+    const fs::path path = dir / "ple-q8.bin";
+    const int stride = 136;
+    const int64_t rows = 32;
+    std::vector<uint8_t> one((size_t) stride);
+    for (int j = 0; j < stride; ++j) one[(size_t) j] = (uint8_t) (j * 5 + 3);
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        for (int64_t r = 0; r < rows; ++r) f.write((const char*) one.data(), stride);
+    }
+
+    // A row_bytes that disagrees with the PLE type is a stale trunk stride: refused, naming both.
+    {
+        PleTableMeta stale = PleTableMeta::facts();
+        stale.type = kPleQ8_0;
+        stale.row_bytes = kPleRowBytes;  // the trunk's 72-byte row, wrongly applied to Q8_0
+        std::string err;
+        PleTable t;
+        const bool r = !t.open(path.string(), stale, 1 << 20, err);
+        check(r && err.find("72") != std::string::npos && err.find("136") != std::string::npos,
+              "a stride that disagrees with the PLE type is refused, naming both" +
+                  (r ? std::string() : (": " + err)));
+    }
+
+    hyper::Qwen4Shape s2;
+    hyper::read_qwen4_ple_tensor(q8, s2);
+    PleTableMeta m = PleTableMeta::facts();
+    m.data_start = 0;
+    m.tensor_offset = 0;
+    m.rows = rows;
+    m.type = s2.ple_type;
+    m.row_bytes = s2.ple_row_bytes;
+    for (int h = 0; h < kPleHeads; ++h) {
+        m.head_offset[h] = h * 2;
+        m.head_vocab[h] = 2;
+    }
+    PleTable t;
+    std::string err;
+    const bool o = t.open_synthetic(path.string(), m, 1 << 20, err);
+    check(o && t.is_open() && t.meta().stride() == 136,
+          "a Q8_0 PLE table opens with the tensor's 136-byte row" + (o ? "" : (": " + err)));
+    if (o) {
+        const uint32_t r = 1;
+        std::vector<uint8_t> got((size_t) stride);
+        check(t.gather_raw(&r, 1, got.data()) && got == one,
+              "the 136-byte row is read at tensor_offset + row * 136, not at the FACTS 72");
+        t.close();
     }
 }
 
@@ -820,6 +918,71 @@ void test_ahead(const fs::path& dir) {
     with.close();
 }
 
+/// warm_rows_async(): the pool fills the ROW cache for a token's rows, so the next gather is a pure hit.
+/// prefault_async() only touched pages; the gather then paid the fault and the copy on the compute thread.
+/// Pinned here: the warmed rows come back byte-identical, the gather hits every one of them and touches no
+/// page, the call itself returns before any insert (it queues, it does not block), and HYPER_PLE_WARM_ROWS=0
+/// is today's behaviour (the gather misses every row).  A revert to page-only warming fails the hit count.
+void test_warm_rows(const fs::path& dir) {
+    std::printf("warm rows on the pool\n");
+    const std::string path = write_table(dir / "ple-warm.bin", kPrefix);
+    PleTableMeta m = synthetic_meta(kPrefix);
+    std::vector<uint32_t> rows;
+    for (int i = 0; i < 16; ++i) rows.push_back((uint32_t) (i * 97 + 11));
+
+    std::string err;
+    std::vector<uint8_t> plain(rows.size() * kPleRowBytes);
+    PleTable without;
+    const bool o1 = without.open_synthetic(path, m, 1 << 20, err);
+    const bool g1 = o1 && without.gather_raw(rows.data(), (int) rows.size(), plain.data());
+    check(g1, "the reference 16-row gather reads" + (g1 ? "" : (": " + err)));
+    const uint64_t ref_pages = o1 ? without.stats().page_reads : 0;
+    if (o1) without.close();
+    check(ref_pages > 0, "the reference gather touches pages (the rows are not warm)");
+
+    PleTable warm;
+    const bool o2 = warm.open_synthetic(path, m, 1 << 20, err);
+    check(o2, "the warm table opens" + (o2 ? "" : (": " + err)));
+    if (!o2) return;
+
+    // Queued, not performed: the call returns with the pool still to do the work.  The insert is checked
+    // through the gather below, which is the only consumer of the row cache, so this pins "never blocks"
+    // without a wall clock.
+    warm.warm_rows_async(rows.data(), rows.size());
+    check(warm.stats().cache_hits == 0 && warm.stats().page_reads == 0,
+          "warm_rows_async() queues its rows and returns without gathering on the caller");
+    warm.prefault_wait();
+
+    std::vector<uint8_t> got(rows.size() * kPleRowBytes);
+    const bool g2 = warm.gather_raw(rows.data(), (int) rows.size(), got.data());
+    check(g1 && g2 && got == plain, "a warmed gather returns the same bytes as a plain gather");
+    check(warm.stats().page_reads == 0,
+          "the gather of warmed rows touches no page (" + std::to_string(warm.stats().page_reads) + " read)");
+    check(warm.stats().cache_hits == rows.size(),
+          "every warmed row is a cache hit (" + std::to_string(warm.stats().cache_hits) + " of " +
+              std::to_string(rows.size()) + ")");
+    warm.close();
+
+    // The control arm: the same call inserts nothing, and the gather pays every page as it does today.
+    {
+        EnvGuard off("HYPER_PLE_WARM_ROWS", "0");
+        PleTable cold;
+        const bool o3 = cold.open_synthetic(path, m, 1 << 20, err);
+        check(o3, "the control table opens" + (o3 ? "" : (": " + err)));
+        if (o3) {
+            cold.warm_rows_async(rows.data(), rows.size());
+            cold.prefault_wait();
+            std::vector<uint8_t> same(rows.size() * kPleRowBytes);
+            const bool g3 = cold.gather_raw(rows.data(), (int) rows.size(), same.data());
+            check(g1 && g3 && same == plain, "HYPER_PLE_WARM_ROWS=0 returns the same bytes");
+            check(cold.stats().cache_hits == 0 && cold.stats().page_reads == ref_pages,
+                  "HYPER_PLE_WARM_ROWS=0 is the control arm: no row is warmed, every page is read (" +
+                      std::to_string(cold.stats().page_reads) + " pages)");
+            cold.close();
+        }
+    }
+}
+
 /// A batch whose completion is lost must recover: the port is abandoned, the file reopened buffered, and the
 /// batch retried once.  HYPER_QWEN4_PLE_FAULT injects that loss without waiting for the 8 s deadline, so the
 /// test is fast and deterministic: "1" loses the first batch (the retry reads), "2" loses every batch (the
@@ -1061,6 +1224,70 @@ void test_first_touch_pages() {
     const uint32_t out_of_range[1] = {(uint32_t) kSyntheticRows};
     ple_first_touch_pages(m, out_of_range, 1, none);
     check(none.empty(), "an out-of-range row names no page");
+}
+
+/// The adaptive prefetch ring (HYPER_PLE_PREFETCH_ADAPT): depth follows accuracy, stays in 1..8, a cold page
+/// is refused for 32 tokens then allowed, and note_remaining(0) stops new prefetches.  The ring reads the
+/// reader's own hit/miss counters; the test feeds them directly.  Off by default, so the unset arm is fixed.
+void test_prefetch_ring() {
+    std::printf("adaptive prefetch ring\n");
+    {
+        EnvGuard unset("HYPER_PLE_PREFETCH_ADAPT", nullptr);
+        PlePrefetchRing r;
+        check(!r.armed() && !r.wants(), "unset HYPER_PLE_PREFETCH_ADAPT leaves the shipped fixed ring (disarmed)");
+        check(r.admit(7u), "a disarmed ring admits every page");
+    }
+
+    EnvGuard armed("HYPER_PLE_PREFETCH_ADAPT", "1");
+    PlePrefetchRing r;
+    check(r.armed(), "HYPER_PLE_PREFETCH_ADAPT=1 arms the adaptive ring");
+
+    // pages_per_token = 2, so depth = round(2 * accuracy / 0.5) = round(4 * accuracy).  Each observation is
+    // 256 tokens past the last, so every one recomputes.  Accuracy 0..1 gives 1,1,2,2,3,4: monotone, in range.
+    int prev = 0;
+    bool mono = true;
+    int depths[6] = {0, 0, 0, 0, 0, 0};
+    for (int i = 0; i <= 5; ++i) {
+        const int hits = i * 20, misses = 100 - i * 20;
+        r.observe((uint64_t) hits, (uint64_t) misses, 2, (int64_t) i * 256);
+        depths[i] = r.depth();
+        if (depths[i] < PlePrefetchRing::kMinDepth || depths[i] > PlePrefetchRing::kMaxDepth) mono = false;
+        if (i > 0 && depths[i] < prev) mono = false;
+        prev = depths[i];
+    }
+    check(mono, "the adaptive depth is monotone in accuracy and stays in 1..8");
+    check(depths[0] == 1 && depths[5] == 4, "accuracy 0 gives depth 1, accuracy 1 gives depth 4 at 2 pages a token");
+
+    // Clamped at both ends.
+    r.observe(100, 0, 100, 6 * 256);   // accuracy 1.0, 100 pages a token
+    check(r.depth() == PlePrefetchRing::kMaxDepth, "a very high pages-per-token clamps the depth to 8");
+    r.observe(100, 0, 0, 7 * 256);
+    check(r.depth() == PlePrefetchRing::kMinDepth, "zero pages per token clamps the depth to 1");
+
+    // A page that missed twice in a row is cold for 32 tokens, then admitted again.
+    PlePrefetchRing cold;
+    cold.note_page(1234u, false);
+    check(cold.admit(1234u), "one miss does not make a page cold");
+    cold.note_page(1234u, false);
+    check(!cold.admit(1234u), "a page that missed twice in a row is not prefetched again");
+    cold.observe(100, 0, 2, 32);   // advance the ring clock to 32 tokens
+    check(cold.admit(1234u), "the cold page is allowed again after 32 tokens");
+
+    // A hit clears the streak.
+    PlePrefetchRing fresh;
+    fresh.note_page(9u, false);
+    fresh.note_page(9u, true);
+    fresh.note_page(9u, false);
+    check(fresh.admit(9u), "a hit between misses keeps a page from going cold");
+
+    // note_remaining(0) stops new prefetches.
+    PlePrefetchRing n;
+    n.observe(100, 0, 4, 512);   // accuracy 1.0 at 4 pages a token: depth 8
+    check(n.wants(), "an armed ring with depth wants to prefetch");
+    n.note_remaining(0);
+    check(!n.wants() && n.draining(), "note_remaining(0) stops new prefetches");
+    n.note_remaining(1000);
+    check(n.wants(), "a request with tokens left past the ring's hold is not draining");
 }
 
 /// prefault_tokens_async(): the pool hashes the tokens and faults their pages without the caller building a
@@ -1358,24 +1585,60 @@ void test_subsystem_lines(const fs::path& dir) {
     check(line.find('\n') == std::string::npos && line.find("streamed from") != std::string::npos,
           "the startup summary is exactly one streamed-table line");
 
-    // Per request, from the counters this request moved, not from a constant.
+    // Per request, from the counters this request moved, not from a constant.  The line reports the reader's
+    // bytes a token, never a clock: a request wall under a PLE label made every tuning read wrong.
     const PleTable::Stats before = t.stats();
     const uint32_t rows[4] = {0u, 10u, 100u, 1000u};
     std::vector<uint8_t> raw(4 * kPleRowBytes);
     const bool got = t.gather_raw(rows, 4, raw.data());
     const uint64_t pages = t.stats().page_reads - before.page_reads;
     const uint64_t bytes = t.stats().bytes_read - before.bytes_read;
-    const std::string req = ple_request_line(t, before, 4, 2.0);
-    char pages_s[48], mib_s[48];
+    const std::string req = ple_request_line(t, before, 4);
+    char pages_s[48], mib_s[48], bpt_s[48];
     std::snprintf(pages_s, sizeof pages_s, "%llu %s", (unsigned long long) pages,
                   t.is_mapped() ? "pages mapped" : "pages read");
     std::snprintf(mib_s, sizeof mib_s, "%.2f MiB", (double) bytes / (1024.0 * 1024.0));
+    std::snprintf(bpt_s, sizeof bpt_s, "%.0f B/token", (double) bytes / 4.0);
     check(got && req.rfind("ple: ", 0) == 0, "a request that read rows gets a ple: line: " + req);
     check(req.find(pages_s) != std::string::npos && req.find(mib_s) != std::string::npos,
           "the page and MiB numbers are this request's counters");
+    check(req.find(bpt_s) != std::string::npos && req.find("ms/token") == std::string::npos,
+          "the request line is the reader's bytes a token, not the request wall: " + req);
     check(req.find("cache hit") != std::string::npos, "a used table reports its cache share");
     const PleTable::Stats quiet = t.stats();
-    check(ple_request_line(t, quiet, 1, 1.0).empty(), "a request that read no row gets no PLE line");
+    check(ple_request_line(t, quiet, 1).empty(), "a request that read no row gets no PLE line");
+
+    // Two consecutive windows, from the snapshots the printed lines leave: each window's hits, misses, page
+    // reads and bytes must sum to the cumulative counters over both windows, and one window's line must carry
+    // its own delta, not the cumulative total.
+    const PleTable::Stats w0 = t.stats();
+    const uint32_t win_a[2] = {0u, 10u};
+    t.gather_raw(win_a, 2, raw.data());
+    const PleTable::Stats w1 = t.stats();
+    const PleWindow wa = ple_window_delta(w1, w0, 2);
+    const uint32_t win_b[2] = {100u, 1000u};
+    t.gather_raw(win_b, 2, raw.data());
+    const PleTable::Stats w2 = t.stats();
+    const PleWindow wb = ple_window_delta(w2, w1, 2);
+    const PleWindow both = ple_window_delta(w2, w0, 4);
+    check(wa.tokens == 2 && wb.tokens == 2 && both.tokens == 4, "the windows carry their own token counts");
+    check(both.hits + both.misses == 4, "each window's rows are one hit or one miss: " + std::to_string(both.hits) +
+                                           " hits, " + std::to_string(both.misses) + " misses");
+    check(wa.hits + wb.hits == both.hits && wa.misses + wb.misses == both.misses,
+          "two windows' hit and miss counts sum to the cumulative ones");
+    check(wa.page_reads + wb.page_reads == both.page_reads && wa.bytes + wb.bytes == both.bytes,
+          "two windows' page and byte counts sum to the cumulative ones");
+    const std::string line_a = ple_io_line(wa);
+    check(line_a.rfind("hyper: qwen4exp: PLE io: ", 0) == 0, "a window line carries the PLE io label: " + line_a);
+    // The formatter rounds B/token, so pin the shape with the exact string it prints for this window.
+    char want_buf[224];
+    std::snprintf(want_buf, sizeof want_buf,
+                  "hyper: qwen4exp: PLE io: %llu tokens, %llu bytes read, %.0f B/token, %llu page reads, "
+                  "%llu hits, %llu misses",
+                  (unsigned long long) wa.tokens, (unsigned long long) wa.bytes,
+                  wa.tokens ? (double) wa.bytes / (double) wa.tokens : 0.0, (unsigned long long) wa.page_reads,
+                  (unsigned long long) wa.hits, (unsigned long long) wa.misses);
+    check(line_a == want_buf, "a window line is this window's counters, not the cumulative ones: " + line_a);
 
     // The per-window "PLE io" line: one per prompt call, one per 64 decode tokens.  It used to fire on every
     // call with n > 1, which under MTP is every verify pass; that wrote a line a token into the log from the
@@ -1444,13 +1707,16 @@ int main(int argc, char** argv) {
 
     TempDir dir;
     const std::string small = write_table(dir.path / "ple-refusal.bin", 0);
+    test_ple_tensor_type(dir.path);
     test_refusals(small);
     test_shape_note(dir.path);
     test_reader(dir.path);
     test_ahead(dir.path);
+    test_warm_rows(dir.path);
     test_lost_completion(dir.path);
     test_mapping(dir.path);
     test_first_touch_pages();
+    test_prefetch_ring();
     test_prefault_tokens(dir.path);
     test_chunked_gather(dir.path);
     test_streaming(dir.path, write_table(dir.path / "ple-stream.bin", kPrefix));

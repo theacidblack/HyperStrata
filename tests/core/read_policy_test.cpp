@@ -43,12 +43,13 @@ int main() {
     check(!prefill_uses_groups(1, 1, 12, true), "the control arm forces it even with carry rows");
 
     // 5. The engine asks this rule, and the arm's name is the one the log documents.
-    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
-    check(!engine.empty(), "engine.cpp is readable");
+    // The prompt read moved to runtime/engine/prompt.cpp when runtime/engine.cpp was split (2026-12-09).
+    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine/prompt.cpp");
+    check(!engine.empty(), "engine/prompt.cpp is readable");
     check(engine.find("prefill_uses_groups(carry_rows(), streams(), n_calls, forced_host)") != std::string::npos,
-          "engine.cpp asks prefill_uses_groups");
+          "engine/prompt.cpp asks prefill_uses_groups");
     check(engine.find("HYPER_PREFILL_HOST_RESIDUAL") != std::string::npos,
-          "engine.cpp names the control arm");
+          "engine/prompt.cpp names the control arm");
 
     return hyper::test::report("read_policy_test");
 }

@@ -11,7 +11,7 @@
 //
 // Needs a card; skips 77 with a printed reason when there is none.
 
-#include "kernels/native_mmvq.hpp"
+#include "kernels/native/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 

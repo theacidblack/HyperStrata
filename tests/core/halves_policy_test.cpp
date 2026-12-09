@@ -78,12 +78,13 @@ int main() {
     check(!halves_forced(true), "unset leaves an allowing arch whole");
 
     // 3. The engine asks this policy.  A return to the presence check is the bug, not a style change.
-    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine.cpp");
-    check(!engine.empty(), "engine.cpp is readable");
+    // The decode call site moved to runtime/engine/decode.cpp when runtime/engine.cpp was split (2026-12-09).
+    const std::string engine = read_file(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/runtime/engine/decode.cpp");
+    check(!engine.empty(), "engine/decode.cpp is readable");
     check(engine.find("halves_forced(window_halves())") != std::string::npos,
-          "engine.cpp asks halves_forced(window_halves())");
+          "engine/decode.cpp asks halves_forced(window_halves())");
     check(engine.find("getenv(\"HYPER_WINDOW_HALVES\")") == std::string::npos,
-          "engine.cpp no longer reads HYPER_WINDOW_HALVES itself");
+          "engine/decode.cpp no longer reads HYPER_WINDOW_HALVES itself");
 
     clear_var(arm);
     return hyper::test::report("halves_policy_test");

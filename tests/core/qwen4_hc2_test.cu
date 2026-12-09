@@ -313,7 +313,7 @@ int main() {
             // numerically).  This is the reference dots' sanity check; it is not the equality law above.
             DBuf<float> d_xhf((size_t) R * d), d_lof((size_t) R * lr), d_bf((size_t) R * hc),
                 d_h0f((size_t) R * e);
-            q4::hc_read_fused(d_x.p, d_gamma.p, d_down.p, d_up.p, d_xhf.p, d_lof.p, d_bf.p, d_h0f.p, hc, e,
+            q4::hc_read_fused(d_x.p, d_gamma.p, d_down.p, d_up.p, d_xhf.p, d_lof.p, d_bf.p, d_h0f.p, nullptr, hc, e,
                               lr_stored, R, eps, nullptr);
             cudaDeviceSynchronize();
             const bool norm_ok = same_bytes(to_host(d_xhf.p, (size_t) R * d), to_host(d_xh_ref.p, (size_t) R * d),

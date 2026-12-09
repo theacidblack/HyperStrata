@@ -255,5 +255,157 @@ int main() {
         check_eq(s.stats().issued, 0, "reset clears the counters");
     }
 
+    // 10. The transfer model: cost is monotone in bytes and scales with the lane.
+    {
+        hyper::net_load::Link link;
+        link.h2d_bps = 2.0e9;   // 2 GB/s
+        link.d2h_bps = 1.0e9;
+        link.nvme_bps = 0.0;    // unmeasured: modelled as free
+        const double one = hyper::net_load::cost_ms(1000000, hyper::net_load::Direction::H2d, link);
+        const double two = hyper::net_load::cost_ms(2000000, hyper::net_load::Direction::H2d, link);
+        check(two > one, "twice the bytes costs more");
+        check_near(two, 2.0 * one, 1e-12, "twice the bytes costs twice the time");
+        check_near(one, 0.5, 1e-12, "1 MB at 2 GB/s is 0.5 ms");
+        const double back = hyper::net_load::cost_ms(1000000, hyper::net_load::Direction::D2h, link);
+        check_near(back, 1.0, 1e-12, "the slower D2H lane costs more");
+        check_near(hyper::net_load::cost_ms(1000000, hyper::net_load::Direction::Nvme, link), 0.0,
+                   1e-12, "an unmeasured lane costs zero, not infinity");
+    }
+
+    // 11. Caps: experts 4 layers, KV 2, drafter 1; a copy beyond its cap is refused.
+    {
+        Scheduler s(1000.0);
+        hyper::net_load::Link link;
+        link.h2d_bps = 1.0e9;
+        link.nvme_bps = 1.0e9;
+        s.calibrate(link, 1.0);  // one layer is 1 ms, so a ms deadline is a layer of lead
+        check_eq(Scheduler::cap(TransferClass::Mandatory), 4, "expert cap is 4 layers");
+        check_eq(Scheduler::cap(TransferClass::Warm), 2, "KV cap is 2 layers");
+        check_eq(Scheduler::cap(TransferClass::Guess), 1, "drafter cap is 1 layer");
+
+        const hyper::net_load::AddResult m_ok =
+            s.add_checked(make(0, TransferClass::Mandatory, 0, 4.0), 0.0);
+        const hyper::net_load::AddResult m_cap =
+            s.add_checked(make(1, TransferClass::Mandatory, 0, 5.0), 0.0);
+        const hyper::net_load::AddResult w_ok =
+            s.add_checked(make(2, TransferClass::Warm, 0, 2.0), 0.0);
+        const hyper::net_load::AddResult w_cap =
+            s.add_checked(make(3, TransferClass::Warm, 0, 3.0), 0.0);
+        const hyper::net_load::AddResult g_ok =
+            s.add_checked(make(4, TransferClass::Guess, 0, 1.0), 0.0);
+        const hyper::net_load::AddResult g_cap =
+            s.add_checked(make(5, TransferClass::Guess, 0, 2.0), 0.0);
+        check(m_ok == hyper::net_load::AddResult::Issued, "a mandatory inside 4 layers is issued");
+        check(w_ok == hyper::net_load::AddResult::Issued, "a warm inside 2 layers is issued");
+        check(g_ok == hyper::net_load::AddResult::Issued, "a guess inside 1 layer is issued");
+        check(m_cap == hyper::net_load::AddResult::DroppedCap, "an expert past 4 layers is capped");
+        check(w_cap == hyper::net_load::AddResult::DroppedCap, "a KV past 2 layers is capped");
+        check(g_cap == hyper::net_load::AddResult::DroppedCap, "a drafter past 1 layer is capped");
+        check_eq(s.stats().dropped_cap, 3, "the three capped copies are counted");
+        check_eq(s.size(), 3, "only the three inside their caps joined the window");
+    }
+
+    // 12. A transfer that cannot meet its deadline is not issued.
+    {
+        Scheduler s(1000.0);
+        hyper::net_load::Link link;
+        link.h2d_bps = 1000.0;  // 1000 bytes a second: 1 byte is 1 ms
+        link.nvme_bps = 1000.0;
+        s.calibrate(link, 10.0);
+        const hyper::net_load::AddResult late =
+            s.add_checked(make(0, TransferClass::Mandatory, 100, 5.0), 0.0);
+        const hyper::net_load::AddResult fits =
+            s.add_checked(make(1, TransferClass::Mandatory, 5, 5.0), 0.0);
+        check(late == hyper::net_load::AddResult::DroppedLate, "100 ms of copy against a 5 ms deadline is late");
+        check(fits == hyper::net_load::AddResult::Issued, "5 ms of copy against a 5 ms deadline is issued");
+        check_eq(s.stats().dropped, 1, "the late copy is counted dropped");
+        check_eq(s.size(), 1, "the late copy never joined the window");
+    }
+
+    // 13. Calibration changes the predicted distance.
+    {
+        Scheduler s(1000.0);  // constructor models 1e6 B/s
+        const unsigned long long bytes = 1ull << 20;
+        const double before_ms = s.predict_ms(bytes, hyper::net_load::Direction::H2d);
+        const int before_layers = s.predict_layers(bytes, hyper::net_load::Direction::H2d);
+        hyper::net_load::Link fast;
+        fast.h2d_bps = 4.0e6;  // four times faster
+        s.calibrate(fast, 0.5);
+        const double after_ms = s.predict_ms(bytes, hyper::net_load::Direction::H2d);
+        const int after_layers = s.predict_layers(bytes, hyper::net_load::Direction::H2d);
+        check(after_ms < before_ms, "a faster measured lane predicts fewer ms");
+        check_near(after_ms, before_ms / 4.0, 1e-12, "4x the bandwidth is a quarter of the time");
+        check(after_layers < before_layers, "a faster lane predicts fewer layers of lead");
+    }
+
+    // 14. Back-pressure rises with the late ratio and falls to zero with none.
+    {
+        Scheduler s(1000.0);
+        hyper::net_load::Link fast;
+        fast.h2d_bps = 1.0e9;
+        fast.nvme_bps = 1.0e9;
+        s.calibrate(fast, 1.0);
+        check_near(s.late_feedback(), 0.0, 1e-12, "no attempts is no pressure");
+
+        s.add_checked(make(0, TransferClass::Mandatory, 0, 0.5), 0.0);   // issued
+        s.add_checked(make(1, TransferClass::Mandatory, 1000000000ull, 0.5), 0.0);  // late
+        check_near(s.late_feedback(), 0.5, 1e-12, "one of two late is 0.5 pressure");
+
+        s.reset();
+        check_near(s.late_feedback(), 0.0, 1e-12, "reset clears the pressure");
+
+        s.add_checked(make(0, TransferClass::Mandatory, 1000000000ull, 0.5), 0.0);
+        s.add_checked(make(1, TransferClass::Mandatory, 1000000000ull, 0.5), 0.0);
+        check_near(s.late_feedback(), 1.0, 1e-12, "all late is full pressure");
+    }
+
+    // 15. EWMA: the prefetch distance does not retune before 256 tokens.
+    {
+        Scheduler s(1000.0);
+        hyper::net_load::Link link;
+        link.h2d_bps = 2.0e6;
+        s.calibrate(link, 0.5);
+        s.set_prefetch_bytes(1ull << 20);
+        check(s.retune(0), "the first retune always derives");
+        const double first = s.prefetch_layers();
+        check(first > 0.0, "the first retune sets a distance");
+        check(!s.retune(255), "255 tokens is inside the window");
+        check_near(s.prefetch_layers(), first, 0.0, "no retune inside 256 tokens");
+        // A faster lane would change the sample; it must not change anything yet.
+        link.h2d_bps = 4.0e6;
+        s.calibrate(link, 0.5);
+        check(!s.retune(255), "still inside 256 tokens after calibration");
+        check_near(s.prefetch_layers(), first, 0.0, "the EWMA is unchanged before the cadence");
+        check(s.retune(256), "at least 256 tokens later re-derives");
+        check(s.prefetch_layers() < first, "the faster sample pulls the EWMA down");
+    }
+
+    // 16. Transactional window: commit keeps, abort leaves stats unchanged.
+    {
+        Scheduler s(1000.0);
+        hyper::net_load::Link fast;
+        fast.h2d_bps = 1.0e9;
+        s.calibrate(fast, 1.0);
+        s.add_checked(make(0, TransferClass::Mandatory, 100, 3.0), 0.0);
+        const int size_before = s.size();
+        const int issued_before = s.stats().issued;
+        const int dropped_before = s.stats().dropped;
+
+        s.begin_window(0.0);
+        s.add_checked(make(1, TransferClass::Guess, 1000000000ull, 10.0), 0.0);
+        s.plan(0.0);
+        s.abort();
+        check_eq(s.size(), size_before, "abort restores the transfer count");
+        check_eq(s.stats().issued, issued_before, "abort restores the issued count");
+        check_eq(s.stats().dropped, dropped_before, "abort restores the dropped count");
+        check(!s.window_open(), "abort closes the window");
+
+        s.begin_window(0.0);
+        s.add_checked(make(2, TransferClass::Mandatory, 100, 3.0), 0.0);
+        s.commit();
+        check_eq(s.size(), size_before + 1, "commit keeps the added transfer");
+        check(!s.window_open(), "commit closes the window");
+    }
+
     return hyper::test::report("net_load_schedule_test");
 }

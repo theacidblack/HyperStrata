@@ -382,6 +382,109 @@ int gpu_main() {
         check(!q4::qsa_decode_coop_select(9, 9000, true), "a prompt group keeps the row kernel");
     }
 
+    // ------------------------------- the recorded decode select: the capture-safe two-pass grid
+    // A recorded (graph-captured) decode used to fall back to the one-CTA-a-row selector, because the grid-wide
+    // cooperative launch is not capturable in the normal way: a captured graph gives no grid-wide residency
+    // guarantee, so the barrier that launch needs is illegal.  The two-pass arm splits the same 32768 blocks
+    // across the grid with two plain launches.  It must reproduce the one-CTA selector (today's recorded arm)
+    // bit for bit, and a graph that captures the two-pass launch must produce the eager path's selection.
+    {
+        const int nblk = 32768;
+        const int64_t pos = (int64_t) nblk * q4::kQsaRatio + 2;   // 32768 complete blocks plus a trailing partial one
+        const std::vector<float> field = make_scores(nblk, false);
+        float* d_sc = nullptr;
+        int32_t* d_ids_a = nullptr;
+        int32_t* d_ids_e = nullptr;
+        int32_t* d_ids_c = nullptr;
+        int32_t* d_tail_a = nullptr;
+        int32_t* d_tail_e = nullptr;
+        int32_t* d_tail_c = nullptr;
+        q4::QsaSelection* d_ref = nullptr;
+        long long* d_pos = nullptr;
+        const bool ok = cudaMalloc(&d_sc, (size_t) nblk * sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&d_ids_a, (size_t) q4::kQsaTopBlocks * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_ids_e, (size_t) q4::kQsaTopBlocks * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_ids_c, (size_t) q4::kQsaTopBlocks * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_tail_a, 2 * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_tail_e, 2 * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_tail_c, 2 * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&d_ref, sizeof(q4::QsaSelection)) == cudaSuccess &&
+                        cudaMalloc(&d_pos, sizeof(long long)) == cudaSuccess;
+        check(ok, "capture: 32768-block buffers allocated");
+        if (ok) {
+            cudaMemcpy(d_sc, field.data(), (size_t) nblk * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_pos, &pos, sizeof(long long), cudaMemcpyHostToDevice);
+
+            // The reference is the recorded one-CTA selector: qsa_select_device with a card position never takes the
+            // cooperative grid, so it is the kernel a captured graph runs today.
+            cudaMemset(d_ref, 0xFF, sizeof(q4::QsaSelection));
+            q4::qsa_select_device(d_sc, nblk, pos, d_ref, &ws, q4::kQsaRatio, q4::kQsaTopBlocks, nullptr, d_pos);
+            cudaMemset(d_ids_a, 0x5A, (size_t) q4::kQsaTopBlocks * sizeof(int32_t));
+            cudaMemset(d_tail_a, 0x5A, 2 * sizeof(int32_t));
+            const bool two_ok = q4::qsa_select_device_rows_packed(d_sc, nblk, 1, -1, d_ids_a, q4::kQsaTopBlocks,
+                                                                  d_tail_a, &ws, q4::kQsaRatio, q4::kQsaTopBlocks,
+                                                                  nullptr, d_pos);
+            check(two_ok, "capture: the recorded two-pass selection runs");
+            std::vector<int32_t> ids_a((size_t) q4::kQsaTopBlocks), tail_a(2);
+            q4::QsaSelection ref;
+            cudaMemcpy(ids_a.data(), d_ids_a, (size_t) q4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(tail_a.data(), d_tail_a, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&ref, d_ref, sizeof(q4::QsaSelection), cudaMemcpyDeviceToHost);
+            bool same_1cta = cudaDeviceSynchronize() == cudaSuccess && ref.n_block == q4::kQsaTopBlocks;
+            for (int i = 0; i < q4::kQsaTopBlocks && same_1cta; ++i)
+                same_1cta = ids_a[(size_t) i] == ref.block[i];
+            same_1cta = same_1cta && tail_a[0] == (int32_t) ref.tail_first &&
+                        tail_a[1] == (int32_t) ref.tail_last;
+            check(same_1cta, "capture: 32768 blocks select the one-CTA selector's ids and tail bit for bit");
+
+            // The eager path (at null) takes the cooperative grid.  The captured path (at set) takes the two-pass
+            // grid.  Run the same input twice, once captured, and the two selections must agree.
+            cudaMemset(d_ids_e, 0x5A, (size_t) q4::kQsaTopBlocks * sizeof(int32_t));
+            cudaMemset(d_tail_e, 0x5A, 2 * sizeof(int32_t));
+            const bool eager_ok = q4::qsa_select_device_rows_packed(
+                d_sc, nblk, 1, pos, d_ids_e, q4::kQsaTopBlocks, d_tail_e, &ws, q4::kQsaRatio, q4::kQsaTopBlocks,
+                nullptr, nullptr);
+            cudaDeviceSynchronize();   // the eager arm finishes before the capture starts on its own stream
+            cudaStream_t cap = nullptr;
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            bool cap_ok = eager_ok && cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking) == cudaSuccess;
+            if (cap_ok) {
+                cap_ok = cudaStreamBeginCapture(cap, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+                if (cap_ok)
+                    cap_ok = q4::qsa_select_device_rows_packed(
+                        d_sc, nblk, 1, -1, d_ids_c, q4::kQsaTopBlocks, d_tail_c, &ws, q4::kQsaRatio,
+                        q4::kQsaTopBlocks, cap, d_pos);
+                if (cap_ok) cap_ok = cudaStreamEndCapture(cap, &g) == cudaSuccess && g != nullptr;
+                if (cap_ok) cap_ok = cudaGraphInstantiateWithFlags(&ex, g, 0) == cudaSuccess;
+                if (g) cudaGraphDestroy(g);
+                if (cap_ok) cap_ok = cudaGraphLaunch(ex, cap) == cudaSuccess;
+                if (cap_ok) cap_ok = cudaStreamSynchronize(cap) == cudaSuccess;
+                if (ex) cudaGraphExecDestroy(ex);
+                cudaStreamDestroy(cap);
+            }
+            check(cap_ok, "capture: the two-pass selection is capturable and replays");
+            std::vector<int32_t> ids_e((size_t) q4::kQsaTopBlocks), ids_c((size_t) q4::kQsaTopBlocks), tail_e(2),
+                tail_c(2);
+            cudaMemcpy(ids_e.data(), d_ids_e, (size_t) q4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(ids_c.data(), d_ids_c, (size_t) q4::kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(tail_e.data(), d_tail_e, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(tail_c.data(), d_tail_c, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            const bool same_cap = cap_ok && ids_e == ids_c && tail_e == tail_c;
+            check(same_cap, "capture: the captured selection equals the eager selection on the same scores");
+
+            cudaFree(d_sc);
+            cudaFree(d_ids_a);
+            cudaFree(d_ids_e);
+            cudaFree(d_ids_c);
+            cudaFree(d_tail_a);
+            cudaFree(d_tail_e);
+            cudaFree(d_tail_c);
+            cudaFree(d_ref);
+            cudaFree(d_pos);
+        }
+    }
+
     // ----------------------------------------------------------------------------------- kernel time
     const int time_sizes[] = {4096, 16384, 32768};
     for (int ti = 0; ti < 3; ++ti) {
@@ -721,9 +824,11 @@ int main() {
     // score kernel and a room()-wide selector, so every row but the first was read from the wrong place.  A
     // revert to that split fails here.
     {
-        std::ifstream in(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/model/qwen4.cpp", std::ios::binary);
+        // The indexer call moved to model/attend.cpp when model/qwen4.cpp was split; the stride and every
+        // blocks_room use live there now.
+        std::ifstream in(HYPER_SOURCE_DIR "/src/hyper/arch/qwen4/model/attend.cpp", std::ios::binary);
         const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        check(!src.empty(), "stride: model/qwen4.cpp is readable");
+        check(!src.empty(), "stride: model/attend.cpp is readable");
         check(src.find("qwen4::qsa_score_stride(recording_,") != std::string::npos,
               "stride: the one block stride comes from qsa_score_stride()");
         check(src.find("room(n) / (int64_t) qwen4::kQsaRatio") == std::string::npos,
@@ -798,6 +903,20 @@ int main() {
               "fmt: the packed raw keys come first, then the packed pooled keys, 72 bytes a row");
         check(!q4::qsa_cache_layout_fmt(-1, 4, q4::QsaCacheFmt::kQ4_0).valid(),
               "fmt: a negative context is refused");
+    }
+
+    // ------------------------------------------------------- the indexer cache's saved basis
+    // The rotation arm changes what a stored raw or pooled key means, so a saved conversation records the basis
+    // its run was in and a resume in another basis must not read it.  A file with no field is basis 0, the basis
+    // before the arm existed; the session header honours exactly this rule (cache/conversations.hpp).
+    {
+        check(q4::kQsaBasisPlain == 0 && q4::kQsaBasisRotated == 1,
+              "basis: unrotated is 0 and rotated is 1");
+        check(q4::qsa_basis_of(false) == q4::kQsaBasisPlain && q4::qsa_basis_of(true) == q4::kQsaBasisRotated,
+              "basis: a run writes the basis its arm is in");
+        check(std::string(q4::qsa_basis_name(q4::kQsaBasisPlain)) !=
+                  std::string(q4::qsa_basis_name(q4::kQsaBasisRotated)),
+              "basis: the two bases have distinct names for the refusal line");
     }
 
     if (g_fail) {

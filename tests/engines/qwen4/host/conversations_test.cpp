@@ -1,13 +1,15 @@
 // tests/engines/qwen4/host/conversations_test.cpp - Conversations against an engine whose state can be checked: after every
 // request the engine must hold exactly what reading the prompt from its first token gives.
 //
-//   g++ -std=c++20 src/hyper/conversations_test.cpp src/hyper/spill.cpp -o conversations_test && ./conversations_test
+//   g++ -std=c++20 tests/engines/qwen4/host/conversations_test.cpp src/hyper/arch/qwen4/cache/spill.cpp -o conversations_test && ./conversations_test
 #include "cache/conversations.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <thread>
 
 using hyper::CacheOptions;
@@ -46,11 +48,16 @@ struct Fake {
     void save_state(uint8_t* dst) const { std::memcpy(dst, &h, 8); }
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
+    // The indexer cache's basis a session file is written and read in (the real Qwen4 unit: the rotation arm).
+    int basis = 0;
+    int indexer_basis() const { return basis; }
+    int64_t loads = 0;   // load_rows() calls, so a refusal can prove no cache row was read
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
         std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);
         std::memcpy(dst + n * 8, &b[(size_t) first], (size_t) n * 8);
     }
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        ++loads;
         std::memcpy(&a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
         std::memcpy(&b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
     }
@@ -277,6 +284,71 @@ Restored restored(Chat& c, const std::vector<uint8_t>& f, size_t have = SIZE_MAX
         at += n;
         return true;
     });
+}
+
+// The text a Conversations run wrote to its log file, from its start.
+std::string logged(FILE* f) {
+    std::fflush(f);
+    std::rewind(f);
+    std::string out;
+    char buf[256];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, n);
+    return out;
+}
+
+// The indexer cache's basis travels in the session header: a rotated file is not read by a run in the other
+// basis, and a file written before the field existed (no idx_basis) is read as the pre-rotation basis 0.
+// A refused file is not corrupt - nothing of it is fetched, one line names both bases, and the prompt is read
+// again from its first token.
+void indexer_basis_session() {
+    const std::vector<int32_t> ids = text(12, 3000);
+    Chat maker(options(0));
+    maker.e.basis = 1;
+    std::vector<int32_t> read = ids;
+    maker.ask(read, 0);
+    const std::vector<uint8_t> rotated = saved(maker);   // header says basis 1
+    maker.e.basis = 0;
+    const std::vector<uint8_t> plain = saved(maker);     // header says basis 0
+
+    // basis 1 under the arm on: read whole.
+    Chat on(options(0));
+    on.e.basis = 1;
+    check(restored(on, rotated) == Restored::ok && on.e.holds(ids) && on.e.loads > 0,
+          "session: a rotated cache is read by a rotated run");
+
+    // basis 0 under the arm off: the control path is unchanged.
+    Chat off(options(0));
+    off.e.basis = 0;
+    check(restored(off, plain) == Restored::ok && off.e.holds(ids) && off.e.loads > 0,
+          "session: an unrotated cache is read by the control run");
+
+    // basis 0 under the arm on: invalidated, not one row read, one line names both bases.
+    FILE* log = std::tmpfile();
+    check(log != nullptr, "session: a log file for the basis line");
+    CacheOptions o = options(0);
+    o.log = log;
+    Chat mixed(o);
+    mixed.e.basis = 1;
+    check(restored(mixed, plain) == Restored::other, "session: an unrotated cache is refused by a rotated run");
+    check(mixed.e.loads == 0 && mixed.e.at == 0 && mixed.e.read == 0 && mixed.kept.seq().empty(),
+          "session: a refused basis reads nothing and leaves the engine as it was");
+    const std::string line = logged(log);
+    check(line.find("0 (unrotated)") != std::string::npos && line.find("1 (rotated)") != std::string::npos,
+          "session: one line names both bases");
+
+    // An older file has the six-field header and no idx_basis: it is the pre-rotation basis 0.
+    std::vector<uint8_t> legacy = plain;
+    legacy.erase(legacy.begin() + 6 * (std::ptrdiff_t) sizeof(uint64_t),
+                 legacy.begin() + 7 * (std::ptrdiff_t) sizeof(uint64_t));
+    Chat old(options(0));
+    old.e.basis = 0;
+    check(restored(old, legacy) == Restored::ok && old.e.holds(ids) && old.e.loads > 0,
+          "session: an unversioned file is basis 0 and loads under the control");
+    Chat old_on(o);
+    old_on.e.basis = 1;
+    check(restored(old_on, legacy) == Restored::other && old_on.e.loads == 0,
+          "session: and a rotated run refuses it as basis 0");
+    std::fclose(log);
 }
 
 // A session file: a conversation leaves one engine as bytes and takes another, with its checkpoints.
@@ -555,6 +627,7 @@ int main() {
         after_answer_checkpoint();
     }
     far = 0;
+    indexer_basis_session();
     session_files();
     pinned_prompt();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options

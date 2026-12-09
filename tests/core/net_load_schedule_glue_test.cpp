@@ -33,6 +33,10 @@ int main() {
     // Degenerate inputs clamp instead of producing a past or negative deadline.
     check(nl::deadline_of(10.0, -3, 0.25) == 10.0, "negative ahead clamps to now");
     check(nl::deadline_of(10.0, 2, -1.0) == 10.0, "negative layer_ms clamps to now");
+    // Each channel's class carries a prefetch cap: expert 4, KV 2, drafter 1 layers.
+    check(nl::Scheduler::cap(nl::class_of(false, false)) == 4, "the mandatory/expert channel caps at 4 layers");
+    check(nl::Scheduler::cap(nl::class_of(false, true)) == 2, "the warm/KV channel caps at 2 layers");
+    check(nl::Scheduler::cap(nl::class_of(true, true)) == 1, "the guess/drafter channel caps at 1 layer");
     std::printf(g_fail ? "net_load_schedule_glue_test: %d FAILED\n" : "net_load_schedule_glue_test: %d checks\n",
                 g_fail ? g_fail : g_checks);
     return g_fail ? 1 : 0;

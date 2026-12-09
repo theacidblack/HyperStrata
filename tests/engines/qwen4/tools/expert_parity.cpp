@@ -9,11 +9,11 @@
 // native_mmvq and MMQ.  All of them quantize their input to 8 bits, so none is exact; the test fails when one is
 // far from the reference.  A model in several files: give the file that holds the tensors to check.
 #include "experts/cpu_experts.hpp"
-#include "kernels/mmq.hpp"
+#include "kernels/mmq/mmq.hpp"
 
 #include "artifact/gguf_reader.hpp"
-#include "kernels/kernels.hpp"
-#include "kernels/native_mmvq.hpp"
+#include "kernels/misc/kernels.hpp"
+#include "kernels/native/native_mmvq.hpp"
 
 #include "ggml.h"
 

@@ -2,8 +2,8 @@
 //
 // The profile must never arm by itself, must measure only a prompt call, and must report the device time of
 // each top-level stage so that one batch can rank the stages.  This suite is host-only: no card, no model.
-// The last section reads qwen4.cpp and qwen4_profile.cpp, so the wiring cannot silently disappear while the
-// arithmetic here still passes.
+// The last section reads the split model sources (block.cpp, qwen4.cpp) and qwen4_profile.cpp, so the
+// wiring cannot silently disappear while the arithmetic here still passes.
 #include "model/qwen4_profile.hpp"
 
 #include "../lib/check.hpp"
@@ -103,15 +103,18 @@ int main() {
     check(b.stages[stage_index(Stage::Gdn)].dev_ms == 0.0 && b.ple_bytes == 0, "reset clears the counters");
 
     // 6. The wiring.  Removing the scopes, the frame or the gate must fail here as well as at the link.
+    // The model split (2026-12-09): the block forward scopes moved to model/block.cpp; the PLE scopes stay
+    // in model/qwen4.cpp.
+    const std::string trunk = read_source("model/block.cpp");
     const std::string unit = read_source("model/qwen4.cpp");
     const std::string impl = read_source("model/qwen4_profile.cpp");
-    check(!unit.empty() && !impl.empty(), "the profile sources are readable");
-    check(has(unit, "prof.add_call_rows(") && has(unit, "prof.end_call("), "the unit opens and extends a frame");
-    check(has(unit, "Stage::Gdn") && has(unit, "Stage::Attn") && has(unit, "prof.head_done(") &&
-              has(unit, "prof.tail_begin("),
+    check(!trunk.empty() && !unit.empty() && !impl.empty(), "the profile sources are readable");
+    check(has(trunk, "prof.add_call_rows(") && has(trunk, "prof.end_call("), "the unit opens and extends a frame");
+    check(has(trunk, "Stage::Gdn") && has(trunk, "Stage::Attn") && has(trunk, "prof.head_done(") &&
+              has(trunk, "prof.tail_begin("),
           "the unit scopes the branch and marks the expert gap");
     check(has(unit, "Stage::PleGather") && has(unit, "Stage::PleKernels"), "the unit scopes the PLE halves");
-    check(has(unit, "prof.set_experts(") && has(unit, "prof.add_ple("), "the unit hands the counters in");
+    check(has(trunk, "prof.set_experts(") && has(unit, "prof.add_ple("), "the unit hands the counters in");
     check(has(impl, "HYPER_QWEN4_PROFILE") && has(impl, "profile_gate("), "the implementation reads the gate");
     check(!has(impl, "on_ = true"), "the implementation never arms itself");
     check(has(impl, "wants(n)") || has(impl, "p.wants(n)"), "a scope asks the gate before it records");

@@ -360,6 +360,69 @@ int main() {
             check(same, "fused read: a null b leaves xh and h0 bit-identical and writes no inject");
         }
 
+        // ---- fused against unfused, on a fixed input, at 1 row and at 8 rows -----------------------------
+        // These two shapes are the decode window the fused read exists for.  The fused reference folds the five
+        // phases (grouped RMS, down, SiLU/inject, up, gated mean) that hc_mix_ref runs one call a time, so the two
+        // must agree.  The accumulation order is deliberately the same on both sides: the fused reference adds the
+        // four up-dot stream contributions through hc_gate_mean_add in stream order, exactly hc_mix_ref's loop, and
+        // reduces the RMS and each product's row in the same index order, so this is an identity rather than a
+        // reordering that lands inside the tolerance.  A fused read that summed the streams before scaling by 1/hc,
+        // or that reordered a row's dot, shows up here: 1e-6 is tight enough that only same-order arithmetic
+        // passes, and the folded-gamma and mean-over-four checks above pin the two rules the fold must not change.
+        {
+            const int nhc = 4, nfe = 32, nlr = 32, nflrs = nlr + nhc, nfd = nhc * nfe;
+            const float neps = 1e-6f;
+            std::vector<float> nwdown((size_t) nflrs * nfd), nwup((size_t) nfd * nlr);
+            for (size_t i = 0; i < nwdown.size(); ++i) nwdown[i] = 0.05f * std::cos(0.3f * (float) i);
+            for (size_t i = 0; i < nwup.size(); ++i) nwup[i] = 0.04f * std::sin(0.11f * (float) i);
+            std::vector<unsigned char> nbd, nbu;
+            std::vector<float> ndown, nup;
+            quantise_q8_0(nwdown, nbd, ndown);
+            quantise_q8_0(nwup, nbu, nup);
+
+            std::vector<float> ngamma((size_t) nhc * nfe);
+            for (int s = 0; s < nhc; ++s)
+                for (int i = 0; i < nfe; ++i)
+                    ngamma[s * nfe + i] = 0.9f + 0.2f * std::cos(0.5f * (float) (s * nfe + i));
+
+            // The merged down, split back into its down and inject halves: the exact five calls the fused read
+            // replaces, so the unfused side below is hc_mix_ref's own chain over the same dequantised weights.
+            std::vector<float> ndown_rank((size_t) nlr * nfd), ninject((size_t) nhc * nfd);
+            std::copy(ndown.begin(), ndown.begin() + (size_t) nlr * nfd, ndown_rank.begin());
+            std::copy(ndown.begin() + (size_t) nlr * nfd, ndown.end(), ninject.begin());
+
+            const int nrows[2] = {1, 8};
+            for (int ni = 0; ni < 2; ++ni) {
+                const int R = nrows[ni];
+                std::vector<float> nresid((size_t) R * nfd);
+                for (int t = 0; t < R; ++t)
+                    for (int s = 0; s < nhc; ++s)
+                        for (int i = 0; i < nfe; ++i)
+                            nresid[(size_t) t * nfd + s * nfe + i] =
+                                0.3f * std::sin(0.7f * (float) (s * nfe + i) + 0.2f * (float) t) + 0.1f * (i % 3);
+
+                std::vector<float> fxh((size_t) R * nfd, 0.f), fb((size_t) R * nhc, 0.f),
+                    fh0((size_t) R * nfe, 0.f);
+                q4::hc_read_fused_ref(nresid.data(), ngamma.data(), ndown.data(), nup.data(), nhc, nfe, nflrs, R,
+                                      neps, fxh.data(), fb.data(), fh0.data());
+
+                std::vector<float> uxh((size_t) R * nfd, 0.f), ub((size_t) R * nhc, 0.f),
+                    uh0((size_t) R * nfe, 0.f);
+                for (int t = 0; t < R; ++t)
+                    q4::hc_mix_ref(nresid.data() + (size_t) t * nfd, ngamma.data(), ndown_rank.data(), nup.data(),
+                                   ninject.data(), nhc, nfe, nlr, neps, uxh.data() + (size_t) t * nfd,
+                                   uh0.data() + (size_t) t * nfe, ub.data() + (size_t) t * nhc);
+
+                char nlabel[96];
+                std::snprintf(nlabel, sizeof nlabel, "fused vs unfused n=%d: xh matches to 1e-6", R);
+                check(within(fxh, uxh, 1e-6f), nlabel);
+                std::snprintf(nlabel, sizeof nlabel, "fused vs unfused n=%d: h0 matches to 1e-6 (mean over four)", R);
+                check(within(fh0, uh0, 1e-6f), nlabel);
+                std::snprintf(nlabel, sizeof nlabel, "fused vs unfused n=%d: b matches to 1e-6", R);
+                check(within(fb, ub, 1e-6f), nlabel);
+            }
+        }
+
         // ---- write-back plus the next norm, one launch a (row, stream) ----
         std::vector<float> r0((size_t) frows * fd), hb((size_t) frows * fe), cb((size_t) frows * fhc);
         for (size_t i = 0; i < r0.size(); ++i) r0[i] = 0.2f * std::cos(0.19f * (float) i);

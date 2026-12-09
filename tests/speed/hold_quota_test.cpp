@@ -5,8 +5,8 @@
 // pages were already resident, so "available" was about 5.9 GiB, and VirtualLock stopped there with
 // ERROR_WORKING_SET_QUOTA (1453).  The other 10.9 GiB stayed trimmable and decode misses hit the disk.
 //
-// This suite is host-only: no card, no model, no Engine, no Windows headers.  The last section reads
-// engine.cpp, as window_budget_test.cpp does, so the clamp cannot come back while these laws pass.
+// This suite is host-only: no card, no model, no Engine, no Windows headers.  The last section reads the
+// engine's split sources, as window_budget_test.cpp does, so the clamp cannot come back while these laws pass.
 #include "hyper/core/hold_quota.hpp"
 
 #include "../lib/check.hpp"
@@ -102,11 +102,14 @@ int main() {
     }
 
     // engine.cpp must use this rule; the old free-RAM clamp must not come back.
+    // The engine split (2026-12-09): the RAM hold is in runtime/engine/experts/residency.cpp and the
+    // working-set sizing in runtime/engine/experts/cache_size.cpp.
     {
-        const std::string cpp = read_source("runtime/engine.cpp");
-        check(has(cpp, "hyper::core::hold_working_set_min("), "engine.cpp raises the minimum by the shared rule");
-        check(has(cpp, "total_physical_memory()"), "engine.cpp hands the rule the PC's physical RAM");
-        check(!has(cpp, "const size_t free0 = ram_available();"), "engine.cpp no longer clamps the raise by free RAM");
+        const std::string cpp = read_source("runtime/engine/experts/residency.cpp");
+        const std::string cache = read_source("runtime/engine/experts/cache_size.cpp");
+        check(has(cpp, "hyper::core::hold_working_set_min("), "residency.cpp raises the minimum by the shared rule");
+        check(has(cpp, "total_physical_memory()"), "residency.cpp hands the rule the PC's physical RAM");
+        check(!has(cpp, "const size_t free0 = ram_available();"), "residency.cpp no longer clamps the raise by free RAM");
         // The owner's floor is 1 GiB: a 32 GiB PC keeps 31 GiB for the model and the rest of the process.
         check(has(cpp, "constexpr size_t kFloor = size_t(1024) << 20;"), "the RAM hold leaves 1024 MiB free");
         check(!has(cpp, "constexpr size_t kFloor = size_t(512) << 20;"), "the old 512 MiB floor is gone");
@@ -115,7 +118,7 @@ int main() {
         check(has(cpp, "if (c.value <= 0.0) continue;"), "the hold skips an expert with no use rating");
         check(has(cpp, "expert_rating((int) il, il * (size_t) n_expert_ + (size_t) e) <= 0.0"),
               "relock leaves an outsider to the mapping");
-        check(has(cpp, "if (!budgeted && c.recent <= 0.f && c.used <= 0) continue;"),
+        check(has(cache, "if (!budgeted && c.recent <= 0.f && c.used <= 0) continue;"),
               "the working set keeps no outsider");
     }
 

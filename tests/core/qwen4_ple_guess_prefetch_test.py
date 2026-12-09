@@ -32,7 +32,8 @@ def main() -> int:
     engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
     qwen4_cpp = (SRC / "model/qwen4.cpp").read_text(encoding="utf-8")
-    main_cpp = (SRC / "runtime/main.cpp").read_text(encoding="utf-8")
+    # The decode loop moved to runtime/cli/session.hpp when runtime/main.cpp was split (2026-12-09).
+    main_cpp = (SRC / "runtime/cli/session.hpp").read_text(encoding="utf-8")
 
     # The interface: an advisory hook, a no-op by default, so the other three arches are unchanged.
     s.check("virtual void prefetch_guess(int32_t token, int32_t prev1, int32_t prev2)" in engine_hpp,

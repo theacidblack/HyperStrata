@@ -201,6 +201,119 @@ int main() {
 
     cudaStreamDestroy(stream);
 
+    // ---- the fused read's own phases, on the card, at 1 row and at 8 rows --------------------------------------
+    // hc_read_fused runs the grouped norm, the down GEMV, the epilogues, the up GEMV folded into the gated mean
+    // and h0's Q8_1 image in three launches.  The two Q8_0 GEMVs are the engine's lin() arithmetic, which this
+    // test does not link; tests/core/qwen4_hc_math_test.cpp holds the whole read to the chain through the
+    // header's host twin.  What needs a card is the part unique to this launch: its xh must be hc_norm_q8's bytes
+    // (the same 256-thread tree), and with zero Q8_0 weights every gate is sigmoid(0) = 0.5, so h0 must be the
+    // MEAN of the four streams (0.5 * xh), not their sum -- and the Q8_1 image the up kernel writes must decode
+    // back to that same h0.
+    {
+        const int fhc = 4, fe = 2048, flr = 256, flrs = flr + fhc, fd = fhc * fe;
+        const float feps = 1e-6f;
+        const std::size_t q8_blk = 36;
+        const std::size_t q_h0 = (std::size_t) fe / 32 * q8_blk;
+        const std::size_t q_xh = (std::size_t) fd / 32 * q8_blk;
+        const std::size_t down_bytes = (std::size_t) flrs * (fd / 32) * 34;
+        const std::size_t up_bytes = (std::size_t) fd * (flr / 32) * 34;
+
+        const int sizes[2] = {1, 8};
+        for (int si = 0; si < 2; ++si) {
+            const int R = sizes[si];
+            const std::size_t n_act = (std::size_t) R * fd;
+            const std::size_t n_h0 = (std::size_t) R * fe;
+
+            std::vector<float> resid(n_act), gamma(fd);
+            for (std::size_t i = 0; i < n_act; ++i) resid[i] = value_at((int) i, 1.f, 0.2f);
+            for (int i = 0; i < fd; ++i) gamma[i] = 1.f + 0.25f * std::sin(0.05f * (float) i);
+
+            float *x_d = nullptr, *g_d = nullptr, *xh_f_d = nullptr, *lo_f_d = nullptr, *b_f_d = nullptr,
+                *h0_f_d = nullptr, *xh_c_d = nullptr;
+            unsigned char *qh0_f_d = nullptr, *qx_c_d = nullptr, *down_d = nullptr, *up_d = nullptr;
+            cudaMalloc(&x_d, n_act * sizeof(float));
+            cudaMalloc(&g_d, fd * sizeof(float));
+            cudaMalloc(&xh_f_d, n_act * sizeof(float));
+            cudaMalloc(&lo_f_d, (std::size_t) R * flr * sizeof(float));
+            cudaMalloc(&b_f_d, (std::size_t) R * fhc * sizeof(float));
+            cudaMalloc(&h0_f_d, n_h0 * sizeof(float));
+            cudaMalloc(&xh_c_d, n_act * sizeof(float));
+            cudaMalloc(&qh0_f_d, (std::size_t) R * q_h0);
+            cudaMalloc(&qx_c_d, (std::size_t) R * q_xh);
+            cudaMalloc(&down_d, down_bytes);
+            cudaMalloc(&up_d, up_bytes);
+            CUDA_TRY("fused-vs-chain cudaMalloc");
+
+            cudaMemcpyAsync(x_d, resid.data(), n_act * sizeof(float), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(g_d, gamma.data(), fd * sizeof(float), cudaMemcpyHostToDevice, stream);
+            // Zero Q8_0 bytes: every block's fp16 scale is 0, so every dot is 0 and every gate is sigmoid(0) = 0.5.
+            cudaMemsetAsync(down_d, 0, down_bytes, stream);
+            cudaMemsetAsync(up_d, 0, up_bytes, stream);
+
+            // The chain's own norm, which hc_read_fused must reproduce bit for bit.
+            q4::hc_norm_q8(x_d, g_d, xh_c_d, qx_c_d, fhc, fe, R, feps, stream);
+            // The fused read under test.
+            q4::hc_read_fused(x_d, g_d, down_d, up_d, xh_f_d, lo_f_d, b_f_d, h0_f_d, qh0_f_d, fhc, fe, flrs, R,
+                              feps, stream);
+            CUDA_TRY("hc_read_fused launches");
+
+            std::vector<float> xh_f(n_act), xh_c(n_act), h0_f(n_h0);
+            std::vector<unsigned char> qh0_f((std::size_t) R * q_h0);
+            cudaMemcpyAsync(xh_f.data(), xh_f_d, n_act * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(xh_c.data(), xh_c_d, n_act * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(h0_f.data(), h0_f_d, n_h0 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(qh0_f.data(), qh0_f_d, qh0_f.size(), cudaMemcpyDeviceToHost, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                std::printf("FAIL: rows=%d fused-vs-chain: %s\n", R, cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
+            char label[160];
+            std::snprintf(label, sizeof(label), "rows=%d hc_read_fused: xh is hc_norm_q8's bytes", R);
+            check(same_bytes(xh_c.data(), xh_f.data(), n_act * sizeof(float)), label);
+
+            // Zero up weights: every gate is 0.5, so h0 = (1/4) * sum_s 0.5 * xh[s].  A sum instead of a mean
+            // would double it, and a collapse to stream 0 would miss the other three.
+            float mean_err = 0.f, mean_peak = 0.f;
+            for (int t = 0; t < R; ++t)
+                for (int i = 0; i < fe; ++i) {
+                    float sum = 0.f;
+                    for (int s = 0; s < fhc; ++s) sum += xh_f[(std::size_t) t * fd + s * fe + i];
+                    const float want = 0.125f * sum;   // (1/4) * sigmoid(0) = 0.125, over the four streams
+                    mean_err = std::fmax(mean_err, std::fabs(h0_f[(std::size_t) t * fe + i] - want));
+                    mean_peak = std::fmax(mean_peak, std::fabs(want));
+                }
+            std::snprintf(label, sizeof(label),
+                          "rows=%d hc_read_fused: zero gates give the mean over four (not the sum)", R);
+            check(mean_err <= 1e-6f * (1.f + mean_peak), label);
+
+            // The image is the warp quantizer applied to the h0 the same launch wrote, so decoding it through the
+            // header's twin must give h0 back to within that block's own step.
+            std::vector<float> h0_dec(n_h0, 0.f);
+            q4::hc_q8_1_decode_ref(qh0_f.data(), (int) n_h0, h0_dec.data());
+            float img_err = 0.f, img_peak = 0.f;
+            for (std::size_t i = 0; i < n_h0; ++i) {
+                img_err = std::fmax(img_err, std::fabs(h0_dec[i] - h0_f[i]));
+                img_peak = std::fmax(img_peak, std::fabs(h0_f[i]));
+            }
+            std::snprintf(label, sizeof(label),
+                          "rows=%d hc_read_fused: the h0 image decodes to the h0 it wrote", R);
+            check(img_err <= 0.01f * (1.f + img_peak), label);
+
+            cudaFree(x_d);
+            cudaFree(g_d);
+            cudaFree(xh_f_d);
+            cudaFree(lo_f_d);
+            cudaFree(b_f_d);
+            cudaFree(h0_f_d);
+            cudaFree(xh_c_d);
+            cudaFree(qh0_f_d);
+            cudaFree(qx_c_d);
+            cudaFree(down_d);
+            cudaFree(up_d);
+            CUDA_TRY("fused-vs-chain cudaFree");
+        }
+    }
+
     // The prefill shape: many rows, each group a 256-channel block.  This is the case the ownership defect broke:
     // the kernel used to quantize from its group's base to the end of the row, so a block read channels that
     // another block had not written.  On this shape the wrong writes land after the owner's, so the image differs.

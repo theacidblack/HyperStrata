@@ -98,9 +98,14 @@ int main() {
 
     // The wiring the helpers alone cannot see: the PLE flag reaches the replay rule, the dead GDN
     // scratch is gone, and all three dense attention arms pass the per-call row chunk.
-    const std::string qwen4 = read_source("model/qwen4.cpp");
-    check_has(qwen4, "qwen4::hc_read_fused_q8(n)", "the read's fused arm asks the header's row rule");
-    check_lacks(qwen4, "n <= qwen4::kHcFastRows", "the fused arm takes no hardcoded row bound");
+    // The model split (2026-12-09): the block forward is model/block.cpp, the attention arms are
+    // model/attend.cpp and load_layer() is model/loader.cpp.
+    const std::string block = read_source("model/block.cpp");
+    const std::string attend = read_source("model/attend.cpp");
+    const std::string loader = read_source("model/loader.cpp");
+    check_has(block, "qwen4::hc_read_fused_q8(n)", "the read's fused arm asks the header's row rule");
+    check_has(block, "qwen4::hc_read_fused_enabled()", "the fused read is behind HYPER_QWEN4_HC_FUSED");
+    check_lacks(block, "n <= qwen4::kHcFastRows", "the fused arm takes no hardcoded row bound");
     // The blocker, pinned where it lives: a prompt product's MMQ branch quantizes its own activation and
     // returns before the caller's Q8_1 image is consulted, so that image is unread at 1024 rows.
     const std::string engine = read_source("runtime/engine.cpp");
@@ -108,10 +113,10 @@ int main() {
     const std::string::size_type xq_at = engine.find("if (!xq)");
     check(mmq_at != std::string::npos && xq_at != std::string::npos && mmq_at < xq_at,
           "lin(): the MMQ branch precedes the caller's Q8_1 image, so a prompt chunk never reads it");
-    check_has(qwen4, "layer_replays(B.gdn, il, qsa_mode_, ple_on_)",
+    check_has(loader, "layer_replays(B.gdn, il, qsa_mode_, ple_on_)",
               "load_layer hands the PLE flag to the replay rule");
-    check_lacks(qwen4, "gdn_scratch_", "the dead GDN scratch is deleted");
-    check_eq(count_of(qwen4, "std::min(chunk_, qwen4::dense_row_chunk("), 3,
+    check_lacks(block, "gdn_scratch_", "the dead GDN scratch is deleted");
+    check_eq(count_of(attend, "std::min(chunk_, qwen4::dense_row_chunk("), 3,
              "the three dense attention arms pass the per-call row chunk");
 
     return hyper::test::report("qwen4_prefill_rules_test");

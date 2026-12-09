@@ -64,7 +64,6 @@ hyper::DevRequest sample() {
     r.route_ms = 5.5;
     r.ple_pages = 8;
     r.ple_mib = 12.5;
-    r.ple_ms = 100.0;
     r.ple_hit = 80.0;
     r.batch_cached = 40;
     r.batch_staged = 60;
@@ -125,7 +124,7 @@ int main() {
         "DEV req=3 pos=1234 ctx=131072 asked=700 reused=200 read=500 prompt_ms=123.4 pp=2000.0 "
         "gen=64 dec_ms=640.0 tg=100.0 finish=stop drafts_ok=12 drafts_n=20 ngram_ok=7 ngram_n=9 "
         "ngram_steps=4 gpu=1000 cpu=200 total=1200 swaps=5 tail=3 cache_experts=48 cache_gib=3.50 "
-        "cpu_ms=12.3 route_ms=5.5 ple_pages=8 ple_mib=12.50 ple_ms=100.0 ple_hit=80 "
+        "cpu_ms=12.3 route_ms=5.5 ple_pages=8 ple_mib=12.50 ple_hit=80 "
         "batch_cached=40 batch_staged=60 arch=qwen4exp kv_fmt=q4_0 kv_rot=1 idx_fmt=q8_0 "
         "mtp_depth=3 window=8 batch=1024 tail_skip=2 ttft_ms=45.6 answer_ms=800.0 draft_ms=30.0 "
         "accept0=1 accept1=2 accept2=3 accept3=4 accept4=5 accept5=6 accept6=7 accept7=8 accept8=9 "
@@ -167,7 +166,6 @@ int main() {
     run.cpu = 400;
     run.ple_pages = 16;
     run.ple_mib = 25.0;
-    run.ple_ms = 2000.0;
     run.max_pos = 1300;
     run.arch = "qwen4exp";
     run.kv_fmt = "q4_0";
@@ -189,7 +187,7 @@ int main() {
     const std::string want_run =
         "DEV run requests=2 asked=1400 reused=200 read=1200 read_ms=246.8 gen=128 dec_ms=1280.0 "
         "token_weighted_tg=100.0 drafts_ok=24 drafts_n=40 ngram_ok=14 ngram_n=18 gpu=2000 cpu=400 "
-        "ple_pages=16 ple_mib=25.00 ple_ms=2000.0 max_pos=1300 arch=qwen4exp kv_fmt=q4_0 kv_rot=1 "
+        "ple_pages=16 ple_mib=25.00 max_pos=1300 arch=qwen4exp kv_fmt=q4_0 kv_rot=1 "
         "idx_fmt=q8_0 mtp_depth=3 window=8 batch=1024 tail_skip=2 answer_ms=1600.0 draft_ms=60.0 "
         "ttft_med=45.0 accept0=2 accept1=4 accept2=6 accept3=8 accept4=10 accept5=12 accept6=14 "
         "accept7=16 accept8=18 accept_hist_total=90 verify_rows=80 kv_rows=1126 kv_reused=400 "

@@ -31,7 +31,18 @@ $compiled = @(
     "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
     "hold_quota_test", "qwen4_profile_test", "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test",
     "qwen4_shexp_test", "cpu_pin_list_test", "workers_pipeline_test", "qwen4_replay_test",
-    "qwen4_block_batch_test", "stage_plan_test", "dev_log_test", "dev_env_test", "halves_policy_test", "dev_steps_test", "qwen4_prefill_rules_test", "read_policy_test", "cache_policy_test", "env_policy_test", "net_load_classes_test", "net_load_report_test", "heat_map_test", "expert_tiers_test", "kv_page_table_test", "kv_arena_test", "net_load_schedule_test", "qwen4_moe_count_parity_test"
+    "qwen4_activation_matrix_test", "qwen4_layer_complete_test", "qwen4_dense_chunk_test", "disk_page_io_test",
+    "probe_test",
+    "qwen4_raw_store_test",
+    "autotune_test",
+    "fit_test",
+    "disk_tier_test",
+    "balancer_test",
+    "arbiter_test",
+    "traffic_test",
+    "kv_park_store_test",
+    "qwen4_idx_tier_test",
+    "qwen4_block_batch_test", "stage_plan_test", "dev_log_test", "dev_env_test", "halves_policy_test", "dev_steps_test", "qwen4_prefill_rules_test", "read_policy_test", "cache_policy_test", "env_policy_test", "net_load_classes_test", "net_load_report_test", "heat_map_test", "expert_tiers_test", "kv_page_table_test", "kv_prefix_test", "kv_lru_test", "kv_draft_ring_test", "kv_arena_test", "net_load_schedule_test", "qwen4_moe_count_parity_test", "activation_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

@@ -64,7 +64,9 @@ is not built and is not part of the suite. The shared lanes keep their own realm
 | `core/qwen4_qsa_score_test.cpp` | Qwen4's indexer score kernel equals the rule's 128-thread tree sum bit for bit and pads past-complete blocks with -INFINITY (needs a card, skips 77) |
 | `core/qwen4_window_halves_test.py` | a Qwen4 window goes through the layers together, never in halves: the unit refuses `window_halves()`, the engine asks it before picking a way, and the other three units keep the default |
 | `core/qwen4_router_ahead_test.py` | `HYPER_QWEN4_ROUTER_AHEAD` is refused at load by name: layer L's router input is built after L's own attention, so no layer can be scored a step early without changing the routing; the in-order fence and the one scores buffer are unchanged |
+| `core/qwen4_tail_fuse_test.py` | Qwen4's layer tail fuses its write-back and the next block's grouped norm into one `hc_combine_norm_q8` launch, the head consumes the fused xh/q8 image, and `HYPER_QWEN4_TAIL_FUSE=0` restores the pair; the fused-equals-unfused bit law at 1 and 8 rows is `qwen4_hc_fused_test.cu` |
 | `core/qwen4_idx_fmt_test.py` | the QSA indexer cache storage is selectable and q4_0 by default: the format-aware layout, the three widths, the unit-owned knob and the flag, and the other three units not knowing it |
+| `core/qwen4_qsa_rotate_test.py` | the QSA indexer rotates each raw key before its quantiser, un-rotates the pooled mean before the norm, rotates the pooled key after the RoPE and rotates the query once before the score loop, through the one shared Hadamard; `HYPER_QWEN4_IDX_ROTATE=0` is the no-transform control |
 | `core/qwen4_kv_rotate_test.py` | Qwen4 stores K, V and Q in the Hadamard basis when `--kv-rotate` is on: K in the fused `head_norm_rope`, V in the fused store, the gate un-rotating the output, and the other arches keeping their own wiring |
 | `core/qwen4_ple_prefetch_test.py` | the sampled token's PLE rows are queued before the block's guesses through `Engine::prefetch_token()`, the rest of the verify window through `Engine::prefetch_window()` in `ple_apply()`'s order (a lookup window too), Qwen4 answers both with the table's async pool, and the other three units keep the no-op default |
 | `core/qwen4_replay_test.cpp` | which Qwen4 layers have their launches recorded and replayed - GDN and (now) attention, never block 1, never the host-selecting QSA modes - and that the rule is wired to `Layer::fixed` with an attention recording banded by `room()` |
@@ -83,6 +85,9 @@ is not built and is not part of the suite. The shared lanes keep their own realm
 | `cuda/stage_dma_test.cu` | the same plan through real pinned-to-card copies: a kept round copies nothing, a call's copies stay inside the chunk, and every staged byte is the expert's own gate, up and down (needs a card, skips 77) |
 | `compiled/gpu_lane_test` | the lane table's own laws (`tests/core/gpu_lane_test.cpp`) |
 | `compiled/cuda_arch_test` | SASS and PTX compatibility across lanes |
+| `compiled/qwen4_activation_matrix_test` | the conduction activation wiring: one push a pass, one loop line, the `HYPER_QWEN4_ACTIVATION=0` control arm, and depth seeding on the next request (no card) |
+| `compiled/qwen4_layer_complete_test` | the `HYPER_EXPERT_LAYER_COMPLETE` arm admits whole layers only, spare stays below one layer, and shrink never drops a whole layer (no card) |
+| `compiled/qwen4_dense_chunk_test` | the dense attention score budget yields 512-row chunks, a 1024-row call is 2 launches not 128, and a forced max-context span stays inside the buffer (no card) |
 
 About 30,000 assertions run in under four seconds.
 

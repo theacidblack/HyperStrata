@@ -73,12 +73,14 @@ int main() {
     // The wiring, which the predicate cannot see: load_layer() must set the flag from the rule, and an attention
     // layer's recording must be banded by room_key() so a recording never replays outside the size it was made
     // for.
-    const std::string qwen4 = read_source("model/qwen4.cpp");
-    check_has(qwen4, "L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_, ple_on_);",
+    // The model split (2026-12-09): load_layer() is model/loader.cpp, head_key() is model/block.cpp.
+    const std::string loader = read_source("model/loader.cpp");
+    const std::string block = read_source("model/block.cpp");
+    check_has(loader, "L.fixed = replay_on && qwen4::layer_replays(B.gdn, il, qsa_mode_, ple_on_);",
               "load_layer sets Layer::fixed from the replay rule, with the PLE flag");
-    check_lacks(qwen4, "L.fixed = B.gdn && il != 1;", "the eager-attention expression is gone");
-    check_has(qwen4, "int Qwen4::head_key(int il, int n) const", "Qwen4 overrides head_key()");
-    check_has(qwen4, "blocks_[(size_t) il].gdn ? 0 : room_key(n)",
+    check_lacks(loader, "L.fixed = B.gdn && il != 1;", "the eager-attention expression is gone");
+    check_has(block, "int Qwen4::head_key(int il, int n) const", "Qwen4 overrides head_key()");
+    check_has(block, "blocks_[(size_t) il].gdn ? 0 : room_key(n)",
               "an attention layer's recording is numbered by its room() band");
 
     return hyper::test::report("qwen4_replay_test");

@@ -106,6 +106,48 @@ std::string shape_of(const fs::path& dir, const std::vector<fixture::Kv>& kv, hy
     return {};
 }
 
+/// The reference shape, read through the same path, for the estimate tests.
+hyper::Qwen4Shape reference_shape(const fs::path& dir) {
+    hyper::Qwen4Shape s;
+    const std::string err = shape_of(dir, qwen4_keys(), s);
+    if (!err.empty()) std::fprintf(stderr, "  estimate shape: %s\n", err.c_str());
+    return s;
+}
+
+/// Writes `ts` as a whole single-shard model and estimates it through the reader, exactly as the loader will.
+hyper::qwen4::ResidentEstimate estimate_of(const fs::path& dir, const std::vector<fixture::Tensor>& ts,
+                                          const hyper::Qwen4Shape& s, int64_t context) {
+    static int n = 0;
+    const fs::path p = dir / ("est" + std::to_string(n++) + ".gguf");
+    fixture::write(p, {}, ts);
+    const hyper::GgufModel model({p.string()});
+    return hyper::qwen4::estimate_resident(model, s, context);
+}
+
+/// Token embedding, output head, one routed expert stack and the PLE table: mapped, resident, streamed, streamed.
+/// The token table is the one tensor load.cpp reads through the file's mapping (tok_embd_ = gg_->data(*te)).
+std::vector<fixture::Tensor> estimate_tensors(int width) {
+    fixture::Tensor emb;
+    emb.name = "token_embd.weight";
+    emb.shape = {(uint64_t) width, 8};
+    emb.type = 0;   // F32
+    fixture::Tensor out;
+    out.name = "output.weight";
+    out.shape = {8, (uint64_t) width};
+    out.type = 0;
+    fixture::Tensor exps;
+    exps.name = "blk.0.ffn_gate_exps.weight";
+    exps.shape = {32, 2, 2};
+    exps.type = 0;
+    fixture::Tensor ple;
+    ple.name = "per_layer_token_embd.weight";
+    ple.shape = {32, 2};
+    ple.type = 0;
+    return {emb, out, exps, ple};
+}
+
+constexpr uint64_t kMib = 1024ull * 1024ull;
+
 }  // namespace
 
 int main() {
@@ -312,6 +354,98 @@ int main() {
         const std::string err = shape_of(d.path, kv, s);
         check(has(err, "attention.key_length") && has(err, "128"),
               "key_length 128 is refused, naming key and value");
+    }
+    // The resident estimate: one line at load, and a named refusal only when the file cannot fit the card.
+    {
+        // What each class of tensor is, named from the loader's own shapes.  A joined gate|up stack is the form
+        // the loader prefers; without its own rule the whole expert payload counted as resident.
+        check(!hyper::qwen4::resident_tensor("blk.3.ffn_gate_up_exps.weight"),
+              "the joined gate|up expert stack the loader prefers is not resident");
+        check(!hyper::qwen4::resident_tensor("blk.3.ffn_gate_exps.weight"),
+              "a separate gate expert stack is not resident");
+        check(!hyper::qwen4::resident_tensor("token_embd.weight"),
+              "the token table is mapped from the file, not uploaded, so it is not resident");
+        check(hyper::qwen4::mapped_tensor("token_embd.weight") && !hyper::qwen4::mapped_tensor("output.weight"),
+              "the token table is mapped; the head is not");
+        check(hyper::qwen4::resident_tensor("output.weight"),
+              "the output head is uploaded and is resident");
+
+        const hyper::Qwen4Shape s = reference_shape(d.path);
+        const std::vector<fixture::Tensor> ts = estimate_tensors(2048);
+        const hyper::qwen4::ResidentEstimate e = estimate_of(d.path, ts, s, 131072);
+        check(e.file_bytes > 0 && e.total_bytes > 0, "the estimate reads the file and the tensor bytes");
+        // The expert stack and the PLE table are streamed and the token table is mapped; only the head is resident.
+        uint64_t streamed = 0;
+        uint64_t emb_bytes = 0;
+        for (const auto& t : ts) {
+            hyper::TensorInfo info;
+            info.shape = t.shape;
+            info.type = t.type;
+            const uint64_t payload = hyper::tensor_payload_bytes(info);
+            if (t.name == "token_embd.weight") emb_bytes = payload;
+            if (hyper::qwen4::resident_tensor(t.name) || hyper::qwen4::mapped_tensor(t.name)) continue;
+            streamed += payload;
+        }
+        check(e.resident_bytes + e.mapped_bytes + streamed == e.total_bytes,
+              "resident + mapped + streamed accounts for every tensor byte");
+        check(emb_bytes > 0 && e.mapped_bytes == emb_bytes,
+              "the token table's payload is the mapped term");
+        check(e.resident_bytes < e.total_bytes, "a routed expert stack and the PLE table are not resident");
+        // KV q4_0 at the reference shape is 7,326 B a token: 576 + 90 bytes a token over 11 attention blocks.
+        check(e.kv_bytes == 7326ull * 131072ull, "KV is q4_0: 7,326 B a token over 131,072 tokens");
+        check(e.scratch_bytes > 0 && e.required_bytes() == e.resident_bytes + e.kv_bytes + e.scratch_bytes,
+              "the required VRAM is weights + KV + scratch");
+        check(e.mapped_bytes > 0 &&
+                  e.required_bytes() < e.resident_bytes + e.mapped_bytes + e.kv_bytes + e.scratch_bytes,
+              "the required VRAM still excludes the mapped term");
+        const std::string line = hyper::qwen4::estimate_line(e);
+        check(has(line, "hyper: qwen4exp: resident estimate: ") && has(line, " MiB weights + ") &&
+                  has(line, " MiB KV + ") && has(line, " MiB scratch = ") && has(line, " MiB (") &&
+                  has(line, " MiB mapped from file); file ") && has(line, " MiB"),
+              "the load line has the expected shape and the mapped term: " + line);
+        // A 24 GB card loads a file this small: the refusal is not a property of the file alone.
+        const hyper::qwen4::ResidentFit big =
+            hyper::qwen4::check_resident_fit(e, 24ull * 1024 * kMib, 1024 * kMib);
+        check(!big.refuse, "a 24 GB card does not refuse a file that fits");
+        // A card with no room refuses by name, naming the shortfall and a flag that would allow it.
+        const hyper::qwen4::ResidentFit tiny = hyper::qwen4::check_resident_fit(e, 0, 0);
+        check(tiny.refuse && tiny.shortfall_bytes == e.required_bytes(),
+              "a card with no room refuses, and the shortfall is the whole requirement");
+        check(has(tiny.message, "--allow-oversize") && has(tiny.message, "--vram-reserve-mib 0") &&
+                  has(tiny.message, "short") && has(tiny.message, "MiB"),
+              "the refusal names --allow-oversize, excludes --vram-reserve-mib 0, and gives MiB: " + tiny.message);
+        check(has(tiny.message, std::to_string(hyper::qwen4::estimate_mib_ceil(tiny.shortfall_bytes)).c_str()),
+              "the refusal prints the shortfall in MiB");
+        // The estimate is monotone in file size: a wider embedding is a larger estimate on every term.
+        const hyper::qwen4::ResidentEstimate wider = estimate_of(d.path, estimate_tensors(4096), s, 131072);
+        check(wider.file_bytes > e.file_bytes && wider.total_bytes > e.total_bytes &&
+                  wider.resident_bytes > e.resident_bytes && wider.required_bytes() > e.required_bytes(),
+              "the estimate rises with the file size");
+        // T153: a BF16 set.  A BF16 dense weight is resident and read by the host gemv path; a BF16 expert stack is
+        // host-side (the grouped expert MMQ row has no BF16 case), so it is named and kept out of the card need.
+        std::vector<hyper::qwen4::TensorBytes> bf16;
+        bf16.push_back({"output.weight", 8ull * 2048ull * 2ull, 30});
+        bf16.push_back({"blk.0.ffn_gate_exps.weight", 111ull * 1024ull * 1024ull, 30});
+        bf16.push_back({"per_layer_token_embd.weight", 10ull * 1024ull * 1024ull, 30});
+        const hyper::qwen4::ResidentEstimate be =
+            hyper::qwen4::estimate_resident(bf16, s, 4096, 200ull * 1024ull * 1024ull);
+        check(be.bf16_bytes == 8ull * 2048ull * 2ull, "a BF16 dense weight is counted in the BF16 term");
+        check(be.bf16_expert_bytes == 111ull * 1024ull * 1024ull,
+              "a BF16 expert stack is counted host-side, not card-resident");
+        check(be.required_bytes() == be.resident_bytes + be.kv_bytes + be.scratch_bytes &&
+                  be.resident_bytes == be.bf16_bytes,
+              "the BF16 expert stack and the PLE table are excluded from the resident VRAM requirement");
+        check(be.refusal.empty() && has(hyper::qwen4::estimate_line(be), "BF16") &&
+                  has(hyper::qwen4::estimate_line(be), "host-side"),
+              "a BF16 set estimates cleanly and the line names the host path: " + hyper::qwen4::estimate_line(be));
+        // A type with no readable row geometry is a named refusal, not a silent zero byte.
+        std::vector<hyper::qwen4::TensorBytes> bad;
+        bad.push_back({"blk.0.ffn_down_exps.weight", 0, 15});
+        const hyper::qwen4::ResidentEstimate br =
+            hyper::qwen4::estimate_resident(bad, s, 4096, 4096);
+        check(!br.refusal.empty() && has(br.refusal, "hyper: qwen4: tensor blk.0.ffn_down_exps.weight") &&
+                  has(br.refusal, "zero bytes"),
+              "a tensor with no readable row geometry is refused by name, not counted as zero: " + br.refusal);
     }
     std::printf(g_fail ? "qwen4_geometry_test: %d FAILED\n" : "qwen4_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -117,7 +117,7 @@ int main() {
         check_has(line, "classes=1", "a zero-byte class still counts");
 
         const std::string detail = Report().detail(t);
-        check_has(detail, "vram dense bytes=0 ", "a zero-byte class still prints its detail row");
+        check_has(detail, "dense vram 0/0MiB ", "a zero-byte class still prints its detail row");
     }
 
     return hyper::test::report("net_load_census_test");

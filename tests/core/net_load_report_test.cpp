@@ -39,16 +39,22 @@ Class make(ClassId id, Tier tier, unsigned long long mib, unsigned long long flo
 }
 
 // A Dense 1922 MiB in Vram with an 8192 MiB cap, a RoutedExpert 1024 MiB in Ram,
-// and a PinnedHost 512 MiB in Ram with no cap on that tier.
+// and a PinnedHost 512 MiB in Ram with no cap on that tier.  Dense and RoutedExpert
+// carry counters so the detail line and counters() have something to sum.
 Table sample() {
     Table t;
     t.entries[0] = make(ClassId::Dense, Tier::Vram, 1922, 1024, 8192);
     t.entries[0].stats.hits = 3;
+    t.entries[0].stats.copy_ms = 4.5;
+    t.entries[0].stats.saved_ms = 12.0;
+    t.entries[0].pinned_bytes = 8 * kMib;
     t.entries[0].in_use = true;
     t.entries[1] = make(ClassId::RoutedExpert, Tier::Ram, 1024, 512, 0);
     t.entries[1].stats.misses = 7;
+    t.entries[1].pinned_bytes = 2 * kMib;
     t.entries[1].reclaimable = true;
     t.entries[2] = make(ClassId::PinnedHost, Tier::Ram, 512, 0, 0);
+    t.entries[2].pinned_bytes = 512 * kMib;
     t.n = 3;
     return t;
 }
@@ -66,10 +72,6 @@ std::vector<std::string> lines(const std::string& text) {
     }
     out.push_back(cur);
     return out;
-}
-
-bool starts_with(const std::string& s, const std::string& p) {
-    return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
 }
 
 // The whole line is pinned, not just the fields the task names: a reordering, a
@@ -101,12 +103,15 @@ void test_detail_order() {
     check_eq(static_cast<long long>(ls.size()), 5, "detail line count");
 
     // The Vram class prints before both Ram classes; the two Ram classes print in
-    // class_name() order.
+    // class_name() order.  The tier is the second field on each detail line.
     const std::string vram_tag = hyper::net_load::tier_name(Tier::Vram);
     const std::string ram_tag = hyper::net_load::tier_name(Tier::Ram);
-    check(starts_with(ls[1], vram_tag + " "), "detail first class is the vram tier");
-    check(starts_with(ls[2], ram_tag + " "), "detail second class is the ram tier");
-    check(starts_with(ls[3], ram_tag + " "), "detail third class is the ram tier");
+    check(ls[1].find(std::string(" ") + vram_tag + " ") != std::string::npos,
+          "detail first class is the vram tier");
+    check(ls[2].find(std::string(" ") + ram_tag + " ") != std::string::npos,
+          "detail second class is the ram tier");
+    check(ls[3].find(std::string(" ") + ram_tag + " ") != std::string::npos,
+          "detail third class is the ram tier");
 
     const std::string a = hyper::net_load::class_name(ClassId::RoutedExpert);
     const std::string b = hyper::net_load::class_name(ClassId::PinnedHost);
@@ -116,12 +121,42 @@ void test_detail_order() {
     check(ls[2].find(first_name) != std::string::npos, "detail ram order: lower name first");
     check(ls[3].find(second_name) != std::string::npos, "detail ram order: higher name second");
 
-    // A class line is exact field by field.
+    // A class line is exact field by field: name tier used/total MiB then the
+    // counters, whole milliseconds and floored MiB.
     check_text(ls[1],
-               vram_tag + " " + hyper::net_load::class_name(ClassId::Dense) +
-                   " bytes=1922 floor=1024 cap=8192 hits=3 misses=0 evictions=0 preloads=0"
-                   " inuse=1 reclaim=0",
+               hyper::net_load::class_name(ClassId::Dense) + " " + vram_tag +
+                   " 1922/8192MiB hits=3 misses=0 copy_ms=4 saved_ms=12 pinned=8MiB",
                "detail class line is exact");
+}
+
+// Every field the task names is present on a class with nonzero counters.
+void test_detail_counters_fields() {
+    const Report r;
+    const Table t = sample();
+    const std::vector<std::string> ls = lines(r.detail(t));
+    const std::string& dense = ls[1];
+    check_has(dense, "dense", "detail field: name");
+    check_has(dense, "vram", "detail field: tier");
+    check_has(dense, "1922/8192MiB", "detail field: used/total");
+    check_has(dense, "hits=3", "detail field: hits");
+    check_has(dense, "misses=0", "detail field: misses");
+    check_has(dense, "copy_ms=4", "detail field: copy_ms");
+    check_has(dense, "saved_ms=12", "detail field: saved_ms");
+    check_has(dense, "pinned=8MiB", "detail field: pinned");
+}
+
+// counters() is the sum over the rows and nothing else; the totals line and
+// line() keep their existing text.
+void test_counters_sums() {
+    const Report r;
+    const Table t = sample();
+    // hits 3+0+0, misses 0+7+0, copy 4.5+0+0, saved 12+0+0, pinned 8+2+512 MiB.
+    check_text(r.counters(t),
+               "NETLOAD counters hits=3 misses=7 copy_ms=4 saved_ms=12 pinned=522MiB",
+               "counters is the per-class sum");
+    check_text(r.line(t),
+               "NETLOAD vram=1922/8192MiB ram=1536/0MiB nvme=0/0MiB classes=3 pinned=512MiB",
+               "line is unchanged by counters");
 }
 
 void test_mib_floors() {
@@ -131,7 +166,7 @@ void test_mib_floors() {
     t.entries[0].bytes = kMib + kMib / 2;  // 1.5 MiB
     t.n = 1;
     const std::string text = r.detail(t);
-    check_has(text, "bytes=1 floor=0", "bytes floor to MiB");
+    check_has(text, "dense vram 1/0MiB", "bytes floor to MiB");
     check_has(r.line(t), "vram=1/0MiB", "line bytes floor to MiB");
 }
 
@@ -142,6 +177,9 @@ void test_empty_table() {
                "empty detail is header plus totals");
     check_text(r.line(t), "NETLOAD vram=0/0MiB ram=0/0MiB nvme=0/0MiB classes=0 pinned=0MiB",
                "empty line");
+    check_text(r.counters(t),
+               "NETLOAD counters hits=0 misses=0 copy_ms=0 saved_ms=0 pinned=0MiB",
+               "empty counters");
 }
 
 }  // namespace
@@ -149,6 +187,8 @@ void test_empty_table() {
 int main() {
     test_line_shape();
     test_detail_order();
+    test_detail_counters_fields();
+    test_counters_sums();
     test_mib_floors();
     test_empty_table();
     return hyper::test::report("net_load_report_test");

@@ -2,8 +2,9 @@
 // model, no Engine.
 //
 // The indexer cache is saved beside the KV rows as n raw rows and the pooled rows of the blocks that complete
-// in the window.  This test builds synthetic caches, saves them through the same arithmetic qwen4.cpp uses,
-// clears them, restores them (whole pieces and arbitrary subranges) and asserts every byte is identical.  It
+// in the window.  This test builds synthetic caches, saves them through the same arithmetic the split model
+// sources use (card_row_bytes() and the session save/load in model/attend_store.cpp), clears them, restores
+// them (whole pieces and arbitrary subranges) and asserts every byte is identical.  It
 // also pins the row stride's growth, because that is what makes Conversations::read_start() refuse an older
 // state file instead of reading it as this layout.
 //
@@ -140,7 +141,8 @@ int main() {
                   qwen4::final_mixer_needed(false, true),
               "H3: the final mixer is needed until both handles are present");
         check(!qwen4::final_mixer_needed(true, true), "H3: both handles present means no second upload");
-        const std::string cpp = read_source("model/qwen4.cpp");
+        // The loader moved to model/loader.cpp when model/qwen4.cpp was split (2026-12-09).
+        const std::string cpp = read_source("model/loader.cpp");
         check(!has(cpp, "il == 0"), "H3: no global tensor hangs off block 0's visit");
         check(has(cpp, "qwen4::final_mixer_needed(") && has(cpp, "hi_ == n_layer_"),
               "H3: the final mixer loads on the first visited block, under out_norm_'s condition");
@@ -211,7 +213,8 @@ int main() {
         const int64_t layered = qwen4::indexer_state_row_bytes(kv_row, 2, g);
         check(layered == kv_row + 2 * 32, "C2: the saved row stride counts both layers' indexer rows");
         check(layered != kv_row, "C2: an older KV-only row stride cannot equal this build's; it is refused");
-        check(has(read_source("model/qwen4.cpp"), "qwen4::indexer_state_row_bytes("),
+        // card_row_bytes() moved to model/attend_store.cpp when model/qwen4.cpp was split (2026-12-09).
+        check(has(read_source("model/attend_store.cpp"), "qwen4::indexer_state_row_bytes("),
               "C2: card_row_bytes() reports the indexer rows in the arithmetic");
     }
 
@@ -235,7 +238,8 @@ int main() {
               "C4: block 40's pool is not reserved or copied when the drafter's QSA is off");
         check(!qwen4::indexer_layer_saved(41, 40, true, true, true),
               "C4: a block past the drafter is never saved");
-        const std::string cpp = read_source("model/qwen4.cpp");
+        // The session save/load moved to model/attend_store.cpp when model/qwen4.cpp was split (2026-12-09).
+        const std::string cpp = read_source("model/attend_store.cpp");
         int uses = 0;
         for (size_t at = cpp.find("qwen4::indexer_layer_saved("); at != std::string::npos;
              at = cpp.find("qwen4::indexer_layer_saved(", at + 1))

@@ -26,7 +26,11 @@ ARCH = DEV / "src/hyper/arch"
 def main() -> int:
     s = Suite("qwen4_draft_sync")
     rule = (SRC / "runtime/draft_sync.hpp").read_text(encoding="utf-8")
-    engine_cpp = (SRC / "runtime/engine.cpp").read_text(encoding="utf-8")
+    # runtime/engine.cpp was split (2026-12-09): the arm's read and include stay in engine.cpp/load.cpp,
+    # cover() is runtime/engine/kv.cpp and draft() is runtime/engine/decode.cpp, so read the four together.
+    engine_cpp = "".join((SRC / p).read_text(encoding="utf-8")
+                         for p in ("runtime/engine.cpp", "runtime/engine/kv.cpp",
+                                   "runtime/engine/load.cpp", "runtime/engine/decode.cpp"))
     engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
 
     # --- the host rule: skip only when the guard is armed, cover() moved nothing, and no read is in flight.
@@ -76,6 +80,25 @@ def main() -> int:
     s.check(like_at < second, "the drain after likeliest() is still there: it makes the guess visible")
     s.check(draft.count('cudaStreamSynchronize(cs(st_)), "draft"') == 2,
             "a guess has exactly two drain sites: the guarded one and the one after likeliest()")
+
+    # --- the extra arm: skip the drain only when the next guess reads no row the previous draft wrote.
+    drain = (SRC / "drafter/draft_drain.hpp").read_text(encoding="utf-8")
+    s.has(drain, "HYPER_QWEN4_DRAFT_DRAIN_SKIP", "the extra drain-skip arm has a name")
+    s.has(drain, 'std::getenv("HYPER_QWEN4_DRAFT_DRAIN_SKIP")', "the extra arm reads its env once at construction")
+    s.has(drain, "bool draft_drain_skippable_chain(", "the extra rule is one pure function")
+    s.has(drain, "prev_rows_read_next_guess)", "the rule takes whether the next guess reads the previous draft's rows")
+    db_at = drain.index("draft_drain_skippable_chain(")
+    dbody = drain[db_at : drain.index("\n}", db_at)]
+    ri = dbody.find("if (read_in_flight) return false;")
+    sy = dbody.find("if (sync_armed)")
+    df = dbody.find("if (!skip_armed)")
+    sk = dbody.find("return !prev_rows_read_next_guess;")
+    s.check(0 <= ri < sy < df < sk,
+            "the chain rule drains for a read in flight, defers to the sync control, keeps the default drain, then skips")
+    s.check("draft_pre_drain_skippable(true, cover_moved, read_in_flight)" in dbody,
+            "the sync arm stays the control: HYPER_QWEN4_DRAFT_SYNC=1 runs the shipped rule unchanged")
+    s.check("draft_pre_drain_skippable(false, cover_moved, read_in_flight)" in dbody,
+            "both arms unset keeps the shipped path: one drain a guess")
 
     # --- the other three units learn nothing: their engines keep their own drain shape.
     for unit in ("qwen35", "flint", "inkling2"):

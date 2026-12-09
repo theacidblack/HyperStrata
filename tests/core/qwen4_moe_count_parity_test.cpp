@@ -1,5 +1,6 @@
 // tests/core/qwen4_moe_count_parity_test.cpp - Qwen4's MoE expert-id counting: the arithmetic the engine's
-// count_routed_ids() (arch/qwen4/runtime/engine.cpp) must match.  The engine used to count the routed ids in a
+// count_routed_ids() (arch/qwen4/runtime/engine/experts/rows.cpp after the 2026-12-09 split) must match.  The
+// engine used to count the routed ids in a
 // serial loop on the host behind the router fence; the loop is now that helper, so the test pins the answer.
 //
 // The helper below is a copy of the engine's, kept identical on purpose: it is a pure function with no

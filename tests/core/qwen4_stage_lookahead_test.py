@@ -26,7 +26,11 @@ ARCH = DEV / "src/hyper/arch"
 def main() -> int:
     s = Suite("qwen4_stage_lookahead")
     engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
-    engine_cpp = (SRC / "runtime/engine.cpp").read_text(encoding="utf-8")
+    # The split (2026-12-09): the prompt read loop moved to runtime/engine/prompt.cpp, the staging
+    # calls to runtime/engine/stage.cpp and the single-buffer prefetch to runtime/engine/experts/pool.cpp.
+    engine_cpp = (SRC / "runtime/engine/prompt.cpp").read_text(encoding="utf-8")
+    stage_cpp = (SRC / "runtime/engine/stage.cpp").read_text(encoding="utf-8")
+    pool_cpp = (SRC / "runtime/engine/experts/pool.cpp").read_text(encoding="utf-8")
     qwen4_hpp = (SRC / "qwen4.hpp").read_text(encoding="utf-8")
     plan_hpp = (SRC / "experts/stage_plan.hpp").read_text(encoding="utf-8")
 
@@ -60,8 +64,8 @@ def main() -> int:
     s.check(0 <= turn_at < next_at < layer_at, "the next layer's copy is queued before the current one runs")
 
     # Copy-before-join ordering: the layer about to run is joined, then the one after is queued.
-    body_at = engine_cpp.index("void Engine::stage_read_next(")
-    body = engine_cpp[body_at : engine_cpp.index("\n}\n", body_at)]
+    body_at = stage_cpp.index("void Engine::stage_read_next(")
+    body = stage_cpp[body_at : stage_cpp.index("\n}\n", body_at)]
     join_at = body.find("stage_read_join();")
     queue_at = body.find("stage_read_queue(")
     s.check(0 <= join_at < queue_at, "the running layer's copy is joined before the next is queued")
@@ -69,8 +73,8 @@ def main() -> int:
             "the queued copy is ordered by its slice's event")
 
     # The single-buffer prefetch stands down for the read, so it cannot overwrite the running layer's slice.
-    prefetch_at = engine_cpp.index("void Engine::prefetch_moe_layer(")
-    prefetch = engine_cpp[prefetch_at : engine_cpp.index("\n}\n", prefetch_at)]
+    prefetch_at = pool_cpp.index("void Engine::prefetch_moe_layer(")
+    prefetch = pool_cpp[prefetch_at : pool_cpp.index("\n}\n", prefetch_at)]
     s.check("if (read_lookahead_) return;" in prefetch, "the single-buffer prefetch is off during a pipelined read")
 
     # The host rule the engine follows is in the header and is pinned by stage_plan_test.

@@ -99,7 +99,10 @@ int main() {
     // The allocation expressions this test mirrors.  If one moves, the computed rows are no longer the code's.
     check(has(qwen4, "(size_t) n_kv_ * head_dim_ / 2 + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t)"),
           "q4_0's row expression is still the quants plane plus the scale plane");
-    check(has(qwen4, "(size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t)"),
+    // The engine split (2026-12-09): card_row_bytes() moved to model/attend_store.cpp and that is the
+    // only TU the q8_0 row expression now lives in.
+    const std::string store = read_source("model/attend_store.cpp");
+    check(has(store, "(size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t)"),
           "q8_0's row expression is still the codes plane plus the scale plane");
     check(has(qwen4, "const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);"),
           "fp16's row expression is still n_kv * head_dim halves");
@@ -113,13 +116,14 @@ int main() {
     check(has(qwen4, "this run asked for neither"), "the refusal says the run asked for an unlisted format");
 
     // The command line refuses an unknown name by name too, instead of selecting a default.
-    const std::string main_cpp = read_source("runtime/main.cpp");
+    const std::string main_cpp = read_source("runtime/cli/args.cpp");
     check(has(main_cpp, "unknown format (use fp16, q8_0, q4_0, int8 or int8k)"),
           "an unknown --kv name is refused with the list of formats");
     check(has(main_cpp, "std::exit(2);"), "the unknown --kv name stops the parse instead of falling through");
 
     // int8/int8k parse to a format the engine then refuses by name; they never become q4_0.
-    const std::string engine_cpp = read_source("runtime/engine.cpp");
+    // The engine split (2026-12-09): the format refusal moved to runtime/engine/load/alloc.cpp.
+    const std::string engine_cpp = read_source("runtime/engine/load/alloc.cpp");
     check(has(engine_cpp, "--kv int8 and --kv int8k are not supported by this engine; use q4_0 or q8_0"),
           "int8/int8k is refused by name, pointing at q4_0/q8_0 rather than mapping to one");
 

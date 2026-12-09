@@ -254,9 +254,11 @@ int main() {
     const std::filesystem::path here = __FILE__;
     const std::filesystem::path root = here.parent_path().parent_path().parent_path().parent_path().parent_path();   // .../tests/engines/qwen4/model -> dev
     const std::filesystem::path engine = root / "src" / "hyper" / "arch" / "qwen4";
-    const std::string engine_cpp = read_source(engine / "runtime" / "engine.cpp");
-    const std::string kernels_cu = read_source(engine / "kernels" / "kernels.cu");
-    const std::string kernels_hpp = read_source(engine / "kernels" / "kernels.hpp");
+    // The split (2026-12-09): moe_rows() moved to runtime/engine/experts/rows.cpp and the kernels to
+    // kernels/misc/.
+    const std::string engine_cpp = read_source(engine / "runtime" / "engine" / "experts" / "rows.cpp");
+    const std::string kernels_cu = read_source(engine / "kernels" / "misc" / "kernels.cu");
+    const std::string kernels_hpp = read_source(engine / "kernels" / "misc" / "kernels.hpp");
 
     check(kernels_hpp.find("void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, int n_expert,") !=
               std::string::npos,

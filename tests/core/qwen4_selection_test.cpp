@@ -94,11 +94,14 @@ int main() {
             walk(sel.data() + kTop, kTop, here, (int32_t) (here + 1), (int32_t) (here + 4));
         check(wrong != want1, "H2: the override as the stride reads a different selection");
 
-        const std::string cpp = read_source("model/qwen4.cpp");
-        check(has(cpp, "idx_sel_, qwen4::kQsaTopBlocks, idx_tail_") &&
-                  !has(cpp, "idx_sel_, qopt_.qsa_top_blocks, idx_tail_"),
+        // The attention layer moved to model/attend.cpp and the load checks to model/loader.cpp when
+        // model/qwen4.cpp was split (2026-12-09).
+        const std::string attend = read_source("model/attend.cpp");
+        const std::string loader = read_source("model/loader.cpp");
+        check(has(attend, "idx_sel_, qwen4::kQsaTopBlocks, idx_tail_") &&
+                  !has(attend, "idx_sel_, qopt_.qsa_top_blocks, idx_tail_"),
               "H2: the mask is launched with the written width, never the override");
-        check(has(cpp, "qwen4::top_blocks_problem("), "H2: the load validates a --qsa-top override");
+        check(has(loader, "qwen4::top_blocks_problem("), "H2: the load validates a --qsa-top override");
 
         check(qwen4::top_blocks_problem(512, 512, 4).empty(), "H2: the full 512 blocks are honour-able");
         check(qwen4::top_blocks_problem(508, 512, 4).empty(), "H2: a multiple of 4 below 512 is honour-able");
@@ -126,7 +129,8 @@ int main() {
         }
         check(ok, "M4: n = 0..3 writes the dense selection (no blocks, tail 0..-1)");
 
-        const std::string cpp = read_source("model/qwen4.cpp");
+        // idx_run() moved to model/attend.cpp when model/qwen4.cpp was split (2026-12-09).
+        const std::string cpp = read_source("model/attend.cpp");
         check(has(cpp, "if (nblk <= 0) {") && has(cpp, "qwen4::dense_selection(n, idx_hsel_.data()"),
               "M4: the early return in idx_run writes the dense selection");
     }
@@ -136,28 +140,61 @@ int main() {
         check(qwen4::batch_mtp_problem(false).empty(), "M6: no refusal without --batch-mtp");
         check(qwen4::batch_mtp_problem(true).empty(),
               "M6: --batch-mtp is no longer refused; block 40 attends a batch");
-        const std::string cpp = read_source("model/qwen4.cpp");
-        check(has(cpp, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
+        // load_geometry() moved to model/loader.cpp and block_attend() to model/mtp.cpp when
+        // model/qwen4.cpp was split (2026-12-09).
+        const std::string loader = read_source("model/loader.cpp");
+        const std::string mtp = read_source("model/mtp.cpp");
+        check(has(loader, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
               "M6: load_geometry() keeps one gate for a later batched guess hook");
-        check(!has(cpp, "throw std::runtime_error(qwen4::batch_mtp_problem(true))") &&
-                  has(cpp, "void Qwen4::block_attend(int64_t pos, int n)"),
+        check(!has(loader, "throw std::runtime_error(qwen4::batch_mtp_problem(true))") &&
+                  has(mtp, "void Qwen4::block_attend(int64_t pos, int n)"),
               "M6: block_attend runs block 40 for n rows instead of throwing");
         const std::string hpp = read_source("qwen4.hpp");
-        check(!has(cpp, "Qwen4::block_rows") && !has(hpp, "void block_rows("),
+        check(!has(mtp, "Qwen4::block_rows") && !has(hpp, "void block_rows("),
               "M6: the unreachable block-guess row writer is deleted");
     }
 
     // --------------------------------------------------------------------------------------------- P1/P2
     {
+        // idx_run() moved to model/attend.cpp, the env arm to model/loader.cpp, and the PLE read stays
+        // in model/qwen4.cpp after the split (2026-12-09).
+        const std::string attend = read_source("model/attend.cpp");
+        const std::string loader = read_source("model/loader.cpp");
         const std::string cpp = read_source("model/qwen4.cpp");
-        check(has(cpp, "qwen4::qsa_select_device("), "P1: idx_run() calls the device selector");
-        check(has(cpp, "cudaMemcpy2DAsync(") && has(cpp, "offsetof(qwen4::QsaSelection, block)"),
+        check(has(attend, "qwen4::qsa_select_device("), "P1: idx_run() calls the device selector");
+        check(has(attend, "cudaMemcpy2DAsync(") && has(attend, "offsetof(qwen4::QsaSelection, block)"),
               "P1: the selection rows are packed on the card, not copied to the host");
-        check(has(cpp, "HYPER_QWEN4_QSA_SELECT") && has(cpp, "idx_host_select_") && has(cpp, "qwen4::qsa_select("),
+        check(has(loader, "HYPER_QWEN4_QSA_SELECT") && has(attend, "idx_host_select_") &&
+                  has(attend, "qwen4::qsa_select("),
               "P1: the host selector remains as the control arm (HYPER_QWEN4_QSA_SELECT=0)");
         check(has(cpp, "ple_.ahead("), "P2: the next PLE chunk is prefetched");
         check(has(cpp, "for (int t0 = 0; t0 < n; t0 += chunk)") || has(cpp, "rows.swap(next_rows)"),
               "P2: the PLE hash and gather run a chunk at a time");
+    }
+
+    // --------------------------------------------------------------------------------------------- host KV tier
+    {
+        // The host KV tier resolves every selected block on the host.  It used to force the CPU selector for
+        // that reason: a card selection left idx_hsel_ empty and the tier's first row read was the null pointer
+        // of the 2026-12-09 crash.  The card selector now runs and idx_run() copies its rows back before the
+        // tier walks them, so the host tier keeps the fast arm.  The CPU selector is the control arm.
+        check(qwen4::qsa_device_select(true, false, true, true),
+              "host tier: the card selector still runs; its rows are copied back for the resolve");
+        check(!qwen4::qsa_device_select(false, true, true, true),
+              "host selector flag: the card selector is refused, the CPU arm runs");
+        check(qwen4::qsa_device_select(false, false, true, true),
+              "no host reason: the card selector still runs");
+        check(!qwen4::qsa_device_select(false, false, false, true) &&
+                  !qwen4::qsa_device_select(false, false, true, false),
+              "no workspace or no slot buffer: the CPU selector runs");
+        const std::string attend = read_source("model/attend.cpp");
+        check(has(attend, "idx_run(B, pos, n, host_arm)"),
+              "attn() hands the host tier's reason to idx_run");
+        check(has(attend, "cudaMemcpyAsync(idx_hsel_.data(), idx_sel_") &&
+                  has(attend, "cudaStreamSynchronize(cs(st_)), \"qwen4 indexer selection to the host\""),
+              "idx_run copies the card's rows to the host and waits before the tier resolves them");
+        check(has(attend, "if (host_selection) {"),
+              "the copy-back is the host tier's own path, not every call");
     }
 
     if (g_fail) {

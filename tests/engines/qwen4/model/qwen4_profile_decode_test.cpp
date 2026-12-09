@@ -103,7 +103,8 @@ int main() {
 
     // 6. The wiring.  The engine drops graph capture while the window is armed, and the window's bound comes
     //    from its own variable; removing either must fail here as well as at a run.
-    const std::string engine = read_source("runtime/engine.cpp");
+    //    The engine split (2026-12-09): graph capture lives in runtime/engine/graphs.cpp.
+    const std::string engine = read_source("runtime/engine/graphs.cpp");
     const std::string impl = read_source("model/qwen4_profile.cpp");
     check(!engine.empty() && !impl.empty(), "the profile wiring is readable");
     check(has(engine, "decode_armed()"), "the engine asks the profile before it records a graph");

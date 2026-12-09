@@ -33,7 +33,13 @@ def body(text: str, start: str, stop: str) -> str:
 
 def main() -> int:
     s = Suite("expert_partition")
-    engine = (DEV / "src/hyper/arch/qwen4/runtime/engine.cpp").read_text(encoding="utf-8")
+    # runtime/engine.cpp was split (2026-12-09); the partition code spans load/weights.cpp (start_warm),
+    # load/experts_fill.cpp (fill_expert_cache), stage.cpp, load.cpp and prompt.cpp, read in that order so
+    # each body() slice finds its own stop marker.
+    unit = DEV / "src/hyper/arch/qwen4/runtime/engine"
+    engine = "".join((unit / p).read_text(encoding="utf-8")
+                     for p in ("load/weights.cpp", "load/experts_fill.cpp", "stage.cpp",
+                               "load.cpp", "prompt.cpp"))
 
     # The RAM warm's candidate loop skips the experts a slot holds.
     warm = body(engine, "void Engine::start_warm(bool sync)", "void Engine::fill_expert_cache()")

@@ -1,12 +1,13 @@
 // tests/engines/qwen4/model/qwen4_attend_mask_test.cu - Qwen4's sparse attention kernel against attend() on the same q4_0 cache,
 // with an empty selection (the kernel's dense mode), against the arithmetic in doubles, and - for the sparse
-// path - against a host reference over the same visible set.  It also times the new selection walk against the
-// pre-walk per-position scan at 4096, 32768 and 131072 positions a row, on a synthetic cache.  Needs a card.
+// path - against a host reference over the same visible set.  It also pins the one scale the blend may use (a
+// value block is dequantised with the value cache's own scale) on a hand-built cache, and times the new
+// selection walk against the pre-walk per-position scan at 4096, 32768 and 131072 positions a row.  Needs a card.
 //
 // usage: qwen4_attend_mask_test   (exit 0: every case within kRoom of attend(), the doubles and the mask
 // reference; 77: no card)
 #include "attention/qwen4_attend_mask.hpp"
-#include "kernels/kernels.hpp"
+#include "kernels/misc/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -253,6 +254,147 @@ int sparse_check(float* dq, uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs
     return bad;
 }
 
+// ---- the pin: a value block is dequantised with the VALUE cache's per-block scale, never the key's ----
+// Both caches here are written by hand, so the truth is closed form.  Byte m of a 32-value block carries value m
+// as its low nibble and value 15 - m as its high one, so value j of a head is
+//     ((j & 31) < 16 ? (j & 15) : 15 - (j & 15)) - 8, times that cache's block scale.
+// The key cache's blocks are scaled 0.5 and the value cache's 0.25, a factor of two apart.  With one visible
+// position the softmax is the value alone (weight 1, sum 1), so a kernel that decodes the blend with the key's
+// scales answers twice the truth.  That was the failure this file reported as 0.03-0.06 against its 2e-2 room:
+// the value row was dequantised with the key row's scales (acc[i] += w * mask_key<FMT>(vb, sb, j)).  This case
+// makes it 1.0 wide instead of a tolerance question, and the second case pins a real softmax over two
+// positions, where the two rows' scales and nibble orders differ.
+float hand_value(int j, float scale, bool swap) {
+    const int m = j & 15;
+    const int low = swap ? 15 - m : m, high = swap ? m : 15 - m;
+    return (float) (((j & 31) < 16 ? low : high) - 8) * scale;
+}
+
+Cache pin_cache(int rows, float scale, bool swap) {
+    Cache c;
+    c.quants.resize(size_t(rows) * (kWidth / 2));
+    c.scales.resize(size_t(rows) * (kWidth / 32));
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < kWidth / 32; ++b)
+            for (int m = 0; m < 16; ++m) {
+                const int low = swap ? 15 - m : m, high = swap ? m : 15 - m;
+                c.quants[size_t(r) * (kWidth / 2) + size_t(b) * 16 + m] = (uint8_t) (low | (high << 4));
+            }
+        for (int i = 0; i < kWidth / 32; ++i)
+            c.scales[size_t(r) * (kWidth / 32) + i] = __half_as_ushort(__float2half(scale));
+    }
+    return c;
+}
+
+int scale_pin() {
+    const float scale = 1.f / 16.f;
+    int bad = 0;
+
+    // One position: the answer is the value row itself, exactly, per head and per value.
+    {
+        const Cache K = pin_cache(1, 0.5f, false), V = pin_cache(1, 0.25f, false);
+        const std::vector<float> q(size_t(kHeads) * kD, 1.f);
+        float* dq = upload(q);
+        uint8_t* kq = upload(K.quants);
+        uint16_t* ks = upload(K.scales);
+        uint8_t* vq = upload(V.quants);
+        uint16_t* vs = upload(V.scales);
+        std::vector<int32_t> neg(512, -1), tail = {0, -1};
+        int32_t* dsel = upload(neg);
+        int32_t* dtail = upload(tail);
+        float* out = nullptr;
+        cudaMalloc(&out, q.size() * sizeof(float));
+        cudaMemset(out, 0, q.size() * sizeof(float));
+        hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, 0, 1, kD, kHeads, kKv, scale, dsel, 512, dtail, out,
+                                     nullptr);
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) {
+            std::printf("FAIL scale pin: CUDA %s\n", cudaGetErrorString(e));
+            return 1;
+        }
+        const std::vector<float> got = download(out, q.size());
+        float most = 0.f;
+        for (int h = 0; h < kHeads; ++h)
+            for (int j = 0; j < kD; ++j)
+                most = std::max(most, std::fabs(got[size_t(h) * kD + j] - hand_value(j, 0.25f, false)));
+        const bool ok = most <= 1e-7f;
+        bad += !ok;
+        std::printf("%s scale pin one position: %.3e against the hand value row (1.0e-07 room; the key's 0.5\n"
+                    "     scale instead of the value's 0.25 would answer 1.0 wide)\n",
+                    ok ? "ok  " : "FAIL", (double) most);
+        cudaFree(dq);
+        cudaFree(kq);
+        cudaFree(ks);
+        cudaFree(vq);
+        cudaFree(vs);
+        cudaFree(dsel);
+        cudaFree(dtail);
+        cudaFree(out);
+    }
+
+    // Two positions, so a real softmax runs: row 1 is the swapped nibble pattern and its key blocks are scaled
+    // 0.25 against row 0's 0.5, so the two key sums differ and the two value rows differ; no position can
+    // average the other out, and the weights are asymmetric (e^-2 against 1).
+    {
+        Cache K = pin_cache(2, 0.5f, false), V = pin_cache(2, 0.25f, false);
+        for (int b = 0; b < kWidth / 32; ++b)
+            for (int m = 0; m < 16; ++m) {
+                K.quants[size_t(kWidth / 2) + size_t(b) * 16 + m] = (uint8_t) ((15 - m) | (m << 4));
+                V.quants[size_t(kWidth / 2) + size_t(b) * 16 + m] = (uint8_t) ((15 - m) | (m << 4));
+            }
+        for (int i = 0; i < kWidth / 32; ++i)
+            K.scales[size_t(kWidth / 32) + i] = __half_as_ushort(__float2half(0.25f));
+        const std::vector<float> q(size_t(kHeads) * kD, 1.f);
+        float* dq = upload(q);
+        uint8_t* kq = upload(K.quants);
+        uint16_t* ks = upload(K.scales);
+        uint8_t* vq = upload(V.quants);
+        uint16_t* vs = upload(V.scales);
+        std::vector<int32_t> neg(512, -1), tail = {0, -1};
+        int32_t* dsel = upload(neg);
+        int32_t* dtail = upload(tail);
+        float* out = nullptr;
+        cudaMalloc(&out, q.size() * sizeof(float));
+        cudaMemset(out, 0, q.size() * sizeof(float));
+        hyper::qwen4::attend_mask_q4(dq, kq, ks, vq, vs, 1, 1, kD, kHeads, kKv, scale, dsel, 512, dtail, out,
+                                     nullptr);
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) {
+            std::printf("FAIL scale pin two positions: CUDA %s\n", cudaGetErrorString(e));
+            return bad + 1;
+        }
+        const std::vector<float> got = download(out, q.size());
+        // The hand reference: both key sums in doubles, the same softmax, the exact value rows.
+        double s[2] = {0.0, 0.0};
+        for (int p = 0; p < 2; ++p)
+            for (int j = 0; j < kD; ++j) s[p] += (double) hand_value(j, p == 0 ? 0.5f : 0.25f, p == 1);
+        const double m = std::max(s[0], s[1]) * scale;
+        const double w0 = std::exp(s[0] * scale - m), w1 = std::exp(s[1] * scale - m);
+        float most = 0.f;
+        for (int h = 0; h < kHeads; ++h)
+            for (int j = 0; j < kD; ++j) {
+                const double v0 = hand_value(j, 0.25f, false), v1 = hand_value(j, 0.25f, true);
+                const double want = (w0 * v0 + w1 * v1) / (w0 + w1);
+                most = std::max(most, (float) std::fabs(got[size_t(h) * kD + j] - want));
+            }
+        // 1e-6, not 1e-7: the kernel's weights come from __expf (about 2.4e-7 relative) in fp32, and the
+        // value span here is 4 wide, so the fp32 exp alone spends about 1e-6 of the room.
+        const bool ok = most <= 1e-6f;
+        bad += !ok;
+        std::printf("%s scale pin two positions: %.3e against the hand softmax (1.0e-06 room, fp32 __expf)\n",
+                    ok ? "ok  " : "FAIL", (double) most);
+        cudaFree(dq);
+        cudaFree(kq);
+        cudaFree(ks);
+        cudaFree(vq);
+        cudaFree(vs);
+        cudaFree(dsel);
+        cudaFree(dtail);
+        cudaFree(out);
+    }
+    return bad;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     return v;
@@ -446,6 +588,7 @@ int run() {
     cudaMalloc(&score, kScore * sizeof(float));
     cudaMalloc(&out, size_t(kMaxN) * kHeads * kD * sizeof(float));
     int bad = dense_check(dq, kq, ks, vq, vs, K, V, q, score, out);
+    bad += scale_pin();
     cudaFree(dq);
     cudaFree(kq);
     cudaFree(ks);

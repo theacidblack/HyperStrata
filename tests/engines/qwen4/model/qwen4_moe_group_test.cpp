@@ -193,19 +193,24 @@ int main() {
     check(no_cpu, "plan: an expert the CPU serves is not in a card group");
 
     // Source half: the engine plans through this header, and the staged default is the split-exact gate.
+    // The engine split (2026-12-09): the plan is built in runtime/engine/experts/rows.cpp and the staged
+    // class default is set in runtime/engine/load/alloc.cpp.
     const std::filesystem::path here = __FILE__;
     const std::filesystem::path root = here.parent_path().parent_path().parent_path().parent_path().parent_path();
-    const std::string engine = read_source(root / "src" / "hyper" / "arch" / "qwen4" / "runtime" / "engine.cpp");
+    const std::string engine = read_source(root / "src" / "hyper" / "arch" / "qwen4" / "runtime" / "engine" /
+                                           "experts" / "rows.cpp");
+    const std::string alloc = read_source(root / "src" / "hyper" / "arch" / "qwen4" / "runtime" / "engine" /
+                                          "load" / "alloc.cpp");
     check(engine.find("#include \"experts/moe_group.hpp\"") != std::string::npos,
-          "source: engine.cpp includes experts/moe_group.hpp");
+          "source: rows.cpp includes experts/moe_group.hpp");
     check(engine.find("qwen4::build_groups(group_, n_cached,") != std::string::npos,
           "source: moe_rows() builds the group list through the shared rule");
     check(engine.find("qwen4::assign_group_rows(group_.data()") != std::string::npos,
           "source: moe_rows() lays a group's rows through the shared rule");
-    check(engine.find("qwen4::staged_tiles_default(exact)") != std::string::npos &&
-              engine.find("Mmq::split_exact((int) L.gu_type, gu_rows)") != std::string::npos,
+    check(alloc.find("qwen4::staged_tiles_default(exact)") != std::string::npos &&
+              alloc.find("Mmq::split_exact((int) L.gu_type, gu_rows)") != std::string::npos,
           "source: the staged classes default on Mmq::split_exact(), not unconditionally");
-    check(engine.find("HYPER_STAGED_TILE_KINDS") != std::string::npos,
+    check(alloc.find("HYPER_STAGED_TILE_KINDS") != std::string::npos,
           "source: the staged-class arm stays the measured opt-in");
 
     if (g_fail) {

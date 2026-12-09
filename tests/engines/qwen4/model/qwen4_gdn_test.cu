@@ -9,18 +9,20 @@
 // usage: qwen4_gdn_test   (exit 0: every value within its path's tolerance; exit 77: no card)
 #include "gdn/qwen4_gdn.hpp"
 #include "model/qwen4_math.hpp"
-#include "kernels/kernels.hpp"
+#include "kernels/misc/kernels.hpp"
 #ifdef HYPER_GDN_MMA_KERNELS
-#include "kernels/gdn_mma.hpp"
-#include "kernels/gdn_mma_policy.hpp"
+#include "kernels/gdn/gdn_mma.hpp"
+#include "kernels/gdn/gdn_mma_policy.hpp"
 #endif
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -522,6 +524,104 @@ bool check_chunk_width() {
 }
 #endif
 
+// The two input products over one activation in one launch (qwen4_gdn.hpp, gdn_project_qkv_z).  The several-matrix
+// form beta|alpha takes carries one n_out for all of its slots, so q|k|v (12288 rows) and z (4096) cannot use it;
+// this entry is the layer head's one-row tiling over both matrices instead.  Three laws:
+//   n=1: the fused launch equals the unit's two launches - q8_0_head_tile at both of its tiles (8 and 4), which is
+//        what lin_head calls for a one-column call - bit for bit, on both outputs.
+//   n>1: the entry declines (native_mmvq's multi-column launches have no two-width form), so the arm is a no-op
+//        there: the two launches give the same bits in both arms.
+//   HYPER_QWEN4_GDN_SLOTS=0: the entry declines, and gdn_slots_on() says off.
+bool check_qkv_z() {
+    constexpr int n_in = 256, n_qkv = 96, n_z = 32;
+    constexpr int bpr = n_in / 32;
+    std::mt19937 rng(909u);
+    std::vector<uint8_t> wa(size_t(n_qkv) * bpr * 34), wb(size_t(n_z) * bpr * 34), xq(size_t(bpr) * 36);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::uniform_int_distribution<int> qi(-127, 127);
+    auto fill = [&](std::vector<uint8_t>& w, int rows) {
+        for (int r = 0; r < rows; ++r)
+            for (int b = 0; b < bpr; ++b) {
+                uint8_t* p = w.data() + (size_t(r) * bpr + b) * 34;
+                const half d = __float2half(nd(rng) + 0.06f);
+                std::memcpy(p, &d, 2);
+                for (int j = 0; j < 32; ++j) p[2 + j] = (uint8_t) (int8_t) qi(rng);
+            }
+    };
+    fill(wa, n_qkv);
+    fill(wb, n_z);
+    for (int b = 0; b < bpr; ++b) {
+        uint8_t* p = xq.data() + size_t(b) * 36;
+        const half2 ds = __floats2half2_rn(0.02f, 0.0f);
+        std::memcpy(p, &ds, 4);
+        for (int j = 0; j < 32; ++j) p[4 + j] = (uint8_t) (int8_t) qi(rng);
+    }
+    float *dwa = nullptr, *dwb = nullptr, *dxq = nullptr;
+    float *q1 = nullptr, *z1 = nullptr, *q2 = nullptr, *z2 = nullptr;
+    void* pw_a = nullptr; void* pw_b = nullptr; void* pxq = nullptr;
+    bool ok = true;
+    auto fail = [&](const char* what) {
+        std::printf("FAIL qkv_z: %s\n", what);
+        ok = false;
+    };
+    if (cudaMalloc(&pw_a, wa.size()) != cudaSuccess || cudaMalloc(&pw_b, wb.size()) != cudaSuccess ||
+        cudaMalloc(&pxq, xq.size()) != cudaSuccess)
+        fail("allocation");
+    else if (cudaMemcpy(pw_a, wa.data(), wa.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+             cudaMemcpy(pw_b, wb.data(), wb.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+             cudaMemcpy(pxq, xq.data(), xq.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        fail("upload");
+    else if (cudaMalloc(&q1, size_t(n_qkv) * sizeof(float)) != cudaSuccess ||
+             cudaMalloc(&z1, size_t(n_z) * sizeof(float)) != cudaSuccess ||
+             cudaMalloc(&q2, size_t(n_qkv) * sizeof(float)) != cudaSuccess ||
+             cudaMalloc(&z2, size_t(n_z) * sizeof(float)) != cudaSuccess)
+        fail("output allocation");
+    else {
+        // The arm.  HYPER_QWEN4_GDN_SLOTS=0 must make the entry decline, and the two launches then stand.
+        const bool arm_off = std::getenv("HYPER_QWEN4_GDN_SLOTS") != nullptr &&
+                             std::atoi(std::getenv("HYPER_QWEN4_GDN_SLOTS")) == 0;
+        if (arm_off != !q4::gdn_slots_on()) fail("gdn_slots_on() disagrees with HYPER_QWEN4_GDN_SLOTS");
+
+        // n=1, the unit's two launches: lin_head's tile at 8 rows, then at 4.
+        for (int tile : {8, 4}) {
+            if (!q8_0_head_tile(pw_a, pxq, q1, n_in, n_qkv, tile, nullptr) ||
+                !q8_0_head_tile(pw_b, pxq, z1, n_in, n_z, tile, nullptr))
+                { fail("q8_0_head_tile refused the test's shape"); break; }
+            cudaMemset(q2, 0, size_t(n_qkv) * sizeof(float));
+            cudaMemset(z2, 0, size_t(n_z) * sizeof(float));
+            const bool fused = q4::gdn_project_qkv_z(8, pw_a, pw_b, pxq, q2, z2, 1, n_in, n_qkv, n_z, nullptr);
+            if (arm_off) {
+                if (fused) { fail("the entry launched with HYPER_QWEN4_GDN_SLOTS=0"); continue; }
+                std::printf("ok   qkv_z n=1 tile %d: arm off, the entry declined and the two launches stand\n", tile);
+                continue;
+            }
+            if (!fused) { fail("the entry declined a one-row Q8_0 call"); continue; }
+            const auto a1 = download(q1, size_t(n_qkv)), a2 = download(q2, size_t(n_qkv));
+            const auto b1 = download(z1, size_t(n_z)), b2 = download(z2, size_t(n_z));
+            bool same = true;
+            for (size_t i = 0; i < a1.size(); ++i) same = same && a1[i] == a2[i];
+            for (size_t i = 0; i < b1.size(); ++i) same = same && b1[i] == b2[i];
+            if (!same) { fail("one launch differs from the two launches on the one-row call"); continue; }
+            std::printf("ok   qkv_z n=1 tile %d: one launch == q|k|v and z launches, both outputs, bit for bit\n", tile);
+        }
+
+        // n=8: the entry must decline, and the two launches it leaves alone are the whole arm.
+        if (q4::gdn_project_qkv_z(8, pw_a, pw_b, pxq, q2, z2, 8, n_in, n_qkv, n_z, nullptr))
+            fail("the entry took an eight-row call it has no two-width multi-column form for");
+        else
+            std::printf("ok   qkv_z n=8: the entry declined, so the two launches are the arm at every row count\n");
+
+        // A shape or type outside the tiling is refused, never half-run.
+        if (q4::gdn_project_qkv_z(2, pw_a, pw_b, pxq, q2, z2, 1, n_in, n_qkv, n_z, nullptr))
+            fail("the entry took Q4_0 (its tiling is Q8_0 only)");
+        if (q4::gdn_project_qkv_z(8, pw_a, pw_b, pxq, q2, z2, 1, n_in + 1, n_qkv, n_z, nullptr))
+            fail("the entry took an n_in that is not a multiple of 32");
+    }
+    cudaFree(pw_a); cudaFree(pw_b); cudaFree(pxq);
+    cudaFree(q1); cudaFree(z1); cudaFree(q2); cudaFree(z2);
+    return ok;
+}
+
 int run() {
     std::setbuf(stdout, nullptr);
     int cards = 0;
@@ -539,6 +639,7 @@ int run() {
     ok = check_rule() && ok;
     ok = check_one_row_rule() && ok;
     ok = check_steps(12) && ok;
+    ok = check_qkv_z() && ok;
 #ifdef HYPER_GDN_MMA_KERNELS
     ok = check_mma(prop) && ok;
     ok = check_chunk_width() && ok;

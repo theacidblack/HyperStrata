@@ -62,17 +62,20 @@ int main() {
     check(hyper::qwen4::batch_mtp_problem(false).empty(), "no refusal without --batch-mtp");
     check(hyper::qwen4::batch_mtp_problem(true).empty(),
           "--batch-mtp is accepted: block 40's attention takes n rows");
+    // The model was split (2026-12-09): load_geometry() is in model/loader.cpp, block 40 in model/mtp.cpp.
     const std::string cpp = read_source("model/qwen4.cpp");
+    const std::string loader = read_source("model/loader.cpp");
+    const std::string mtp = read_source("model/mtp.cpp");
     const std::string hpp = read_source("qwen4.hpp");
     const std::string engine = read_source("runtime/engine.hpp");
-    check(has(cpp, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
+    check(has(loader, "qwen4::batch_mtp_problem(opt_.batch_mtp)"),
           "load_geometry() keeps the one gate a later batched-guess hook fills in");
-    check(has(cpp, "--batch-mtp accepted; block 40 attends a batch"),
+    check(has(loader, "--batch-mtp accepted; block 40 attends a batch"),
           "load says the flag is accepted and that the engine hook is what is still missing");
 
     // 2. block_attend() is the batched form, and draft_step() goes through it for one row.
     const std::string attend =
-        body_of(cpp, "void Qwen4::block_attend(int64_t pos, int n)");
+        body_of(mtp, "void Qwen4::block_attend(int64_t pos, int n)");
     check(!attend.empty(), "Qwen4::block_attend(int64_t pos, int n) is defined");
     check(has(attend, "hc_mix(mtp_x_, B.hc_attn_norm") && has(attend, "xn_, n, xq_)"),
           "block_attend reads the block's four-stream input for n rows");
@@ -82,7 +85,7 @@ int main() {
           "block_attend writes the attention branch back into all n rows");
     check(!has(attend, "batch_mtp_problem"),
           "block_attend does not throw the old batch refusal");
-    check(has(cpp, "    block_attend(pos, 1);"),
+    check(has(mtp, "    block_attend(pos, 1);"),
           "draft_step() runs its one row through block_attend(pos, 1), one code path");
     check(has(hpp, "void block_attend(int64_t pos, int n) override;"),
           "qwen4.hpp still declares the interface override");
@@ -92,7 +95,7 @@ int main() {
     // batch.  When the engine hook lands, this block changes with the wiring and the test with it.
     check(has(engine, "bool guesses_at_once() const"),
           "guesses_at_once() is still the engine's own decision");
-    check(!has(cpp, "guesses_at_once") && !has(hpp, "guesses_at_once"),
+    check(!has(cpp, "guesses_at_once") && !has(mtp, "guesses_at_once") && !has(hpp, "guesses_at_once"),
           "Qwen4 does not advertise a batched guess before the engine hook can batch one");
 
     if (g_fail) {

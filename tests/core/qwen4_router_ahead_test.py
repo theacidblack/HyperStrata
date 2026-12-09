@@ -27,9 +27,15 @@ ARCH = DEV / "src/hyper/arch"
 
 def main() -> int:
     s = Suite("qwen4_router_ahead")
+    # The split (2026-12-09): the load refusal moved to runtime/engine/load.cpp, the in-order router
+    # event to runtime/engine/decode.cpp, moe() to runtime/engine/experts/moe.cpp, and layer_head()
+    # to model/block.cpp.  runtime/engine.cpp keeps the include.
     engine_cpp = (SRC / "runtime/engine.cpp").read_text(encoding="utf-8")
     engine_hpp = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
-    qwen4_cpp = (SRC / "model/qwen4.cpp").read_text(encoding="utf-8")
+    load_cpp = (SRC / "runtime/engine/load.cpp").read_text(encoding="utf-8")
+    decode_cpp = (SRC / "runtime/engine/decode.cpp").read_text(encoding="utf-8")
+    moe_cpp = (SRC / "runtime/engine/experts/moe.cpp").read_text(encoding="utf-8")
+    qwen4_cpp = (SRC / "model/block.cpp").read_text(encoding="utf-8")
     rule = (SRC / "runtime/router_ahead.hpp").read_text(encoding="utf-8")
 
     # The host rule: the schedule is empty by construction, because the input does not exist a
@@ -41,11 +47,11 @@ def main() -> int:
 
     # The engine reads the arm and refuses it at load by name, before it opens the model.
     s.check('#include "router_ahead.hpp"' in engine_cpp, "the engine uses the host rule")
-    s.check('std::getenv("HYPER_QWEN4_ROUTER_AHEAD")' in engine_cpp, "the arm is an env arm")
-    s.check("va[0] == '1' && va[1] == '\\0'" in engine_cpp, "only an explicit 1 turns the arm on")
-    s.check('"HYPER_QWEN4_ROUTER_AHEAD is refused: "' in engine_cpp, "the refusal names the arm")
-    s.check("qwen4::router_ahead_refusal()" in engine_cpp, "the refusal carries the rule's reason")
-    s.check("qwen4::router_ahead_step(0).next < 0" in engine_cpp, "the engine checks no step exists")
+    s.check('std::getenv("HYPER_QWEN4_ROUTER_AHEAD")' in load_cpp, "the arm is an env arm")
+    s.check("va[0] == '1' && va[1] == '\\0'" in load_cpp, "only an explicit 1 turns the arm on")
+    s.check('"HYPER_QWEN4_ROUTER_AHEAD is refused: "' in load_cpp, "the refusal names the arm")
+    s.check("qwen4::router_ahead_refusal()" in load_cpp, "the refusal carries the rule's reason")
+    s.check("qwen4::router_ahead_step(0).next < 0" in load_cpp, "the engine checks no step exists")
 
     # The dependency, in layer_head's own order: attention -> its write-back -> the MoE branch
     # input -> the router.  The router input cannot exist while the layer below runs.
@@ -60,10 +66,10 @@ def main() -> int:
 
     # The default path is the in-order one: ev_ is recorded after layer_head, and moe() waits on
     # it before it routes.  Nothing else records ev_ for a layer's router.
-    s.check('cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router"' in engine_cpp,
+    s.check('cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router"' in decode_cpp,
             "the in-order path still records the router event after the head")
-    fence_at = engine_cpp.index("bool Engine::moe(")
-    fence = engine_cpp[fence_at : engine_cpp.index("\n}\n", fence_at)]
+    fence_at = moe_cpp.index("bool Engine::moe(")
+    fence = moe_cpp[fence_at : moe_cpp.index("\n}\n", fence_at)]
     s.check("cudaEventQuery((cudaEvent_t) ev_)" in fence, "moe() still polls the in-order fence")
     s.check('cudaEventSynchronize((cudaEvent_t) ev_)' in fence,
             "moe() still has the blocking in-order fence as its control arm")

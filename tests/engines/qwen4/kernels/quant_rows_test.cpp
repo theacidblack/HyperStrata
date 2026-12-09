@@ -10,7 +10,7 @@
 //     HYPER_GU_FMTS and HYPER_D_FMTS are that list, so iq_mmvq, the grouped gate/up and the
 //     grouped down have the same types; iq_gu_qk() and iq_down_qk() report it.
 //   - HYPER_DQ_FMTS is every type dq_dispatch() dequantizes, and is_iq() is generated from it.
-//     Q3_K (11) is the one type is_iq() has and HYPER_FMT_FMTS does not: a dequantizer, no dot.
+//     Q3_K (11) is in both lists: a dequantizer and a vec_dot row.
 //   - iq_row_bytes sizes every type either list names (plus 10, 39 for the router's byte table and
 //     30 for the BF16 embedding).
 //   - HYPER_NATIVE_FMTS / HYPER_SLOTS_* in native_mmvq.cu are the router's set and slots_kind()'s.
@@ -22,8 +22,8 @@
 // dequantizer and dot-product rows are gated by it (its row size is present in every build).
 // Needs no card and no CUDA context.
 
-#include "kernels/iq_kernels.hpp"
-#include "kernels/native_mmvq.hpp"
+#include "kernels/iq/iq_kernels.hpp"
+#include "kernels/native/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -127,10 +127,9 @@ int main() {
             check(sized != nullptr, "embed type is not sized by iq_row_bytes", type,
                   (long long) (sized != nullptr), 1);
 
-        // Q3_K (11) is the one is_iq type with no Fmt<> row, so it has no grouped and no mmvq row:
-        // it is dequantized on the host path, never multiplied by a dot kernel.  Every other is_iq
-        // type must have both grouped rows.
-        if (iq_supported(type) && type != 11)
+        // Every is_iq type must have both grouped rows (the same HYPER_FMT_FMTS list).  Q3_K (11)
+        // used to be the exception; it now has a vec_dot row, so there is no exception.
+        if (iq_supported(type))
             check(gu, "an is_iq type has no grouped expert row", type, (long long) gu, 1);
     }
 
@@ -151,15 +150,18 @@ int main() {
           "Q6_K is native but iq_row_bytes disagrees with native_mmvq_weight_bytes", 14,
           (long long) iq_row_bytes(14, 256), (long long) native_mmvq_weight_bytes(14, 256, 1));
 
-    // Q3_K: sized and dequantized, and nothing else.
+    // Q3_K: sized, dequantized, and now dotted (vec_dot_q3_K_q8_1).  The grouped gate/up and down rows
+    // are a table lookup: iq_gu_qk / iq_down_qk read the same HYPER_FMT_FMTS list the kernels use.
     check(iq_supported(11) && find_sized(11) != nullptr, "Q3_K is not sized and dequantized", 11,
           (long long) (iq_supported(11) && find_sized(11) != nullptr), 1);
-    check(iq_gu_qk(11) == 0 && iq_down_qk(11) == 0, "Q3_K has a grouped row but no dot product", 11,
-          (long long) (iq_gu_qk(11) == 0 && iq_down_qk(11) == 0), 1);
+    check(iq_gu_qk(11) == 256 && iq_down_qk(11) == 256, "Q3_K has no grouped expert dot row", 11,
+          (long long) iq_gu_qk(11), 256);
+    check(iq_row_bytes(11, 256) == 110, "Q3_K row is not 110 bytes per 256 values", 11,
+          (long long) iq_row_bytes(11, 256), 110);
 
-    // The rows added to close the W9 grouped-expert gaps: one row each side for every is_iq type
-    // except Q3_K.  Listed explicitly so the intent survives a change to the loop above.
-    const int grouped[] = {2, 3, 6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
+    // The rows added to close the W9 grouped-expert gaps: one row each side for every is_iq type.
+    // Listed explicitly so the intent survives a change to the loop above.
+    const int grouped[] = {2, 3, 6, 7, 8, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
     for (int t : grouped) {
         const bool ok = iq_gu_qk(t) > 0 && iq_down_qk(t) > 0;
         check(ok, "a grouped expert row is missing", t, (long long) ok, 1);

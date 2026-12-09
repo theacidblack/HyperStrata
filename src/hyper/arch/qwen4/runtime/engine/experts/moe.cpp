@@ -551,9 +551,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         if (n_split > 0) {
             const size_t step = L.gu_step, down_at = pad((size_t) kSplitRows * step);
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
-            // The previous group's copies out of h_split_ are done before it is filled again; pool_ is null here, so
-            // the bytes come from the mapping, as stage()'s get() takes them.
-            ck(cudaEventSynchronize((cudaEvent_t) ev_split_), "split experts");
+            // The wait here is for reuse of h_split_, not for a result: the previous group's copies only have to
+            // finish before this thread writes the buffer again, and by then they usually have.  The event is
+            // asked first and the thread blocks only when a copy is really still reading it; pool_ is null here,
+            // so the bytes come from the mapping, as stage()'s get() takes them.
+            const cudaError_t split_ready = cudaEventQuery((cudaEvent_t) ev_split_);
+            if (split_ready == cudaErrorNotReady) {
+                (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
+                ck(cudaEventSynchronize((cudaEvent_t) ev_split_), "split experts");
+            } else {
+                ck(split_ready, "split experts");
+            }
             for (int j = 0; j < n_split; ++j) {
                 const CpuExpert& x = split_ex[j];
                 const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {

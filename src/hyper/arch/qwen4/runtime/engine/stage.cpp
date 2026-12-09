@@ -257,8 +257,10 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
         // A round usually finds this buffer's last upload long gone, so the event is asked before it is blocked
         // on: the wait is paid only when the copy is really still writing the buffer that is about to be refilled.
-        if (stage_round_wait((int) cudaEventQuery(left)) == StageWait::kBlock)
+        if (stage_round_wait((int) cudaEventQuery(left)) == StageWait::kBlock) {
+            (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
             ck(cudaEventSynchronize(left), "expert staging");
+        }
         // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
         // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.
         const auto put = [&](void* dst, const void* src, size_t bytes) {

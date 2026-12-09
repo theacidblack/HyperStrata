@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen4/runtime/engine/stage.cpp - the stage path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include "runtime/cli/defaults.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
 #include "runtime/net_load/report.hpp"
@@ -81,7 +82,37 @@ namespace {
 
 size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
 
+// HYPER_QWEN4_PREFILL_STAGE: the prompt chunk's staging plan.  Today (arm 0) every layer's copy is
+// asked for, computed and joined inside that layer's turn: stage_read_next() joins the copy the layer
+// before queued, calls plan_ahead() again, and the layer only then runs.  The chunk's expert set does
+// not change inside a chunk -- the expert cache is frozen for the whole read (fold_read()/follow(0)
+// run at read()'s ends) -- so the plan can be built once for every layer of the chunk, before the
+// layer loop runs the first row, and each layer's copy then comes out of that plan.  A pure
+// reordering: the same experts, the same bytes, the same launches, the same arithmetic.  Read once;
+// default on; =0 restores today's per-layer ask byte for byte.
+bool prefill_stage_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_PREFILL_STAGE");
+        return !v || !*v ? cli::kEnvPrefillStageDefault : v[0] != '0';
+    }();
+    return on;
+}
+
+// One chunk's plan: the layer range, and for each layer the misses the copies will carry.  Thread
+// local and reused: a chunk builds it in place, so a read allocates once and not once a chunk.
+struct ChunkStagePlan {
+    int first = -1;
+    int last = -1;
+    std::vector<std::vector<int32_t>> sets;
+};
+thread_local ChunkStagePlan t_chunk_plan;
+
+bool plan_has(const ChunkStagePlan& plan, int il) {
+    return plan.first >= 0 && il >= plan.first && il < plan.last && (size_t) (il - plan.first) < plan.sets.size();
+}
+
 }  // namespace
+
 
 void Engine::ensure_stage() {
     if (!mmq_ || stage_) return;
@@ -170,7 +201,11 @@ void Engine::stage_read_queue(int il, int slot, int n) {
     if (slot < 0 || slot >= (int) ev_slot_free_.size()) return;
     Layer& L = layers_[(size_t) il];
     if (!L.moe || !batched(L, n) || all_cached()) return;
-    plan_ahead(L, il);
+    // The chunk's plan, when there is one, stands for plan_ahead(): the cache did not move since it
+    // was built, so this layer's misses are the ones it already holds.  Arm 0 recomputes them here,
+    // exactly as before.
+    if (plan_has(t_chunk_plan, il)) L.ahead = t_chunk_plan.sets[(size_t) (il - t_chunk_plan.first)];
+    else plan_ahead(L, il);
     if (L.ahead.empty()) return;
     if (slot >= 0 && slot < (int) stage_set_il_.size()) {
         if (stage_set_il_[(size_t) slot] == il && stage_set_ahead_[(size_t) slot] == L.ahead) return;  // there already
@@ -189,8 +224,29 @@ void Engine::stage_read_queue(int il, int slot, int n) {
 }
 
 // The read's first layer, before the turn loop: its copy runs now and is joined at the first stage_read_next().
+// HYPER_QWEN4_PREFILL_STAGE: the whole chunk's plan is built here too, for every layer the read will run,
+// while the chunk's first row has not been through a single layer, so no layer computes before its set is
+// known.  A layer outside the plan (or arm 0) recomputes its own, as before.
 void Engine::stage_read_start(int il, int n) {
     if (!read_lookahead_ || il < 0 || il >= (int) layers_.size()) return;
+    if (prefill_stage_on() && hi_ > il) {
+        t_chunk_plan.first = il;
+        t_chunk_plan.last = std::min(hi_, (int) layers_.size());
+        const size_t count = (size_t) (t_chunk_plan.last - il);
+        if (t_chunk_plan.sets.size() != count) t_chunk_plan.sets.resize(count);
+        for (size_t j = 0; j < count; ++j) {
+            const int jl = il + (int) j;
+            Layer& P = layers_[(size_t) jl];
+            std::vector<int32_t>& set = t_chunk_plan.sets[j];
+            set.clear();
+            if (!P.moe || !batched(P, n) || all_cached()) continue;
+            plan_ahead(P, jl);
+            set.assign(P.ahead.begin(), P.ahead.end());
+        }
+    } else {
+        t_chunk_plan.first = -1;
+        t_chunk_plan.last = -1;
+    }
     stage_read_queue(il, stage_layer(il), n);
 }
 

@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen4/runtime/engine/kv.cpp - the kv path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include <cuda.h>
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
 #include "runtime/net_load/report.hpp"
@@ -145,17 +146,27 @@ void Engine::vpool_claim(size_t bytes) {
 // sizes the pool from the card's free VRAM.
 bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed) {
     claimed = 0;
-    cudaDeviceProp p{};
+    char luid[8] = {};   // the adapter identity DXGI matches; filled on Windows, unused elsewhere
     uint64_t budget = 0, usage = 0;
     std::string why;
-    if (cudaGetDeviceProperties(&p, device_) != cudaSuccess) {
-        (void) cudaGetLastError();
+#ifdef _WIN32
+    // The budget is Windows': DXGI finds its adapter by LUID.  A LUID is an adapter identity, not a
+    // lane or a capability, so no tier row can stand for it and the budget API itself is the gate.
+    // cudaDeviceGetLuid is gone from CUDA 13's runtime; the driver call reads the same eight bytes
+    // without a cudaDeviceProp, and the context is already up when this runs.
+    unsigned int node_mask = 0;
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, device_) != CUDA_SUCCESS || cuDeviceGetLuid(luid, &node_mask, cu_dev) != CUDA_SUCCESS) {
         return false;
     }
-    if (!hyper::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) return false;
+    if (!hyper::platform::gpu_local_memory_budget(luid, budget, usage, why)) return false;
+#else
+    // No DXGI budget elsewhere: the caller sizes the pool from the card's free VRAM (the fallback).
+    return false;
+#endif
     const size_t step = size_t(256) << 20;
     for (;;) {
-        if (!hyper::platform::gpu_local_memory_budget(p.luid, budget, usage, why)) break;
+        if (!hyper::platform::gpu_local_memory_budget(luid, budget, usage, why)) break;
         const uint64_t keep = (uint64_t) margin + pg_;
         if (budget <= usage + keep || vpool_bytes() + pg_ > limit) break;   // at the budget, or all the model can use
         const size_t room = std::min<uint64_t>({budget - usage - margin, step, limit - vpool_bytes()});
@@ -175,35 +186,10 @@ size_t Engine::kv_step_bytes() const {
     return b;
 }
 
-// ROCm on Linux maps a piece through amdgpu's GEM_VA call (the handle's dmabuf, imported into the render node and
-// given its address there), which queues the page-table update and returns.  A graphics job waits for that update
-// when it is submitted; a kernel launched from a user-mode queue waits for nothing.  Where amdgpu writes a compute
-// VM's page tables with SDMA jobs and not from the CPU - a card whose BAR does not cover its VRAM, so a PC without
-// Resizable BAR (amdgpu's vm_update_mode) - the kernel that touches the piece next can run before its pages are
-// there: "Memory Fault Error ... kernel: __amd_rocclr_fillBufferAligned", and "an illegal memory access" from every
-// call after it.
-//
-// An ordinary allocation is mapped by KFD's own call, which waits for its page-table job, queued behind the VM's
-// earlier ones, and then flushes the TLB.  One made and freed here is the wait, for as long as the kernel takes.  It
-// has to reach the kernel: 4 MiB does, 64 KiB came out of a block ROCm already held and waited for nothing.  A card
-// with no VRAM left for it gets 20 ms.  HYPER_VMM_SETTLE=0 leaves the wait out, to see the fault.
-void Engine::vmm_settle() {
-#ifdef HYPER_VMM_MAP_SETTLES
-    static const bool off = [] {
-        const char* v = std::getenv("HYPER_VMM_SETTLE");
-        return v && v[0] == '0';
-    }();
-    if (off) return;
-    OnCard here(device_, split_);
-    void* p = nullptr;
-    if (cudaMalloc(&p, size_t(4) << 20) == cudaSuccess) {
-        ck(cudaFree(p), "waiting for a VRAM mapping");
-    } else {
-        (void) cudaGetLastError();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-#endif
-}
+// CUDA has a piece's pages in place before cuMemMap returns, so there is no queued page-table update
+// to wait for.  The wait this held was ROCm's; the HIP path is gone and no build compiles it.  The
+// declaration stays in engine.hpp, and the call sites went with the arm.
+void Engine::vmm_settle() {}
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
@@ -255,7 +241,6 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
             throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(n >> 20) +
                                      " MiB more)");
         }
-        vmm_settle();   // on Linux ROCm the piece's pages are there once this returns, not before
         // A handle the pool kept holds what its last map left in it, expert bytes or old rows, where a created one
         // comes zeroed from the system.  Rows nothing has written yet are read by the kernels' tiles (the causal mask
         // does not stop a NaN from them), so a piece is zeroed as it is mapped.  Not the staging buffer: its uploads
@@ -266,7 +251,6 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
 
 // Gives back the pieces of m that lie past its first `bytes`.  The card must be done with them.
 void Engine::vmm_unmap(Mapped& m, size_t bytes) {
-    const size_t had = m.mapped;
     while (!m.pieces.empty() && m.mapped - m.pieces.back().second >= bytes) {
         const auto [h, n] = m.pieces.back();
         m.mapped -= n;
@@ -275,58 +259,9 @@ void Engine::vmm_unmap(Mapped& m, size_t bytes) {
         if (pool_on_) vpool_.push_back(h);   // kept: the next map of any region takes it
         else cu_ck(cuMemRelease(h), "unmapping VRAM");
     }
-    if (pool_on_) return;   // nothing went back to the card, so there are no addresses to free for it either
-#ifdef HYPER_VMM_RELEASE_WITH_ADDRESSES
-    // On ROCm the released pieces stay the process's while their addresses are reserved (an RX 9070 XT: 320 MiB
-    // unmapped and released, 32 MiB more free; the addresses freed, all of it).  The kept pieces leave their
-    // addresses, which are freed and reserved again where they were, and come back with their bytes.  Once the first
-    // has left, the slots, the recorded launches and m point at VRAM that is not there: a step that fails from
-    // there on ends the engine (the server starts it again for the next request) rather than reading that VRAM.
-    if (m.mapped == had || !m.base) return;
-    const auto must = [](CUresult r, const char* what) {
-        if (r == CUDA_SUCCESS) return;
-        const char* s = nullptr;
-        (void) cuGetErrorString(r, &s);
-        std::fprintf(stderr, "hyper: %s while giving VRAM back: %s; the caches are no longer mapped, so the "
-                             "engine stops\n", what, s ? s : "unknown error");
-        std::abort();
-    };
-    for (size_t at = m.mapped, i = m.pieces.size(); i > 0; --i) {
-        at -= m.pieces[i - 1].second;
-        must(cuMemUnmap(m.base + at, m.pieces[i - 1].second), "unmapping the kept VRAM");
-    }
-    size_t free_b = 0, total_b = 0;
-    (void) cudaMemGetInfo(&free_b, &total_b);
-    const CUdeviceptr was = m.base;
-    must(cuMemAddressFree(m.base, m.reserved), "freeing the addresses");
-    CUdeviceptr p = 0;
-    must(cuMemAddressReserve(&p, m.reserved, 0, was, 0), "reserving the addresses again");
-    if (p != was) {   // the slots and the recorded launches point into the old addresses
-        std::fprintf(stderr, "hyper: the VRAM addresses could not be reserved again where they were, so the "
-                             "engine stops\n");
-        std::abort();
-    }
-    CUmemAccessDesc access = {};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = device_;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    size_t at = 0;
-    for (const auto& [h, n] : m.pieces) {
-        must(cuMemMap(m.base + at, n, 0, h, 0), "mapping VRAM again");
-        must(cuMemSetAccess(m.base + at, n, &access, 1), "mapping VRAM again");
-        at += n;
-    }
-    vmm_settle();   // the slots and the recorded launches point into these pieces: nothing may run before they are back
-    // amdgpu counts the VRAM as free 2 to 5 ms later: a reading before that (mind_vram()'s log line, cover()) is
-    // short by what was given back.  At most 100 ms, as another program may take VRAM meanwhile.
-    const size_t back = (had - m.mapped) / 8 * 7, want = free_b + back;
-    for (int i = 0; i < 100 && free_b < want; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        (void) cudaMemGetInfo(&free_b, &total_b);
-    }
-#else
-    (void) had;
-#endif
+    // CUDA keeps a released piece the process's while its addresses are reserved, which is the state the
+    // slots and the recorded launches rely on.  The old ROCm arm that freed and re-reserved the addresses
+    // is gone with the HIP path; no build compiles it.
 }
 
 void* Engine::kv_alloc(size_t bytes, int per) {

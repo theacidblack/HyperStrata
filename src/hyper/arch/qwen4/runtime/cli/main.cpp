@@ -546,6 +546,7 @@ void usage() {
                  "  HYPER_QWEN4_ADAPT_WINDOW    on: =0 fixes the draft window instead of the 1-2-3 gear\n"
                  "  HYPER_QWEN4_PHASE_WARM      on: =0 swaps the expert cache out for every read of 2,048 rows\n"
                  "  HYPER_QWEN4_KV_ASYNC        on: =0 blocks on the host KV append instead of the ring\n"
+                 "  HYPER_QWEN4_PREFILL_STAGE   on: =0 plans each prompt layer's experts as it runs\n"
                  "  HYPER_QWEN4_DRAFT_MAX       3: the widest adaptive draft gear, 1 to 3, clamped\n"
                  "  HYPER_PLE_MMAP              on: =0 reads the PLE table with positioned reads, not a mapping\n"
                  "  HYPER_QWEN4_QSA             1: indexer mode 0 dense, 1 sparse above 2048, 2 mask at any length,\n"

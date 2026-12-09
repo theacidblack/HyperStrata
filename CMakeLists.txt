@@ -2928,6 +2928,10 @@ if(HYPER_BUILD_TESTS)
                                           src/hyper/arch/qwen4/platform/gpu_lane.cpp)
   target_include_directories(portability_hygiene_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
   add_test(NAME portability_hygiene_test COMMAND portability_hygiene_test)
+  # A chunk builds every layer's expert plan once, before its first copy, instead of asking layer by layer.
+  add_executable(stage_chunk_plan_test tests/engines/qwen4/host/stage_chunk_plan_test.cpp)
+  target_include_directories(stage_chunk_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME stage_chunk_plan_test COMMAND stage_chunk_plan_test)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

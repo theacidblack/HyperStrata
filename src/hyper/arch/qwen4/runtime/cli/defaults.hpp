@@ -76,6 +76,7 @@ inline constexpr bool kEnvPleLatencyDefault = true;    // ple/reader/qwen4_ple_r
 inline constexpr bool kEnvCacheFloorDefault = true;    // experts/cache_size.cpp: only HYPER_QWEN4_CACHE_FLOOR=0 turns it off
 inline constexpr bool kEnvAdaptWindowDefault = true;   // engine/decode.cpp: only 0/off/no turns the gear off
 inline constexpr bool kEnvPhaseWarmDefault = true;     // engine/prompt.cpp: only HYPER_QWEN4_PHASE_WARM=0 restores the swap
+inline constexpr bool kEnvPrefillStageDefault = true;  // engine/stage.cpp: only HYPER_QWEN4_PREFILL_STAGE=0 asks layer by layer
 inline constexpr int kEnvDraftMaxDefault = 3;          // engine/decode.cpp: unset, empty or not 1..3 keeps 3
 inline constexpr bool kEnvPleMmapDefault = qwen4::kPleMmapDefault;  // ple/qwen4_ple.hpp: mapping is the default
 inline constexpr bool kEnvPleDefault = true;           // model/loader.cpp: only HYPER_QWEN4_PLE=0 disables it
@@ -118,6 +119,7 @@ inline std::string default_cache_floor(const Args&) { return default_on_off(kEnv
 inline std::string default_adapt_window(const Args&) { return default_on_off(kEnvAdaptWindowDefault); }
 inline std::string default_phase_warm(const Args&) { return default_on_off(kEnvPhaseWarmDefault); }
 inline std::string default_kv_async(const Args&) { return default_on_off(kv_host::AppendRing::parse_armed(nullptr)); }
+inline std::string default_prefill_stage(const Args&) { return default_on_off(kEnvPrefillStageDefault); }
 
 // The value settings an arm changes.  Each reads the same field or constant the engine runs with, so a changed
 // default moves the printed row with it.
@@ -169,6 +171,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"adapt-window", default_adapt_window, "environment arm: HYPER_QWEN4_ADAPT_WINDOW=0 fixes the draft window (default on)"},
         {"phase-warm", default_phase_warm, "environment arm: HYPER_QWEN4_PHASE_WARM=0 swaps the cache out for every read (default on)"},
         {"kv-async", default_kv_async, "environment arm: HYPER_QWEN4_KV_ASYNC=0 blocks on the host KV append (default on)"},
+        {"prefill-stage", default_prefill_stage, "environment arm: HYPER_QWEN4_PREFILL_STAGE=0 plans each layer's experts as it runs (default on)"},
     };
     count = (int) (sizeof(kRows) / sizeof(kRows[0]));
     return kRows;

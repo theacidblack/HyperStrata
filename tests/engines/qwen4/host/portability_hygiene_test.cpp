@@ -119,6 +119,7 @@ int main() {
     } else {
         static const Ban kBans[] = {
             {"cudaGetDeviceProperties(", "a cudaDeviceProp read belongs in platform/device.cu"},
+            {"cudaDeviceProp p", "a cudaDeviceProp declaration belongs in platform/device.cu"},
             {"cudaDevAttrComputeCapabilityMajor", "a lane read belongs in platform/device.cu"},
             {"gcnArchName", "an AMD architecture name is dead on a CUDA-only tree"},
             {"gfx_arch", "the AMD gfx_arch header is deleted"},
@@ -135,13 +136,6 @@ int main() {
             if (rel.rfind("platform/", 0) == 0) continue;   // the one door: card reads live here
             const std::string ext = file.extension().string();
             if (ext != ".cpp" && ext != ".cu" && ext != ".hpp" && ext != ".cuh" && ext != ".h") continue;
-            // runtime/engine/kv.cpp is owned by another worker this session: its prop read (line 151) and
-            // its two VMM arms (191, 279) are that worker's to remove, so this scan leaves it alone and
-            // says so rather than hiding it.  Delete this exemption with that work.
-            if (rel == "runtime/engine/kv.cpp") {
-                std::printf("  %-88s exempt\n", rel.c_str());
-                continue;
-            }
             ++files;
             std::string text;
             if (!read_file(file, text)) {
@@ -153,6 +147,21 @@ int main() {
                 if (at == std::string::npos) continue;
                 const int line = 1 + (int) std::count(text.begin(), text.begin() + (std::ptrdiff_t) at, '\n');
                 check(false, rel + ":" + std::to_string(line) + " uses `" + ban.token + "`: " + ban.why);
+            }
+        }
+        // The kv pool's budget arm reads a card identity, not a lane, so no tier row can hold it: it must
+        // use the narrow LUID call and keep the non-Windows free-VRAM fallback.  A raw property read there
+        // trips the ban above; these pin the replacement and its portable arm.
+        {
+            std::string kv;
+            const std::filesystem::path kv_file = unit / "runtime" / "engine" / "kv.cpp";
+            if (read_file(kv_file, kv)) {
+                const bool luid = kv.find("cuDeviceGetLuid(") != std::string::npos;
+                check(luid, "runtime/engine/kv.cpp reads the adapter LUID, not the card's properties");
+                check(luid && kv.find("_WIN32") != std::string::npos && kv.find("return false;") != std::string::npos,
+                      "runtime/engine/kv.cpp keeps the non-Windows budget fallback");
+            } else {
+                check(false, "read runtime/engine/kv.cpp");
             }
         }
         check(files > 0, "scanned the unit's sources outside platform/");

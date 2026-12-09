@@ -73,6 +73,9 @@
 #endif
 #endif
 
+// after windows.h: its near/far macros must not reach the engine's headers above
+#include "runtime/cpu_pin_list.hpp"
+
 namespace hyper {
 
 static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
@@ -139,16 +142,28 @@ int usable_cpus(bool* quota_set = nullptr) {
     return (int) std::max(n, 1LL);
 }
 
-// The CPU threads when --threads names none: 70% of the usable CPUs, so that the PC's other programs keep the
-// rest.  With a thread for every CPU the CPU was 90 to 94% busy while an answer was written, on 16 cores of a
-// Xeon beside a card held to 8 GB; 22 threads of 32 left it 66% busy, wrote as fast, and 19 to 23% faster
-// beside another program's load on 8 CPUs, since a layer waits for its slowest thread and a thread that has to
-// share its CPU is the slowest.  A container with a CPU quota keeps them all: that is a server with no desktop
-// to leave CPU to, and a recorded model's CPU experts there take 15 ms a token with 18 threads where 12.8 with 24.
+// The CPU threads when --threads names none: one worker a physical core the process may use.  The pool is sized
+// by cores because two hyperthreads of one core are one execution unit: a count taken from the logical processors
+// starts two workers on the siblings of cores already carrying one, and a layer waits for its slowest task while
+// the other cores sit idle.  A container with a real CPU quota has no mask narrowing to read cores from, so it
+// keeps the quota's count: that is a server with no desktop to leave CPU to, and a recorded model's CPU experts
+// there take 15 ms a token with 18 threads where 12.8 with 24.  An explicit --threads wins unchanged.
 int default_threads() {
     bool quota = false;
     const int n = usable_cpus(&quota);
-    return quota ? n : std::max(1, (n * 7 + 5) / 10);
+#ifdef __linux__
+    if (quota) return n;   // a cgroup quota, not a pin: the count is the quota's
+#endif
+    const std::vector<int> available = hyper::hostcli::process_logical();
+    std::vector<int> core_of;
+    const bool real = hyper::hostcli::topology_core_of(available, core_of);
+    if (!real) {   // one core a processor: the count is the mask's processors, as the assumed topology says
+        core_of.resize(available.size());
+        for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;
+    }
+    std::vector<std::vector<int>> groups;
+    if (!hyper::hostcli::core_groups_of(available, core_of, groups) || groups.empty()) return std::max(1, n);
+    return std::max(1, (int) groups.size());
 }
 
 // On a machine with several NUMA nodes the file cache's pages are on the node whose CPU read them first, and the

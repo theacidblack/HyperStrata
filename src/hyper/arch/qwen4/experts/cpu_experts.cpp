@@ -6,11 +6,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <platform/cpu_relax.hpp>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#if defined(hyper)
+#undef hyper   // rpcndr.h defines hyper as __int64; our namespace is hyper
+#endif
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
+// after windows.h: its near/far macros must not reach the headers above
+#include "runtime/cpu_pin_list.hpp"
 
 namespace hyper {
 namespace {
@@ -30,10 +50,61 @@ void init_once() {
 
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
+// Pinning: the pool is sized and placed by physical cores, because two hyperthreads of one core are one execution
+// unit.  These are the processors to place the spawned workers on, one a core in ascending order; a pool below the
+// core count uses fewer cores, and no two workers are ever put on one core while a free one exists.
+std::vector<int> core_first_processors() {
+    const std::vector<int> available = hostcli::process_logical();
+    std::vector<int> core_of;
+    if (!hostcli::topology_core_of(available, core_of)) {   // assumed: one core a processor
+        core_of.resize(available.size());
+        for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;
+    }
+    std::vector<std::vector<int>> groups;
+    if (!hostcli::core_groups_of(available, core_of, groups)) return {};
+    std::vector<int> out;
+    out.reserve(groups.size());
+    for (const auto& g : groups)
+        if (!g.empty()) out.push_back(g.front());
+    return out;
+}
+
+// Keeps this thread on one logical processor, its core's first.  False when the system refuses: the worker then
+// runs unpinned, which is slower but never a failed load.
+bool pin_this_thread(int lp) {
+#ifdef _WIN32
+    return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << lp) != 0;
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(lp, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
+#else
+    (void) lp;
+    return false;
+#endif
+}
+
 }  // namespace
 
 Workers::Workers(int threads) {
-    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { loop(); });
+    // One worker a physical core, in the order the grouping gives.  The calling thread is one of the pool's
+    // workers, so it keeps the first core and the spawned threads take the rest: a pool of N threads covers N
+    // cores.  A worker past the core count runs unpinned rather than stack on a core another one already owns.
+    const std::vector<int> cores = core_first_processors();
+    for (int i = 1; i < threads; ++i) {
+        const int lp = i < (int) cores.size() ? cores[(size_t) i] : -1;
+        th_.emplace_back([this, lp] {
+            if (lp >= 0 && !pin_this_thread(lp)) {
+                static std::once_flag said;
+                std::call_once(said, [] {
+                    std::fprintf(stderr,
+                                 "hyper: CPU experts: a worker could not be pinned to its core, it runs unpinned\n");
+                });
+            }
+            loop();
+        });
+    }
 }
 
 Workers::~Workers() {

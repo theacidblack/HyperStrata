@@ -13,7 +13,6 @@
 #include "runtime/cli/session.hpp"
 #include "cache/cache_policy.hpp"
 #include "cache/conversations.hpp"
-#include "runtime/cpu_pin_list.hpp"
 #include "runtime/dev_log.hpp"
 #include "runtime/dev_env.hpp"
 #include "runtime/dev_steps.hpp"
@@ -76,6 +75,9 @@
 #endif
 #undef far   // a word of this file's
 #endif
+
+// after windows.h: its near/far macros must not reach the headers above or the ones below
+#include "runtime/cpu_pin_list.hpp"
 
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
@@ -344,8 +346,9 @@ void usage() {
                  "usage: hyper --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --version              print hyper's version and the CUDA architectures it was built for, then exit\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
-                 "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
-                 "                         CPUs; all of them in a container with a CPU quota)\n"
+                 "  --threads N            CPU threads for the experts that are not in VRAM (default: one a physical\n"
+                 "                         core the process may use; all of the quota in a container with a CPU\n"
+                 "                         quota)\n"
                  "  --cpu-cores N|LIST     deprecated alias of --cpu-threads: its numbers are logical processors too\n"
                  "                         (Windows and Linux)\n"
                  "  --cpu-threads N|LIST   keep the process on logical processors: N is a count taken from the\n"
@@ -535,74 +538,6 @@ void no_power_throttling() {
 #endif
 }
 
-// The physical core of every allowed logical processor, for the default pin.  One record a core on Windows and
-// one sysfs file a processor on Linux; a core is named by its lowest processor, so "the first cores" means the
-// lowest numbered ones whatever order the system lists them in.  False when the platform cannot be read or the
-// records do not cover every allowed processor: the caller then assumes one core a processor and says so.
-#ifdef _WIN32
-static bool topology_core_of(const std::vector<int>& available, std::vector<int>& core_of) {
-    DWORD len = 0;
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) || len == 0) return false;
-    std::vector<size_t> bytes((len + sizeof(size_t) - 1) / sizeof(size_t));   // size_t gives the record alignment
-    auto* base = reinterpret_cast<unsigned char*>(bytes.data());
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                          reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(base), &len))
-        return false;
-    core_of.assign(available.size(), -1);
-    for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len;) {
-        auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(base + at);
-        if (rec->Size == 0) return false;
-        int lowest = -1;   // the core's own number: its first logical processor
-        for (WORD g = 0; g < rec->Processor.GroupCount; ++g) {
-            const GROUP_AFFINITY& ga = rec->Processor.GroupMask[g];
-            if (ga.Group != 0) continue;   // the process's own group was checked before this pin
-            for (int bit = 0; bit < (int) (8 * sizeof(KAFFINITY)); ++bit)
-                if (((ga.Mask >> bit) & 1) && (lowest < 0 || bit < lowest)) lowest = bit;
-        }
-        if (lowest >= 0 && rec->Processor.GroupCount > 0) {
-            const KAFFINITY cover = rec->Processor.GroupMask[0].Mask;
-            for (size_t i = 0; i < available.size(); ++i)
-                if (core_of[i] < 0 && ((cover >> available[i]) & 1)) core_of[i] = lowest;
-        }
-        at += rec->Size;
-    }
-    for (const int c : core_of)
-        if (c < 0) return false;
-    return true;
-}
-#elif defined(__linux__)
-static bool topology_core_of(const std::vector<int>& available, std::vector<int>& core_of) {
-    core_of.assign(available.size(), -1);
-    for (size_t i = 0; i < available.size(); ++i) {
-        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(available[i]) +
-                                 "/topology/thread_siblings_list";
-        FILE* f = std::fopen(path.c_str(), "r");
-        if (!f) return false;
-        char buf[128] = {0};
-        const bool got = std::fgets(buf, sizeof buf, f) != nullptr;
-        std::fclose(f);
-        if (!got) return false;
-        const std::string text(buf);
-        int lowest = -1;
-        size_t at = 0;
-        while (at <= text.size()) {
-            size_t comma = text.find(',', at);
-            if (comma == std::string::npos) comma = text.size();
-            const std::string tok = text.substr(at, comma - at);
-            at = comma + 1;
-            if (tok.empty()) break;
-            const size_t dash = tok.find('-');
-            const int first = std::atoi(tok.substr(0, dash).c_str());
-            if (lowest < 0 || first < lowest) lowest = first;
-            if (comma == text.size()) break;
-        }
-        if (lowest < 0) return false;
-        core_of[i] = lowest;
-    }
-    return true;
-}
-#endif
-
 // --cpu-threads: keep the process on logical processors, so that a worker thread can avoid the SMT
 // sibling of another worker.  --cpu-cores is the same flag under a deprecated name.  The value is a
 // count, taken from the highest numbered logical processors down, or a list and ranges of logical
@@ -666,7 +601,7 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
     }
     if (default_pin) {
         std::vector<int> core_of;
-        assumed = !topology_core_of(available, core_of);
+        assumed = !hyper::hostcli::topology_core_of(available, core_of);
         if (assumed) {   // one core a processor: still safe, just not spread over the real cores
             core_of.resize(available.size());
             for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;
@@ -734,7 +669,7 @@ void apply_cpu_affinity(const std::string& cores_spec, const std::string& thread
     }
     if (default_pin) {
         std::vector<int> core_of;
-        assumed = !topology_core_of(available, core_of);
+        assumed = !hyper::hostcli::topology_core_of(available, core_of);
         if (assumed) {
             core_of.resize(available.size());
             for (size_t i = 0; i < available.size(); ++i) core_of[i] = (int) i;

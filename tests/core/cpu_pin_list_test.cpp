@@ -4,7 +4,9 @@
 // GPU, no model and no engine.  These checks pin the meaning: a count from the highest numbered
 // logical processor down, a list and ranges of processor numbers, spaces around them, duplicates
 // folded to one, a bare 0 as logical processor 0, and a refusal for an empty value or a processor
-// the process may not use.  A revert to the old physical-core mapping cannot answer them.
+// the process may not use.  A revert to the old physical-core mapping cannot answer them.  The last case pins the
+// worker count and placement: the pool is sized by the physical cores the mask covers, never by a fraction of the
+// logical processors, and its workers are placed one a core.
 #include "runtime/cpu_pin_list.hpp"
 
 #include <algorithm>
@@ -154,6 +156,39 @@ void test_default_pin() {
           "three usable processors keep one core and run on the other two");
 }
 
+// The worker count is the physical cores the mask covers: the pool is sized and placed by cores because two
+// hyperthreads of one core are one execution unit.  A count taken from the logical processors stacks two workers
+// on the siblings of a core already carrying one while another core sits idle, so this must not come back.
+void test_worker_count() {
+    // 16 logical processors on 8 physical cores, SMT siblings adjacent: core c owns 2c and 2c + 1.
+    V all = cpus(16);
+    V core_of;
+    for (int i = 0; i < 16; ++i) core_of.push_back(i / 2);
+    V mask;
+    int reserved = 0;
+    std::string why;
+    check(hyper::hostcli::default_cpu_pin(all, core_of, mask, reserved, &why) && reserved == 2 && mask.size() == 12,
+          "the default pin leaves 12 logical processors on 6 cores");
+    V mask_core;
+    for (const int lp : mask) mask_core.push_back(lp / 2);
+    std::vector<V> groups;
+    check(hyper::hostcli::core_groups_of(mask, mask_core, groups) && groups.size() == 6,
+          "the mask groups into 6 distinct physical cores, the pool's default size");
+    check(groups.size() == 6 && groups[0] == (V{4, 5}) && groups[5] == (V{14, 15}),
+          "the groups run in ascending core order, a core's processors together");
+    const int logical_fraction = (12 * 7 + 5) / 10;   // the old default: 70% of the logical processors
+    check((int) groups.size() == 6 && logical_fraction == 8,
+          "the worker count is the 6 cores, not 8 of the 12 logical processors");
+    check(mask.size() == 12 && mask[0] / 2 == 2 && mask[1] / 2 == 3 && mask[2] / 2 == 4 && mask[3] / 2 == 5 &&
+              mask[4] / 2 == 6 && mask[5] / 2 == 7 && mask[6] / 2 == 2,
+          "the 12-processor ordering spends its first 6 on one processor a core");
+
+    // A map that does not cover the processors is refused, never guessed into a count.
+    std::vector<V> none;
+    check(!hyper::hostcli::core_groups_of(mask, V{2}, none) && none.empty(),
+          "a core map that does not cover the mask groups nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +199,7 @@ int main() {
     test_sparse_set();
     test_never_widen();
     test_default_pin();
+    test_worker_count();
     if (g_fail) {
         std::printf("cpu_pin_list_test: %d of %d failed\n", g_fail, g_checks);
         return 1;

@@ -1224,6 +1224,27 @@ void Engine::load(const Options& o) {
     net_detail_ = std::getenv("HYPER_NETLOAD_DETAIL") != nullptr;
     census_classes();
     std::fprintf(stderr, "%s\n", net_load::Report().line(net_load_).c_str());
+    // Coverage is the decode bar, so the card's split must be visible at load: one line adding the census
+    // rows up against the card, with the expert cache's own counts. A class with no registered bytes prints 0.
+    {
+        const auto held = [this](net_load::ClassId id) -> unsigned long long {
+            const net_load::Class* c = net_load_.find(id);
+            return c ? c->bytes : 0ull;
+        };
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const int resident = cached_experts();
+        const int routed = total_experts();
+        const double percent = routed > 0 ? 100.0 * (double) resident / (double) routed : 0.0;
+        std::fprintf(stderr,
+                     "hyper: vram budget: card %llu MiB, dense %llu, kv slab %llu, experts %llu, scratch %llu, "
+                     "staging %llu, cuda %llu, reserve %d, free %llu MiB; experts hold %d of %d routed (%.1f%%)\n",
+                     (unsigned long long) (total_b >> 20), held(net_load::ClassId::Dense) >> 20,
+                     held(net_load::ClassId::KvMain) >> 20, held(net_load::ClassId::RoutedExpert) >> 20,
+                     held(net_load::ClassId::Scratch) >> 20, held(net_load::ClassId::Staging) >> 20,
+                     held(net_load::ClassId::CudaContext) >> 20, reserve_mib_,
+                     (unsigned long long) (free_b >> 20), resident, routed, percent);
+    }
     // HYPER_SCHEDULE=1: the transfer scheduler, read once, here, with the rest of the load-time arms.  Off,
     // schedule_on_ stays false and every site below takes the path it already had.  The three sub-knobs are
     // tuning values with the module's own defaults behind them, never a claim: the lane is bytes a

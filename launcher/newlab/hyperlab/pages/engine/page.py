@@ -30,7 +30,7 @@ from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog, KvRow
 from hyperlab.pages.base import LabPage
-from hyperlab.services import build, build_config, engines, linux_build
+from hyperlab.services import build, build_config, engines, linux_build, update_source
 from hyperlab.tokens import palette
 from hyperlab.services.process import Runner
 from hyperlab.services.server import ServerService, get_service, port_is_open
@@ -60,6 +60,18 @@ def _sentence(text: str) -> str:
 def _clean_path(value: str) -> str:
     """A dropped path arrives quoted; strip the quotes and the spaces."""
     return str(value or "").strip().strip('"').strip("'").strip()
+
+
+def _size_text(total: int) -> str:
+    """Bytes as one short word, the same shape the update service prints."""
+    value = float(total)
+    for unit in ("B", "kB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{int(total)} B"
 
 
 def _command_text(argv) -> str:
@@ -225,6 +237,7 @@ class EnginePage(LabPage):
         self._linux_status: linux_build.WslStatus | None = None
         self._linux_host: plan.Host | None = None
         self._build_info: catalog.BuildInfo | None = None
+        self._pending_source: tuple[Path, update_source.UpdatePlan] | None = None
 
     def compose(self) -> ComposeResult:
         # The reading path is state, this PC's lane, the installed engine, then
@@ -1418,7 +1431,10 @@ class EnginePage(LabPage):
             AskScreen(
                 "Update the engine",
                 "Paste an engine file, a source folder or a .zip.",
-                hint="Drag a path here or type it. Enter accepts. Esc cancels.",
+                hint=(
+                    "Drag a path here (the terminal pastes the file's path) or "
+                    "type it. Enter accepts. Esc cancels."
+                ),
             ),
             self._update_answer,
         )
@@ -1448,8 +1464,102 @@ class EnginePage(LabPage):
         kind, target, note = engines.find_target(source)
         return kind, target, origin.name, note
 
+    # --- source intake --------------------------------------------------
+    def running_version(self) -> str:
+        """The version of the engine on disk, as the build record knows it."""
+        info = self._build_info
+        if info is None:
+            info = catalog.load_build(self._lab_paths())
+            self._build_info = info
+        return str(getattr(info, "version", "") or "").strip()
+
+    def source_target(self) -> Path:
+        """A fresh folder under the lab's update area.  Nothing is created."""
+        base = Path(self._lab_paths().lab_home) / "updates"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = base / stamp
+        counter = 2
+        while target.exists():
+            target = base / f"{stamp}-{counter}"
+            counter += 1
+        return target
+
+    def source_facts(self, info: update_source.SourceInfo) -> str:
+        """What the service found, in the one line the screen can show."""
+        version = info.version or "unknown"
+        kind = info.kind or "unknown"
+        return (
+            f"Source {kind}: version {version}, {info.files} files, "
+            f"{_size_text(info.bytes)}."
+        )
+
+    def intake_source(self, path: str | Path) -> ActionResult:
+        """Inspect, then ask; write nothing until the user answers yes.
+
+        A file dragged into the terminal arrives as pasted text in the
+        AskScreen input, so the path here is always the one that was pasted.
+        """
+        text = _clean_path(str(path))
+        if not text:
+            message = "no source path was given"
+            self._set_note(message)
+            return ActionResult(False, message)
+        info = update_source.inspect(text)
+        facts = self.source_facts(info)
+        if not info.usable:
+            message = info.reason or "the source cannot be used"
+            self._set_note(f"{facts} {message}")
+            return ActionResult(False, message, data=info)
+        try:
+            plan = update_source.plan_update(self.running_version(), info.path)
+        except update_source.SourceError as exc:
+            message = str(exc)
+            self._set_note(f"{facts} {message}")
+            return ActionResult(False, message, data=info)
+        self._pending_source = (info.path, plan)
+        body = f"{facts} {plan.label}"
+        self._set_note(body)
+        try:
+            self.app.push_screen(
+                Dialog(
+                    "Build a new engine?",
+                    body,
+                    confirm="Build",
+                    cancel="Cancel",
+                ),
+                self._source_confirm_answer,
+            )
+        except Exception:  # noqa: BLE001 - no screen in a headless call
+            return ActionResult(True, body, data=plan)
+        return ActionResult(True, body, data=plan)
+
+    def _source_confirm_answer(self, answer: bool | None) -> None:
+        pending = getattr(self, "_pending_source", None)
+        self._pending_source = None
+        if not answer or pending is None:
+            self._set_note("No source was built; nothing was written.")
+            return
+        source, _plan = pending
+        self.build_source(source)
+
+    def build_source(self, source: str | Path) -> ActionResult:
+        """Unpack into a fresh lab folder, then use the page's source build.
+
+        ``prepare_source_build`` is the one entry point a source build has;
+        this hands it the root the service resolved and changes nothing about
+        how the build is started.
+        """
+        target = self.source_target()
+        try:
+            root = update_source.extract(source, target)
+        except update_source.SourceError as exc:
+            message = str(exc)
+            self._set_note(message)
+            return ActionResult(False, message)
+        return self.prepare_source_build(root)
+
     def update_from(self, path: str | Path) -> ActionResult:
-        """Resolve the path, then ask before installing or building."""
+        """Inspect the path, then ask before anything is written or built."""
         refused = self._engine_refusal()
         if refused is not None:
             return refused
@@ -1457,18 +1567,24 @@ class EnginePage(LabPage):
             message = "the engine is running; stop the server before an update"
             self._set_note(message)
             return ActionResult(False, _sentence(message))
+        text = _clean_path(str(path))
+        info = update_source.inspect(text) if text else None
+        if info is not None and info.usable:
+            return self.intake_source(text)
         kind, target, label, note = self.resolve_update(path)
         if kind == "source" and target is not None:
-            self.source_root = target.resolve()
-            self.reload()
-            self._set_note(
-                f"Source folder {target.name} applied; B builds it. {note}".strip()
-            )
-            return ActionResult(True, f"source folder {target.name} applied", data=target)
+            # The service decides a source, not the older finder: it reads the
+            # version and refuses a tree it cannot build.
+            return self.intake_source(target)
         if kind != "file" or target is None:
-            message = note or "that path holds no engine file or source tree"
-            self._set_note(_sentence(message))
-            return ActionResult(False, _sentence(message))
+            if info is not None and info.reason:
+                message = info.reason
+            else:
+                message = _sentence(
+                    note or "that path holds no engine file or source tree"
+                )
+            self._set_note(message)
+            return ActionResult(False, message, data=info)
         identity = engines.file_identity(target)
         where = f" from {label}" if label and label != target.name else ""
         body = (

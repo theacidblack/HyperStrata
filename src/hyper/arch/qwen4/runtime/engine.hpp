@@ -27,6 +27,7 @@
 #include "runtime/net_load/schedule_glue.hpp"
 #include "cache/kv_host/kv_tier.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -268,6 +269,36 @@ struct Image {
 /// construction; decode.cpp defines it, so a run never re-reads the environment.
 bool qwen4_adapt_window_arm();
 
+/// HYPER_QWEN4_DRAFT_MAX=<2..8>: the widest pass the adaptive draft window may climb to.  The default is 3 and
+/// the floor is always 1; anything else, unset included, keeps the default.  Read once per engine, so a steady
+/// run never re-reads the environment.  This is the experiment's ceiling, not a tuning knob: only widening it
+/// is allowed, never a value below the floor.
+int qwen4_draft_max_arm();
+
+/// The draft controller's one decision, pure so a host test drives it with a short history and no engine.
+/// `proposed`/`accepted` are the last n passes' rows; a pass that proposed nothing is skipped here, as the
+/// engine skips it - a pass of one row still counts, because that is what tells the controller to climb back
+/// off the floor.  The rate is sum(accepted) / sum(proposed).  A rise needs 0.75 and a fall 0.55: the 0.20
+/// band is hysteresis, wide enough that a steady workload at any rate between the two holds its depth, while a
+/// pass that keeps three of four rows still earns the wider guess.  One step a pass keeps a change of workload
+/// visible within a few passes instead of the five an EWMA lagged.  The result stays in [1, max_depth].
+inline int qwen4_next_depth(int depth, int max_depth, const int* proposed, const int* accepted, int n) {
+    const int hi = max_depth > 1 ? max_depth : 1;
+    long long prop = 0, acc = 0;
+    for (int i = 0; i < n; ++i) {
+        if (proposed[i] <= 0) continue;   // a pass that guessed nothing says nothing about the rate
+        prop += proposed[i];
+        acc += accepted[i];
+    }
+    if (depth < 1) depth = 1;
+    if (depth > hi) depth = hi;
+    if (prop <= 0) return depth;          // no evidence in the window yet: hold
+    const double rate = double(acc) / double(prop);
+    if (rate >= 0.75) ++depth;            // most guessed rows paid: one more costs about the same
+    else if (rate < 0.55) --depth;        // most guessed rows were thrown away: guess fewer
+    return std::clamp(depth, 1, hi);
+}
+
 class Engine {
 public:
     Engine();
@@ -432,12 +463,14 @@ public:
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
-    /// How many tokens this pass may propose (the known token included), from the rate the passes' guesses have
-    /// been accepted at (note_pass_rows()).  `fixed` is today's answer, the one the caller would use with the arm
-    /// off: the first pass starts there, and HYPER_QWEN4_ADAPT_WINDOW=0 returns it unchanged for every pass.
+    /// How many tokens this pass may propose (the known token included), from the windowed rate the last few
+    /// passes' guesses have been accepted at (note_pass_rows()).  `fixed` is today's answer, the one the caller
+    /// would use with the arm off: the first pass starts there, and HYPER_QWEN4_ADAPT_WINDOW=0 returns it
+    /// unchanged for every pass.
     int propose_window(int fixed);
-    /// One pass proposed `proposed` rows and kept `accepted` of them: the one place the window moves.  Called once
-    /// a pass, never a token; it allocates nothing.
+    /// One pass proposed `proposed` rows and kept `accepted` of them: the one place the window moves.  A pass of
+    /// one row still counts; only a pass that proposed nothing is skipped.  Called once a pass, never a token; it
+    /// allocates nothing.
     void note_pass_rows(int proposed, int accepted);
     /// The request's own line: the rows it proposed and accepted, their rate, and the window the next request
     /// starts from.  One line a request, nothing when the arm is off or no pass guessed.
@@ -1174,13 +1207,17 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
-    // The adaptive pass window (HYPER_QWEN4_ADAPT_WINDOW, on by default).  Passes are judged by the share of the
-    // rows they proposed that they kept: an EWMA of it, one decision a pass, members only, so the pass allocates
-    // nothing.  A workload that keeps nearly every row it guesses earns a wider pass; one that throws half of
-    // them away gives one back.  Starts where the fixed rule is, so the arm's first pass changes nothing.
+    // The adaptive draft window (HYPER_QWEN4_ADAPT_WINDOW, on by default).  A pass is judged by the share of the
+    // rows it proposed that it kept, over a ring of the last eight passes rather than an EWMA, so a change of
+    // workload shows within a few passes.  A pass of one row is recorded: it is what tells the controller to
+    // climb back off the floor.  The ring and the depth start empty and neutral at every request.
     bool adapt_window_ = qwen4_adapt_window_arm();   ///< the arm, read once
-    int adapt_w_ = 0;                 ///< the window this pass may propose, 1..8; 0 until the first proposal
-    double adapt_rate_ = -1.0;        ///< EWMA of accepted/proposed over the passes; -1: none yet
+    int adapt_max_ = qwen4_draft_max_arm();           ///< HYPER_QWEN4_DRAFT_MAX: 2..8, default 3
+    int adapt_w_ = 0;                 ///< the window this pass may propose, 1..adapt_max_; 0 until the first proposal
+    int adapt_prop_ring_[8] = {};     ///< the last eight passes' rows proposed
+    int adapt_acc_ring_[8] = {};      ///< and the rows they kept
+    int adapt_ring_at_ = 0;           ///< the slot the next pass writes
+    int adapt_ring_n_ = 0;            ///< how many of the eight slots hold a pass
     int64_t adapt_prop_ = 0, adapt_acc_ = 0;   ///< this request's rows proposed and kept, for its own line
     int64_t adapt_passes_ = 0;        ///< this request's passes that proposed a guess
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other

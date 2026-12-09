@@ -2600,6 +2600,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     "qwen4:model/qwen4_route_card_test.cpp"
     "qwen4:model/qwen4_row_table_test.cpp"
     "qwen4:model/qwen4_moe_group_test.cpp"
+    "qwen4:model/qwen4_draft_depth_test.cpp"
     "flint:host/resident_gate_test.cpp")
   foreach(_pair IN LISTS _host_only_tests)
     string(REPLACE ":" ";" _parts "${_pair}")

@@ -85,6 +85,17 @@ bool qwen4_adapt_window_arm() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
 }
 
+// HYPER_QWEN4_DRAFT_MAX=<2..8>: the widening experiment's ceiling on the adaptive draft window.  Anything else,
+// unset included, keeps the default 3.  The floor stays 1.  Read once per engine, so the run never re-reads it.
+int qwen4_draft_max_arm() {
+    const char* v = std::getenv("HYPER_QWEN4_DRAFT_MAX");
+    if (!v || !*v) return 3;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 2 || n > 8) return 3;
+    return int(n);
+}
+
 // How many tokens this pass may propose.  The fixed rule is the floor the arm starts from; after that the pass
 // count is the measured one (note_pass_rows()).
 int Engine::propose_window(int fixed) {
@@ -92,31 +103,38 @@ int Engine::propose_window(int fixed) {
     // untouched; only the row count a pass may propose is cut, and only for the rest of this request.
     if (conductor_ && conductor_->loop_cut()) return 1;
     if (!adapt_window_) return fixed;            // the arm off: today's number, unchanged for every pass
-    if (adapt_w_ <= 0) adapt_w_ = fixed;         // the first pass starts where the fixed rule does
-    return std::clamp(adapt_w_, 1, 8);
+    if (adapt_w_ <= 0) adapt_w_ = std::clamp(fixed, 1, adapt_max_);   // the first pass starts where the fixed rule does
+    return std::clamp(adapt_w_, 1, adapt_max_);
 }
 
-// One decision a pass.  The rate is the share of the rows the pass proposed that it kept; its EWMA decides the next
-// pass's window.  An accepted row costs one verify row and is one token written, so a pass that keeps every row it
-// proposed is not compute-bound on its guesses and can carry one more; a pass that keeps fewer than half of them
-// spends rows on tokens it throws away and carries one fewer.  Between the two nothing moves.
+// One decision a pass.  The windowed rate is the share of the rows the last few passes proposed that they kept;
+// its pure decision (qwen4_next_depth) moves the window one step.  A pass of one row is recorded, because it is
+// the evidence that the floor is worth leaving; only a pass that guessed nothing (proposed == 0) is skipped.
 void Engine::note_pass_rows(int proposed, int accepted) {
-    if (!adapt_window_ || proposed < 2) return;   // a pass that guessed nothing says nothing
-    const double rate = double(accepted) / double(proposed);
-    adapt_rate_ = adapt_rate_ < 0.0 ? rate : adapt_rate_ + 0.2 * (rate - adapt_rate_);
+    if (!adapt_window_ || proposed <= 0) return;   // a pass that guessed nothing says nothing
     adapt_prop_ += proposed;
     adapt_acc_ += accepted;
     ++adapt_passes_;
-    int w = adapt_w_ > 0 ? adapt_w_ : proposed;
-    if (adapt_rate_ >= 0.8 && accepted == proposed) ++w;   // every guessed row paid: one more is the same work
-    else if (adapt_rate_ < 0.5) --w;                       // most guessed rows were thrown away: guess fewer
-    const int before = adapt_w_ > 0 ? adapt_w_ : w;
-    adapt_w_ = std::clamp(w, 1, 8);
+    // The ring keeps the last eight passes.  The decision only sums them, so the wrap order does not matter.
+    adapt_prop_ring_[adapt_ring_at_] = proposed;
+    adapt_acc_ring_[adapt_ring_at_] = accepted;
+    adapt_ring_at_ = (adapt_ring_at_ + 1) % 8;
+    if (adapt_ring_n_ < 8) ++adapt_ring_n_;
+    const int before = adapt_w_ > 0 ? adapt_w_ : proposed;
+    const int w = qwen4_next_depth(before, adapt_max_, adapt_prop_ring_, adapt_acc_ring_, adapt_ring_n_);
+    adapt_w_ = w;
     // A gear shift is a rare event (at most one step a pass), so the line costs nothing and a run can be watched
-    // live: which gear it is in and what the measured rate was when it moved.
-    if (adapt_w_ != before)
-        std::fprintf(stderr, "hyper: qwen4 gear %d -> %d (rate %.2f, kept %d of %d)\n", before, adapt_w_,
-                     adapt_rate_, accepted, proposed);
+    // live: which gear it is in and what the windowed rate was when it moved.
+    if (w != before) {
+        long long prop = 0, acc = 0;
+        for (int i = 0; i < adapt_ring_n_; ++i) {
+            prop += adapt_prop_ring_[i];
+            acc += adapt_acc_ring_[i];
+        }
+        const double rate = prop > 0 ? double(acc) / double(prop) : 0.0;
+        std::fprintf(stderr, "hyper: qwen4 gear %d -> %d (rate %.2f, kept %d of %d)\n", before, w, rate, accepted,
+                     proposed);
+    }
 }
 
 // The request's line, not the token's.  Off when the arm is off or no pass guessed, so a run without guesses (and
@@ -136,12 +154,19 @@ void Engine::adapt_request_end() {
     // and reset the per-request state.  Before the early return below so the matrices keep their cadence when no
     // pass guessed.  Off (or no conductor), it is one null test.
     if (conductor_) conductor_->activation_request_end(hit_avg_ > 0.f ? hit_avg_ : 0.f, conductor_->last_depth());
-    if (!adapt_window_ || adapt_passes_ == 0) return;
-    std::fprintf(stderr, "hyper: qwen4 pass window: proposed %lld, accepted %lld, rate %.2f, window %d\n",
-                 (long long) adapt_prop_, (long long) adapt_acc_,
-                 adapt_prop_ > 0 ? double(adapt_acc_) / double(adapt_prop_) : 0.0, adapt_w_);
+    if (!adapt_window_) return;
+    if (adapt_passes_ > 0)
+        std::fprintf(stderr, "hyper: qwen4 pass window: proposed %lld, accepted %lld, rate %.2f, window %d\n",
+                     (long long) adapt_prop_, (long long) adapt_acc_,
+                     adapt_prop_ > 0 ? double(adapt_acc_) / double(adapt_prop_) : 0.0, adapt_w_);
     adapt_prop_ = adapt_acc_ = 0;
     adapt_passes_ = 0;
+    // A fresh request starts neutral: the ring empty and the depth back at 2, so one bad request never starts the
+    // next one low and one good request never starts the next one high.  After the line above: that line states
+    // what this request settled on, not the neutral start of the next.
+    adapt_ring_n_ = 0;
+    adapt_ring_at_ = 0;
+    adapt_w_ = 2;
 }
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's

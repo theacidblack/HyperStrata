@@ -277,6 +277,21 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
        help="Qwen4: the QSA indexer cache storage: q4_0 (the default), q8_0 or f16; every "
             "format is accepted, q8_0 and f16 cost more VRAM"),
 
+    # The draft pick's own knobs.  They shape a guess before the target sampler
+    # sees it; the engine's compiled values are the references written here.
+    _f("--mtp-min-p", "number", "MTP", arch_flags=True, default="0.05", field="mtp_min_p",
+       float_=True, step=0.01, minimum=0, maximum=1,
+       help="MTP: drop a guess whose share of the draft mass is under this"),
+    _f("--mtp-top-p", "number", "MTP", arch_flags=True, default="0.95", field="mtp_top_p",
+       float_=True, step=0.05, minimum=0, maximum=1,
+       help="MTP: nucleus the draft confidence is taken over"),
+    _f("--mtp-temperature", "number", "MTP", arch_flags=True, default="0.7", field="mtp_temperature",
+       float_=True, step=0.05, minimum=0, maximum=4,
+       help="MTP: sharpens a guess; the target sampler is untouched"),
+    _f("--mtp-max-depth", "number", "MTP", arch_flags=True, default="3", field="mtp_max_depth",
+       step=1, minimum=1, maximum=3,
+       help="MTP ceiling: base 1-2, 3 only while acceptance and decode rate hold (2 s clock)"),
+
     _f("--temperature", "number", "SAMPLING", default="greedy", field="temp", float_=True, step=0.05,
        help="sampling temperature for --tokens"),
     _f("--top-k", "number", "SAMPLING", default="0", field="top_k", step=1,
@@ -358,9 +373,49 @@ ENV_REGISTRY: tuple[Flag, ...] = (
     _f("HYPER_QWEN4_HEAD_TILE", "switch", "ENVIRONMENT", default="auto", env=True,
        arches=("qwen4exp",),
        help="Qwen4: one output row a block for the layer head"),
-    _f("HYPER_QWEN4_ADAPT_WINDOW", "switch", "ENVIRONMENT", default="auto", env=True,
-       arches=("qwen4exp",),
-       help="Qwen4: the draft window follows the measured keep rate; 0 fixes it"),
+    _f("HYPER_QWEN4_ADAPT_WINDOW", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="live draft gear; 0 restores the fixed window"),
+    # The speed arms added 2026-12-09.  Each is on in the engine's compiled
+    # default, so the row's default is on and a run writes 1 or 0, never unset.
+    _f("HYPER_QWEN4_DOORBELL", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="router doorbell: removes 40 host waits a token; 0 restores the old sync"),
+    _f("HYPER_QWEN4_SEL_ASYNC", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="selection doorbell: removes the 11 QSA host waits; a miss falls back"),
+    _f("HYPER_QWEN4_CPU_POST", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="post CPU experts at the router, join at moe_add"),
+    _f("HYPER_QWEN4_CACHE_DECAY", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="learn expert placement during generation (32-token half-life)"),
+    _f("HYPER_QWEN4_HEAD_SUBSET", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="draft head scores only the candidate rows (cap 64)"),
+    _f("HYPER_QWEN4_PLE_SPLIT", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="PLE issue/collect split; gather stays the control arm"),
+    _f("HYPER_QWEN4_PLE_LATENCY", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="warm PLE rows on the prefault pool; first chunk keeps gather"),
+    _f("HYPER_QWEN4_KEEPWARM", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="keep VRAM resident while idle so a later request does not re-upload"),
+    _f("HYPER_QWEN4_CACHE_FLOOR", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="never shrink the expert cache below the decode-safe floor (1536 slots)"),
+    _f("HYPER_QWEN4_PHASE_WARM", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="keep the expert cache on a small incremental prompt instead of swapping it out "
+            "(0 restores the per-read swap)"),
+    _f("HYPER_QWEN4_KV_ASYNC", "switch", "ENVIRONMENT", default="on", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="append host KV one call later through the ring instead of blocking the token "
+            "(0 takes the blocking append)"),
+    _f("HYPER_QWEN4_DRAFT_MAX", "number", "ENVIRONMENT", default="3", env=True,
+       arches=("qwen4exp",), row_set=True, step=1, minimum=1, maximum=3,
+       help="hard ceiling on draft rows; 4+ is never proposed"),
     _f("HYPER_QWEN4_GRAPH_PRUNE", "switch", "ENVIRONMENT", default="off", env=True,
        arches=("qwen4exp",),
        help="Qwen4: drop a captured graph exec the row band stops reaching"),
@@ -674,6 +729,23 @@ def set_flag_value(row: dict[str, Any], flag_row: Flag, value: str) -> tuple[boo
         allowed = flag_values(arch_for_row(row), flag_row)
         if allowed and flag_row.kind != "switch" and value not in allowed:
             return False, "must be one of: " + ", ".join(allowed)
+        if flag_row.kind == "number":
+            # An environment row with a range (the draft ceiling) uses the same
+            # cap fields as a CLI number, so the engine's refusal is caught here.
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return False, "enter a number"
+            if not flag_row.float_:
+                if number != int(number):
+                    return False, "enter a whole number"
+                number = int(number)
+            if flag_row.minimum is not None and number < flag_row.minimum:
+                return False, f"the engine refuses below {flag_row.minimum:g}"
+            if flag_row.maximum is not None and number > flag_row.maximum:
+                return False, f"the engine refuses above {flag_row.maximum:g}"
+            args_service.set_model_arg_value(row, flag_row.name, f"{number:g}")
+            return True, ""
         args_service.set_model_arg_value(row, flag_row.name, value)
         return True, ""
     if not value and flag_row.kind != "switch":

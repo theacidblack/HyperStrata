@@ -46,6 +46,10 @@ ARG_FIELD_PAIRS: dict[str, str] = {
     "--ngram-match": "ngram_match",
     "--draft-vocab": "draft_vocab",
     "--draft-model": "draft_model",
+    "--mtp-min-p": "mtp_min_p",
+    "--mtp-top-p": "mtp_top_p",
+    "--mtp-temperature": "mtp_temperature",
+    "--mtp-max-depth": "mtp_max_depth",
     "--batch-mtp": "batch_mtp",
     "--stage-mib": "stage_mib",
     "--stage-ahead": "stage_ahead",
@@ -86,6 +90,10 @@ _TEMPLATE_FIELDS: dict[str, str] = {
     "ngram_match": "--ngram-match",
     "draft_vocab": "--draft-vocab",
     "draft_model": "--draft-model",
+    "mtp_min_p": "--mtp-min-p",
+    "mtp_top_p": "--mtp-top-p",
+    "mtp_temperature": "--mtp-temperature",
+    "mtp_max_depth": "--mtp-max-depth",
     "batch_mtp": "--batch-mtp",
     "stage_mib": "--stage-mib",
     "stage_ahead": "--stage-ahead",
@@ -336,6 +344,12 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--mtp-guesses": "auto",
         "--draft-model": "",
         "--draft-vocab": "131072",
+        # The MTP pick knobs start at the engine's compiled value ("-" is that
+        # value shown), so a fresh launcher emits no flag and a bare run agrees.
+        "--mtp-min-p": "",
+        "--mtp-top-p": "",
+        "--mtp-temperature": "",
+        "--mtp-max-depth": "",
         "--ngram": "on",
         "--ngram-guesses": "auto",
         "--ngram-match": "3",
@@ -446,6 +460,26 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         if not flags.test_flag_arch(flag_row, flag_arch):
             continue
         out[flag_row.name] = values.get(flag_row.name, "")
+    if flag_arch == "qwen4exp":
+        # The speed arms are on in the engine's compiled default.  A Qwen4
+        # launcher carries them explicitly, so the row's "on" and the run
+        # config's 1 cannot disagree on a fresh row.
+        for env_name in (
+            "HYPER_QWEN4_DOORBELL",
+            "HYPER_QWEN4_SEL_ASYNC",
+            "HYPER_QWEN4_CPU_POST",
+            "HYPER_QWEN4_CACHE_DECAY",
+            "HYPER_QWEN4_HEAD_SUBSET",
+            "HYPER_QWEN4_PLE_SPLIT",
+            "HYPER_QWEN4_PLE_LATENCY",
+            "HYPER_QWEN4_KEEPWARM",
+            "HYPER_QWEN4_CACHE_FLOOR",
+            "HYPER_QWEN4_PHASE_WARM",
+            "HYPER_QWEN4_KV_ASYNC",
+            "HYPER_QWEN4_ADAPT_WINDOW",
+        ):
+            out.setdefault(env_name, "on")
+        out.setdefault("HYPER_QWEN4_DRAFT_MAX", "3")
     return out
 
 

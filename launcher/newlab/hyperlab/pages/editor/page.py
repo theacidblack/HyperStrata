@@ -493,6 +493,26 @@ class EditorPage(LabPage):
             self._edit_key(key)
             return
         current = flag_service.flag_value(self.model_row, flag_row)
+        # Every numeric or closed row opens the three-way picker: the standard, the nearest
+        # workable values, and a typed value, each with what it changes and its range.  A row
+        # without a docs entry keeps the plain box, so a new flag still reaches the engine.
+        from hyperlab.services import flag_docs
+        from .value_picker import ValuePicker, ValueRow
+
+        doc = flag_docs.entry(flag_row.name)
+        if doc is not None:
+            self.app.push_screen(
+                ValuePicker(
+                    ValueRow(
+                        editor_layout.flag_label(flag_row.name),
+                        doc,
+                        "" if current == "-" else current,
+                        flag_row.step,
+                    )
+                ),
+                lambda value: self._apply_flag(flag_row, value),
+            )
+            return
         self.app.push_screen(
             _prompt(
                 flag_row.name,

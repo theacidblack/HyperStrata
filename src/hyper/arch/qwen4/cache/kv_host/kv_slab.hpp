@@ -1,12 +1,11 @@
 // src/hyper/arch/qwen4/cache/kv_host/kv_slab.hpp - the hot KV slab's size, on the host, with no card.
 //
-// The slab is ONE pool of VRAM that every admitted sequence shares: kv_tier.hpp partitions it into one
-// contiguous slot range a sequence (base = seq * (slots / sequences), quota = slots / sequences).  So
-// its size is the hot working set of a run, not a per-sequence copy of the whole context.  The old
-// arithmetic in model/qwen4.cpp multiplied it by `min(8, batch + 1)` - `256 MiB * workers` for the
-// floor and `per_token * context * workers` for the cap - which took 1280 MiB at --batch 4 instead of
-// 256 MiB, and that excess is what evicted expert-cache slots and made four concurrent clients
-// impossible to measure (TODO.md K3).
+// The slab is one pool of VRAM holding one 256 MiB slab PER admitted sequence (owner order
+// 2026-12-10, superseding K3's shared-pool law): kv_tier.hpp partitions it into one contiguous slot
+// range a sequence (base = seq * (slots / sequences), quota = slots / sequences), and the pool is
+// sized so every range is a full 256 MiB working set - four runners hold 1,024 MiB of slab, eight
+// hold 2,048 MiB, never silently fewer.  The price is expert-cache room; the budget clamp and the
+// refusal below say so by number instead of shrinking a sequence's range.
 //
 // This file holds only the arithmetic, so a host test can pin it without a card, a model or the engine:
 //   * the admitted count comes from the config's concurrency (Options::batch + 1, the value --defaults
@@ -29,10 +28,9 @@ namespace kv_host {
 // alloc).  It is the number of arena sets, row tables and page tables the tier can hold.
 inline constexpr int kSlabSequenceCap = 8;
 
-// The one pool's floor: 256 MiB.  That is the figure the single-sequence auto path has always allocated
-// (the old `floor_bytes` with slab_workers == 1), and it is several turns of a QSA selection on this
-// model: one call selects 513 blocks, about 12.7 MiB at 131072 q4_0.  It stays a constant of the pool,
-// not a constant a sequence, because the pool is shared.
+// One sequence's slab: 256 MiB.  That is the figure the single-sequence auto path has always allocated,
+// and it is several turns of a QSA selection on this model: one call selects 513 blocks, about
+// 12.7 MiB at 131072 q4_0.  The pool's floor is this constant times the admitted sequences.
 inline constexpr std::size_t kSlabFloorBytes = std::size_t(256) << 20;
 
 // The slab's shape for one run.  block_bytes is one slab slot: one block of every attention layer, i.e.
@@ -87,14 +85,15 @@ inline int slab_sequences(int concurrency) {
 
 // Size the one pool and check that it can carry every admitted sequence.
 //
-// Single-sequence identity, by construction:
-//   sequences == 1 -> needed = per_token * context * 1, cap = min(needed, 256 MiB), and
-//   * pinned pool:   pinned_bytes, the old explicit branch;
-//   * no free data:  256 MiB, the old floor with workers == 1;
-//   * auto:          clamp(spare/2, 256 MiB, min(needed, 256 MiB)) = 256 MiB for any spare >= 256 MiB,
-//                    which is the old clamp(spare/2, floor_bytes, cap) with floor_bytes = cap = 256 MiB;
-//   * vram-first:    clamp(spare/2, 256 MiB, needed), the old cap == needed;
-//   so the byte count, kv_slots_ and every slot index are the ones the old code produced.
+// Per-sequence slabs (owner order 2026-12-10): the floor and the cap scale with the admitted
+// count, so every sequence's range is a full 256 MiB working set:
+//   floor_total = 256 MiB * sequences, cap = min(needed, floor_total), and
+//   * pinned pool:   pinned_bytes, the operator's exact total, unchanged;
+//   * no free data:  floor_total;
+//   * auto:          clamp(spare/2, floor_total, cap), then never more than the spare;
+//   * vram-first:    clamp(spare/2, floor_total, needed), then never more than the spare.
+// Single-sequence identity holds by construction: at sequences == 1 floor_total == cap == 256 MiB,
+// so the byte count, kv_slots_ and every slot index are the ones the old code produced.
 inline SlabPlan plan_slab(const SlabShape& shape, const SlabBudget& budget, int concurrency) {
     SlabPlan p;
     p.sequences = slab_sequences(concurrency);
@@ -108,24 +107,26 @@ inline SlabPlan plan_slab(const SlabShape& shape, const SlabBudget& budget, int 
     }
     const std::size_t n_seq = (std::size_t) p.sequences;
     p.needed_bytes = shape.per_token_all_layers * (std::size_t) shape.max_context * n_seq;
-    // One pool, so it never exceeds one sequence's whole-context KV: more than that can never be resident
-    // in VRAM at once for a single sequence, and the pool is partitioned rather than copied.
-    const std::size_t cap_bytes = std::min(p.needed_bytes, kSlabFloorBytes);
+    // One 256 MiB slab per admitted sequence: the pool's floor and cap both scale by the count, so
+    // quota (slots / sequences) is a full slab for every sequence.  The total still never exceeds
+    // the whole admitted context's KV, and a short context caps below the per-sequence floor.
+    const std::size_t floor_total = kSlabFloorBytes * n_seq;
+    const std::size_t cap_bytes = std::min(p.needed_bytes, floor_total);
 
     std::size_t slab = 0;
     if (budget.pinned_bytes != 0) {
         slab = budget.pinned_bytes;
     } else if (!budget.measured) {
-        slab = kSlabFloorBytes;
+        slab = floor_total;
     } else if (budget.vram_first) {
-        slab = std::max(budget.spare_bytes / 2, kSlabFloorBytes);
+        slab = std::max(budget.spare_bytes / 2, floor_total);
         if (slab > p.needed_bytes) slab = p.needed_bytes;
         if (budget.spare_bytes != 0 && slab > budget.spare_bytes) slab = budget.spare_bytes;
     } else {
         // Half the spare goes to KV and the other half stays for the expert cache: an expert miss costs
         // far more than a KV block miss while coverage is below 70% (the old trade, unchanged).
         slab = budget.spare_bytes / 2;
-        if (slab < kSlabFloorBytes) slab = kSlabFloorBytes;
+        if (slab < floor_total) slab = floor_total;
         if (slab > cap_bytes) slab = cap_bytes;
         // Never ask the card for more than it has free: the floor is a preference, the budget is a limit.
         if (budget.spare_bytes != 0 && slab > budget.spare_bytes) slab = budget.spare_bytes;

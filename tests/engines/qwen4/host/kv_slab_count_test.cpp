@@ -1,5 +1,4 @@
-// dev/tests/engines/qwen4/host/kv_slab_count_test.cpp - the hot KV slab is one pool for the admitted
-// sequences, not one pool a sequence.
+// dev/tests/engines/qwen4/host/kv_slab_count_test.cpp - the hot KV slab is 256 MiB a sequence.
 //
 // What this pins.  kv_host::plan_slab() (cache/kv_host/kv_slab.hpp) sizes the VRAM KV slab from the
 // config's concurrency, and model/qwen4.cpp reads that plan for its slot count and for the static
@@ -13,10 +12,10 @@
 //      with workers = min(8, batch + 1).  At workers == 1 floor == cap == 256 MiB, so the pool was
 //      256 MiB for every spare of 256 MiB or more.  The new formula must reproduce that byte count,
 //      and therefore the same kv_slots_ and every slot index.
-//   2. At concurrency N the pool is still one pool: N sequences share it, quota = slots / N.  The old
-//      arithmetic multiplied the floor, so --batch 4 held 1280 MiB (5 x 256) instead of 256 MiB and
-//      the excess evicted expert-cache slots - the reason four concurrent clients could not be
-//      measured (TODO.md K3).
+//   2. At concurrency N the pool holds one full 256 MiB slab a sequence (owner order 2026-12-10,
+//      superseding K3's shared pool): quota = slots / N is the single-sequence slot count at every
+//      admitted count, and the pool is 256 MiB * N - sized by the admitted count from the config,
+//      never by batch + 1.
 //   3. A pool that cannot carry one QSA call for every admitted sequence is refused by name with the
 //      three numbers (sequences, MiB needed, MiB available), never silently served to fewer.
 //
@@ -119,16 +118,19 @@ int main() {
         check(q.slab_bytes == 512 * kMib, "a pinned pool is used exactly, as before");
     }
 
-    // ---- 2. concurrency 4 is four shares of one pool, not five or eight pools ----------------------
+    // ---- 2. concurrency 4 holds one full 256 MiB slab a sequence ----------------------------------
     {
         const SlabPlan p = plan_slab(shape, healthy_budget(4 * 1024 * kMib), 4);
         check(p.sequences == 4, "concurrency 4 admits 4 sequences, not 5 (--batch 4 would double count)");
         check(p.sequences != 5 && p.sequences != 8, "concurrency 4 is neither the batch+1 count nor the cap");
-        check(p.slab_bytes == 256 * kMib, "concurrency 4 keeps the one 256 MiB pool");
-        check(p.slab_bytes * 5 == 5 * 256 * kMib, "the pool is 5x smaller than the old 1280 MiB mistake");
-        check(p.quota == old_slots / 4, "concurrency 4 quota is a quarter of the pool's slots");
-        check(p.quota >= (std::size_t) kBlocksACall, "a quarter of the pool still holds one QSA call");
+        check(p.slab_bytes == 4 * 256 * kMib, "concurrency 4 pool is 4 slabs of 256 MiB (1,024 MiB)");
+        check(p.quota == old_slots, "concurrency 4 quota is a full slab: the single-sequence slot count");
+        check(p.quota >= (std::size_t) kBlocksACall, "every sequence's slab holds one QSA call");
         check(!p.refused, "concurrency 4 is admitted");
+        const SlabPlan eight = plan_slab(shape, healthy_budget(8 * 1024 * kMib), 8);
+        check(eight.slab_bytes == 8 * 256 * kMib, "concurrency 8 pool is 8 slabs of 256 MiB (2,048 MiB)");
+        check(eight.quota == old_slots, "concurrency 8 quota is a full slab a sequence");
+        check(!eight.refused, "concurrency 8 is admitted at a healthy budget");
     }
 
     // ---- 3. a budget that cannot carry the sequences is refused with the three numbers -------------

@@ -476,7 +476,9 @@ def test_pictures_are_always_part_of_the_windows_build() -> None:
     assert settings.vision == "1"
     assert build_config.toggle_vision(settings).vision == "1"
     assert windows_plan(build_config.BuildSettings(lanes=(86,), vision="1")).vision
-    assert not windows_plan(
+    # Owner order 2026-12-10: pictures are permanent in every engine build; even an explicit
+    # vision="0" setting cannot switch the encoder off (plan.py:1361).
+    assert windows_plan(
         build_config.BuildSettings(lanes=(86,), vision="0")
     ).vision
 

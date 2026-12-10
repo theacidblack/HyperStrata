@@ -1,0 +1,151 @@
+# DORMANT until code signing exists (owner decision 2026-12-10) - unsigned binaries
+# are SmartScreen-blocked; enable triggers only with signing.
+#
+# This workflow builds a full prebuilt engine (Windows and Linux, CUDA 12 and 13) and
+# uploads the artifacts for a later release. It does NOT run automatically: the only
+# trigger is the manual button. Users today build from source on their own PC with
+# tools/install-prereqs.ps1; that native build is also the fast build.
+#
+# When signing lands, enable the release triggers and add the signing secrets:
+#   TODO(signing): restore push/tag triggers (tags: ['v*']) next to workflow_dispatch.
+#   TODO(signing): Windows Authenticode - secrets WINDOWS_CERT_PFX_BASE64 and
+#                  WINDOWS_CERT_PASSWORD; sign hyper.exe with signtool before upload.
+#   TODO(signing): Linux detached signature - secrets LINUX_GPG_PRIVATE_KEY and
+#                  LINUX_GPG_PASSPHRASE; sign hyper and attach hyper.asc to the artifact.
+#
+# Fat build note: each artifact carries every CUDA lane reachable by its toolkit.
+# The CPU side is currently pinned by the build tree to the runner's own instruction set
+# (GGML_NATIVE is forced ON by CMakeLists.txt); a fully fat CPU build needs that pin
+# lifted before a published artifact could run on any PC.
+#
+# No GPU is present on either runner: these are compile checks plus artifacts, not runs
+# and not speed numbers.
+name: build-hyper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows ${{ matrix.label }} fat build
+    runs-on: windows-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: cuda12
+            cuda: '12.4.0'
+            # CUDA 12 still carries Pascal (60, 61) and Volta (70).
+            archs: '60;61;70;75;80;86;89;90'
+            sm60: 'ON'
+          # CUDA 13 dropped 60, 61 and 70 and adds Blackwell (100, 103, 120).
+          - label: cuda13
+            cuda: '13.0.0'
+            archs: '75;80;86;89;90;100;103;120'
+            sm60: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Full toolkit: nvcc, cudart, cuBLAS and the Visual Studio integration.
+      # log-file-suffix is required for a matrix build.
+      - name: CUDA ${{ matrix.cuda }} toolkit
+        uses: Jimver/cuda-toolkit@v0.2.22
+        with:
+          cuda: '${{ matrix.cuda }}'
+          log-file-suffix: 'windows-${{ matrix.label }}.txt'
+
+      - name: tools
+        run: |
+          nvcc --version
+          cmake --version
+
+      - name: configure
+        run: >
+          cmake -S . -B build-hyper
+          -G "Visual Studio 17 2022" -A x64
+          -DCMAKE_BUILD_TYPE=Release
+          -DHYPER_ENABLE_CUDA=ON
+          -DGGML_NATIVE=ON
+          -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}"
+          -DHYPER_EXPERIMENTAL_SM60=${{ matrix.sm60 }}
+          -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
+
+      - name: build hyper
+        run: cmake --build build-hyper --config Release --target hyper --parallel
+
+      # Kept for the later signed release. Never runs automatically: the workflow is
+      # manual-only until signing exists.
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyper-${{ matrix.label }}-windows-fat
+          path: |
+            build-hyper/Release/hyper.exe
+            build-hyper/Release/*.dll
+          if-no-files-found: error
+
+  linux:
+    name: linux ${{ matrix.label }} fat build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: cuda12
+            os: ubuntu-22.04
+            repo_tag: ubuntu2204
+            package: cuda-toolkit-12-4
+            cuda_dir: /usr/local/cuda-12.4
+            archs: '60;61;70;75;80;86;89;90'
+            sm60: 'ON'
+          - label: cuda13
+            os: ubuntu-24.04
+            repo_tag: ubuntu2404
+            package: cuda-toolkit-13-0
+            cuda_dir: /usr/local/cuda-13.0
+            archs: '75;80;86;89;90;100;103;120'
+            sm60: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same NVIDIA apt recipe the Linux compile check uses; the repo tag follows the
+      # matrix row, so CUDA 12 stays on 22.04 and CUDA 13 uses 24.04.
+      - name: CUDA ${{ matrix.package }} toolkit
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/${{ matrix.repo_tag }}/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.package }}
+          echo "${{ matrix.cuda_dir }}/bin" >> "$GITHUB_PATH"
+
+      - name: tools
+        run: |
+          nvcc --version
+          cmake --version
+          nproc
+
+      - name: configure
+        run: >
+          cmake -S . -B build-hyper
+          -DCMAKE_BUILD_TYPE=Release
+          -DHYPER_ENABLE_CUDA=ON
+          -DGGML_NATIVE=ON
+          -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}"
+          -DHYPER_EXPERIMENTAL_SM60=${{ matrix.sm60 }}
+
+      - name: build hyper
+        run: cmake --build build-hyper --target hyper --parallel "$(nproc)"
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyper-${{ matrix.label }}-linux-fat
+          path: |
+            build-hyper/hyper
+            build-hyper/*.so*
+          if-no-files-found: error

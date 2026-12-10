@@ -383,14 +383,30 @@ def test_tuned_build_is_native_arch_plus_real_with_pc_jobs() -> None:
     tuned = build.tuned_settings(settings, fake_host())
     assert tuned.lanes == ()
     assert tuned.toolkit == "auto"
-    assert tuned.generator == "auto"
+    assert tuned.generator == "ninja"
     assert tuned.sm60 == "auto"
     assert tuned.jobs == "7"
     assert tuned.floor == "avx"  # the tuned flags keep the user's floor
     current = windows_plan(tuned)
     assert current.arch == "86-real"
     assert "-DCMAKE_CUDA_ARCHITECTURES=86-real" in current.command
+    assert current.generator == "ninja"
+    assert "-G" in current.command and "Ninja" in current.command
     assert current.build[-1] == "7"
+
+
+def test_a_tuned_build_falls_back_to_visual_studio_without_ninja() -> None:
+    """No Ninja or no nvcc: the tuned build asks for auto, which resolves to VS."""
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    no_ninja = build.tuned_settings(settings, fake_host(has_ninja=False, ninja=""))
+    assert no_ninja.generator == "auto"
+    assert windows_plan(no_ninja).generator == "vs"
+    no_nvcc = build.tuned_settings(
+        settings, fake_host(toolkits=(plan.Toolkit("13.3", "/cuda/13.3", "", ()),))
+    )
+    assert no_nvcc.generator == "auto"
+    assert windows_plan(no_nvcc).generator == "vs"
+
 
 
 # --------------------------------------------------------------------------
@@ -1167,6 +1183,45 @@ def test_the_pictures_stage_installs_over_an_existing_vision_binary(
     backups = list(paths.engine_file.parent.glob("hyper-vision-*.exe"))
     assert len(backups) == 1, backups
     assert backups[0].read_bytes() == b"old vision"
+
+
+def test_the_pictures_tree_keeps_the_generator_it_was_configured_with(
+    tmp_path: Path,
+) -> None:
+    """A tuned Ninja build must not reconfigure an existing Visual Studio tree.
+
+    CMake refuses to change a folder's generator, so the pictures stage read
+    ``CMAKE_GENERATOR`` from its own cache and reuses it.
+    """
+    paths = make_paths(tmp_path)
+    tools = paths.dev_root / "tools" / "vision"
+    tools.mkdir(parents=True)
+    llama = paths.lab_home / "src" / "llama.cpp"
+    llama.mkdir(parents=True)
+    (llama / "CMakeLists.txt").write_text("", encoding="utf-8")
+    folder = paths.dev_root / "build-vision"
+    built = folder / "bin" / "Release"
+    built.mkdir(parents=True)
+    (built / "hyper-vision.exe").write_bytes(b"new vision")
+    (folder / "CMakeCache.txt").write_text(
+        "CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022\n", encoding="utf-8"
+    )
+    paths.engine_file.parent.mkdir(parents=True)
+
+    settings = build_config.BuildSettings(lanes=(86,), generator="ninja", jobs="4")
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    assert current.generator == "ninja"
+    runner = FakeRunner()
+    lines: list[str] = []
+    ok = build._vision_stage(
+        current, settings, paths, runner, {}, lines.append, plan.Host(os="windows")
+    )
+    assert ok is True, lines
+    configure = next(call for call, _cwd in runner.calls if "-S" in call)
+    assert "Visual Studio 17 2022" in configure
+    assert "Ninja" not in configure
+    picture_build = next(call for call, _cwd in runner.calls if "--target" in call)
+    assert "--config" in picture_build and "Release" in picture_build
 
 
 class _BlockingRunner(FakeRunner):

@@ -45,6 +45,7 @@ def host(
     vs: tuple[str, ...] = (),
     ninja: bool = True,
     vcvars: bool = True,
+    cache: str = "",
 ) -> plan.Host:
     return plan.Host(
         os=os_name,
@@ -58,6 +59,7 @@ def host(
         vs_cuda_targets=vs,
         has_ninja=ninja,
         has_vcvars=vcvars,
+        cache=cache,
     )
 
 
@@ -410,6 +412,54 @@ def test_configure_vs_windows_60_sm60_no_real() -> None:
     assert not any("60-real" in token for token in result.command)
     assert not any("CUDA_COMPILER" in token for token in result.command)
     assert not result.blockers
+
+
+# --------------------------------------------------------------------------
+# The compiler cache (detection-gated: no cache, no flag)
+# --------------------------------------------------------------------------
+def test_no_compiler_cache_adds_no_launcher_flag() -> None:
+    result = plan.plan(
+        plan.BuildRequest(arch="86", toolkit="13.3", generator="auto"),
+        host(os_name="windows", vs=("13.3",)),
+    )
+    assert not any("COMPILER_LAUNCHER" in token for token in result.command)
+    assert not any("compiler cache" in note for note in result.notes)
+
+
+def test_ccache_wraps_the_host_compiler_only() -> None:
+    result = plan.plan(
+        plan.BuildRequest(arch="86", toolkit="13.3", generator="auto"),
+        host(os_name="windows", vs=("13.3",), cache="C:/tools/ccache/ccache.exe"),
+    )
+    assert "-DCMAKE_C_COMPILER_LAUNCHER=C:/tools/ccache/ccache.exe" in result.command
+    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=C:/tools/ccache/ccache.exe" in result.command
+    assert not any("CUDA_COMPILER_LAUNCHER" in token for token in result.command)
+    assert any("ccache.exe" in note and "C and C++" in note for note in result.notes)
+
+
+def test_sccache_wraps_nvcc_too() -> None:
+    result = plan.plan(
+        plan.BuildRequest(arch="86", toolkit="13.3", generator="auto"),
+        host(os_name="windows", vs=("13.3",), cache="C:/tools/sccache/sccache.exe"),
+    )
+    assert "-DCMAKE_CUDA_COMPILER_LAUNCHER=C:/tools/sccache/sccache.exe" in result.command
+    assert any("C, C++ and CUDA" in note for note in result.notes)
+
+
+def test_the_cache_probe_prefers_sccache_and_finds_nothing_quietly(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def fake_which(name: str) -> str | None:
+        seen.append(name)
+        return {"sccache": "C:/bin/sccache.exe"}.get(name)
+
+    monkeypatch.setattr(plan.shutil, "which", fake_which)
+    assert plan._detect_compiler_cache() == "C:/bin/sccache.exe"
+    assert seen == ["sccache"]
+
+    monkeypatch.setattr(plan.shutil, "which", lambda _name: None)
+    assert plan._detect_compiler_cache() == ""
+    assert plan.cache_launchers("") == ()
 
 
 # --------------------------------------------------------------------------

@@ -133,6 +133,10 @@ class Host:
     # did not find one; ``has_*`` stays for callers that only need a boolean.
     ninja: str = ""
     vcvars: str = ""
+    # The compiler cache the build wraps every compile with, as an absolute
+    # program path.  Empty means neither sccache nor ccache is installed, and
+    # the build adds no launcher flag at all.
+    cache: str = ""
     # Build-page facts.  Zero means the probe did not answer, never a guess.
     cores: int = 0
     threads: int = 0
@@ -628,6 +632,36 @@ def _detect_ninja_path() -> str:
         return ""
 
 
+# sccache wraps nvcc as well as cl.exe, so it caches the CUDA translation units
+# too; ccache is wired to the host compiler only, because its nvcc support needs
+# version 4 and an older install would break the build instead of speeding it.
+CACHE_PROGRAMS: tuple[str, ...] = ("sccache", "ccache")
+
+
+def cache_launchers(cache: str) -> tuple[str, ...]:
+    """The CMake languages a compiler cache can wrap, by cache program name.
+
+    No cache means no launcher flags: the build is exactly as before.
+    """
+    if not cache:
+        return ()
+    name = Path(cache).stem.lower()
+    if name.startswith("sccache"):
+        return ("C", "CXX", "CUDA")
+    return ("C", "CXX")
+
+
+def _detect_compiler_cache() -> str:
+    for program in CACHE_PROGRAMS:
+        try:
+            found = shutil.which(program)
+        except Exception:  # noqa: BLE001
+            found = None
+        if found:
+            return found
+    return ""
+
+
 def _detect_vcvars_path(os_name: str) -> str:
     if not _is_windows(os_name):
         return ""
@@ -794,6 +828,7 @@ def detect_host() -> Host:
         has_cmake=_detect_has_cmake(),
         ninja=_detect_ninja_path(),
         vcvars=_detect_vcvars_path(os_name),
+        cache=_detect_compiler_cache(),
         cores=_detect_cores(),
         threads=_detect_threads(),
         ram_gib=_detect_ram_gib(),
@@ -1119,6 +1154,7 @@ def _build_command(
     extra_text: str,
     extra_tokens: Sequence[str],
     src_cache: str | None,
+    cache: str = "",
 ) -> list[str]:
     command = ["cmake", "-S", root, "-B", build_dir]
     if generator == "vs":
@@ -1139,6 +1175,12 @@ def _build_command(
         command.append("-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
     if src_cache:
         command.append(f"-DFETCHCONTENT_SOURCE_DIR_HYPER_LLAMACPP={src_cache}")
+    # A compiler cache is detection-gated: when sccache or ccache is on PATH,
+    # every compile of the listed languages goes through it, so a rebuild of an
+    # unchanged file is a cache hit.  No cache found: no flag, the build is
+    # exactly what it was before.
+    for language in cache_launchers(cache):
+        command.append(f"-DCMAKE_{language}_COMPILER_LAUNCHER={cache}")
     if "HYPER_ISA_FLOOR" not in extra_text:
         command.append("-DGGML_NATIVE=OFF" if floor else "-DGGML_NATIVE=ON")
     if floor and "HYPER_ISA_FLOOR" not in extra_text:
@@ -1407,6 +1449,14 @@ def plan(request: BuildRequest, host: Host) -> Plan:
         if generator == "ninja":
             notes.append(f"the CUDA compiler is {pick.nvcc}.")
 
+    cache_path = _text(host.cache).strip()
+    if cache_path:
+        wrapped = "C, C++ and CUDA" if "CUDA" in cache_launchers(cache_path) else "C and C++"
+        notes.append(
+            f"the compiler cache {Path(cache_path).name} wraps every compile "
+            f"({wrapped}), so an unchanged file is a cache hit."
+        )
+
     # The Pascal lane passes the bare number, as the proven CUDA 12.4 build did.
     arch_out = arch_text
     if needs_sm60:
@@ -1459,6 +1509,7 @@ def plan(request: BuildRequest, host: Host) -> Plan:
         extra_text=extra_text,
         extra_tokens=extra_tokens,
         src_cache=_text(request.src_cache).strip() or None,
+        cache=_text(host.cache).strip(),
     )
 
     exe_name = host_platform.engine_name(os_name)

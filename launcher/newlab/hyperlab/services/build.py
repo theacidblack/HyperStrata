@@ -604,6 +604,25 @@ def pc_jobs(host: plan.Host) -> str:
     return str(max(2, cores - 1)) if cores else "2"
 
 
+def tuned_generator(host: plan.Host) -> str:
+    """The generator a tuned build asks for.
+
+    Ninja schedules one object per job and stops at the first file that fails.
+    The Visual Studio generator hands the whole engine project to MSBuild,
+    which keeps compiling the remaining objects after one has failed, so a
+    broken kernel file used to cost minutes before the error surfaced.  Visual
+    Studio stays the fallback whenever Ninja or a toolkit's nvcc is missing;
+    ``auto`` then resolves exactly as before.
+    """
+    if plan._host_os(host) != "windows":
+        return "auto"
+    if not host.has_ninja:
+        return "auto"
+    if not any(item.nvcc for item in host.toolkits):
+        return "auto"
+    return "ninja"
+
+
 def tuned_settings(
     settings: build_config.BuildSettings, host: plan.Host
 ) -> build_config.BuildSettings:
@@ -612,7 +631,7 @@ def tuned_settings(
         settings,
         lanes=(),
         toolkit="auto",
-        generator="auto",
+        generator=tuned_generator(host),
         sm60="auto",
         jobs=pc_jobs(host),
     )
@@ -621,6 +640,33 @@ def tuned_settings(
 # --------------------------------------------------------------------------
 # Run it
 # --------------------------------------------------------------------------
+def _vision_generator(folder: Path, current: plan.Plan) -> tuple[str, list[str]]:
+    """The generator the pictures tree already uses, else this build's one.
+
+    A CMake folder keeps its generator: a tuned build that switched to Ninja
+    must not reconfigure an existing Visual Studio ``build-vision``, because
+    CMake refuses the change and the whole build stops at the pictures stage.
+    The cache is read first; a folder with no cache takes this build's choice.
+    """
+    cached = ""
+    try:
+        for line in (folder / "CMakeCache.txt").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if line.startswith("CMAKE_GENERATOR:INTERNAL="):
+                cached = line.split("=", 1)[1].strip()
+                break
+    except OSError:
+        cached = ""
+    if cached.lower().startswith("visual studio"):
+        return "vs", ["-G", cached, "-A", "x64"]
+    if cached:
+        return "ninja", ["-G", cached]
+    if current.generator == "vs":
+        return "vs", ["-G", "Visual Studio 17 2022", "-A", "x64"]
+    return "ninja", ["-G", "Ninja"]
+
+
 def _vision_stage(
     current: plan.Plan,
     settings: build_config.BuildSettings,
@@ -661,6 +707,7 @@ def _vision_stage(
         )
         return False
     on_line("[stage] configure pictures")
+    vision_generator, generator_args = _vision_generator(folder, current)
     configure = [
         "cmake",
         "-S",
@@ -669,10 +716,7 @@ def _vision_stage(
         str(folder),
         f"-DLLAMA_DIR={llama}",
     ]
-    if current.generator == "vs":
-        configure += ["-G", "Visual Studio 17 2022", "-A", "x64"]
-    else:
-        configure += ["-G", "Ninja"]
+    configure += generator_args
     configure.append("-DCMAKE_BUILD_TYPE=Release")
     code = runner.run(configure, on_line, cwd=str(root), env=dict(env))
     if _stopped(runner):
@@ -685,7 +729,7 @@ def _vision_stage(
         return False
     on_line("[stage] build pictures")
     build = ["cmake", "--build", str(folder), "--target", "hyper-vision"]
-    if current.generator == "vs":
+    if vision_generator == "vs":
         build += ["--config", "Release"]
     build += ["--parallel", str(settings.jobs or max(2, (os.cpu_count() or 4) - 1))]
     code = runner.run(build, on_line, cwd=str(root), env=dict(env))
@@ -1032,6 +1076,7 @@ __all__ = [
     "remove_folder",
     "side_dll_patterns",
     "tuned_settings",
+    "tuned_generator",
     "venv_tools",
     "vision_path",
 ]

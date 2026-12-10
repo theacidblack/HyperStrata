@@ -133,8 +133,8 @@ here; the root copies, which the targets build, were never touched.
 Code names the mechanism, never its origin. The origins removed from code
 comments and identifiers in 2026-12-10 are recorded here, one line a mechanism:
 
-- `hyper_connections/qwen4_hc_plan72.*` (fused hyper-connection read, hc_fused form): learned from Basalt `RAW/ref/basalt-src/src/models/qwen4exp/kernels/hc_fused.cu`, built at shape by `hc_fused_a3b.cu`.
-- `attention/qwen4_qsa_select_radix.*` (warp score plus register radix top-k select): learned from Basalt `RAW/ref/basalt-src/src/models/qwen4exp/kernels/qsa_select.cu` (`block_scores_kernel`, `block_topk_reg_kernel`, `choose_topk_digit`, `block_excl_scan`, `order_key`).
+- `hyper_connections/qwen4_hc_plan72.*` (fused hyper-connection read, hc_fused form): learned from Basalt `basalt-src/src/models/qwen4exp/kernels/hc_fused.cu`, built at shape by `hc_fused_a3b.cu`.
+- `attention/qwen4_qsa_select_radix.*` (warp score plus register radix top-k select): learned from Basalt `basalt-src/src/models/qwen4exp/kernels/qsa_select.cu` (`block_scores_kernel`, `block_topk_reg_kernel`, `choose_topk_digit`, `block_excl_scan`, `order_key`).
 - `kernels/moe/moe_fused_iq.*` (grouped fused IQ gate/up/down pair): learned from Strata's grouped shape (one launch a group for gate+up+SwiGLU+Q8_1, one for down); its tensor-core staging was not copied.
 - `kernels/moe/moe_persistent.*` (persistent one-launch MoE layer, k_fused ticket/spin/reset): learned from Strata `q4lite/q4_moe.cu` `k_fused` (lines 296-416; ticket 326-330, arrival 353-357, spin 364-372, activation 373-387, reset 406-415); the bundle measurement x1.137 (RTX 5090) / x1.045 (RTX 4090) is that bundle's, not this engine's.
 - `kernels/prefill/prefill_mmq_down.*` (staged-tile prefill down projection): learned from Strata `engine/src/prefill/moe_fused_iq.cu` `native_kernel` staged instances (512-thread 128-row staging at line 213, measured on an RTX A4000; the %256 down rule at lines 136 and 1118).

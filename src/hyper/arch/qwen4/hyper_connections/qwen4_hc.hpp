@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/hyper_connections/qwen4_hc.hpp - Qwen4's four-stream hyper-connection ("gated residual"), inside the Qwen4 unit.
 //
-// The math is from RAW/plan/qwen4-2026-12-04/R-B-HC.md and llama.cpp src/models/qwen4exp.cpp
+// The math is from qwen4-plan/R-B-HC.md and llama.cpp src/models/qwen4exp.cpp
 // build_hc_mix/build_hc_combine.  This is the unit's own code; it does not call the inherited 2560-wide
 // gated-residual kernels (owner decision 2026-12-04).
 //
@@ -124,8 +124,8 @@ bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* g
 /// b = hc_inject_weight(raw, hc) on the same float the epilogue read (u[t*stride + lr + s]) and the element is
 /// hc_apply(r, y, b), so r, xh and xh's image are hc_combine_norm_q8's bit for bit.
 ///
-/// This is the reference's one-launch merge plus inject (Strata q4lite/q4_glue.hpp:37-40,
-/// h[c][d] += y[d] * 2*sigmoid(raw[c]/hc)) carried on the write-back this engine actually runs.  Here the pair
+/// This is the reference's one-launch merge plus inject
+/// (h[c][d] += y[d] * 2*sigmoid(raw[c]/hc)) carried on the write-back this engine actually runs.  Here the pair
 /// that form fuses with its MoE merge is already one launch (hc_combine_norm_q8 is the write-back and the next
 /// norm), so what the arm fuses is the inject weight and the write-back: the stored b and its read are gone, the
 /// launch count is the same, and whether that is faster on a card is a same-binary A/B that has not been run

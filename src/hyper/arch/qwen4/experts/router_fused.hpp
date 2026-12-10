@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/experts/router_fused.hpp - the router in one launch: the gate matvec, the softmax over
-// every expert and the top-k with its renormalisation.  Structure from Strata's q4lite/q4_router.cu (1170c1b43,
-// b6644b8ca): one launch, grid (E/8 + 1, rows), one warp a gate row, a float4 lane-strided dot with the loads
+// every expert and the top-k with its renormalisation.  Structure follows the reference q4_router.cu:
+// one launch, grid (E/8 + 1, rows), one warp a gate row, a float4 lane-strided dot with the loads
 // hoisted, and a per-token atomic ticket so the last block of a column finishes the softmax and the top-k.
 //
 // What it replaces on our step: lin() (a gemv_f32 launch), the host route() loop (route_experts over 256 scores
@@ -8,7 +8,7 @@
 // mapped pinned block runtime/doorbell.hpp already owns, so the host reads them by polling the same ready word
 // instead of waiting on ev_ and copying.  It is the same publication protocol, not a second doorbell.
 //
-// The rule is qwen4::route_experts() (model/qwen4_layout.hpp), not Strata's: mx scanned ascending, exp of the
+// The rule is qwen4::route_experts() (model/qwen4_layout.hpp), not the inherited one: mx scanned ascending, exp of the
 // float difference in double, the sum accumulated ascending in double, inv = (float)(1/all), the k largest by
 // probability with the LOWEST expert id winning a tie, w = p * inv renormalised by their sum under ggml's
 // 6.103515625e-5 floor.  A non-finite probability raises the block's fallback word and the caller runs route()

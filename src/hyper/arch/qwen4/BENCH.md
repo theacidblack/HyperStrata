@@ -7,7 +7,7 @@ Qwen3.6-35B-A3B (same class, about 3B active) runs **100-130 t/s decode and 2150
 on this 8 GB rig today, so those numbers are demonstrated on the hardware, not aspirational.
 Qwen4-35B-A3B measures 41-55 t/s decode and 1,056-1,532 t/s prefill. The gap is Qwen4's own
 per-token work (PLE stream, QSA indexer, hyper-connections, GDN), not bandwidth: the ms hunt
-under `RAW/arch/qwen4/research/qwen4-ms-hunt-2026-12-09/` prices it stage by stage.
+under `qwen4-ms-hunt/` prices it stage by stage.
 
 ## Changes 2026-12-10 (pending rebuild)
 

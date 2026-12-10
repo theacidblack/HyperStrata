@@ -1,4 +1,4 @@
-// include/hyper/kernels/cpu/kq_avx1.hpp - the AVX1 router dot for older CPUs (from the Hyper_Dirigo fork).
+// include/hyper/kernels/cpu/kq_avx1.hpp - the AVX1 router dot for older CPUs (from an earlier engine).
 //
 // bf16_rows_dot_multi (kq_avx2.cpp) is compiled with -mavx2 and uses instructions an AVX-only CPU does
 // not have (`vpmovzxwd`, `vfmadd`), so an AVX-only host cannot call it at all.  This is the same

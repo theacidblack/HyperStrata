@@ -25,9 +25,9 @@ Neither mode is a speed test.  Both exit 1 on a divergence and 0 when every comp
 
 Examples:
   python tools/loop_judge.py tokens --engine build/hyper.exe --model M.gguf \
-      --prompt-file RAW/prompt.json --follow-file RAW/follow.json --variants chunk,draft,repeat
+      --prompt-file <prompt-file> --follow-file <follow-file> --variants chunk,draft,repeat
   python tools/loop_judge.py resume --engine build/hyper.exe --model M.gguf \
-      --prompt-file RAW/prompt.json --split 4096 --max-new 24
+      --prompt-file <prompt-file> --split 4096 --max-new 24
 
 A prompt/follow file is a JSON list of ids, or {"tokens": [...]}, or comma/newline separated integers.
 This tool is a diagnostic.  The owner runs it; it is not part of the live server.

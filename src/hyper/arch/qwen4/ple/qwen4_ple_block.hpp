@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/ple/qwen4_ple_block.hpp - Qwen4's per-layer embedding block on the card, inside the Qwen4 unit.
 //
-// The math is RAW/plan/qwen4-2026-12-04/R-C-PLE.md section 1.4 and llama.cpp qwen4exp.cpp build_ple:
+// The math is qwen4-plan/R-C-PLE.md section 1.4 and llama.cpp qwen4exp.cpp build_ple:
 //
 //   key   = ple_key   @ emb            [2048, 8192]  -> 8192
 //   value = ple_value @ emb            [2048, 2048]  -> 2048

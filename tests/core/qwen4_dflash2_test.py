@@ -1,7 +1,7 @@
 """tests/core/qwen4_dflash2_test.py - the DFlash2 arm and session seam (TODO.md R2, slice 1).
 
-Strata's DFlash2 drafting is opt-in on the GGUF path (RAW/ref/qwen4-upstream-2026-12-10/
-strata-qwen4.md section 4b): a separate RadixArk pack (81 tensors, 405.4 MB q4_0 / 222.7 MB
+DFlash2 drafting is opt-in on the GGUF path (the upstream note section 4b): a separate
+RadixArk pack (81 tensors, 405.4 MB q4_0 / 222.7 MB
 q4_0+selector), upstream GGUF default --spec 6 --draft-conf 0.35, sm_75+, tapped at block-input
 (post-HC-mix, pre-attention).  Ours drafts today through block 40: the trunk's pre-final-mixer
 residual is kept in mtp_h_ (model/block.cpp output_rows), block 40 runs per guess
@@ -110,7 +110,7 @@ def main() -> int:
     s.has(layout, '"layers." + std::to_string(i) + "." + s',
           "2a: per-layer names are layers.<i>.<suffix>, the GGUF prefix mapping is in code")
     s.has(layout, '"attention_conv.base_kernel"',
-          "2a: the conv base kernels carry no .weight suffix, as Basalt wanted() names them")
+          "2a: the conv base kernels carry no .weight suffix, as the reference wanted() names them")
     s.has(layout, '"mlp_conv.kernel_projection.weight"',
           "2a: the conv kernel projections close the 15-name suffix list")
     s.has(layout, '": missing; the sidecar must carry the exact 81-tensor name set (6 + 15x5)"',
@@ -123,7 +123,7 @@ def main() -> int:
           "2a: only F32/Q4_0/Q8_0/BF16 pass the slice-2 dtype gate")
     s.has(layout, 'std::to_string(hidden) + "*targets, "',
           "2a: fc.weight's shape refusal names the pinned geometry")
-    s.has(layout, "] in GGUF order [in, out] (Basalt's [hidden, hidden*targets] transposed)",
+    s.has(layout, "] in GGUF order [in, out] (the reference's [hidden, hidden*targets] transposed)",
           "2a: fc is [hidden*targets, hidden] in GGUF order, tap count derived not hardcoded")
     s.has(layout, "is out of range; a tap reads layer t+1",
           "2a: a target with no t+1 trunk layer is refused by layer number")

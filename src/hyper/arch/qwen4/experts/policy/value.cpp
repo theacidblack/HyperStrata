@@ -399,7 +399,7 @@ void ExpertPolicy::note_cost(float cpu_ms, float copy_ms) {
 
 bool ExpertPolicy::fetch_armed() const {
     static const bool on = [] {
-        // ON by default (2026-12-10 speed pass, Strata ADAPT_FETCH): a CPU-served expert may be
+        // ON by default (2026-12-10 speed pass): a CPU-served expert may be
         // admitted to VRAM on the ordinary rules instead of refused by serve_on_cpu. The refusal
         // in admit.cpp/evict.cpp is the =0 control, byte for byte.
         const char* v = std::getenv("HYPER_QWEN4_EXPERT_FETCH");

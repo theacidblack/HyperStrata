@@ -562,7 +562,7 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 }
 
 // The shards of one model (hyper::gguf_split_paths), opened together; tensors are looked up across all of them.
-// From eddoursul/Hyper 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
+// From upstream 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and its
 // architecture's keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
 // split.tensors.count.  A split file can be the extreme case: shard 1 holds the metadata and no tensor at

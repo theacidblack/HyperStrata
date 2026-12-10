@@ -43,7 +43,7 @@ prompt = rts-v1
 
 `rts-v1` is the archived fixed prompt `PROMPTS-2026-10-18-rts-v1.md`, resolved by
 the guard `dev/tools/arch_guard.py` as
-`<workspace>/livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`
+`the rts-v1 prompt set`
 (`arch_guard.py:57-58`). The guard reads this file's config, runs the binary and
 compares live against pinned.
 

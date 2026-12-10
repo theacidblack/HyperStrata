@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/attention/qwen4_qsa.hpp - Qwen4's Qwen Sparse Attention indexer, inside the Qwen4 unit.
 //
-// The math is RAW/plan/qwen4-2026-12-04/R-A-ARCH.md section 4 and FACTS.md's blk.N.indexer.* shapes.
+// The math is qwen4-plan/R-A-ARCH.md section 4 and FACTS.md's blk.N.indexer.* shapes.
 // This unit does not call the inherited idx_pool_kernel (a softmax + learned-position pool, a different
 // function) and does not borrow the 2560-wide sibling's constants.
 //
@@ -620,7 +620,7 @@ bool qsa_decode_coop_select(int rows, int n_complete, bool coop);
 bool qsa_select_rows_prepare(int max_blocks);
 
 // --------------------------------------------------------------------------- long decode (multi-CTA pair)
-// Strata's answer to an O(ctx) select, STRATA_SELECT_LONG (its core/verify.cpp:226-243, the scratch carve at
+// The reference answer to an O(ctx) select, the long-select arm (core verify, the scratch carve at
 // :1347-1348): a decode window's top-k runs several CTAs a query (block_topk_multi_hist/count/emit, six plain
 // launches through a caller-sized int32 scratch) and its block scores come from a shuffle-free 32-block tile
 // (block_scores_dx_kernel).  Both keep the plain kernels' ids and score bits.  Upstream gates the arm on the

@@ -43,7 +43,7 @@ Size: S = under 30 min, M = 1-4 h, L = a day or more.
 - **Old P2-5, stale test-target line**: the KV test's `add_test` is at
   `dev/CMakeLists.txt:2282`.
 - **Old P2-8, the bench guard**: the guard is `dev/tools/arch_guard.py`; it
-  resolves `rts-v1` from `<workspace>/livetesting/prompts/archive/`
+  resolves `rts-v1` from `the workspace prompt archive`
   (`arch_guard.py:57-58`). `BENCH.md` now names it.
 - **Old P2-9, FILES and ISOLATION described an older tree**: both were rewritten
   from a listing of this folder.

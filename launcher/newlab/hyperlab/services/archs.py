@@ -245,7 +245,7 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         # 2026-12-09 keeps the conductor, which only needs a pool above zero.
         ram_experts="",
         tail_skip="2",
-        # Adaptive, per docs/ENGINE.md and RAW/plan/expert-cache-2026-12-03/PASS2.md.  The 2026-12-04 lab
+        # Adaptive, per docs/ENGINE.md and the expert-cache plan notes (PASS2.md).  The 2026-12-04 lab
         # commit that added this row silently reverted the whole table to classic; Qwen4 must not inherit that.
         expert_policy="adaptive",
         # The expected-value admission: v1 compares one CPU miss with one copy and freezes the set as soon as

@@ -8,7 +8,7 @@
 // so a trunk expert (gate|up IQ4_XS, down Q5_K) and block 40's expert (all Q5_K) get different slots, and the
 // fill admits each candidate with its own `c.bytes`.  A cache sized from one uniform blob - the largest layer,
 // or the mean - would either over-promise slots to the small layers or under-count capacity; the reference
-// engine (Strata 202b7c6f25) had to move from a max/mean blob to per-layer sized slots for exactly that reason.
+// engine had to move from a max/mean blob to per-layer sized slots for exactly that reason.
 // This test holds our arithmetic to the per-layer law and shows the numbers each policy yields on MODEL.md's
 // layer table, plus today's measured 1,553 slots as the mean-slot control.
 //
@@ -131,7 +131,7 @@ int main() {
     check(trunk_slot == 1837088, "a trunk slot is 1,837,088 bytes with kTail and rounding");
     check(mtp_slot == 2163040, "a block-40 slot is 2,163,040 bytes with kTail and rounding");
 
-    // Alignment law (ebd4158aee, Strata 2026-12-06): the unit floor is 16 B, so every slot stride is a
+    // Alignment law (2026-12-06): the unit floor is 16 B, so every slot stride is a
     // multiple of 16 and the 16-byte cp.async/mul_at/gather copies are legal on every slot.  For this
     // file raising the floor from 8 rounded nothing (both units were already multiples of 16).
     check(trunk_slot % 16 == 0, "trunk slots are 16-byte aligned");

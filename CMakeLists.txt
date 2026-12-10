@@ -669,7 +669,7 @@ if(HYPER_BUILD_TESTS)
   endif()
   add_test(NAME qwen4_cpu_q5k_test COMMAND qwen4_cpu_q5k_test)
 
-  # the Strata/Basalt ports (2026-12-10): each pins its own arm, its fallback and its arithmetic
+  # the ported Qwen4 units (2026-12-10): each pins its own arm, its fallback and its arithmetic
   hyper_add_suite_test(moe_fused_iq_test tests/engines/qwen4/host/moe_fused_iq_test.cpp)
   target_include_directories(moe_fused_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(moe_persistent_test tests/engines/qwen4/host/moe_persistent_test.cpp)
@@ -1425,7 +1425,7 @@ if(HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP)
     add_test(NAME qsa_slots_parity_lanecell COMMAND qsa_slots_parity)
     set_tests_properties(qsa_slots_parity qsa_slots_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_slots_parity_lanecell PROPERTIES ENVIRONMENT "HYPER_ATTN_LANECELL=1")
-    # fork: the Daily's decode attention (HYPER_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
+    # the Daily arm: the Daily's decode attention (HYPER_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
     target_include_directories(qsa_merge_daily_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1669,7 +1669,7 @@ if(HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP)
     add_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
     set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
   else()
-    message(STATUS "STRATA tests: no python3 with numpy was found (the configured interpreter and .venv "
+    message(STATUS "Python tests: no python3 with numpy was found (the configured interpreter and .venv "
                    "were probed) - the iq_parity fixtures and its test are not registered; the fixtures "
                    "need python3 with numpy and the repository's vendored gguf-py")
   endif()
@@ -1686,7 +1686,7 @@ if(HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP)
     endif()
   endif()
   if(HYPER_ENABLE_CUDA)
-    # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
+    # F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
     add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
     target_include_directories(mmvq_il_parity PRIVATE ${_hyper_gpu_include_directories})
     target_link_libraries(mmvq_il_parity PRIVATE hyper_kernels ${_hyper_gpu_runtime_target})
@@ -1751,7 +1751,7 @@ if(HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP)
   target_include_directories(shared_expert_parity PRIVATE ${_hyper_gpu_include_directories})
   target_link_libraries(shared_expert_parity PRIVATE hyper_kernels ${_hyper_gpu_runtime_target})
   add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
-  # the split / batched verify-window kernels (from eddoursul's fork), bitwise vs the kernels they replace; CUDA only
+  # the split / batched verify-window kernels (from an earlier engine), bitwise vs the kernels they replace; CUDA only
   if(HYPER_ENABLE_CUDA)
     add_executable(verify_parity src/kernels/verify_parity.cpp)
     target_include_directories(verify_parity PRIVATE ${_hyper_gpu_include_directories})
@@ -2213,7 +2213,7 @@ if(HYPER_NATIVE_EXPERTS)
       "expert path by name when that proc is absent.")
   elseif(HYPER_ISA_FLOOR)
     # A build for a named floor instead of this host: one ggml-cpu for that floor, never the build host's newer set.
-    # From the Hyper_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,
+    # From an earlier engine (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,
     # then the floor's own features on.  MSVC implies FMA/F16C under AVX2/AVX512 and has no AMX.
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)

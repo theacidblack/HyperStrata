@@ -7,7 +7,7 @@ arm, sends the same prompt N times, and reports the engine's own clock.
 
     python tools/qwen4_ab.py --preset hyper-lab/run/qwen4-auto.json \\
         --arm HYPER_GDN_MMA=0 --arm HYPER_GDN_MMA=1 --runs 3 \\
-        --prompt livetesting/prompts/PROMPTS-2026-10-18-rts-v1.md --out out/ab
+        --prompt <prompt-file> --out out/ab
 
 CLI surface
     --preset PATH    a hyper-lab/run/*.json run config (read only, never edited)

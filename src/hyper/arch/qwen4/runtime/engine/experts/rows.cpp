@@ -331,7 +331,7 @@ long long Engine::moe_fused_take() { return g_moe_fused_fallback.exchange(0); }
 
 // ---- HYPER_QWEN4_ROWS_PATH: the expert down dispatch of the prompt rows (instrument; off) --------------------
 //
-// F2, the fused expert down of RAW/ref/qwen4-upstream-2026-12-10/fused-down-f2-design.md sections 3 and 4, cannot
+// F2, the fused expert down of qwen4-upstream/fused-down-f2-design.md sections 3 and 4, cannot
 // be measured yet: the prefill profile has one bucket for routing, shared expert, staging and the routed experts
 // together, and HYPER_QWEN4_LIN_PATH covers the dense projection only, so nothing says which launch took a down
 // GEMM or how wide its tile was.  This arm prints one line a down dispatch: the site (a cached class run or a
@@ -394,7 +394,7 @@ RowsDownScratch& rows_down_scratch() {
 
 // ---- F3 S1+S2 (HYPER_QWEN4_GPU_GROUP=1 only): the GPU histogram and offsets shadows --------------------------
 //
-// RAW/ref/qwen4-upstream-2026-12-10/gpu-grouping-f3-design.md section 2 (K1, K2) and section 4 (S1, S2):
+// qwen4-upstream/gpu-grouping-f3-design.md section 2 (K1, K2) and section 4 (S1, S2):
 // moe_route_hist() counts the device-resident picks on the card and moe_route_groups() (K2, one block)
 // replicates build_groups/bounds/cb/tb/most from those device counts; the host counts and groups again and
 // the two are compared.  Observe only, C-2a's parity shape (experts/moe.cpp device_hits_produce): the host
@@ -1086,7 +1086,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });
         n_spare = (int) spare_.size();
-        // HYPER_QWEN4_PREFILL_CPU_SHARE_NT: Strata's width rule, at the one place this engine picks the CPU's
+        // HYPER_QWEN4_PREFILL_CPU_SHARE_NT: the width rule, at the one place this engine picks the CPU's
         // experts.  An expert joins the CPU share only when at most NT of this chunk's tokens routed to it
         // (cheapest first, the order above), and only a chunk up to the share's MAX is the share's at all.  The
         // share's size still comes from every expert the card would stream, so the width narrows the list and

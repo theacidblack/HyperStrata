@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/kernels/misc/gr_fast.hpp - the GR_FAST arm, read once, on by default (HYPER_QWEN4_GR_FAST=0 disarms).
 //
-// Strata's commit 1103ead ("GR_FAST", STRATA_POLY_GR_FAST, on for SM < 64) carries three pieces
+// The reference's GR_FAST arm (armed for SM < 64) carries three pieces
 // (the reference engine's poly qwen4.cu, read 2026-12-09):
 //   (a) the float4 MoE combine: the shared-gate multiply, the routed sum over the down rows and the
 //       hyper-connection tail write (r = r + b*h over the hc streams) in one 128-bit pass, measured

@@ -90,7 +90,6 @@ a forwarding stub.
 | `PROVENANCE.md` | 100 |
 | `README.md` | 139 |
 | `SUPPORT.md` | 109 |
-| `TODO.md` | 535 |
 
 ## runtime/ root (17)
 
@@ -530,10 +529,10 @@ The folder's new modules are pinned by further tests under `tests/core/`
 `disk_tier_test`, `qwen4_idx_tier_test`); those targets live outside this folder
 and are not part of this listing.
 
-## Documents (11)
+## Documents (10)
 
 `AGENTS.md`, `ARCHITECTURE.md`, `BENCH.md`, `FILES.md`, `GAP.md`, `ISOLATION.md`,
-`MODEL.md`, `PROVENANCE.md`, `README.md`, `SUPPORT.md`, `TODO.md`.
+`MODEL.md`, `PROVENANCE.md`, `README.md`, `SUPPORT.md`.
 
 ## Build metadata
 

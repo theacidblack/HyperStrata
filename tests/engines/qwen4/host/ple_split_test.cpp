@@ -4,7 +4,7 @@
 // The laws this file pins:
 //   1. One token in flight per table.  A second issue() before collect() is refused, and last_error()
 //      names it ("second issue() before collect()").  collect() with no issue() outstanding is refused
-//      and named too.  (basalt ple_reader.hpp's issue/collect contract; artifacts/engines/basalt.)
+//      and named too.  (the reference ple_reader's issue/collect contract.)
 //   2. The flag chooses the arm.  Unset (the default) or "1": issue() only prefetches/submits, and collect()
 //      is where the rows are copied out.  "0" (or off/no): issue() runs today's blocking gather and collect()
 //      only copies the decoded floats out, so the read happens at issue().  Both arms return the same floats.

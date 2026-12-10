@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/cache/kv_host/prefetch.hpp - the host KV tier's lookahead prefetch scheduler.
 //
-// BasinKV (PolyStrata commit 654eab8) keeps the authoritative KV in pinned host RAM and a small window on
+// The host-KV form keeps the authoritative KV in pinned host RAM and a small window on
 // the card, and it issues the next selection's block copies on a background stream while the current token
 // computes (the OasisKV lookahead).  This is the host half of that idea for this engine, written as pure
 // bookkeeping so it can be tested with no card: given the block ids a QSA selection names and a VRAM

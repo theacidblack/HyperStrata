@@ -129,7 +129,7 @@ folder, and stays OPEN in `TODO.md` W12.
 
 ## Lane coverage
 
-PENDING. See `TODO.md` W10. Lanes are those in `docs/os/MATRIX.md`; a lane is
+PENDING. See the engine-local task notes W10. Lanes are those in `docs/GPU_LANES.md`; a lane is
 upgraded only by a run record.
 
 ## Gaps

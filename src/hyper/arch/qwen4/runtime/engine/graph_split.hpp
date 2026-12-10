@@ -1,7 +1,7 @@
 // src/hyper/arch/qwen4/runtime/engine/graph_split.hpp - where a pass's capture would be cut in two.
 //
-// Why this exists.  Strata runs TWO graphs per layer, split at the router
-// (RAW/ref/strata-src/engine/src/core/session.cpp:333-336): `pre` ends with the doorbell rung, the host
+// Why this exists.  The reference runs TWO graphs per layer, split at the router
+// (session.cpp:333-336): `pre` ends with the doorbell rung, the host
 // runs its CPU expert pool on the ids the router published, and `post` combines the experts with this
 // layer's weights.  Capturing them together is impossible on that engine because moe_combine needs the
 // pool's answer and the pool needs the router: the host work between them cannot live inside a capture.
@@ -24,7 +24,7 @@
 //      moe_card_eager() is today's body, unchanged, and every refusal calls it.
 //   2. graphs.cpp: capture kTwo's two bodies per layer in the mixed lane's card_moe slot, launch pre,
 //      run the seam, launch post when it found a miss.  The graph counts learn the new vectors.
-//   3. The build gate (section 5 of RAW/ref/qwen4-upstream-2026-12-10/graph-split-c1-design.md) still
+//   3. The build gate (section 5 of qwen4-upstream/graph-split-c1-design.md) still
 //      decides whether the arm defaults on: identity, the capture-legality probe, then the A/B.
 #pragma once
 

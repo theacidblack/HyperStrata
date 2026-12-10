@@ -3,7 +3,7 @@
 // A verify window's token t must come out bit for bit as it would in a window of any other size (the drafts are
 // accepted exactly when greedy decode would have produced them), so every kernel here is checked against the
 // one it stands in for, on random inputs that include -0.0, denormals, NaN, -inf and large values.  The tests
-// follow eddoursul's fork (MIT; verify_parity.cpp), ported to this tree's kernels.
+// follow an earlier engine (MIT; verify_parity.cpp), ported to this tree's kernels.
 #include "hyper/kernels/sampler.hpp"
 #include "hyper/kernels/verify_kernels.hpp"
 

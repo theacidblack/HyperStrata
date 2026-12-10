@@ -304,8 +304,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     return parse_ids(p, ids);
 }
 
-// R1 (TODO.md research port queue): Poly poly.13's multi-segment single-launch --batch windows (commit
-// 0ca03e8766d3, RAW/ref/qwen4-upstream-2026-12-10/poly13-census.md:188-210).  Every active slot's window
+// R1 (TODO.md research port queue): the upstream multi-segment single-launch --batch windows
+// (qwen4-upstream/poly13-census.md:188-210).  Every active slot's window
 // would go through a stage in ONE launch, each slot its own segment (its sequence, position, KV and
 // indexer cache), instead of one launch a row.  Upstream measured 5060 8 GB --batch 4 93.7 -> 100.4 t/s
 // at 6.34 GiB and 4090 --batch 16 585 -> 826 t/s; those are upstream's numbers, not this engine's.
@@ -347,7 +347,7 @@ MultiSegPlan multi_seg_plan(int segments) {
                     "the single row it is";
         return p;
     }
-    p.blocker = "no segment-aware sparse indexer/attention kernel in this tree (upstream poly.13 0ca03e8: "
+    p.blocker = "no segment-aware sparse indexer/attention kernel in this tree (upstream: "
                 "attn_chunk_v2_seg, verify_attn_seg, qsa_merge_seg), and the path cannot be captured: the "
                 "host KV tier's batched head drains the stream inside attn() (model/attend.cpp:380, "
                 "doorbell give-up :369), illegal inside cudaStreamBeginCapture - attention layers already "

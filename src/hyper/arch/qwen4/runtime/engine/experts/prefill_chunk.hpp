@@ -1,5 +1,5 @@
 // src/hyper/arch/qwen4/runtime/engine/experts/prefill_chunk.hpp - HYPER_QWEN4_PREFILL_CHUNK, the prompt
-// chunk widen arm (prefill S2, RAW/ref/qwen4-upstream-2026-12-10/prefill-f1f2-design.md section 3).
+// chunk widen arm (prefill S2, qwen4-upstream/prefill-f1f2-design.md section 3).
 //
 // What this is: today's prompt chunk is 1024 rows (--prompt-batch's default, qwen4::kChunkDefault).  S2 is
 // the explicit A/B of a 2048-row chunk.  This arm names that A/B as an environment value so one binary

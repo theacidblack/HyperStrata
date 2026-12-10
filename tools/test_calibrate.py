@@ -209,7 +209,7 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(res["env"], {CAL.SH_STREAM: "1"})
         self.assertEqual(envs[-2:], [{CAL.SH_STREAM: "0"}, {CAL.SH_STREAM: "1"}])
         self.assertEqual(starts[-1], starts[-2])                      # the same args for both: only the variable differs
-        self.assertGreater(res["report"]["tok_s"], 52.0)              # the reported speed is the fork's
+        self.assertGreater(res["report"]["tok_s"], 52.0)              # the reported speed is the reference's
         flat, _, _ = run(1.02)                                        # within noise: the default stays
         self.assertEqual(flat["env"], {})
         self.assertEqual(set(flat["report"]["sh_stream"]), {"0", "1"})

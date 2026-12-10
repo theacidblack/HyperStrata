@@ -33,7 +33,7 @@
 #include "runtime/window_budget.hpp"
 #include "kernels/verify/verify_kernels.hpp"
 #include "kernels/native/native_mmvq.hpp"
-#include "kernels/moe/moe_persistent.hpp"   // Strata k_fused persistent layer, ported in-tree (kernels/moe/)
+#include "kernels/moe/moe_persistent.hpp"   // the k_fused persistent layer, ported in-tree (kernels/moe/)
 #include "platform/memory.hpp"
 #include "platform/utf8_path.hpp"
 
@@ -213,7 +213,7 @@ bool moe_fused_arm() {
     return on;
 }
 
-// S10 (RAW/ref/qwen4-upstream-2026-12-10/q81-epilogue-s10-design.md): the routed MoE act and Q8_1 image in one launch.
+// S10 (qwen4-upstream/q81-epilogue-s10-design.md): the routed MoE act and Q8_1 image in one launch.
 // HYPER_QWEN4_Q81_EPILOGUE=1 exactly (off by default): the fused kernel writes the Q8_1 image directly and h_ is not
 // written; a GELU layer and a width that is not a multiple of 32 keep today's act + quantize pair byte for byte, as
 // does an unset variable (one cached bool a call).
@@ -251,7 +251,7 @@ MoeFusedTable& moe_fused_table() {
     return t;
 }
 
-// The persistent layer's own scratch (Strata k_fused, ported): the device queue counters (zeroed once at
+// The persistent layer's own scratch (k_fused, ported): the device queue counters (zeroed once at
 // alloc; the kernel's last block resets them to zero after every launch) and the per-entry down outputs.
 // Allocated lazily on the engine thread, grown when a wider group needs more; never per launch.
 struct MoePersistentScratch {
@@ -492,7 +492,7 @@ void Engine::moe_router(const Layer& L, int n) {
     // fence polls one word instead of synchronising ev_.  Only a decode-sized, eager, non-read-ahead call publishes:
     // a prompt batch does not fit the mapped block, a recorded launch would bake one step's `want`, and the
     // read-ahead copy below is ordered by ev_ alone, so its layer keeps the event.  Everything else is copy2, as
-    // today.  Structure from Basalt decode/layer.cpp "THE DOORBELL"; the give-up arm is this engine's.
+    // today.  Structure from the reference decode/layer.cpp "THE DOORBELL"; the give-up arm is this engine's.
     bool published = false;
     if (doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_)) {
         // A publication moe() never consumed (the layer routed on the card) is released here, before the next ring,
@@ -1195,7 +1195,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // sequence below unchanged.
                 bool fused = false;
                 float* pers_out = nullptr;   // the persistent layer's per-entry down rows, when it ran
-                // HYPER_QWEN4_MOE_PERSISTENT (Strata k_fused, ported in kernels/moe/moe_persistent.cu): the whole
+                // HYPER_QWEN4_MOE_PERSISTENT (k_fused, ported in kernels/moe/moe_persistent.cu): the whole
                 // group - gate/up, SwiGLU+Q8_1, down - in ONE persistent launch over a device work queue; the grid is
                 // min(units, 4 CTAs/SM). On by default (=0/off/no; moe_persistent.hpp); a refused shape or failed scratch keeps
                 // the sequence below byte for byte. The group table reuses MoeFusedHost's arrays: entry j's
@@ -1784,7 +1784,7 @@ Engine::CardCut Engine::moe_card_plan(Layer& L, int il, int n) {
 }
 
 namespace {
-// C-2a (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 3): the plan resident_plan() wrote,
+// C-2a (qwen4-upstream/device-hits-c2-design.md section 3): the plan resident_plan() wrote,
 // word for word against the host's own rule - the groups are the distinct experts in routing order, a group's
 // entries ascend by entry index, and a group's pointer is its expert's slot (upstream device_hits_plan.hpp:44-47).
 // Returns the number of words that differ and the index of the first, and changes nothing: OBSERVE ONLY, the host
@@ -2204,7 +2204,7 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
     L.card = mixed ? 2 : 1;
     const uint32_t dh_ring_before = plan_ring_ring_;
     device_hits_produce(L, il, n);   // C-2a: right after the route kernel, before the first expert launch
-    // C-2 consumer switch (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 2,
+    // C-2 consumer switch (qwen4-upstream/device-hits-c2-design.md section 2,
     // consumer): wait the group's skip word (wait_flag_ge_or(d_skip_ + grp, ring)), then launch the
     // plan-driven consumer.  wait_flag_ge_or is the device wait that text names
     // (kernels/verify/verify_kernels.cu:1485): d_skip_ is device memory (load/alloc.cpp dmalloc), so

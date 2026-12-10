@@ -501,7 +501,7 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 
 // ---- HYPER_QWEN4_LIN_PATH: which path one dense projection takes (instrument; off) --------------------------
 //
-// It answers the one question the W8A8 census left open (RAW/ref/qwen4-upstream-2026-12-10/w8a8-prefill-vs-ours.md,
+// It answers the one question the W8A8 census left open (qwen4-upstream/w8a8-prefill-vs-ours.md,
 // sections 5 and 6): on this build, is a dense prefill matrix already an integer tensor-core GEMM (mmq-tc), the
 // eight-column integer fallback (native_mmvq), or a float product (cublas/gemv)?  It prints one line a decision
 // and changes nothing else: no weight format, no kernel choice, no allocation, no launch order.

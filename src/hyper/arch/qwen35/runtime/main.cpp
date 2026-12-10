@@ -3,7 +3,7 @@
 //   hyper --model M.gguf --tokens 1,2,3 [--max-new N]   one prompt; prints the generated ids
 //   hyper --model M.gguf --serve                        the line protocol serve/server.py speaks
 //
-// The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
+// The protocol is the one the reference engine's --serve speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "cache/cache_policy.hpp"
 #include "cache/conversations.hpp"
@@ -143,7 +143,7 @@ constexpr int kCopyMatch = 8;
 
 // With batch slots a prompt is read in pieces: between two, a BYIELD can stop the read and the slots write for half
 // the time the piece took.  A piece is a call (max_rows()) while slots write, so that they are not held up long,
-// and this many calls while none does, as Strata's engine reads its chunks.
+// and this many calls while none does, as the reference engine reads its chunks.
 constexpr int kPiece = 8;
 
 // A session file (SAVE, RESTORE) starts with this, moves its rows this many bytes at a time, each followed by a
@@ -1053,7 +1053,7 @@ std::string pin_session(Session& ss, const std::string& name, bool& io) {
     return {};
 }
 
-// SAVE <path> | RESTORE <path> between requests, answered as the Strata project's engine answers them
+// SAVE <path> | RESTORE <path> between requests, answered as the reference engine answers them
 // (docs/DETAILS.md, Session files): SAVED / RESTORED <tokens> <bytes> <ms>, SESSION <done> <total> on the way, and
 // SERR <invalid|storage|memory|io> 0 <reason> for a file that is refused or fails, after which the engine goes on.
 // The file: kSessionMagic, what it is bound to (session_binds()), Conversations::save()'s bytes, and a hash of all
@@ -1588,7 +1588,7 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             continue;
         }
         const double answer_ms = ms_since(request_t0);
-        // HYPER_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
+        // HYPER_REQUEST_LINES=1: one stdout line per finished request, like the reference engine (the same summary, to
         // the log on stderr so echo_requests picks it up): prompts, cached, fresh tokens read, and both rates.  Any
         // drafts go in the tail (the server reads them from that; DONE below is what it uses for its figures).
         const double pp = r.prompt_ms > 0 ? 1000.0 * r.read / r.prompt_ms : 0.0;
@@ -2423,7 +2423,7 @@ int main(int argc, char** argv) {
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     if (check > 0) o.kv_grow = false;
-    // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
+    // over --tail-skip, as the reference engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("HYPER_ROUTE_TAIL_SKIP")) {
         const std::string s = v;
         if (s == "auto") {
@@ -2627,7 +2627,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "hyper: %s\n", stop.line.c_str());
         }
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
-        // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
+        // Sized as the reference engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
             cache.o.park_mib = hyper::core::auto_conversation_cache_mib(hyper::core::available_host_bytes(),
                                                                         cache.min_free_mib);

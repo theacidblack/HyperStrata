@@ -76,7 +76,7 @@ void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const
 /// A cuBLAS handle that enqueues on `stream`, for gemm_f32.  Throws std::runtime_error.
 void* blas_create(void* stream);
 void blas_destroy(void* blas);
-/// TRIM_STACK pack (94c421f4cb, PolyStrata 2026-12-08): an explicit 4 MiB cuBLAS workspace instead of the
+/// TRIM_STACK pack (2026-12-08): an explicit 4 MiB cuBLAS workspace instead of the
 /// default pool, with CUBLAS_WORKSPACE_CONFIG=:16:8 set before the handle's first product.  The caller owns
 /// `ws` (cudaMalloc) and frees it before blas_destroy; both throw std::runtime_error on failure.
 void* blas_workspace_alloc(size_t bytes);
@@ -126,7 +126,7 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
 /// cannot serve uses too; the two must agree row for row.
 void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, int n_expert, const int32_t* first,
                     const float* down, int32_t* tok, int32_t* place, float* w, int32_t* ex, void* stream);
-/// F3 S1 shadow hist (RAW/ref/qwen4-upstream-2026-12-10/gpu-grouping-f3-design.md section 2, K1): the per-expert
+/// F3 S1 shadow hist (qwen4-upstream/gpu-grouping-f3-design.md section 2, K1): the per-expert
 /// counts of `rr` device-resident routed ids into `count` [n_expert] on the stream, zeroed by the call itself.
 /// One block a 256 picks: a shared hist[256] when n_expert <= 256 (block-end atomicAdd into count), global
 /// atomics a pick past that.  An out-of-range id is not counted and sets *err (null: no word) to 1.  Observe
@@ -191,7 +191,7 @@ int moe_fused_last_launches();
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream);
-/// The DMTP tap's row copy (TODO.md R3 slice 2; RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md
+/// The DMTP tap's row copy (TODO.md R3 slice 2; qwen4-upstream/dmtp-tap-slice2-design.md
 /// section 3): a call's `rows` rows of `width` floats copied into a tap ring, row r landing at
 /// (at ? *at : pos) + r, modulo `ring`.  dst points at the target layer's slot block (k * ring * width).  The
 /// destination row is read from the card when `at` is given because a decode group's launches are captured and

@@ -67,7 +67,7 @@ __device__ __forceinline__ int snap_slot(unsigned snaps, int row) {
     return row < 32 && (snaps >> row & 1u) ? __popc(snaps & ((1u << row) - 1u)) : -1;
 }
 
-// S4c (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md section 4): when the caller hands a
+// S4c (qwen4-upstream/verify-s4-device-tables-design.md section 4): when the caller hands a
 // device row table (4xuint64 a row: word2 = snap_offset, the step_snap_ slot; word3 bit 0 = the row's snap bit),
 // the row names its own slot instead of deriving it from the call-level bitmask.  Null rows keep `snaps` and its
 // cumulative slot, which is today's path to the bit.

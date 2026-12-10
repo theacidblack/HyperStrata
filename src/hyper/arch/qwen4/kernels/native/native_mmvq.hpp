@@ -35,7 +35,7 @@ bool native_mmvq_multi_exact();
 // B6 HYPER_B6_MMVQ_ROWS (lab, code default 1 = 2 rows per block): the exact multi-column layout with the activation
 // blocks of every column loaded once per weight block and reused across the block's rows (bitwise the same sums as
 // the exact layout). 0 = off, 1 = 2 rows, 2 / 4 / 8 = that many rows. Q4_K, Q5_K, Q6_K and IQ4_XS only.
-// Armed by default (2026-12-10) to match Strata's STRATA_B6_MMVQ_ROWS=1, kept by drop-one (A4000 0, 3060 -1.7).
+// Armed by default (2026-12-10) to match the reference arm value 1, kept by drop-one (A4000 0, 3060 -1.7).
 // Gate: b6_launch at native_mmvq.cu:1640 (falls through at <= 0, upstream layout, or TSUM on).
 // Set before graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_b6_rows(int mode);

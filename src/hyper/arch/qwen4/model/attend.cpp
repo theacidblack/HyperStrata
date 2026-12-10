@@ -704,7 +704,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 }
             };
             if (!per_row) {
-                // S4d slice D1 (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md section 4):
+                // S4d slice D1 (qwen4-upstream/s4d-attention-device-read-design.md section 4):
                 // the q4_0 flash pair reads each row's place from word1 of the S4a row table on the card, instead
                 // of the baked-consecutive `at[0] + row`.  The gate mirrors S4c's (model/block.cpp: the table live,
                 // its rows the published Row list) plus the design's two: no recording, and the arm - implied by

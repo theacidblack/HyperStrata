@@ -1,6 +1,6 @@
 """tests/core/qwen4_gdn_ab_unroll_test.py - SMALL_UNR bit1: GDN a/b unroll.
 
-Upstream strata-src verify_kernels.cu:160-165 gates a `#pragma unroll jj<10` fast path on
+The reference verify_kernels.cu:160-165 gates a `#pragma unroll jj<10` fast path on
 n==2560, with a runtime-stride fallback loop.  Adapted here for Qwen4 width 2048: gdn_ab_body
 gains `bool fast = false`; when fast and n==2048 its inner loop carries `#pragma unroll 8` with
 arithmetic identical to the fallback, and otherwise today's runtime loop runs byte for byte.

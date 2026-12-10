@@ -236,7 +236,7 @@ void* Engine::record(F&& work) {
     return exec;
 }
 
-// C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md sections 2b/2c/3): the
+// C-1 capture legality probe (qwen4-upstream/c1-capture-legality-probe.md sections 2b/2c/3): the
 // one fact the graph split rests on is that a captured route_card() + its mixed D2H copy and event record, launched,
 // land the same picks one eager route + copy does, with the event set when the launch has returned.  This asks it on
 // a throwaway graph - never a real pre slot, so a comparison can neither record nor poison one - and prints one line
@@ -1085,7 +1085,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
     n_rows_of_ = R;
-    // S4a (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md sections 2-3): fill the
+    // S4a (qwen4-upstream/verify-s4-device-tables-design.md sections 2-3): fill the
     // device row table from the host Row state built above, before any record below (S3's whole-window
     // graphs, S2's one-call head, S1's two-graph cut are the capture sites S4b will read it from).
     // Design producer: "step() after rseq/at/rsnap built ... and before any record: pack host row_table
@@ -1123,7 +1123,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
         copy2(h_rowtab_, d_rowtab_, R * (int) (sizeof(RowTabRow) / sizeof(uint32_t)), nullptr, nullptr, 0, st_);
     }
-    // S4d slice D2 (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md, the same-step fill
+    // S4d slice D2 (qwen4-upstream/s4d-attention-device-read-design.md, the same-step fill
     // invariant): publish the Row list only now, after this step's row-table upload has been enqueued on st_.
     // A consumer that sees rows_of_ non-null therefore knows the table it reads was filled from exactly these
     // rows in this step, and the copy2 above is stream-ordered ahead of every launch, so no pointer to rows
@@ -1145,7 +1145,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (s4b)
         for (int i = 1; i < R; ++i)
             if (h_rowtab_[(size_t) i].seq != h_rowtab_[0].seq) s4b_cross = true;
-    // S3 (RAW/ref/qwen4-upstream-2026-12-10/verify-window-graph-design.md): one whole-window graph, the
+    // S3 (qwen4-upstream/verify-window-graph-design.md): one whole-window graph, the
     // all-resident lane only.  This is run()'s whole-pass gate extended to step()'s rows: when every layer can
     // be recorded (Layer::fixed) and every MoE layer's routed experts are all in VRAM (L.card == 1), a step is
     // two graphs - every layer below layer 1 - with layer 1's PLE gather, which reads the call's own token ids
@@ -1240,7 +1240,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (!window_whole)
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
-        // S2 (RAW/ref/qwen4-upstream-2026-12-10/verify-window-graph-design.md): the one-call head of
+        // S2 (qwen4-upstream/verify-window-graph-design.md): the one-call head of
         // HYPER_QWEN4_BATCH_HEADS is recorded into its own slot, Layer::rows_heads, when the design's capture
         // conditions hold - "QSA=2 only" (batch_heads() is exactly the arm on, qsa_mode_ == 2, no decode profile
         // and an indexer pool: the one lane where the one call is exact), R > 1, the per-row head's own

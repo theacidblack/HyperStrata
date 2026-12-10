@@ -83,8 +83,8 @@ inline constexpr bool kPleMmapDefault = true;
 inline constexpr bool kPleEarlyIssueDefault = true;
 inline constexpr int kPleMaxRowBytes = 4096;        ///< a row must fit one page; two are read when it straddles
 inline constexpr int kPleRowBytes = 72;             ///< the FACTS file's stride: 128 values, IQ4_NL blocks
-/// HYPER_QWEN4_PLE_CACHE_ROWS: the row-count form of the row-cache budget (Poly main #625 cb9df96,
-/// `STRATA_PLE_CACHE_ROWS`; no number was stated upstream).  Unset, zero or negative keeps the passed
+/// HYPER_QWEN4_PLE_CACHE_ROWS: the row-count form of the row-cache budget (upstream added its own
+/// row-count arm; no number was stated there).  Unset, zero or negative keeps the passed
 /// budget byte-for-byte (`kPleDefaultCacheBytes`, or --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB).  When
 /// N > 0 the reader's one cache bound site (open_impl -> cache_init in ple/reader/qwen4_ple_reader.cpp)
 /// converts N rows at the loaded table's stride and clamps the result to today's default budget:
@@ -356,8 +356,8 @@ public:
     bool ahead(const uint32_t* rows, int n);
 
     // ------------------------------------------------------------------------------- D3 split read
-    // structure from basalt (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp, the
-    // issue/collect split; src/ngram/ple_reader.cpp; src/models/qwen4exp/decode/layer.cpp:1608-1630, issue at
+    // structure follows the reference ple_reader (the
+    // issue/collect split, the worker and row cache; issue at
     // the sampler and collect before layer 1).  The rows a token needs are 16 scattered reads that depend on
     // the token, so the only window to hide them is the embedding and layer 0: issue when the token id is
     // known, collect right before the block that consumes the rows.  Their table is 320,001,536 rows of 90

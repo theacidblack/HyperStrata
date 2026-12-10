@@ -1,7 +1,7 @@
 """tests/core/qwen4_spec_cost_test.py - the cost-aware MTP verify window (TODO.md Next-wave N4, SPEC_COST).
 
-A minimal faithful subset of Strata's STRATA_SPEC_COST (RAW/ref/strata-src,
-engine/include/strata/spec/draft_policy.hpp:328-345 and window_rule.hpp:73-77),
+A minimal faithful subset of the reference spec-cost rule
+(draft_policy.hpp:328-345 and window_rule.hpp:73-77),
 behind HYPER_QWEN4_SPEC_COST, on by default (only 0/off/no disarm it):
 
   (a) a per-width round-cost EMA, one table per context bucket (< 6144, < 24576,

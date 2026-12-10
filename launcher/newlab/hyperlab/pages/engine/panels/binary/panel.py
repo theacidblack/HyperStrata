@@ -123,12 +123,25 @@ class BinaryPanel(Section):
         if build.build_dir and state is not None:
             cost = state[4]
             dir_note = "configured" if cost == "recompile" else "new folder"
+        # The engine serial: the commit the binary was built from, probed from the
+        # binary's own build stamp (older binaries unstamped: the file name carries
+        # it, hyper_<commit>.exe).  Always asked first when a result is reported.
+        serial = ""
+        if probe is not None and probe.build:
+            serial = probe.build
+        elif row is not None and row.get("build"):
+            serial = str(row.get("build"))
+        if not serial and build.engine_path:
+            stem = Path(build.engine_path).stem
+            if stem.startswith("hyper_") and len(stem) > len("hyper_"):
+                serial = stem[len("hyper_"):]
+        serial_short = serial.rsplit("+", 1)[-1] if "+" in serial else serial
         values = {
             "engine-dir": dir_name,
             "engine-installed": "",
             "engine-pictures": "",
             "engine-install": "",
-            "engine-version": version,
+            "engine-version": (f"{version} [{serial_short}]" if serial_short else version),
             "engine-file": build.engine_path or "",
         }
         notes = {
@@ -154,7 +167,10 @@ class BinaryPanel(Section):
                     when = datetime.strptime(build.engine_mtime, "%Y-%m-%d %H:%M").strftime("%d %b %H:%M")
                 except ValueError:
                     when = build.engine_mtime
-            note = "   ".join(item for item in (size, f"built {when}" if when else "") if item)
+            note = "   ".join(
+                item for item in (size, f"built {when}" if when else "",
+                                  f"serial {serial_short}" if serial_short else "")
+                if item)
             values["engine-installed"] = rel
             notes["engine-installed"] = note
         else:

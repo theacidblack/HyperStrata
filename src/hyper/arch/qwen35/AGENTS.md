@@ -228,9 +228,9 @@ them (section 9 here).
 - Windows and Linux from one source. Entry points are `dev/hyper_lab.bat` and
   `dev/hyper_lab.sh`; build steps are in `dev/docs/BUILD-WAYS.md`. A platform
   difference is fixed in `platform/`, never with an `#ifdef _WIN32` in the model or
-  kernel path, and an OS fact gets a line in `docs/os/EVIDENCE.md`.
+  kernel path, and an OS fact is recorded with the command that showed it.
 - Twelve GPU lanes: 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121
-  (`docs/os/MATRIX.md`; the per-lane table is `TODO.md` W10). 60/61/70 need
+  (`docs/GPU_LANES.md`; the per-lane table is `TODO.md` W10). 60/61/70 need
   `-DHYPER_EXPERIMENTAL_SM60=ON` and are refused in a release build
   (`dev/CMakeLists.txt:208-213`, `platform/device.cu:185-198`). A lane is upgraded
   only by a recorded run on that lane; a dispatch table is not a run, and a skip
@@ -268,6 +268,6 @@ them (section 9 here).
 
 ## Work list
 
-`TODO.md` beside this file is this engine's open work and is not committed. Read it
+`TODO.md` beside this file, when present, is this engine's open work and is not committed. Read it
 before starting, and update it when a task is accepted or finished. This folder uses
 the container skeleton in `../README.md`: keep the module names.

@@ -1,5 +1,5 @@
 // src/hyper/arch/qwen4/runtime/engine/experts/prefill_cpu_share.hpp - a ceiling on the one CPU worker
-// pool a prompt runs beside the card, NOT Strata's CPU-share width rule.
+// pool a prompt runs beside the card, NOT the CPU-share width rule.
 //
 // What this file is: HYPER_QWEN4_PREFILL_CPU_SHARE is a thread count.  Workers (experts/cpu_experts.cpp) is
 // built once at load from the physical cores of the process's mask (cpu_pool::workers_for) and serves a
@@ -7,9 +7,9 @@
 // an addition to it.  Its value decides how many host workers run and nothing else: it never decides which
 // experts the CPU takes.
 //
-// What it is not: Strata's PREFILL_CPU_SHARE_NT.  That knob is a width, "the most tokens of a chunk one
-// expert may route and still be the CPU share's to take" (RAW/ref/strata-src/engine/src/prefill/
-// prefill.cpp:740), and with PREFILL_CPU_SHARE_MAX it sizes which experts the CPU share takes and for which
+// What it is not: the per-expert token width.  That knob is a width, "the most tokens of a chunk one
+// expert may route and still be the CPU share's to take" (prefill.cpp:740), and with the chunk limit
+// it sizes which experts the CPU share takes and for which
 // chunk.  Its sm_89 pair, NT=32 with MAX=6144 (nv_defaults.cpp:123-124), measured -26% 3K follow-up TTFT
 // on an RTX 4090.  That number belongs to the width rule, which lives in prefill_share_width.hpp and is
 // read only by moe_rows() (runtime/engine/experts/rows.cpp); it is never a claim about a thread count.
@@ -29,7 +29,7 @@
 namespace hyper {
 namespace prefill_cpu_share {
 
-/// This arm's default count.  A thread count only; Strata's width rule is prefill_share_width.hpp.
+/// This arm's default count.  A thread count only; the width rule is prefill_share_width.hpp.
 inline constexpr int kDefault = 32;
 
 /// The variable this arm reads; --defaults and --help name the one name.

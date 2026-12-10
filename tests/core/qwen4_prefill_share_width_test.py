@@ -1,6 +1,6 @@
-"""tests/core/qwen4_prefill_share_width_test.py - Strata's PREFILL_CPU_SHARE_NT expert width, at moe_rows().
+"""tests/core/qwen4_prefill_share_width_test.py - the per-expert token width, at moe_rows().
 
-Strata's knob is a width, not a thread count (RAW/ref/strata-src/engine/src/prefill/prefill.cpp:740):
+The reference knob is a width, not a thread count (prefill.cpp:740):
 "the most tokens of a chunk one expert may route and still be the CPU share's to take".  The sm_89 table
 sets NT=32 with the chunk limit MAX=6144 (nv_defaults.cpp:123-124) and that pair measured -26% 3K
 follow-up TTFT on an RTX 4090.  The earlier port of the name as a CPU *thread* ceiling
@@ -8,7 +8,7 @@ follow-up TTFT on an RTX 4090.  The earlier port of the name as a CPU *thread* c
 
 Qwen4's one per-expert CPU-share decision is moe_rows() (runtime/engine/experts/rows.cpp): spare_ holds
 the routed experts the card has no slot for, sorted by the chunk's route count, and on_cpu_ marks the
-CPU's.  This file pins Strata's width there: an expert at most NT tokens of the chunk routed to may join
+CPU's.  This file pins that width there: an expert at most NT tokens of the chunk routed to may join
 the share, a chunk up to MAX is the share's, the share's size still comes from every streamed expert,
 and unset or 0 is today's decision.
 
@@ -40,10 +40,10 @@ def main() -> int:
     defaults = text_at("runtime/cli/defaults.hpp")
     main_cpp = text_at("runtime/cli/main.cpp")
 
-    # --- the arm: Strata's width, off by default, 32 is the measured one.  Its own name, one reader.
+    # --- the arm: the width, off by default, 32 is the measured one.  Its own name, one reader.
     s.has(width, '"HYPER_QWEN4_PREFILL_CPU_SHARE_NT"', "the width arm has its name")
     s.has(width, "inline constexpr int kDefault = 0;", "unset is 0: today's decision, not an implicit width")
-    s.has(width, "inline constexpr int kMaxNt = 256;", "the width is clamped where Strata clamps it")
+    s.has(width, "inline constexpr int kMaxNt = 256;", "the width is clamped where the reference clamps it")
     s.has(width, "inline constexpr int kChunkMax = 6144;", "the chunk limit is the sm_89 table's 6144")
     s.has(width, "inline constexpr int kStrataNt = 32;", "the measured width is 32")
     s.has(width, "if (value == nullptr || value[0] == '\\0') return kDefault;",
@@ -91,7 +91,7 @@ def main() -> int:
             "the chunk limit is asked before the experts are filtered")
 
     # --- the header correction: no one quotes the width's -26% for the thread arm.
-    s.has(arm, "a ceiling on the one CPU worker\n// pool a prompt runs beside the card, NOT Strata's CPU-share width rule.",
+    s.has(arm, "a ceiling on the one CPU worker\n// pool a prompt runs beside the card, NOT the CPU-share width rule.",
           "the header says in its first breath that it is not the width rule")
     s.has(arm, "HYPER_QWEN4_PREFILL_CPU_SHARE is a thread count.",
           "the header says plainly what the arm is")

@@ -1,8 +1,8 @@
 """tests/core/qwen4_multi_seg_batch_test.py - R1 slice 1: the multi-segment batch arm and its honest boundary.
 
-Poly poly.13 fuses every active `--batch` slot's window into one launch, a slot a segment (commit
-0ca03e8; RAW/ref/qwen4-upstream-2026-12-10/poly13-census.md N9: RTX 5060 8 GB batch 4 93.7 -> 100.4
-t/s at 6.34 GiB, RTX 4090 batch 16 585 -> 826 t/s -- upstream's numbers, never this engine's).
+The upstream engine fuses every active `--batch` slot's window into one launch, a slot a segment
+(the census note N9: RTX 5060 8 GB batch 4 93.7 -> 100.4 t/s at 6.34 GiB, RTX 4090 batch 16 585 ->
+826 t/s -- upstream's numbers, never this engine's).
 
 This engine's step() already gathers the slots' rows, but the per-segment launches live inside the
 engine: one layer_head a row, and inside it the indexer store, the QSA selection and the sparse KV read,

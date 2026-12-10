@@ -1,4 +1,4 @@
-"""tests/core/qwen4_gemv_group_test.py - decode expert grouping and the Strata persistent lane.
+"""tests/core/qwen4_gemv_group_test.py - decode expert grouping and the persistent MoE lane.
 
 Two 2026-12-10 ships, source-shape only (no card, no model):
 
@@ -8,7 +8,7 @@ Two 2026-12-10 ships, source-shape only (no card, no model):
    are now sized by ENTRIES (rows_ x n_used_) in alloc.cpp, and per_eff is the unclamped
    group size; HYPER_QWEN4_GEMV_GROUP=1 stays the per-entry control.
 
-2. The Strata persistent MoE layer (k_fused, ported in kernels/moe/moe_persistent.cu) wired
+2. The persistent MoE layer (k_fused, ported in kernels/moe/moe_persistent.cu) wired
    into the same cached-expert route behind HYPER_QWEN4_MOE_PERSISTENT: one launch for the
    whole group, refusals keep the sequence below byte for byte.
 
@@ -62,12 +62,12 @@ def main() -> int:
           "the reduction reads the persistent down rows when the lane ran")
     s.has(moe, "cudaDevAttrMultiProcessorCount", "the grid is sized by the card's SM count")
     s.has(pers_hpp, "inline bool moe_persistent_on()", "the arm reader exists (on by default)")
-    s.has(pers_hpp, "kMoePersistentCtasPerSm = 4", "the grid multiplier is Strata q4_moe.cu's measured default")
+    s.has(pers_hpp, "kMoePersistentCtasPerSm = 4", "the grid multiplier is q4_moe.cu's measured default")
     mmvq = (SRC / "kernels/native/native_mmvq.cu").read_text(encoding="utf-8")
     s.has(mmvq, "__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 2 : 1))\n__global__ void native_mmvq_slots_warp_kernel",
           "the warp slots kernel carries an occupancy floor like the block kernel")
 
-    # --- 2b. experts policy: the Strata ADAPT_FETCH refusal gate (HYPER_QWEN4_EXPERT_FETCH).
+    # --- 2b. experts policy: the adaptive-fetch refusal gate (HYPER_QWEN4_EXPERT_FETCH).
     evict = (SRC / "experts/policy/evict.cpp").read_text(encoding="utf-8")
     admit = (SRC / "experts/policy/admit.cpp").read_text(encoding="utf-8")
     value_cpp = (SRC / "experts/policy/value.cpp").read_text(encoding="utf-8")

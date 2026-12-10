@@ -1165,8 +1165,8 @@ void Engine::load(const Options& o) {
             }
         }
     }
-    // HYPER_QWEN4_PREFILL_CPU_SHARE: a ceiling on the one CPU pool this engine has, not Strata's width rule.
-    // Strata's PREFILL_CPU_SHARE_NT is a per-expert token width (prefill_share_width.hpp), and its sm_89
+    // HYPER_QWEN4_PREFILL_CPU_SHARE: a ceiling on the one CPU pool this engine has, not the width rule.
+    // The reference's per-expert token width (prefill_share_width.hpp), and its sm_89
     // pair's -26% 3K follow-up TTFT belongs to that rule, not to a thread count.  This engine builds one CPU
     // pool, shared by prompts and answers, so the arm is a ceiling on that pool and never a second one: the
     // clamp holds it at the machine's processors and at the pool's own size, and "=0" is the control arm

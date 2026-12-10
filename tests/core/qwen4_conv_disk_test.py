@@ -8,7 +8,7 @@ them: parking is RAM only, and the store is compiled and dormant.
 Slice 1 is arm + one write at the RAM-admission point: HYPER_QWEN4_CONV_DISK (exact "1" only, off by
 default), --conversation-cache-disk-dir and --conversation-cache-disk-mib, and one ParkStore::park()
 call that rides an admission grant.  The store builds its blob in RAM before it writes, so this is
-evict-after-the-fact, not Poly's straight-to-disk overflow.
+evict-after-the-fact, not a straight-to-disk overflow.
 
 Slice 2 (conv-disk-restore-design.md) makes that write QPS2 -- the QPS1 rows plus a trailing
 checkpoint meta block (prompt, state/row bytes, idx_basis, the last-two-plus-end marks) and its
@@ -78,7 +78,7 @@ def main() -> int:
     s.has(session, "view.identity.arch = e.arch_name();", "the park carries the model identity")
     s.has(session, "const uint64_t identity = session_binds(e);",
           "the identity hash is the session files' own binding, not a second one")
-    s.has(session, "not a straight-to-disk", "the comment does not claim Poly's RAM-refusal overflow")
+    s.has(session, "not a straight-to-disk", "the comment does not claim a RAM-refusal overflow")
     s.has(session, "blob in host RAM before it writes",
           "evict-after-the-fact is stated at the site")
 

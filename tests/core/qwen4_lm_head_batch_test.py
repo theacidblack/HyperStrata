@@ -1,7 +1,7 @@
 """tests/core/qwen4_lm_head_batch_test.py - the LM head reads output.weight once for a verify window.
 
 The question this file answers: at a verify window of t rows (1..8), does the 540 MB Q8_0 output
-matrix get read once for all t rows, or once a row?  Strata's single-pass head (verify.cpp:3963,
+matrix get read once for all t rows, or once a row?  The reference single-pass head (verify.cpp:3963,
 "read output_hc & output.weight ONCE for all T rows") is the port target, so the fact must be pinned
 before anything is ported.
 

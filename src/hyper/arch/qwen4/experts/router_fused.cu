@@ -2,7 +2,7 @@
 // rule it reproduces (qwen4::route_experts) and for the arms.
 //
 // One launch: the gate matvec (grid (E/8 + 1, rows), a warp a row), the softmax over every expert and the top-k
-// with its renormalisation, all in the last block of each token's column (Strata q4lite/q4_router.cu:104-169).
+// with its renormalisation, all in the last block of each token's column (q4_router.cu:104-169).
 // The picks, the weights and the row's scores and input are written into runtime/doorbell.hpp's mapped block and
 // published with its own sense/ready word, so the host polls instead of waiting on ev_ and copying.
 #include "experts/router_fused.hpp"

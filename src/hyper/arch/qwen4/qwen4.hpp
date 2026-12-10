@@ -3,7 +3,7 @@
 // A hybrid: 30 gated-delta-net layers and 11 full-attention layers (3, 7, ..., 39 and block 40, the MTP
 // block).  Every layer routes to 256 experts (top 8) beside a gated shared expert, and every layer carries
 // four hyper-connection residual streams.  The metadata is read by qwen4_layout.hpp; every number comes from
-// RAW/plan/qwen4-2026-12-04/FACTS.md, not from the 2560-wide variant the tree's inherited kernels
+// qwen4-plan/FACTS.md, not from the 2560-wide variant the tree's inherited kernels
 // were written for.
 //
 // Phase 3: dense prefill and decode.  The four hyper-connection streams are the unit's own read/write: the
@@ -554,7 +554,7 @@ private:
     bool mtp_dense_ = false;      ///< true while block 40 runs: its attention is QSA above 2048 (mtp_qsa.hpp's
                                   ///< control keeps it dense), and no other layer sees this flag
     // DMTP (TODO.md R3, slice 2): the tap ring, upstream's kTapRows x N targets x n_embd fp32 a lane
-    // (RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md section 2).  N = len(target_layer_ids)
+    // (qwen4-upstream/dmtp-tap-slice2-design.md section 2).  N = len(target_layer_ids)
     // is read from the drafter's own config.json, and this tree carries no such source, so nothing is
     // allocated here: dmtp_tap_ stays null, dmtp_targets_ 0 and the slot map empty, and the arm refuses by
     // name at its first tap.  The ring lands with that config source, from fbuf() beside mtp_h_, sized

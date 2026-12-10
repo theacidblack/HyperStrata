@@ -7,7 +7,7 @@
 //
 // The table is also the answer to "will this card boot at all": a lane the engine does not know, a
 // card whose free VRAM cannot hold the weights and the cache, and the one unified-memory lane where
-// the runtime's free figure means nothing.  See RAW/audit/gpu-hw-2026-11-30/ for the sources of every
+// the runtime's free figure means nothing.  See the gpu-hw audit notes for the sources of every
 // number here.
 #pragma once
 

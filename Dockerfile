@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# HyperStrata / Strata engine, built natively with CMake on the CUDA devel image.
+# HyperStrata engine, built natively with CMake on the CUDA devel image.
 #
 # The engine is compiled during docker build. The image carries the engine binary and
 # the Python server; it does not carry a model. A model file, its tokenizer pack and a

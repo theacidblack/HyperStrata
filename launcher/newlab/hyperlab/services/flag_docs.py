@@ -345,7 +345,7 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         "The K and V cache format; q4_0 is the smallest and fastest, q8_0 "
         "and fp16 keep more precision and cost more VRAM.",
         standard="q4_0",
-        why="the fork's tested default; q4_0 is the target format.",
+        why="the tested default; q4_0 is the target format.",
         choices={
             "q4_0": "the default; about 6336 bytes a token on Qwen.",
             "q8_0": "more precision, about twice the KV bytes.",
@@ -1235,7 +1235,7 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
     # pipeline yet names that in its sentence and keeps today's path.
     "HYPER_QWEN4_GR_FAST": _env(
         "Qwen4's MoE routed sum and hyper-connection tail write run a float4 a "
-        "channel (Strata GR_FAST); 0 keeps the scalar kernels.",
+        "channel (GR_FAST); 0 keeps the scalar kernels.",
         standard="on",
         why="on is the compiled default; the row writes 1 or 0.",
         row_set=True,
@@ -1463,7 +1463,7 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
     ),
     "HYPER_QWEN4_EXPERT_FETCH": _env(
         "Qwen4 admits CPU-served experts to VRAM on the ordinary rules "
-        "(Strata ADAPT_FETCH); 0 refuses an expert cheaper to serve than to "
+        "(ADAPT_FETCH); 0 refuses an expert cheaper to serve than to "
         "copy.",
         standard="on",
         why="on is the compiled default; the row writes 1 or 0.",
@@ -1486,7 +1486,7 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         },
     ),
     "HYPER_QWEN4_DFLASH2": _env(
-        "Qwen4 asks the session draft seam for Strata DFlash2 drafting; slice "
+        "Qwen4 asks the session draft seam for DFlash2 drafting; slice "
         "1 carries the arm only, so today's block-40 MTP draft still runs.",
         standard="off",
         why="off is the compiled default; the row writes 1 or 0.",

@@ -202,7 +202,7 @@ The geometry a maintainer must not break:
   and change its verdict only with a load record and a parity check.
 - Never narrow: a type another arch keeps is compiled here too. NVFP4 stays on
   every arch because the RTX 50 / lane 120 user has no other path
-  (`SUPPORT.md:19-20`; `docs/os/MATRIX.md:26`).
+  (`SUPPORT.md:19-20`; `docs/GPU_LANES.md`).
 - IQ1_S (19) sits in the native table with its parity marked PENDING: the code is
   transcribed and the parity test is registered, but no run is recorded.
 
@@ -220,17 +220,17 @@ Update these in the same session as the change, not later:
 - `docs/models/inkling2.md`: geometry, tensor, template or byte-count facts.
 
 A doc promise the code does not keep is a defect, the same as a failing test
-(`docs/os/MATRIX.md` rule 4). Unmeasured stays PENDING; never write a number a
+(`docs/GPU_LANES.md` rule 4). Unmeasured stays PENDING; never write a number a
 log does not hold.
 
 ## 12. Compatibility
 
-- Windows x64 and Linux x64, on the twelve GPU lanes of `docs/os/MATRIX.md:12-27`.
-  Lane 121 is Linux aarch64 and is REFUSED there (`docs/os/MATRIX.md:38`).
+- Windows x64 and Linux x64, on the twelve GPU lanes of `docs/GPU_LANES.md`.
+  Lane 121 is Linux aarch64 and is REFUSED there (`docs/GPU_LANES.md`).
 - A lane is upgraded only by a run record: build, `READY`, one served prompt
-  (`docs/os/MATRIX.md:49-58`). Compile-only stays PENDING even when CI is green
-  (`docs/os/MATRIX.md:45`). One run on 86 never upgrades 89
-  (`docs/os/MATRIX.md:44`).
+  (`docs/GPU_LANES.md`). Compile-only stays PENDING even when CI is green
+  (`docs/GPU_LANES.md`). One run on 86 never upgrades 89
+  (`docs/GPU_LANES.md`).
 - CPU fallback is real, not silent success: an expert type with no native slot
   goes to the CPU workers (the `cpu_experts` calls at
   `runtime/engine.cpp:6516,6520`), and a non-native dense type is converted to
@@ -278,6 +278,6 @@ log does not hold.
 
 ## Work list
 
-`TODO.md` beside this file is this engine's open work and is not committed. Read it
+`TODO.md` beside this file, when present, is this engine's open work and is not committed. Read it
 before starting, and update it when a task is accepted or finished. This folder uses
 the container skeleton in `../README.md`: keep the module names.

@@ -797,7 +797,7 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
 
     // The cache is sized from the tensor's stride, so the meta must be in place before it allocates.
     im.meta = m;
-    // HYPER_QWEN4_PLE_CACHE_ROWS (Poly #625 cb9df96 `STRATA_PLE_CACHE_ROWS`): the row-count form of the
+    // HYPER_QWEN4_PLE_CACHE_ROWS (the upstream row-count arm): the row-count form of the
     // budget above, read once at open beside the other PLE arms.  Unset or <= 0 keeps `cache_bytes`
     // exactly as passed (today's default, or --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB).  N > 0 wins
     // over the passed budget, converted at this table's own stride (`row_bytes`) and clamped inside

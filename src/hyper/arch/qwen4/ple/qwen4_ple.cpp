@@ -173,9 +173,8 @@ bool PleTable::gather(const uint32_t* rows, int n, float* out) {
 }
 
 // --------------------------------------------------------------------------------------- D3 split read
-// The reference shape is basalt's ple_reader (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp:
-// the issue/collect split and the keep-alive comment; src/ngram/ple_reader.cpp: the worker and row cache; and
-// src/models/qwen4exp/decode/layer.cpp:1608-1630: ple_issue_token at the sampler output, ple_finish_token
+// The reference shape is the ple_reader (the issue/collect split and the keep-alive comment; the worker
+// and row cache; ple_issue_token at the sampler output, ple_finish_token
 // before layer 1).  Our table is 160,003,584 rows of 72 bytes for a 128-wide head; theirs is 320,001,536 rows
 // of 90 bytes for a 160-wide head.  We take the structure, never a number: issue when the token id is known,
 // collect right before the block that reads the rows, one token in flight per table.

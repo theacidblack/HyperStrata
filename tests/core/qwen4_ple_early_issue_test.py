@@ -1,6 +1,6 @@
 """tests/core/qwen4_ple_early_issue_test.py - the PLE issue point: before the embed, not at layer 0's head.
 
-Strata's q4lite/q4_engine.cu:1508-1937 issues its PLE rows at the TOP of the forward and collects them
+The reference q4_engine.cu:1508-1937 issues its PLE rows at the TOP of the forward and collects them
 at the PLE layer, so the host gather hides behind the embed and layer 0.  This engine issued them at
 layer 0's head (`ple_issue_ahead()`, one layer of overlap).  HYPER_QWEN4_PLE_EARLY_ISSUE=1 moves the
 issue to the top of the call in both the prompt's forward (`Engine::read()`) and the decode/forward

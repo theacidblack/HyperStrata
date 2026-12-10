@@ -1,6 +1,6 @@
 """tests/core/qwen4_dmtp_test.py - the DMTP arm and session seam (TODO.md R3, slice 1).
 
-DMTP is Poly's --dmtp / Basalt's --drafter dmtp: a separate-file block drafter that runs the
+DMTP is the reference --dmtp / --drafter dmtp: a separate-file block drafter that runs the
 MTP for the first token and the drafter's 8-row block behind it (T2..T7), reading taps of
 several target layers at post_next_hc_mix, scoring them through the target's head and selector,
 and verifying with exact (Leviathan) rejection.  The census is

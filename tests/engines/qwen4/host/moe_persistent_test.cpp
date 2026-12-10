@@ -97,7 +97,7 @@ int main() {
     check(moe_persistent_ctr_words(8) == 10, "8 entries need a ticket, an exit count and 8 arrival counters");
 
     // ---- the grid bound at 46 SMs -----------------------------------------------------------------------
-    check(kMoePersistentCtasPerSm == 4, "the grid multiplier is Strata's q4_moe.cu default (Q4_FUSED_BLK=4)");
+    check(kMoePersistentCtasPerSm == 4, "the grid multiplier is the q4_moe.cu default (Q4_FUSED_BLK=4)");
     check(moe_persistent_ctas(46, 384) == 184, "46 SMs with 384 units launch 184 CTAs");
     check(moe_persistent_ctas(46, 384) <= 4 * 46, "the grid stays at or under the 4-a-SM bound on 46 SMs");
     check(moe_persistent_ctas(46, 10) == 10, "never more blocks than work units");
@@ -174,7 +174,7 @@ int main() {
           "source: the launch entry point is moe_persistent_launch(args, stream)");
     check(!has(cu, "#include \"strata/") && !has(hpp, "#include \"strata/") &&
               !has(cu, "#include <strata") && !has(hpp, "#include <strata"),
-          "source: no Strata header is included; the unit is self-contained");
+          "source: no inherited engine header is included; the unit is self-contained");
 
     std::printf("moe_persistent_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

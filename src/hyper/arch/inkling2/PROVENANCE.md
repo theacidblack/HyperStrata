@@ -10,7 +10,7 @@ changed. Licence: MIT for every llama.cpp/ggml-derived file; the upstream text i
 | --- | --- | --- | --- |
 | `kernels/mmq.cu`, `kernels/mmq_nvfp4.cu`, `kernels/mmq_nvfp4_halves.cu` | llama.cpp `ggml-cuda/mmq.cuh`, `quantize.cuh`, `common.cuh` | `3cf03257f219afbe7334045ff7c6a06ac68c627d` | host facade; this folder keeps the original `INKLING2_NVFP4_HALVES` switch name. |
 | `kernels/kernels.cu` | arithmetic follows ggml graphs; the code is ours | `3cf03257...` | 8 comment lines differ from the root copy (another family's references removed); no functional change. |
-| `fattn.cu` (not carried here) | our launcher | - | 2 comment lines differed; this engine does not call `fattn_*` or `fdec_*`, so the fork drops it. |
+| `fattn.cu` (not carried here) | our launcher | - | 2 comment lines differed; this engine does not call `fattn_*` or `fdec_*`, so this engine drops it. |
 | `model/inkling2.cu` | math reference is llama.cpp's inkling2 graph | `3cf03257...` | written here: `ink_*`, `situ_rows`, DSpark `ds_*`, the 48-slot caches. Not a copy. |
 
 No GDN file is carried any more: `kernels/gdn_mma*` and
@@ -32,7 +32,7 @@ This engine alone reads `--attn-requant` and `--loop-bf16`, and the environment 
 `INKLING2_STAGE_INFO`, `INKLING2_STAGE_LOG`, `INKLING2_GROUP_MAX`, `INKLING2_SPLIT_READ`,
 `INKLING2_GROUP_READ`, `INKLING2_Q4_CHECK`, `INKLING2_DS_TRACE`, `INKLING2_ATTN_SPLIT`,
 `INKLING2_FLASH_V2` and `INKLING2_NVFP4_HALVES`. Today the last one is read inside the
-shared `kernels/mmq_nvfp4_halves.cu`; it moves with the fork.
+shared `kernels/mmq_nvfp4_halves.cu`; it moves with this engine.
 
 ## What was removed, and why it is not a provenance loss
 

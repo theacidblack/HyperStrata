@@ -1,11 +1,11 @@
 // src/hyper/arch/qwen4/runtime/doorbell.hpp - the router doorbell: mapped pinned router output and a bounded wait.
 //
 // Why this exists.  Our decode path waits on a host event once a MoE layer (moe()'s fence over ev_) so it can read
-// the router's scores and the experts' input.  That is forty event synchronisations a token.  Basalt never takes
+// the router's scores and the experts' input.  That is forty event synchronisations a token.  The reference never takes
 // one: its router launch writes its picks and weights into mapped pinned memory and raises a sense word, and the
-// host reads them by polling that word (artifacts/engines/basalt/src/src/models/qwen4exp/decode/layer.cpp,
-// "THE DOORBELL"; elementwise.cu doorbell_publish_kernel / doorbell_wait_kernel).  Strata q4lite reaches the same
-// shape the cheap way, one sync and one int per token (RAW/plan/qwen4-basalt-q4lite-2026-12-09/PLAN.md D1).
+// host reads them by polling that word ("THE DOORBELL"; elementwise.cu doorbell_publish_kernel /
+// doorbell_wait_kernel).  The q4lite form reaches the same
+// shape the cheap way, one sync and one int per token (the plan record, D1).
 //
 // What this engine takes from them: the structure (a mapped pinned block published by the router launch, a sense
 // word after a system fence) and a bounded wait that gives up into the existing copy2 + ev_ path.  It takes no

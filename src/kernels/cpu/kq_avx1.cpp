@@ -1,5 +1,5 @@
-// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' Hyper_Dirigo
-// fork (MIT), its AVX1 floor.
+// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' earlier engine
+// (MIT), its AVX1 floor.
 //
 // Measured on the hardware this exists for (Xeon E5-2665, 2x8 cores, AVX only) for one layer's router
 // [512 experts x 5120 embeddings]: the scalar std::fma fallback it replaces took 362 ms/layer, a scalar

@@ -16,7 +16,7 @@
 //   HYPER_QWEN4_HC_TWO_LAUNCH=1  the grouped norm moves inside the down launch (hc_norm_down_kernel): the RMS
 //                                reduction runs in the block that walks the down rows and the normalized row is
 //                                held in dynamic shared memory, so the read is two launches, not three.  The
-//                                reference (q4lite/q4_hc.cu:790-805, b6644b8ca) measured x1.145 on a 5090 and a
+//                                reference measured x1.145 on a 5090 and a
 //                                4.5 percent LOSS on a V100: the arms ship off for that reason.
 //   HYPER_QWEN4_HC_RPW1=1        four down rows a block instead of eight (more blocks at a decode call, 65
 //                                against 33 at 34 rows on 46 SMs; the rows-per-warp count is one either way)
@@ -26,7 +26,7 @@
 // Neither arm moves a byte: the folded gamma stays folded, the mean over the four streams and the 1/4 scale on
 // both paths are untouched, and the sums keep the order the default kernels use.
 //
-// A third arm touches only the tail write: HYPER_QWEN4_GR_FAST=1 (kernels/misc/gr_fast.hpp, Strata 1103ead) runs
+// A third arm touches only the tail write: HYPER_QWEN4_GR_FAST=1 (kernels/misc/gr_fast.hpp) runs
 // hc_combine as hc_combine_vec4_kernel, one float4 a channel, with hc_apply's own expression a element, so r is
 // the scalar kernel's byte for byte; every refusal keeps the scalar launch.  The routed sum's half of that
 // reference kernel is moe_sum_vec4_kernel in kernels/misc/kernels.cu, because this unit's sum and tail write are
@@ -38,7 +38,7 @@
 // stores it in hc_b_*, and reads it back in hc_combine_norm_q8.  The element is hc_apply's own expression on that
 // b, so r, xh and the image are hc_combine_norm_q8's bit for bit; the arm is a shape gate (4 streams, rank 256,
 // width 2048) and a liveness gate (only a read whose down product landed in hc_u_), and every refusal keeps the
-// pair.  See qwen4_hc.hpp for the reference form this follows (Strata q4lite/q4_glue.hpp:37-40).
+// pair.  See qwen4_hc.hpp for the reference form this follows.
 #include "qwen4_hc.hpp"
 
 #include "kernels/misc/gr_fast.hpp"   // HYPER_QWEN4_GR_FAST: the float4 tail write, on by default (=0 disarms)
@@ -106,7 +106,7 @@ __global__ void hc_combine_kernel(float* __restrict__ r, const float* __restrict
 }
 
 /// hc_combine_kernel's write-back, a float4 of channels a thread (HYPER_QWEN4_GR_FAST; the reference's
-/// q4_moe_combine_gr_write_vec4_kernel tail write, Strata 1103ead).  Each element is hc_apply's own expression on its
+/// q4_moe_combine_gr_write_vec4_kernel tail write).  Each element is hc_apply's own expression on its
 /// own (r, h, b) triple, so the bytes are the scalar kernel's for any input; the vector changes only how many of them
 /// one thread touches.  The four streams of a channel are hc_apply's loop in its order, one after the other.
 __global__ void hc_combine_vec4_kernel(float4* __restrict__ r4, const float4* __restrict__ h4,
@@ -209,7 +209,7 @@ __global__ void hc_read_down_kernel(const float* __restrict__ xh, const unsigned
 /// stream's normalized row is kept in dynamic shared memory, so the down product reads the values the block just
 /// made.  Tile 0 also writes xh, which the folded up launch then reads (a launch boundary orders it; no other tile
 /// writes it, so there is no race).  The down rows are `W` to a block, a row a warp, in hc_read_down_kernel's
-/// arithmetic.  Every tile recomputes the norm: that redundancy is the reference's form (q4lite/q4_hc.cu, k_hc_nd)
+/// arithmetic.  Every tile recomputes the norm: that redundancy is the reference's form (k_hc_nd)
 /// and the reason this arm is A/B'd, not defaulted -- it is cheap on a wide card and was a loss on a V100.
 __global__ void hc_norm_down_kernel(const float* __restrict__ resid, const float* __restrict__ gamma,
                                     const unsigned char* __restrict__ down_q8, float* __restrict__ xh,

@@ -65,9 +65,9 @@ constexpr int kBlockWindow = 4;
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.// A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
 constexpr int kCopyMatch = 8;
 
-// DMTP (TODO.md R3, slice 1): Poly's --dmtp / Basalt's --drafter dmtp, a separate-file block
+// DMTP (TODO.md R3, slice 1): the reference --dmtp / --drafter dmtp, a separate-file block
 // drafter that proposes T2..T7 behind the MTP's T1 in one 8-row block forward, from taps of
-// several target layers (RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md).  The arm is the
+// several target layers (qwen4-upstream/dmtp-vs-ours.md).  The arm is the
 // exact word "1" and off; this engine holds none of the pieces yet, so the word only arms the
 // seam in generate() and today's block-40 chain drafts either way.  The rule is the same one
 // drafter/qwen4_mtp.hpp's dflash2_armed() keeps, and it lives here because the session seam is
@@ -78,7 +78,7 @@ inline bool dmtp_enabled() {
     return on;
 }
 
-// Head-subset prob gate (TODO.md R8; RAW/ref/qwen4-upstream-2026-12-10/head-subset-prob-design.md
+// Head-subset prob gate (TODO.md R8; qwen4-upstream/head-subset-prob-design.md
 // option (c)): a subset draft's reported prob is normalised inside <=33 rows, so it is inflated
 // against the full head.  HYPER_QWEN4_SUBSET_PROB_GATE=1 (exact word "1" only, off by default)
 // stops that prob reaching session pricing while the subset is on (head_subset_enabled(), the
@@ -517,7 +517,7 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             }
             // DMTP seam (HYPER_QWEN4_DMTP=1, off by default; TODO.md R3 slice 1): asked at the same
             // draft-choice site as DFlash2, and falls through to today's block-40 chain until the
-            // census's missing pieces land (RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md):
+            // census's missing pieces land (qwen4-upstream/dmtp-vs-ours.md):
             // (1) no separate-file drafter loader - model/loader.cpp:391 reads only the in-file
             // blk.40 nextn tensors; (2) no multi-layer tap capture - today's one tap is mtp_h_ at
             // model/block.cpp:561; (3) no 8-row bidirectional block forward - model/mtp.cpp:100

@@ -167,7 +167,7 @@ engine must run every GGUF published for it, on every supported lane.
 
 ## Work list
 
-`TODO.md` beside this file is this engine's open work and is not committed. Read it
+`TODO.md` beside this file, when present, is this engine's open work and is not committed. Read it
 before starting, and update it when a task is accepted or finished. This folder uses
 the container skeleton in `src/hyper/README.md` (`../../README.md`): keep the
 module names.
@@ -226,7 +226,7 @@ module names.
 | `BENCH.md` | every speed run, the best three, a seal or unseal; append only |
 | `ARCHITECTURE.md` | a load, geometry, buffer or cache layout changes |
 | `dev/docs/models/flint.md` | Status, Tuning or Benchmarks change |
-| `docs/os/MATRIX.md` | a lane tier changes; the orchestrator edits it, with the run record |
+| `docs/GPU_LANES.md` | a lane tier changes; the orchestrator edits it, with the run record |
 
 A doc promise the code does not keep is a defect, fixed in the same change, not
 a later note. A new document over 8k tokens opens with a 10-line digest; a job
@@ -235,12 +235,12 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
 ## 12. Compatibility
 
 - Windows x64 and Linux x64. aarch64 only on lanes 100/103; 121 cannot build and
-  macOS is refused (`docs/os/MATRIX.md`, "The 12 lanes" and Evidence; `TODO.md`
+  macOS is refused (`docs/GPU_LANES.md`, "The 12 lanes" and Evidence; `TODO.md`
   W10). Lanes 60/61/70 refuse the default configure and need the experimental
   flag (`TODO.md` W10).
 - The twelve lanes are 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121. A
   lane is upgraded only by a run on that card: build, `READY`, one prompt, one
-  answer, then the row (`docs/os/MATRIX.md` rules 1-6). Compile-verified stays
+  answer, then the row (`docs/GPU_LANES.md` rules 1-6). Compile-verified stays
   PENDING, and one run never upgrades another lane.
 - `TODO.md` W10 is the per-lane code path and tier; read it before claiming a
   lane. A tier here may never be better than W10 and MATRIX.md say.
@@ -250,7 +250,7 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
 - An unsupported lane or asset is refused by name, never a crash: the `flint`
   row has no projector, so `--mmproj` is refused before allocation
   (`runtime/engine.cpp`, `mmproj_refusal`); aarch64 lane 121 is refused for
-  missing NEON kernels (`docs/os/MATRIX.md`).
+  missing NEON kernels (`docs/GPU_LANES.md`).
 - A change here never makes another engine's lanes worse. No cross-engine
   include, link or default; a shared-primitive change is measured on all four
   families.
@@ -280,7 +280,7 @@ done twice becomes a runbook (`docs/RUNBOOKS.md`).
   engine's per-request line (`BENCH.md`; `AGENTS.md` Performance protocol).
   Another family's number never transfers.
 - Same-binary A/B, one variable per run, same prompt and config: `rts-v1` from
-  `livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`, context 131072,
+  `the rts-v1 prompt set`, context 131072,
   batch 1024, kv q4_0, max_new 256, seed 1234 (`BENCH.md`).
 - Record the window in `BENCH.md` (history, best three) before calling it a win.
   A tag marks a speed record or its control arm, never an instrument commit.

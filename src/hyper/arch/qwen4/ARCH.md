@@ -71,7 +71,7 @@ ffn_hc 3.59. Decode 41-43 t/s median, 69-79 t/s steady in the newest log; prefil
 950-1179 t/s. Bars: decode 100 now / 200 next, prefill 2000 mandatory (owner order).
 
 - Expert GEMV runs at ~87 of 448 GB/s: the wall is occupancy and per-row work, not cache
-  hit rate (Qwen3.6 clears 100 t/s at ~50% hits; Strata 202 t/s at 1420 cached experts).
+  hit rate (Qwen3.6 clears 100 t/s at ~50% hits; the reference 202 t/s at 1420 cached experts).
 - CPU miss path: 24.1-26.9 GFLOP/s at 4-16 threads; 267 misses cost 63-70 ms a step.
 - Concurrency ladder (owner order 2026-12-10): 1 to 4 runners on the 8 GB card, up to 8 on a
   card with the VRAM to hold them. The budget decides admission, never a fixed count: the
@@ -192,6 +192,6 @@ same two fat lists.
 
 1. `AGENTS.md` (rules and traps) and this page.
 2. `MODEL.md` for the exact tensors and maths of the subsystem you touch.
-3. `TODO.md` for the open work and the ranked port queue.
+3. The engine-local task notes for the open work and the ranked port queue.
 4. The code you are changing, and the sibling engine's copy of it when the port comes
    from `qwen35`, `flint` or `inkling2`.

@@ -360,8 +360,8 @@ uint64_t session_binds(const Engine& engine) {
     return b.digest();
 }
 
-// ---- the conversation disk tier (RAW/ref/qwen4-upstream-2026-12-10/disk-tier-vs-ours.md;
-// restore design RAW/ref/qwen4-upstream-2026-12-10/conv-disk-restore-design.md) ----
+// ---- the conversation disk tier (qwen4-upstream/disk-tier-vs-ours.md;
+// restore design qwen4-upstream/conv-disk-restore-design.md) ----
 //
 // Armed (HYPER_QWEN4_CONV_DISK=1) with a directory and a budget, a conversation the RAM cache
 // admits is ALSO written to one kv_host::ParkStore file (QPS2, 1 MiB pages): the model identity

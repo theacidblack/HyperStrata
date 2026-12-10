@@ -2,8 +2,8 @@
 
 The QSA indexer's work grows with the context: one CTA a row spends 348 us on one selection over a
 32768-block field (attention/qsa/select.cu, the coop-grid note), and the engine's recorded mask walk at
-131072 tokens is 2.0 ms a row (AGENTS.md section 4).  Strata answers the select and the score the same way,
-with STRATA_SELECT_LONG (engine/src/core/verify.cpp :226-243, the scratch carve at :1347-1348): a decode
+131072 tokens is 2.0 ms a row (AGENTS.md section 4).  The reference answers the select and the score the same way,
+with a long-select arm (verify.cpp :226-243, the scratch carve at :1347-1348): a decode
 window's top-k over several CTAs a query, and a shuffle-free 32-block block scorer, with the arm gated on
 qsa_topk_multi_scratch_ints() answering more than 0 - a build without those kernels carves no scratch and
 refuses the arm by name.

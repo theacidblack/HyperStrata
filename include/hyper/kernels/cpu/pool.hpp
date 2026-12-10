@@ -83,7 +83,7 @@ struct CpuTopology {
 
 /// Which core the host thread - the layer loop that spins on the GPU's flags - takes when `skip_first` reserves one
 /// (--host-core first|last|sibling, HYPER_HOST_CORE).  `First` is the layout the pool has always used.  `Last`
-/// (eddoursul's fork, F12) puts the host on the last physical core and lets the workers have the first: Windows sends
+/// (an earlier engine, F12) puts the host on the last physical core and lets the workers have the first: Windows sends
 /// a GPU's interrupts to one logical processor, usually the first, and every copy that lands raises one (~13 us in the
 /// ISR and a DPC), which delays a spinning host there.  The placement changes no result, only where threads run.  A
 /// hybrid CPU keeps `First` under `Last` (its first core is the best P-core).  `Sibling` keeps the host on that first

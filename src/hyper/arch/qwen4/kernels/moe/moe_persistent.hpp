@@ -15,7 +15,7 @@
 // the next launch. ctr must be zeroed by the caller before the first launch that uses it.
 //
 // Grid: exactly moe_persistent_ctas(sm_count, total_units) blocks, capped by the unit count
-// when that is smaller. The multiplier is Strata's measured default (q4_moe.cu:1313-1314:
+// when that is smaller. The multiplier is the measured default (q4_moe.cu:1313-1314:
 // `mult = Q4_FUSED_BLK or 4; blocks = min(units, mult * n)`), taken 2026-12-10 after reading
 // the reference: 4 CTAs a SM = 184 blocks on the owner rig (46 SMs, ARCH.md). The earlier
 // one-a-SM bound (a taken unit is then certainly on a running CTA, so the down-unit spin
@@ -60,7 +60,7 @@ inline constexpr int kMoePersistentThreads = kMoePersistentWarps * 32;
 inline constexpr int kMoePersistentGuTile = 32;         // gate rows (and up rows) a gate/up unit computes
 inline constexpr int kMoePersistentDownTile = 64;       // down rows a down unit computes
 inline constexpr int kMoePersistentGroupMax = 8;        // entries the copied multi-entry dot is bound for
-inline constexpr int kMoePersistentCtasPerSm = 4;       // Strata q4_moe.cu:1313 default multiplier (Q4_FUSED_BLK)
+inline constexpr int kMoePersistentCtasPerSm = 4;       // q4_moe.cu:1313 default multiplier (Q4_FUSED_BLK)
 inline constexpr int kMoePersistentMaxSmemBytes = 48 * 1024;  // the default dynamic shared-memory ceiling
 
 // The dynamic shared-memory layout the kernel reads (kMoePersistentCtasPerSm blocks share an SM,

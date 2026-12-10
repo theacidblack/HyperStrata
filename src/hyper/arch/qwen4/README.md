@@ -144,7 +144,7 @@ and the host conversation store, both named in `ISOLATION.md`.
 | `GAP.md` | open gaps, with ids and states |
 | `SUPPORT.md` | quant and lane coverage; PENDING where unmeasured |
 | `BENCH.md` | measured numbers only, each from a real run |
-| `TODO.md` | the open work queue, with an owner tag per item |
+| engine-local task notes | the open work queue, with an owner tag per item; not part of the shipped tree |
 
 A doc that names a deleted file, or a number no run produced, is a defect.
 

@@ -2,7 +2,7 @@
 // dma_batch.hpp - independent host-to-device blob copies as one submission: copy_blobs.
 //
 // The batched path is midhatn's (PR #807, MIT-compatible contribution): cudaMemcpyBatchAsync for independent
-// pinned expert uploads on CUDA 13+, with the Windows alias lookup it found necessary.  eddoursul's fork (F12) uses
+// pinned expert uploads on CUDA 13+, with the Windows alias lookup it found necessary.  an earlier engine (F12) uses
 // the same call for the adaptive tier's and the prefetch's copies: under WDDM a copy submitted alone raises an
 // interrupt when it lands, on the processor its GPU's interrupts go to; a batch raises one.
 //

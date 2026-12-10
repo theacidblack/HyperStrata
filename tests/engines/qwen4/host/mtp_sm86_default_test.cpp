@@ -1,6 +1,6 @@
-// tests/engines/qwen4/host/mtp_sm86_default_test.cpp - b75c4e75b2's sm_86 draft-confidence default, reduced.
+// tests/engines/qwen4/host/mtp_sm86_default_test.cpp - the reference sm_86 draft-confidence default, reduced.
 //
-// Niko1221/Strata b75c4e75b2 defaults --draft-conf to 0.35 on the Ampere consumer lane.  This engine's knob is
+// The reference defaults --draft-conf to 0.35 on the Ampere consumer lane.  This engine's knob is
 // --mtp-min-p, and the constant that would take the value is off in the shipped build.  This test pins four facts:
 //   1. the compiled constant is off, so the printed and parsed default stays kMtpDraftMinP;
 //   2. the parser reads the constant (a source check on runtime/cli/main.cpp);

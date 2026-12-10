@@ -487,7 +487,7 @@ void Qwen4::set_cache(const qwen4::CacheRequest& q, void* p) {
     }
 }
 
-// The DMTP tap (TODO.md R3 slice 2; RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md sections 1-3).
+// The DMTP tap (TODO.md R3 slice 2; qwen4-upstream/dmtp-tap-slice2-design.md sections 1-3).
 // The gate is `arm && a target list read at load`, and the second half has no source in this tree: N comes
 // from the drafter's own config.json "target_layer_ids" (dmtp_attach.py:130-134), which no loader here reads.
 // So the call refuses by name once and queues nothing.  The ring, the slot map and the end-of-request D2H hash
@@ -499,7 +499,7 @@ void Qwen4::dmtp_tap(int il, int n) {
             std::fprintf(stderr,
                          "hyper: qwen4exp: HYPER_QWEN4_DMTP is armed, but the config carries no "
                          "target_layer_ids list, so the tap is refused and nothing is captured "
-                         "(RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md section 1)\n");
+                         "(qwen4-upstream/dmtp-tap-slice2-design.md section 1)\n");
             return true;
         }();
         (void) told;

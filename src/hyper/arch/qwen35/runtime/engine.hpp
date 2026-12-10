@@ -478,7 +478,7 @@ public:
     /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
     /// differ; none of them has pictures past its position.  The bound sequence stays bound.
     void step(const int* seqs, const int32_t* tokens, int n);
-    /// step() with guesses (Options::batch_mtp, after Basalt's and Strata's --batch-mtp): where guesses[i] is a token,
+    /// step() with guesses (Options::batch_mtp, after the reference engines' --batch-mtp): where guesses[i] is a token,
     /// it goes into sequence seqs[i] after tokens[i], at the next position, as a window's second token.  The rows
     /// are each sequence's in turn, its token and then its guess, and logits_of(r) holds row r's scores.  Each
     /// sequence's model output rows are left for its draft block.  The positions stay where they were until

@@ -29,7 +29,7 @@ inline constexpr int kFlashDim = 256;
 inline constexpr int kFlashGroup = 8;
 
 /// One row of the S4a device row table, as the attention kernels read it
-/// (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md section 4, slice D1).  It is the same
+/// (qwen4-upstream/s4d-attention-device-read-design.md section 4, slice D1).  It is the same
 /// 32 bytes `Engine::RowTabRow` publishes (runtime/engine/graphs.cpp fills it): word0 seq_id in the low 32, word1
 /// pos, word2 the S4c snap slot, word3 the snap bit | seq_id << 1.  The kernels read word1 only.  This copy lives
 /// here because the kernel translation unit cannot see `Engine`; attend.cpp static_asserts the size and the pos

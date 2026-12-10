@@ -4,7 +4,7 @@
 // (runtime/engine/graph_split.hpp).  A capture bakes host values and device pointers, so the one fact the cut rests
 // on is that a captured route_card() + its mixed D2H copy and event record, launched, land the same picks one eager
 // route + copy does, with the event set once the launch has returned.  The design is
-// RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2.
+// qwen4-upstream/c1-capture-legality-probe.md section 2.
 //
 // What this file is.  The arm reader only, CUDA-free and header-only so the site pays one cached bool and a host
 // test can read it.  HYPER_QWEN4_CAPTURE_PROBE=1 exactly arms it; unset is the compiled default, off, and any other

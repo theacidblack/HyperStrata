@@ -1837,7 +1837,7 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
 }
 
 #if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
-// ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
+// ============================ ncols = 2..4 from interleaved activations (F4, an earlier engine) ============================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
 // every column. A warp takes R rows and walks their blocks in the chunks of the exact layout above - its lane l's chunk
@@ -1992,7 +1992,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     const int kqs = F::kqs(lane);
     const int nm = (bpr + SUB - 1) / SUB;
     // A grid-stride loop over the row groups, though the grid gives each warp one: without it ptxas gives several
-    // instances fewer registers (the fork measured Q6_K's at 3 columns 10-50% slower).
+    // instances fewer registers (an earlier engine measured Q6_K's at 3 columns 10-50% slower).
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
         float acc[4][R][NC];
@@ -3355,7 +3355,7 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
 namespace {
 // Rows a warp at 2-4 columns ([ncols - 2]) by the matrix's row count, in classes: below 2048 (the keys' 512), 4096 (the
 // output projections' 2560), 8192 (the gate projection's 6144), 12288 (qkv's 10240), and more (the queries' 12288, the
-// head's 248K); 0: native_mmvq's kernels. The fork tuned its table on an RTX 3090. This one is read off
+// head's 248K); 0: native_mmvq's kernels. An earlier engine tuned its table on an RTX 3090. This one is read off
 // mmvq_il_parity --bench on an RTX 3060 (sm_86) and an RTX 5070 (sm_120) together: per cell the rows count (1/2/4) whose
 // worse card still takes at least 3% off native_mmvq's time, else 0; classes without a measured shape take their
 // neighbour's value. Every choice is bitwise the same output, so the table is only speed.

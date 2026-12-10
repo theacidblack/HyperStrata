@@ -16,8 +16,8 @@
 // writes `dot * sigmoid(gate)` as mul_sigmoid_kernel does.  So the fold's two launches carry the whole of the
 // six-call chain: gate lin, up lin, swiglu_clamp, down lin, the gate_inp lin and mul_sigmoid.
 //
-// Provenance: the 9-row layout follows the reference engines' folded shared expert (RAW/ref/strata-src,
-// kernels/cuda/moe_sh9_q4.cuh, commit 632426f71); the dot products, block layouts and codebook grids are
+// Provenance: the 9-row layout follows the reference engines' folded shared expert
+// (kernels/cuda/moe_sh9_q4.cuh); the dot products, block layouts and codebook grids are
 // llama.cpp's (MIT, pinned ggml source tree's ggml-common.h), as everywhere in this unit.
 #include "experts/shexp_fold.hpp"
 

@@ -640,7 +640,7 @@ public:
     /// sequence it belongs to, and step() binds that sequence for the row's own work (input, head), so a step's rows
     /// may come from different sequences and each reads and writes its own buffers at its own position.
     void step(const int* seqs, const int32_t* tokens, int n);
-    /// step() with guesses (Options::batch_mtp, after Basalt's and Hyper's --batch-mtp): where guesses[i] is a token,
+    /// step() with guesses (Options::batch_mtp, after the reference --batch-mtp): where guesses[i] is a token,
     /// it goes into sequence seqs[i] after tokens[i], at the next position, as a window's second token.  The rows
     /// are each sequence's in turn, its token and then its guess, and logits_of(r) holds row r's scores.  Each
     /// sequence's model output rows are left for its draft block.  The positions stay where they were until
@@ -971,7 +971,7 @@ protected:
     /// The host half of the cut: class gate, slot row upload, pinned buffer growth, residency row.  Never
     /// captured.  kNone means the layer keeps moe() and its fence.
     CardCut moe_card_plan(Layer& L, int il, int n);
-    /// C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2b,
+    /// C-1 capture legality probe (qwen4-upstream/c1-capture-legality-probe.md section 2b,
     /// runtime/engine/capture_probe.hpp): a throwaway capture of route_card() + the mixed copy and its own event,
     /// launched and queried outside any capture, compared bit for bit with one eager route + copy.  One comparison
     /// a process, before any pre graph is recorded.  False: the caller keeps its path.  On a finding it poisons the
@@ -1240,7 +1240,7 @@ protected:
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
     long long* h_at_ = nullptr;   ///< pinned
-    // S4a (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md section 2): the device
+    // S4a (qwen4-upstream/verify-s4-device-tables-design.md section 2): the device
     // row table step() fills from the host Row state before any capture.  Layout is the design's first
     // form, "4xuint64 = 32B/row": word1 is pos, word0 carries seq_id in its low 32 (the high 32 is
     // reserved for S4b's seq_ptr_delta), words 2-3 are reserved (S4c's snap_offset and packed
@@ -1446,7 +1446,7 @@ protected:
     // The cost-aware MTP verify window (HYPER_QWEN4_SPEC_COST, on by default; only 0/off/no disarm it; TODO.md N4).  Off, nothing below
     // is ever written and the gear above decides every pass exactly as it always has: the arm costs one bool.
     // Kept across requests on purpose: a width's round time and a probability's acceptance are the machine's and
-    // the text's, not one answer's (Strata keeps them the same way).
+    // the text's, not one answer's (kept the same way).
     bool spec_cost_ = qwen4_spec_cost_arm();   ///< the arm, read once
     spec::CostWindow cost_window_;             ///< per-width round cost by context bucket, and a(p)
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other

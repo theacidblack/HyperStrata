@@ -68,7 +68,7 @@ COST_SOURCES = {
     "expert_row_bytes": (
         1900544.0,
         "DERIVED",
-        "RAW/plan/qwen4-2026-12-04/R-E-PLAN.md:433 (IQ4_XS gate/up + Q5_K down = 1,900,544 B)",
+        "qwen4-plan/R-E-PLAN.md:433 (IQ4_XS gate/up + Q5_K down = 1,900,544 B)",
     ),
     "transfer_gbps": (
         59.6,
@@ -78,7 +78,7 @@ COST_SOURCES = {
     "macs_per_expert": (
         3150000.0,
         "DERIVED",
-        "RAW/plan/qwen4-2026-12-04/PERF-PLAN.md:32 (3.15M MAC per expert miss)",
+        "qwen4-plan/PERF-PLAN.md:32 (3.15M MAC per expert miss)",
     ),
     "cpu_gflops": (
         None,

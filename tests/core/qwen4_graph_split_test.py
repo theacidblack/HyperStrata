@@ -1,8 +1,8 @@
 """tests/core/qwen4_graph_split_test.py - the two-graphs-split-at-the-router arm and its honest boundary.
 
-Strata cuts a layer's capture at the router: `pre` ends with the doorbell rung, the host computes its CPU
+The reference cuts a layer's capture at the router: `pre` ends with the doorbell rung, the host computes its CPU
 experts on the published ids, `post` combines them with this layer's weights
-(RAW/ref/strata-src/engine/src/core/session.cpp:333-336).  Capturing the two together is impossible there
+(session.cpp:333-336).  Capturing the two together is impossible there
 because moe_combine needs the pool's answer and the pool needs the router.  This engine captures the whole
 window pass as ONE graph, and only when every routed expert is resident, because a mixed layer's host work
 lives inside moe_card().
@@ -50,7 +50,7 @@ def main() -> int:
     s.lacks(split, "#include <cuda", "the boundary decision is CUDA-free, so a host test can read it")
 
     # --- the plan: kTwo only inside its gates, kSingle everywhere else, and the seam named by enqueue.
-    s.has(split, "RAW/ref/strata-src/engine/src/core/session.cpp:333-336", "the upstream two-graph split is named")
+    s.has(split, "session.cpp:333-336", "the upstream two-graph split is named")
     s.has(split, "enum class Cut { kSingle, kTwo };", "the decision names both cuts")
     s.has(split, 'p.pre_end = "moe_sum() (moe.cpp)', "the pre graph's last enqueue is moe_sum()")
     s.has(split, 'p.post_start = "moe_add() (moe.cpp)', "the post graph's first enqueue is moe_add()")

@@ -627,7 +627,7 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
 }
 
 /// moe_sum_kernel's routed sum over the down rows, a float4 of output channels a thread (HYPER_QWEN4_GR_FAST; the
-/// routed-sum half of the reference's q4_moe_combine_gr_write_vec4_kernel, Strata 1103ead).  Every channel keeps the
+/// routed-sum half of the reference's q4_moe_combine_gr_write_vec4_kernel).  Every channel keeps the
 /// scalar kernel's expression and order - `s += w*x` over k, then one add into acc - so acc is that kernel's bytes
 /// for any input; the vector changes only how many channels one thread touches.  The host falls back to
 /// moe_sum_kernel unless n is a whole float4 and x and acc sit on a 16-byte boundary.
@@ -3789,7 +3789,7 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
 // native_mmvq() gives ONE output row to each block for a one-column Q8_0 product, and on sm_86 its policy picks that
 // shape for every n_out >= 2048 (native_mmvq.cu, q8_0_rows1()), which is every dense projection of this model's layer
 // head.  A block then walks its row's n_in / 32 activation blocks along a single dependent dp4a chain a thread: the
-// layer head measures ~55 GB/s, 12 % of the card's roof (RAW/arch/qwen4/research/qwen4-ms-hunt-2026-12-09/
+// layer head measures ~55 GB/s, 12 % of the card's roof (qwen4-ms-hunt/
 // 01-LAUNCH-SYNC.md, rank 1).  Note that the one-row shape was chosen from a 2-4 COLUMN benchmark (native_mmvq.cu
 // line 1451); a one-column decode product has far less work a block to hide that latency with.
 //
@@ -4069,7 +4069,7 @@ __device__ __forceinline__ float moe_row_dot(const MoeQ80* __restrict__ w, const
     return tmp;
 }
 
-// Multi-entry row dot (moe_grouped restructure, 2026-12-10, after Strata s2_expert_grouped): one weight
+// Multi-entry row dot (moe_grouped restructure, 2026-12-10, after the reference s2_expert_grouped): one weight
 // row against up to 8 entries' columns.  Each weight block is loaded once and applied to every entry;
 // each entry's sum accumulates in exactly moe_row_dot's order (same kbx walk, same warp partials), so the
 // result is bit-identical to calling moe_row_dot per entry.  `part` holds (kMoeWarps-1)*WARP floats per entry.

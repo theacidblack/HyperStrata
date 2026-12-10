@@ -1341,7 +1341,7 @@ struct SmallTraits<MXFP4Block, 4> {
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
 // B6 HYPER_B6_MMVQ_ROWS (lab, default 1 = 2 rows/block): see native_mmvq_set_b6_rows. Default on
-// (2026-12-10, reverse-engineered from Strata 94c421f: B6=2 default on CUDA): the multi-column
+// (2026-12-10, reverse-engineered from the reference: B6=2 default on CUDA): the multi-column
 // kernel loads each weight block once for every column and runs the same DP4A order per column.
 int g_b6_rows = [] { const char* v = std::getenv("HYPER_B6_MMVQ_ROWS"); return v ? std::atoi(v) : 1; }();
 
@@ -1883,7 +1883,7 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
     }
 }
 
-// C-2b consumer (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 2): the slots launch
+// C-2b consumer (qwen4-upstream/device-hits-c2-design.md section 2): the slots launch
 // that loads dst/tok/ptr from the plan word instead of a host Cached array. DEAD until moe.cpp switches
 // its grouped launches to native_mmvq_slots_planned (next slice); no caller today. The GEMV bodies below
 // are native_mmvq_slots_kernel's and native_mmvq_slots_warp_kernel's copied verbatim; only the index
@@ -2311,7 +2311,7 @@ void launch_slots_planned_down(const MmvqPlanned& planned, int n_in, int n_out, 
     }
 }
 
-// F2 rows-down (RAW/ref/qwen4-upstream-2026-12-10/fused-down-f2-design.md section 3): the down GEMM of a prompt class
+// F2 rows-down (qwen4-upstream/fused-down-f2-design.md section 3): the down GEMM of a prompt class
 // run, one expert a grid.y slice, each expert's rows its own exact count. DEAD until the rows.cpp switch (F3-S4 + the
 // HYPER_QWEN4_ROWS_PATH measurement): no caller in rows.cpp and the two mmq_->mul down statements stand untouched. The
 // body is the planned-down twin's (native_mmvq_slots_planned_down_kernel) verbatim - same xload/wload/dot fragments,

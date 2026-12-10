@@ -130,10 +130,9 @@ struct PleTable::Impl {
 
     void pf_stop();
 
-    // --- D3 issue()/collect(): the split read.  Structure only, taken from basalt
-    // (artifacts/engines/basalt/src/include/basalt/ngram/ple_reader.hpp: the issue/collect split and the
-    // keep-alive comment; src/ngram/ple_reader.cpp: the worker and the row cache; and
-    // src/models/qwen4exp/decode/layer.cpp:1608-1630: issue at the sampler, collect before layer 1).
+    // --- D3 issue()/collect(): the split read.  Structure only, following the reference ple_reader
+    // (the issue/collect split and the keep-alive comment; the worker and the row cache; issue at the
+    // sampler, collect before layer 1).
     // Their table is 320,001,536 rows of 90 bytes for a 160-wide head; ours is 160,003,584 rows of 72 bytes
     // for a 128-wide head.  We take the shape, never a number.  One token in flight per table: a second
     // issue() before collect() is refused by name.

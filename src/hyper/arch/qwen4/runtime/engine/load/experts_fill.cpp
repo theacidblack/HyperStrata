@@ -510,8 +510,8 @@ void Engine::fill_expert_cache() {
             continue;
         cache_experts_ += n_expert_;   // a skipped layer keeps its experts on the host and out of the denominator
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
-        // behind the other are the matrices of one launch (moe_rows()), and of 16 bytes (ebd4158aee,
-        // Strata 2026-12-06): 16B-aligned slots are what the 16-byte cp.async/mul_at/gather copies need.
+        // behind the other are the matrices of one launch (moe_rows()), and of 16 bytes (2026-12-06):
+        // 16B-aligned slots are what the 16-byte cp.async/mul_at/gather copies need.
         const size_t unit = std::lcm(std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type),
                                                        ggml_type_size((ggml_type) L.u_type)),
                                               ggml_type_size((ggml_type) L.d_type)),

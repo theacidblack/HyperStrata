@@ -32,6 +32,56 @@ ENGINE_SILENCE_S = 300.0
 # "engine_silence_s" is 0 ("wait forever"): an unbounded drain holds the request's FIFO for good, and no watchdog
 # on the request could ever end it.
 REQUEST_IDLE_FALLBACK_S = 300.0
+#: Engine diagnostics are for agents and bug reports, not an archive.  A start
+#: trims an oversized file to its recent tail before opening it for append.
+ENGINE_LOG_MAX_BYTES = 16 * 1024 * 1024
+
+
+def trim_engine_log(path: str | None, max_bytes: int | None = None) -> None:
+    """Keep only the recent tail of an oversized engine log.
+
+    The engine holds this file open for append, so rotation belongs at the
+    start boundary.  The retained half carries the useful failure context;
+    the rest is startup chatter from a previous run.
+    """
+    if not path:
+        return
+    if max_bytes is not None:
+        cap = max(1024, int(max_bytes))
+    else:
+        raw = os.environ.get("HYPER_ENGINE_LOG_MB", "").strip()
+        try:
+            cap = max(1, int(float(raw))) * 1024 * 1024 if raw else ENGINE_LOG_MAX_BYTES
+        except ValueError:
+            cap = ENGINE_LOG_MAX_BYTES
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size <= cap:
+        return
+    keep = max(1024, cap // 2)
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(size - keep)
+            tail = handle.read()
+        # start at a line boundary so the first retained line is readable
+        cut = tail.find(b"\n")
+        if 0 <= cut < len(tail) - 1:
+            tail = tail[cut + 1 :]
+        header = (
+            f"[hyper] engine log trimmed: kept the last {len(tail):,} of {size:,} bytes\n"
+        ).encode("utf-8")
+        temp = path + ".trim"
+        with open(temp, "wb") as handle:
+            handle.write(header)
+            handle.write(tail)
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.unlink(path + ".trim")
+        except OSError:
+            pass
 
 
 def request_idle_s(engine) -> float:
@@ -300,7 +350,7 @@ def start_exit_note(rc: int | None) -> str:
             note += f" ({', '.join(m.upper() for m in missing)} missing; {isa})"
         elif isa:
             note += f"; the CPU reports AVX, AVX2, FMA and F16C ({isa}), so this is a bug in the engine"
-        note += ".  Please report it with the CPU model (github.com/Niko1221/Strata/issues)."
+        note += ".  Please report it with the CPU model (the project issue tracker)."
     return note
 def start_log_marks(log: str | None, offset: int) -> list:
     """The GPU runtime failure texts (TRANSIENT_START_MARKS) this start wrote to the log: what lets a retry notice say the
@@ -618,6 +668,7 @@ class HyperEngine:
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
         if log:                          # a cleaned temp folder must not stop the engine from starting
             os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
+            trim_engine_log(log)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0  # where this start's lines begin (start_failure_hint)
@@ -1961,7 +2012,7 @@ class HyperEngine:
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
         self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
-                            "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
+                            "the end of the engine log to the project issue tracker (#481).")
         self.ended = True                               # not alive from now: the next request restarts it
         proc = self.proc
         try:

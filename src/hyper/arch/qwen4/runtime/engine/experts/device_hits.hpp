@@ -1,8 +1,8 @@
 // src/hyper/arch/qwen4/runtime/engine/experts/device_hits.hpp - plan a resident expert group on the device.
 //
-// Upstream, read 2026-12-10 (RAW/ref/strata-src/engine):
+// Upstream, read 2026-12-10:
 //   src/core/verify.cpp:1559-1574  device_plan_ = a layer whose routed experts are all resident is planned on the
-//                                  device (STRATA_VERIFY_DEVICE_PLAN, or STRATA_VERIFY_DEVICE_HITS); and
+//                                  device (its verify-device-plan and verify-device-hits arms); and
 //                                  device_hits_ = its resident hit groups are planned on the device when the PCIe
 //                                  share is 0 (--pcie-frac 0).  Both are refused with set_always_publish():
 //                                  "the device table may lag the host's while windows are in flight" (:1565).
@@ -12,15 +12,15 @@
 //   src/core/verify.cpp:3700-3720  the host waits skip_+grp instead of its own flagA/flagB words.
 //   src/core/verify.cpp:1284-1291  the plan word: counts(4) | start(cap+1) | dst(cap) | tok(cap) | ptr(cap u64)
 //                                  | ptr2(cap u64) | start2(cap+1), cap = window rows x experts a token.
-//   T2 slice 1 (RAW/ref/qwen4-upstream-2026-12-10/entry-major-down-design.md section 4.1): ent(cap) appended
+//   T2 slice 1 (qwen4-upstream/entry-major-down-design.md section 4.1): ent(cap) appended
 //                                  AT THE END, after start2. Append-at-end keeps dst/tok/ptr offsets (133/261/390
 //                                  at cap 128) unchanged, so the gate/up planned kernel reads the same word.
-//   include/strata/core/device_hits_plan.hpp:33-80  the host reference of what that kernel writes.
+//   device_hits_plan.hpp:33-80  the host reference of what that kernel writes.
 //
 // What this engine already does.  Two of its paths decide where a group's experts run:
 //   - a wholly resident decode pass routes AND plans on the card (moe.cpp card_moe()/moe_card(), the whole lane:
 //     picks, d_slots_, and a residency row that zeroes a miss's weight in the mixed lane).  That is this
-//     mechanism's shape here, and it is why the arm below is off: the shape Strata's device_plan_ serves is
+//     mechanism's shape here, and it is why the arm below is off: the shape the reference's device_plan_ serves is
 //     reached through HYPER_QWEN4_DEVICE_ROUTE / _MIXED_ROUTE, not through a second plan.
 //   - every other call plans on the host: moe()'s row loop builds the Cached list from L.slot[] (moe.cpp:765-935)
 //     and its grouped-slot launches read that array by pointer (moe.cpp:1090-1301).
@@ -113,7 +113,7 @@ inline constexpr long long plan_words(long long cap) {
     return ptr_off + 4 * cap + (cap + 1) + cap;         // ptr(cap u64) | ptr2(cap u64) | start2(cap+1) | ent(cap)
 }
 
-// C-2a: the mapped plan ring one layer's plan is written into (RAW/ref/qwen4-upstream-2026-12-10/
+// C-2a: the mapped plan ring one layer's plan is written into (qwen4-upstream/
 // device-hits-c2-design.md section 2).  kPlanCap is the most entries a group holds, rows_max x top_k =
 // card_rows() x n_used_ = 16 x 8 = 128 - the same bound C-1 requires the mixed buffers to grow to, so nothing is
 // resized in flight.  One ring holds kSkipWords (16) groups: a layer in flight with slack for a window and its

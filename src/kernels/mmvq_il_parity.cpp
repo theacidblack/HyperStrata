@@ -1,4 +1,4 @@
-// src/kernels/mmvq_il_parity.cpp - native_mmvq_il (2-4 columns from the interleaved q8_1 copy, fork F4) against
+// src/kernels/mmvq_il_parity.cpp - native_mmvq_il (2-4 columns from the interleaved q8_1 copy, F4) against
 // native_mmvq's multi-column kernels, bitwise, for every rows-a-warp choice; --bench times both per call.
 //
 //     build/mmvq_il_parity [--bench [--emit-table]]

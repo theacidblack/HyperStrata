@@ -1,6 +1,6 @@
 // dev/tests/engines/qwen4/host/kv_prefetch_scheduler_test.cpp - the host KV lookahead prefetch scheduler's laws.
 //
-// The scheduler is the host half of BasinKV's KV offload (PolyStrata 654eab8): the authoritative KV stays in
+// The scheduler is the host half of the host-KV offload: the authoritative KV stays in
 // host RAM and a small window of blocks is kept on the card, prefetched ahead of the QSA selection.  This test
 // pins the four facts the caller relies on:
 //   1. a prefetch lists exactly the not-resident blocks, in selection order, and land() makes them resident;

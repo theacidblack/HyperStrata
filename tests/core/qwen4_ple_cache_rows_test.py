@@ -1,6 +1,6 @@
 """tests/core/qwen4_ple_cache_rows_test.py - the PLE row-cache rows arm: HYPER_QWEN4_PLE_CACHE_ROWS.
 
-Poly main #625 cb9df96 adds `STRATA_PLE_CACHE_ROWS` (new env, no number stated upstream).  Our faithful
+The upstream engine adds its own row-count env (no number stated there).  Our faithful
 equivalent is the row-count form of the one real bound: the 8-way row cache's byte budget, whose single
 allocation site is `Impl::cache_init(cache_bytes)` in the reader, called once from `open_impl` with the
 passed budget (608 MiB default `kPleDefaultCacheBytes`, or --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB).
@@ -47,7 +47,7 @@ def main() -> int:
           "queue_depth still reports the fixed in-flight bound")
 
     # --- provenance and the rows arithmetic at the FACTS stride.
-    s.has(ple_hpp, "STRATA_PLE_CACHE_ROWS", "the upstream arm is named beside ours")
+    s.has(ple_hpp, "HYPER_QWEN4_PLE_CACHE_ROWS: the row-count form", "the upstream arm is named beside ours")
     s.has(ple_hpp, "#625 cb9df96", "the upstream merge is named beside ours")
     s.has(ple_hpp, "inline constexpr size_t kPleCacheEntryBytesFacts = 4 + (size_t) kPleRowBytes;",
           "one cache entry is the 4-byte key plus one raw row, as Impl::entry_bytes")

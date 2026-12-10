@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/drafter/argmax_multi.cu - S7: the multi-block greedy argmax with a ticket merge.
 //
-// Ported from Strata's verify_kernels.cu (b6644b8ca): 256 threads a block over ~4K logits a block, one partial
+// Structure follows the reference verify kernels: 256 threads a block over ~4K logits a block, one partial
 // (value, index) a block in a device array, and the block that draws the last ticket merges the partials in tile
 // order.  The comparison is their `arg_take`, which is also this engine's: the larger value, and on equality the
 // lower index.  That single line is what makes the result bit-identical to the serial scan, ties included; a NaN

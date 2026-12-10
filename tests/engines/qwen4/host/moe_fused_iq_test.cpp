@@ -4,7 +4,7 @@
 // What this pins. kernels/moe/moe_fused_iq.hpp takes exactly one geometry: IQ4_XS gate/up (GGUF 23,
 // 136 B a 256-value block) with a Q5_K down (13, 176 B), n_embd and n_ff whole super-blocks. The gate
 // refuses n_ff that is not a multiple of 256 (Flash-Next's 640 included) and every other type pair -
-// including Strata's own UD-IQ4_XS pair (IQ4_XS gate/up, Q4_K down), which this engine's geometry does
+// including the UD-IQ4_XS pair (IQ4_XS gate/up, Q4_K down), which this engine's geometry does
 // not run. The tiles cover the Qwen4 widths exactly (16 gate/up blocks of 32 rows over n_ff 512, 32 down
 // blocks of 64 rows over n_embd 2048) and a group's chunk never exceeds 8 entries. The arm
 // HYPER_QWEN4_MOE_FUSED_IQ is off by default and read once. The kernels walk the same per-entry order
@@ -81,7 +81,7 @@ int main() {
     check(!moe_fused_iq_supported(2047, 512, 23, 13), "n_embd 2047 is refused: not a whole super-block");
     check(!moe_fused_iq_supported(2048, 512, 12, 13), "a Q4_K gate/up (12) is refused");
     check(!moe_fused_iq_supported(2048, 512, 8, 13), "a Q8_0 gate/up (8) is refused");
-    check(!moe_fused_iq_supported(2048, 512, 23, 12), "a Q4_K down (12) is refused: Strata's UD-IQ4_XS pair is not this engine's");
+    check(!moe_fused_iq_supported(2048, 512, 23, 12), "a Q4_K down (12) is refused: the UD-IQ4_XS pair is not this engine's");
     check(!moe_fused_iq_supported(2048, 512, 23, 8), "a Q8_0 down (8) is refused");
     check(!moe_fused_iq_supported(0, 512, 23, 13) && !moe_fused_iq_supported(2048, 0, 23, 13),
           "a zero width is refused");
@@ -159,7 +159,7 @@ int main() {
     check(has(cu, "void moe_fused_iq_launch(const MoeFusedIqArgs& a, void* stream)"),
           "source: the launch entry point is moe_fused_iq_launch(args, stream)");
     check(!has(cu, "#include \"strata/") && !has(hpp, "#include \"strata/"),
-          "source: no Strata header is included; the unit is self-contained");
+          "source: no inherited engine header is included; the unit is self-contained");
 
     // ---- the caller: wired at both prompt legs, arm-gated, MMQ fallback retained ------------------------
     check(has(rows, "#include \"kernels/moe/moe_fused_iq.hpp\""),

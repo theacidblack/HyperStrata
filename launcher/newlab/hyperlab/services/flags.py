@@ -516,7 +516,7 @@ ENV_REGISTRY: tuple[Flag, ...] = (
     _f("HYPER_QWEN4_GR_FAST", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
        help="Qwen4: the MoE routed sum and the hyper-connection tail write a float4 a channel "
-            "(Strata GR_FAST); 0 keeps the scalar kernels"),
+            "(GR_FAST); 0 keeps the scalar kernels"),
     _f("HYPER_QWEN4_PICK_SPLIT", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
        help="Qwen4: split a fused pick row's max and tie scan across its blocks and merge the "
@@ -564,7 +564,7 @@ ENV_REGISTRY: tuple[Flag, ...] = (
             "emits evictions; unset asks the planner for all of it"),
     _f("HYPER_QWEN4_EXPERT_FETCH", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
-       help="Qwen4: admit CPU-served experts to VRAM on the ordinary rules (Strata "
+       help="Qwen4: admit CPU-served experts to VRAM on the ordinary rules ("
             "ADAPT_FETCH); 0 refuses experts cheaper to serve than copy"),
     _f("HYPER_QWEN4_MOE_PERSISTENT", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
@@ -572,7 +572,7 @@ ENV_REGISTRY: tuple[Flag, ...] = (
             "0 keeps the slots sequence launch"),
     _f("HYPER_QWEN4_DFLASH2", "switch", "ENVIRONMENT", default="off", env=True,
        arches=("qwen4exp",), row_set=True,
-       help="Qwen4: ask the session draft seam for Strata DFlash2 drafting; slice 1 carries "
+       help="Qwen4: ask the session draft seam for DFlash2 drafting; slice 1 carries "
             "the arm only, so today's block-40 MTP draft still runs"),
     _f("HYPER_QWEN4_DMTP", "switch", "ENVIRONMENT", default="off", env=True,
        arches=("qwen4exp",), row_set=True,

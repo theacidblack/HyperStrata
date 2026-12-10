@@ -1,6 +1,6 @@
 """tests/core/qwen4_hc_merge_inject_test.py - S9: the hyper-connection merge and inject share one launch.
 
-Strata's q4lite/q4_glue.hpp:37-40 does the branch merge and the write-back in one launch:
+The reference q4_glue form does the branch merge and the write-back in one launch:
 h[c][d] += y[d] * 2*sigmoid(raw[c]/hc).  This engine's write-back already runs one launch with the
 next layer's grouped norm and its Q8_1 image (hc_combine_norm_q8), so what is fused here is the inject
 weight itself: HYPER_QWEN4_HC_MERGE_INJECT=1 takes hc_merge_inject_norm, which forms b =
@@ -169,7 +169,6 @@ def main() -> int:
           "hc_apply is still x + b*h")
     s.has(hc_hpp, "h[c][d] += y[d] * 2*sigmoid(raw[c]/hc)",
           "the header names the reference's one-launch form it follows")
-    s.has(hc_hpp, "q4_glue.hpp:37-40", "and where that form lives upstream")
 
     # --- the arm is registered where every arm must be.
     s.has(defaults, "inline constexpr bool kEnvHcMergeInjectDefault = true;",

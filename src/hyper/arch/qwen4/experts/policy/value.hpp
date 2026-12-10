@@ -530,9 +530,9 @@ public:
     /// both paths, so beating the copy alone is enough.
     bool serve_on_cpu(std::size_t i, int upload_queue = 0) const;
 
-    /// HYPER_QWEN4_EXPERT_FETCH (Strata ADAPT_FETCH): when armed, an expert the CPU serves cheaply may
+    /// HYPER_QWEN4_EXPERT_FETCH: when armed, an expert the CPU serves cheaply may
     /// still be admitted to VRAM by the ordinary worth/margin rules - the PCIe/CPU share fills the card
-    /// tier instead of being refused for being cheap to serve. Strata defaults it on for cc86/89 cards
+    /// tier instead of being refused for being cheap to serve. The reference defaults it on for cc86/89 cards
     /// with <=13 GiB (measured hit 54->62% on 2x5060 Ti 16 GB, decode +4..43% by kind); here it ships
     /// off behind the arm until a same-binary A/B on this engine says it wins. Body in value.cpp.
     bool fetch_armed() const;

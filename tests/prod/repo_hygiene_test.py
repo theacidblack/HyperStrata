@@ -100,6 +100,22 @@ def main() -> int:
         # A source file never points at a model file or a build output on the author's disk.
         s.check("hyper.exe\\\"" not in text or "build\\hyper.exe --help" in text,
                 f"{rel} quotes no built binary path")
+        # A shipped file never points at a workspace-only folder (RAW/ or livetesting/), because
+        # neither exists in a public checkout.  Scope: any path under a tests/ directory may cite
+        # them in a fixture or a comment, and an engine's TODO.md is local and git-ignored, so both
+        # are exempt; every other source, doc, launcher or tool file must stay clean.
+        if "tests" not in rel.split("/") and path.name != "TODO.md":
+            for needle in ("RAW/", "livetesting/"):
+                s.check(needle not in text, f"{rel} points at no workspace-only {needle}")
+        # Code never names its parent projects: the credit lives in the README Third parties
+        # section, LICENSE and NOTICE, not in comments or strings (owner order 2026-12-10).
+        # Functional identifiers (the --engine strata name, storage keys) are not scanned here;
+        # this needle covers the project names as written in prose.
+        if path.suffix.lower() not in (".md", ".txt") and path.name not in ("TODO.md", "PROVENANCE.md") \
+                and "third_party" not in rel.split("/") and ".commandcode" not in rel.split("/"):
+            lowered = text.lower()
+            for needle in ("polystrata", "basalt"):
+                s.check(needle not in lowered, f"{rel} names no parent project ({needle})")
 
     # Every compiled test in the new suite directories is registered, or it is dead code.
     suite_tests = sorted((DEV / "tests").glob("*/")) 

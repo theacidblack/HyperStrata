@@ -25,7 +25,7 @@ int main() {
     using hyper::Mmq;
     constexpr int kQ8_0 = 8;          // ggml type id
     constexpr int kQ4_0 = 2;
-    constexpr int kPtq1_0 = 143;      // the fork-only codec in two published Flint files (TODO.md W11)
+    constexpr int kPtq1_0 = 143;      // a codec two published Flint files carry and upstream does not
     constexpr size_t kLane86Smem = 99 * 1024;   // sm_86's shared memory a block
     constexpr size_t kNoSmem = 0;
 

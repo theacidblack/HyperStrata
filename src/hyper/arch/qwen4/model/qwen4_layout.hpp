@@ -2,7 +2,7 @@
 //
 // Header-only and GPU-free: src/hyper/qwen4.cpp reads a real file through it, and
 // tests/core/qwen4_geometry_test.cpp builds a synthetic header and asserts the same values.  Every number
-// here comes from RAW/plan/qwen4-2026-12-04/FACTS.md, read from the owner's file on 2026-12-04.  It is not
+// here comes from qwen4-plan/FACTS.md, read from the owner's file on 2026-12-04.  It is not
 // the 2560-wide, 320M-row variant the tree's inherited kernels were written for; the
 // numbers are this file's (2048 wide, 128-value PLE rows, 160,003,584 rows).
 #pragma once
@@ -169,7 +169,7 @@ NextnPlan plan_nextn(Has has, const std::string& block, bool draft_required, con
 /// DFlash2 sidecar (slice 2a/2b, TODO.md R2): the 81-tensor GGUF pack (6 globals + 15x5 drafter
 /// layers), plan only.  No tensor is read for compute and none is uploaded: the validated index is
 /// stored and the file stays open in df2_; upload lands with the forward slice.  Names are the
-/// Basalt `wanted()` set (dflash2_attach.py:57-68) as GGUF tensors: per-layer names carry the
+/// reference `wanted()` set (dflash2_attach.py:57-68) as GGUF tensors: per-layer names carry the
 /// `layers.<i>.` prefix and shapes are GGUF order [in, out].  The numeric target list is not pinned
 /// here (the design section-1 owed check blocks slice 2c): targets arrive as a parameter, empty
 /// means the count is derived from fc.weight and no layer number is hardcoded.
@@ -291,7 +291,7 @@ Dflash2Plan plan_dflash2(Find find, const std::vector<std::string>& present, int
         if (!is2d(fc) || fc->shape[1] != h || fc->shape[0] == 0 || fc->shape[0] % h != 0)
             return fail("qwen4exp: dflash2 fc.weight is " + shape_str(*fc) + ", expected [" +
                         std::to_string(hidden) + "*targets, " + std::to_string(hidden) +
-                        "] in GGUF order [in, out] (Basalt's [hidden, hidden*targets] transposed)");
+                        "] in GGUF order [in, out] (the reference's [hidden, hidden*targets] transposed)");
         const int derived = (int) (fc->shape[0] / h);
         if (!targets.empty() && derived != (int) targets.size())
             return fail("qwen4exp: dflash2 fc.weight is " + shape_str(*fc) + ", which taps " +

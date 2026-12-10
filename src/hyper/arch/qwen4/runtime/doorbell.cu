@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/runtime/doorbell.cu - the mapped pinned block and the two ends of the router doorbell.
 //
-// Structure from Basalt's decode/layer.cpp "THE DOORBELL" and elementwise.cu (doorbell_publish_kernel,
+// Structure from the reference decode/layer.cpp "THE DOORBELL" and elementwise.cu (doorbell_publish_kernel,
 // doorbell_wait_kernel): the router launch publishes into mapped pinned memory and raises a sense word; a consumer
 // waits on a word rather than the host synchronising a stream.  This engine's difference: the device-side wait is
 // bounded and writes a give-up word, and the host falls back to the copy2 + ev_ path when it fires.  No constant is

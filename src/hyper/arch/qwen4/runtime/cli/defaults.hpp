@@ -141,7 +141,7 @@ inline constexpr bool kEnvKvSnapshotPackDefault = false;
 inline constexpr bool kEnvDflash2Default = false;
 // runtime/cli/session.hpp: DMTP is OFF, and only the exact word "1" (HYPER_QWEN4_DMTP=1) arms it;
 // slice 1 has no loader, tap capture or forward, so the session seam still runs block 40 (TODO.md
-// R3; RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md).
+// R3; qwen4-upstream/dmtp-vs-ours.md).
 inline constexpr bool kEnvDmtpDefault = false;
 // runtime/cli/session.hpp: the subset-prob gate is OFF, and only the exact word "1"
 // (HYPER_QWEN4_SUBSET_PROB_GATE=1) arms it; gated (with the head subset on) a session draft
@@ -170,7 +170,7 @@ inline constexpr bool kEnvRowsPathDefault = false;
 // runtime/engine/experts/rows.cpp (moe_rows, F3 S1): the GPU histogram shadow is OFF, and only the exact word
 // "1" (HYPER_QWEN4_GPU_GROUP=1) arms it.  Armed, moe_route_hist() counts the card-resident picks beside the
 // host's count_routed_ids() and the two are compared (mismatch counter + one stderr line); the host counts stay
-// the grouping's counts, so no launch moves.  Slice S1 of RAW/ref/qwen4-upstream-2026-12-10/gpu-grouping-f3-design.md.
+// the grouping's counts, so no launch moves.  Slice S1 of qwen4-upstream/gpu-grouping-f3-design.md.
 inline constexpr bool kEnvGpuGroupDefault = false;
 // kernels/native/native_mmvq.cu (the F2 rows-down wrapper, native_mmvq_rows_down): the rows-down down GEMM over a
 // prompt class's grouped rows - one expert a grid.y slice, each expert's EXACT row count instead of the class's
@@ -288,7 +288,7 @@ inline std::string default_slots_warp(const Args&) {
 }
 
 inline std::string default_expert_fetch(const Args&) {
-    // experts/policy/value.cpp: fetch_armed() over HYPER_QWEN4_EXPERT_FETCH, on by default (Strata ADAPT_FETCH).
+    // experts/policy/value.cpp: fetch_armed() over HYPER_QWEN4_EXPERT_FETCH, on by default.
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_EXPERT_FETCH");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
@@ -511,7 +511,7 @@ inline std::string default_prefill_cpu_share(const Args&) {
     return std::to_string(hyper::prefill_cpu_share::parse(nullptr));
 }
 inline std::string default_prefill_share_nt(const Args&) {
-    // runtime/engine/experts/prefill_share_width.hpp: Strata's PREFILL_CPU_SHARE_NT width, off (0) by
+    // runtime/engine/experts/prefill_share_width.hpp: the per-expert token width, off (0) by
     // default; today's share takes every routed expert the card lacks whatever the chunk routed to it.
     return std::to_string(hyper::prefill_share_width::parse(nullptr));
 }
@@ -625,7 +625,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"fused-pick", default_fused_pick, "environment arm: HYPER_QWEN4_FUSED_PICK=0 keeps the host sampler over copied logits; on picks each window row on the card (default on)"},
         {"pick-split", default_pick_split, "environment arm: HYPER_QWEN4_PICK_SPLIT=0 keeps the one-block pick; unset splits each row's max/tie scan across that row's blocks and merges their partials (ids identical, ties included) (default on)"},
         {"sel-async", default_sel_async, "environment arm: HYPER_QWEN4_SEL_ASYNC=0 blocks on the QSA selection (default on)"},
-        {"qsa-multi", default_qsa_multi, "environment arm: HYPER_QWEN4_QSA_MULTI=1 takes the long-context decode select and block score over several CTAs a query (Strata STRATA_SELECT_LONG); this build carries both pipelines, the scratch and the arm, and an eager decode of 1..8 rows of one sequence hands over its positions, so the pair can run; a short field, a KV selection window or a call with no device position keeps today's kernels (default off)"},
+        {"qsa-multi", default_qsa_multi, "environment arm: HYPER_QWEN4_QSA_MULTI=1 takes the long-context decode select and block score over several CTAs a query (the long-select arm); this build carries both pipelines, the scratch and the arm, and an eager decode of 1..8 rows of one sequence hands over its positions, so the pair can run; a short field, a KV selection window or a call with no device position keeps today's kernels (default off)"},
         {"cpu-post", default_cpu_post, "environment arm: HYPER_QWEN4_CPU_POST=0 posts CPU experts late (default on)"},
         {"cpu-pipe", default_cpu_pipe, "environment arm: HYPER_QWEN4_CPU_PIPE=0 keeps one host sum buffer (default on)"},
         {"cpu-spin", default_cpu_spin, "environment arm: HYPER_QWEN4_CPU_SPIN=0 keeps the full-quantum spin and the unpinned caller (default on)"},
@@ -643,16 +643,16 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"ple-ram", default_ple_ram, "environment arm: HYPER_PLE_RAM=1 warms the mapped PLE table into the OS file cache at open; pages stay evictable and are never a private/VRAM copy (default off)"},
         {"fast-bind", default_fast_bind, "environment arm: HYPER_QWEN4_FAST_BIND=1 makes a sequence bind a pointer swap instead of re-deriving the cache shape; =0 re-derives (default on)"},
         {"batch-heads", default_batch_heads, "environment arm: HYPER_QWEN4_BATCH_HEADS=1 runs a step's rows through one head call a layer; =0 keeps per-row heads (default on, takes effect under HYPER_QWEN4_QSA=2)"},
-        {"multi-seg-batch", default_multi_seg_batch, "environment arm: HYPER_QWEN4_MULTI_SEG_BATCH=1 asks for one capture/launch over every active --batch slot's window, each slot its own segment (Poly poly.13 0ca03e8); slice 1 carries the arm and its dispatch - no segment-aware kernel yet, so an armed step names its blocker and runs today's per-row launches (default off)"},
+        {"multi-seg-batch", default_multi_seg_batch, "environment arm: HYPER_QWEN4_MULTI_SEG_BATCH=1 asks for one capture/launch over every active --batch slot's window, each slot its own segment; slice 1 carries the arm and its dispatch - no segment-aware kernel yet, so an armed step names its blocker and runs today's per-row launches (default off)"},
         {"keepwarm", default_keepwarm, "environment arm: HYPER_QWEN4_KEEPWARM=0 stops the idle VRAM touch (default on)"},
         {"cache-floor", default_cache_floor, "environment arm: HYPER_QWEN4_CACHE_FLOOR=0 drops the cache floor (default on)"},
         {"layer-bands", default_layer_bands, "environment arm: HYPER_QWEN4_LAYER_BANDS=1 gives each expert layer its own band of slot pool and defers evictions to the step boundary; =0 is first-come (default off)"},
         {"adapt-window", default_adapt_window, "environment arm: HYPER_QWEN4_ADAPT_WINDOW=0 fixes the draft window (default on)"},
         {"spec-cost", default_spec_cost, "environment arm: HYPER_QWEN4_SPEC_COST prices each verify width by its own measured round time (3 context buckets, robust outliers) and keeps drafting only while a wider window could still pay; =0/off/no keeps the acceptance-only gear (default on)"},
         {"kv-snapshot-pack", default_kv_snapshot_pack, "environment arm: HYPER_QWEN4_KV_SNAPSHOT_PACK=1 saves conversation rows at the resident-effective indexer density, dropping the pooled padding (7,326 vs 7,920 B/tok at the defaults), and loads expand it back bit for bit; =0 or unset keeps today's snapshot byte for byte (default off)"},
-        {"dflash2", default_dflash2, "environment arm: HYPER_QWEN4_DFLASH2=1 asks the session draft seam for Strata DFlash2 drafting (upstream --spec 6 --draft-conf 0.35, sm_75+; block-input tap); slice 1 carries the arm only - no loader, tap capture or forward yet - so today's block40 MTP draft still runs (default off)"},
+        {"dflash2", default_dflash2, "environment arm: HYPER_QWEN4_DFLASH2=1 asks the session draft seam for DFlash2 drafting (upstream --spec 6 --draft-conf 0.35, sm_75+; block-input tap); slice 1 carries the arm only - no loader, tap capture or forward yet - so today's block40 MTP draft still runs (default off)"},
         {"dflash2-model", default_dflash2_model, "Qwen4: --dflash2-model FILE is the DFlash2 GGUF sidecar opened only when HYPER_QWEN4_DFLASH2=1; the flag wins over HYPER_QWEN4_DFLASH2_MODEL, and neither set (the default, empty) opens nothing"},
-        {"dmtp", default_dmtp, "environment arm: HYPER_QWEN4_DMTP=1 asks the same session draft seam for the DMTP block drafter (Poly --dmtp, Basalt --drafter dmtp: T2..T7 behind the MTP's T1 in one 8-row block, multi-layer post-HC-mix taps, exact rejection); slice 1 carries the arm only - no loader, tap capture, block forward or rejection sampler yet - so today's block40 MTP draft still runs (default off)"},
+        {"dmtp", default_dmtp, "environment arm: HYPER_QWEN4_DMTP=1 asks the same session draft seam for the DMTP block drafter (the reference --dmtp / --drafter dmtp: T2..T7 behind the MTP's T1 in one 8-row block, multi-layer post-HC-mix taps, exact rejection); slice 1 carries the arm only - no loader, tap capture, block forward or rejection sampler yet - so today's block40 MTP draft still runs (default off)"},
         {"conversation-cache-disk", default_conv_disk, "environment arm: HYPER_QWEN4_CONV_DISK=1 also writes, on a RAM-cache admission grant, one QPS2 park file (rows + checkpoint meta + digest) under --conversation-cache-disk-dir, capped by --conversation-cache-disk-mib, and resumes at at==0 via the disk_restore hook (identity-first; QPS1 refused by name; any refusal = re-read); needs both a directory and a budget (default off)"},
         {"conversation-cache-disk-dir", default_conv_disk_dir, "--conversation-cache-disk-dir DIR: where the disk tier writes conv-<identity>-<tokens>.qps; empty (the default) turns the write off"},
         {"conversation-cache-disk-mib", default_conv_disk_mib, "--conversation-cache-disk-mib N: disk bytes this process may park under the arm; a write over the budget is refused, 0 (the default) writes nothing"},
@@ -669,7 +669,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"basinkv-gather", default_basinkv_gather, "environment arm: HYPER_QWEN4_BASINKV_GATHER=1 runs one fused host-to-slab gather a chunk (K1) instead of the per-block copies, then D2D ring fixups after it; ring-on OK behind the seq-match gate, needs a page-locked arena, else an armed call keeps today's copies; HYPER_QWEN4_KV_ASYNC=0 also works (fixup helper no-ops) (default off, A/B pending)"},
         {"prefill-stage", default_prefill_stage, "environment arm: HYPER_QWEN4_PREFILL_STAGE=0 plans each layer's experts as it runs (default on)"},
         {"prefill-cpu-share", default_prefill_cpu_share, "environment arm: HYPER_QWEN4_PREFILL_CPU_SHARE=32 is the CPU worker ceiling a prompt runs under, clamped to the machine and the one pool; =0 keeps today's auto count (default 32)"},
-        {"prefill-share-nt", default_prefill_share_nt, "environment arm: HYPER_QWEN4_PREFILL_CPU_SHARE_NT=32 lets the CPU share take only the experts at most 32 of a chunk's tokens routed to (Strata's width, cheapest first, chunks up to 6144); =0 or unset keeps today's unbounded share (default 0)"},
+        {"prefill-share-nt", default_prefill_share_nt, "environment arm: HYPER_QWEN4_PREFILL_CPU_SHARE_NT=32 lets the CPU share take only the experts at most 32 of a chunk's tokens routed to (the width, cheapest first, chunks up to 6144); =0 or unset keeps today's unbounded share (default 0)"},
         {"prefill-chunk", default_prefill_chunk, "environment arm: HYPER_QWEN4_PREFILL_CHUNK=N reads prompts in N-token calls, N from 1024 to 4096 (2048 is the prefill S2 A/B point); =0 or unset keeps today's 1024, outside that range is refused by name (default 1024)"},
         {"stage-ring", default_stage_ring, "environment arm: HYPER_QWEN4_STAGE_RING=1 stages a prompt group through the pinned ring on a copy stream (default off)"},
         {"prompt-event-sync", default_prompt_event_sync, "environment arm: HYPER_QWEN4_PROMPT_EVENT_SYNC=0 drains the prompt path's staging stream and rows stream as whole-stream waits; unset waits them on an event ordered against st_ and asks one drain where two stood (default on)"},
@@ -679,7 +679,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"netload-exec", default_netload_exec, "environment arm: HYPER_QWEN4_NETLOAD_EXEC=0 leaves the hands idle and the moves queued (default on)"},
         {"schedule", default_schedule, "environment arm: HYPER_SCHEDULE=1 arms the transfer scheduler read once at load (HYPER_SCHEDULE_BW, HYPER_SCHEDULE_LAYER_MS and HYPER_SCHEDULE_SAFETY tune it); unset, empty and every other word keep it off (default off)"},
         {"graph-split", default_graph_split, "environment arm: HYPER_QWEN4_GRAPH_SPLIT=1 splits a mixed layer's card capture in two around the host seam (pre ends at moe_sum(), post is moe_add()); every refusal and the unset arm keep today's single launch (default off)"},
-        {"verify-device-hits", default_verify_device_hits, "environment arm: HYPER_QWEN4_VERIFY_DEVICE_HITS=1 asks for a resident expert group's hit plan to be built on the card (Strata device_plan_/device_hits_, 64-byte skip word); the grouped-slot launches still read the host's array, so the plan stays on the host (default off)"},
+        {"verify-device-hits", default_verify_device_hits, "environment arm: HYPER_QWEN4_VERIFY_DEVICE_HITS=1 asks for a resident expert group's hit plan to be built on the card (device_plan_/device_hits_, 64-byte skip word); the grouped-slot launches still read the host's array, so the plan stays on the host (default off)"},
         {"cpu-down", default_cpu_down, "environment arm: HYPER_QWEN4_CPU_DOWN=0 keeps ggml-cpu's vec_dot for the down projection (default off)"},
         {"cpu-q4k8", default_cpu_q4k8, "environment arm: HYPER_QWEN4_CPU_Q4K8=1 runs the 8-row Q4_K host expert kernel at the gate/up dot (default off)"},
         {"cpu-q5k", default_cpu_q5k, "environment arm: HYPER_QWEN4_CPU_Q5K_AVX2=0 keeps ggml vec_dot at the down dot; unset runs the 8-row Q5_K kernel (default on, the file's down is Q5_K)"},
@@ -692,12 +692,12 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"hc-two-launch", default_hc_two_launch, "environment arm: HYPER_QWEN4_HC_TWO_LAUNCH moves the grouped RMSNorm inside the down launch, inside the fused read; =0 keeps the three-launch read (default on)"},
         {"hc-rpw1", default_hc_rpw1, "environment arm: HYPER_QWEN4_HC_RPW1 makes a down block serve four rows instead of eight in a decode window; =0 keeps eight (default on)"},
         {"hc-merge-inject", default_hc_merge_inject, "environment arm: HYPER_QWEN4_HC_MERGE_INJECT writes the hyper-connection branch with b = 2*sigmoid(raw/4) formed from the read's raw gate rows, one launch with the next norm and its image; =0 keeps the stored b and hc_combine_norm_q8 (default on)"},
-        {"gr-fast", default_gr_fast, "environment arm: HYPER_QWEN4_GR_FAST runs the MoE routed sum and the hyper-connection tail write a float4 a channel (Strata GR_FAST 1103ead); =0 keeps today's scalar kernels (default on)"},
+        {"gr-fast", default_gr_fast, "environment arm: HYPER_QWEN4_GR_FAST runs the MoE routed sum and the hyper-connection tail write a float4 a channel (GR_FAST); =0 keeps today's scalar kernels (default on)"},
         {"multi-block-argmax", default_multi_block_argmax, "environment arm: HYPER_MULTI_BLOCK_ARGMAX=0 keeps the one-block greedy pick on the argmax_rows lanes (default on)"},
         {"gdn-ab-unroll", default_gdn_ab_unroll, "environment arm: HYPER_QWEN4_GDN_AB_UNROLL runs the adapted SMALL_UNR bit1 jj<8 @2048 unroll in the GDN a/b loop, arithmetic unchanged; =0 keeps today's runtime loop (default on)"},
         {"slots-warp", default_slots_warp, "environment arm: HYPER_SLOTS_WARP=0 restores ROWS=1 single kernel; =1 ROWS=2 wide occupancy (default on, fixes 1-row-per-block 87 GB/s)"},
-        {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT runs a decode expert group in one Strata-style persistent launch; =0 keeps the slots sequence (default on)"},
-        {"expert-fetch", default_expert_fetch, "environment arm: HYPER_QWEN4_EXPERT_FETCH admits CPU-served experts to VRAM on the ordinary rules (Strata ADAPT_FETCH); =0 refuses cheap-to-serve experts (default on)"},
+        {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT runs a decode expert group in one persistent launch; =0 keeps the slots sequence (default on)"},
+        {"expert-fetch", default_expert_fetch, "environment arm: HYPER_QWEN4_EXPERT_FETCH admits CPU-served experts to VRAM on the ordinary rules; =0 refuses cheap-to-serve experts (default on)"},
         {"auto-expert-profile", default_auto_expert_profile, "environment arm: HYPER_QWEN4_AUTO_EXPERT_PROFILE=0 keeps the cold start; unset or any other word auto-loads the bundled profiles/qwen4exp-40x256.prof (executable directory first, then the working directory) into the expert cache order when no --expert-profile is given and the shape is 40 or 41 layers with 256 experts (default on)"},
         {"autotune-experts", default_autotune_experts, "environment arm: HYPER_AUTOTUNE_EXPERTS=0 keeps the fixed expert sizing; unset lets the load move the whole context's KV to the host when the live sizing policy says the context cannot fit beside the dense floor (default on)"},
         {"gemv-group", default_gemv_group, "environment arm: HYPER_QWEN4_GEMV_GROUP=1 keeps per=1; =32 groups a whole verify window's cached experts per GEMV launch (default 32=kSlots when wide, 8 otherwise)"},

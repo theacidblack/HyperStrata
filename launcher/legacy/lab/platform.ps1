@@ -305,7 +305,7 @@ function Test-LabNativeDialog { return (Test-LabWindows) }
 # dropped it.  EngineCuda is the first toolkit the engine table allows, and it
 # is set only where the lab's build rule (CUDA 13.0 and newer) is later than the
 # engine's own window; the arch picker shows the drift and the build rule stays.
-# The numbers behind each row are in RAW/audit/gpu-hw-2026-11-30/.
+# The numbers behind each row are in the gpu-hw audit notes.
 $script:GpuLaneTable = @(
     @{ Cc = "60"; Family = "Pascal (GP100)"; Cuda = "12.9"
        Note = "GP100 has no DP4A and no mma.sync: attention and the int8 cache run the portable fallback, and half arithmetic is the only fast unit here" }

@@ -1,6 +1,6 @@
 """tests/core/qwen4_gr_fast_test.py - the GR_FAST arm: float4 routed sum and hyper-connection tail write.
 
-Strata's commit 1103ead (STRATA_POLY_GR_FAST, on for SM < 64) carries three pieces: the float4 MoE
+The reference GR_FAST arm (armed for SM < 64) carries three pieces: the float4 MoE
 combine (shared gate + routed sum + the GR tail write r = r + b*h in one 128-bit pass, 0-ULP), the
 Q4_K/Q5_K GR down specialisations over 144/176-byte blocks, and fence-free GR (PDL).  This engine
 ports the first, as HYPER_QWEN4_GR_FAST (on unless =0, default ON), in the two launches its layout already

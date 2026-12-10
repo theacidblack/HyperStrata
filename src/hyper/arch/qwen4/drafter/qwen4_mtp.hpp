@@ -122,15 +122,15 @@ constexpr float kMtpDraftTopP = 0.95f;    ///< --mtp-top-p default: the nucleus 
 constexpr float kMtpDraftTemp = 0.7f;     ///< --mtp-temperature default: under 1 sharpens a guess
 constexpr int kMtpDraftMaxDepth = 3;      ///< --mtp-max-depth default and hard ceiling: 4 is never proposed
 
-// b75c4e75b2 (Niko1221/Strata, 2026-12-06): that engine defaults --draft-conf to 0.35 on the Ampere consumer lane
+// The reference engine defaults --draft-conf to 0.35 on the Ampere consumer lane
 // (sm_86).  This engine's draft-confidence knob is --mtp-min-p, and its unit differs: it is a share of the draft's
 // own top token, not the product of a selector's probabilities over a window.  The compiled constant is OFF, so
 // every run keeps kMtpDraftMinP; set it to true to try the sm_86 value on lane 86 only.  The reader is
 // runtime/cli/{defaults.hpp,main.cpp}, and mtp_min_p_default_for_lane() is the one rule both use.
 inline constexpr bool kMtpSm86DraftConfDefault = false;
-inline constexpr float kMtpDraftConfSm86 = 0.35f;   ///< the b75c4e75b2 value, used only when the constant above is true
+inline constexpr float kMtpDraftConfSm86 = 0.35f;   ///< the reference value, used only when the constant above is true
 
-// DFlash2 (TODO.md R2, slice 1): Strata's opt-in GGUF drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 81 tensors,
+// DFlash2 (TODO.md R2, slice 1): the reference's opt-in GGUF drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 81 tensors,
 // pack 405.4 MB q4_0 / 222.7 MB q4_0+selector; upstream GGUF default --spec 6 --draft-conf 0.35, sm_75+).
 // Its tap is block-input (post-HC-mix, pre-attention), not this unit's mtp_h_ pre-final-mixer residual.
 // Slice 1 carried the arm and the session seam only; slice 2c adds the tap capture below (loader in

@@ -165,7 +165,7 @@ decode steps.
   runs owe the proof that it costs nothing. Zero t/s expected, because it changes no
   arithmetic. Purpose: prove dense Q8_0 prefill already takes the mmq-tc int8 path, so the
   win is not a new kernel (R14 census,
-  `RAW/ref/qwen4-upstream-2026-12-10/w8a8-prefill-vs-ours.md`). Build and A/B are PENDING.
+  `qwen4-upstream/w8a8-prefill-vs-ours.md`). Build and A/B are PENDING.
 - `HYPER_QWEN4_ROWS_PATH=1` prints one `ROWSPATH` line a down dispatch of a prompt's routed rows - the site
   (a cached class run or a staged round), the launch's matrices, the rows its activation covers, its widest
   expert and the path taken (mmq today) - capped at 64 lines a process. Both down `mmq_->mul` sites are
@@ -173,7 +173,7 @@ decode steps.
   instrument, and an instrument is not free: two same-binary runs owe the proof that it costs nothing.
   Zero t/s expected, because it changes no arithmetic. Purpose: give the fused-down slice (F2) a number
   before its A/B, since the prefill profile's one `experts` bucket mixes routing, staging, gate/up and down
-  (`RAW/ref/qwen4-upstream-2026-12-10/fused-down-f2-design.md` section 4). Build and A/B are PENDING.
+  (`qwen4-upstream/fused-down-f2-design.md` section 4). Build and A/B are PENDING.
 - `HYPER_QWEN4_PROMPT_EVENT_SYNC` (`runtime/prompt_event_sync.hpp`) is on by default (2026-12-10): it
   takes three of `runtime/engine/prompt.cpp`'s 17 stream drains to events: the staging stream's last copy
   and the rows stream's copies are recorded and waited on `st_`, so the drain the free path already takes
@@ -377,12 +377,12 @@ already names one: the vision row in `vision/vision_registry.hpp` accepts
 
 ## 12. Compatibility
 
-Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exist:
-60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121 (`docs/os/MATRIX.md:12-27`).
+Windows and Linux are both supported (`docs/GPU_LANES.md`). Twelve GPU lanes exist:
+60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121 (`docs/GPU_LANES.md`).
 
 - A lane is upgraded only by a run record on that card and that OS. Compile-only and
-  PENDING stay PENDING (`docs/os/MATRIX.md:29-38`). Lane 86 Windows is the owner rig.
-- Linux aarch64 (121) and macOS are REFUSED today (`docs/os/MATRIX.md:38-39`).
+  PENDING stay PENDING (`docs/GPU_LANES.md`). Lane 86 Windows is the owner rig.
+- Linux aarch64 (121) and macOS are REFUSED today (`docs/GPU_LANES.md`).
 - CPU fallback is a first-class path, not a crash: expert misses run on the host
   (`experts/cpu_experts.cpp`), and a dense type with no GPU row is requantized to
   BF16 and read by the host gemv (`TODO.md` W9; `runtime/engine.cpp`, the host gemv
@@ -426,7 +426,7 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   per-request line (`AGENTS.md:90`). Never quote another arch's number.
 - One variable per run, same binary, same prompt, same config. A claim needs a
   same-binary A/B with median, p10 and p90 (`AGENTS.md:91-95`).
-- Prompt: `livetesting/prompts/archive/PROMPTS-2026-10-18-rts-v1.md`. Config: a lab
+- Prompt: `the rts-v1 prompt set`. Config: a lab
   config from `hyper-lab/run/`. Set `HYPER_SPEC_FIXED=1` and
   `HYPER_FREEZE_EXPERTS=1` for any identity or A/B run (`AGENTS.md:96`).
 - Numbers live in `BENCH.md`. Everything unmeasured is PENDING. Current recorded

@@ -1,6 +1,6 @@
 """tests/core/qwen4_device_hits_test.py - the verify-device-hits arm: a resident group's plan on the card.
 
-Strata plans a layer whose routed experts are all resident on the device (verify.cpp:1559-1574, device_plan_;
+The reference plans a layer whose routed experts are all resident on the device (verify.cpp:1559-1574, device_plan_;
 its partial-residency twin is device_hits_, gated on --pcie-frac 0).  Both are refused with set_always_publish(),
 and both need two tables: verify.cpp:1587's 64-byte skip word and :1588-1591's per-slot offset table, copied
 once.  This engine reaches the same shape through its whole/mixed card lanes (moe.cpp card_moe()), so the arm

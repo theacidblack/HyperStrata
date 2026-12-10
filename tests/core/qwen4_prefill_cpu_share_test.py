@@ -5,7 +5,7 @@ answer, so the arm is a ceiling on that one pool (runtime/engine/experts/prefill
 second pool.  Unset is 32, "=0" is the control arm (today's auto count), and the count is clamped to the
 machine's logical processors and to what the pool would size by itself.
 
-This is NOT Strata's PREFILL_CPU_SHARE_NT.  That knob is an expert width (at most N tokens of a chunk
+This is NOT the per-expert token width.  That knob is an expert width (at most N tokens of a chunk
 routed to one expert, with a chunk limit MAX), and its sm_89 pair 32/6144 measured -26% 3K follow-up TTFT
 on an RTX 4090.  The width rule lives in runtime/engine/experts/prefill_share_width.hpp and is pinned by
 tests/core/qwen4_prefill_share_width_test.py; the -26% is not a thread claim.
@@ -32,8 +32,8 @@ def main() -> int:
     defaults = (SRC / "runtime/cli/defaults.hpp").read_text(encoding="utf-8")
     main_cpp = (SRC / "runtime/cli/main.cpp").read_text(encoding="utf-8")
 
-    # --- the rule: Strata's 32, the control arm, and the clamp to the one pool.
-    s.has(arm, "inline constexpr int kDefault = 32;", "the ported default is Strata's 32")
+    # --- the rule: the reference 32, the control arm, and the clamp to the one pool.
+    s.has(arm, "inline constexpr int kDefault = 32;", "the ported default is the reference 32")
     s.has(arm, '"HYPER_QWEN4_PREFILL_CPU_SHARE"', "the arm has its name")
     s.has(arm, "if (value == nullptr || value[0] == '\\0') return kDefault;",
           "unset or empty keeps 32, never the auto count")

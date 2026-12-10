@@ -480,6 +480,58 @@ def test_configure_runs_even_when_the_cache_exists(tmp_path: Path) -> None:
     assert build.configure_needed(paths, current) is True
 
 
+def _write_stamp(folder: Path, stamp: str) -> None:
+    generated = folder / "generated"
+    generated.mkdir(parents=True, exist_ok=True)
+    (generated / "hyper_build_stamp.hpp").write_text(
+        f'#define HYPER_BUILD_ID "{stamp}"\n', encoding="utf-8"
+    )
+
+
+def _stamp_plan(tmp_path: Path):
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    folder = tmp_path / current.build_dir
+    folder.mkdir(parents=True)
+    return paths, current, folder
+
+
+def test_configure_skips_when_the_stamp_names_head_and_today(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Fast path: stamp == HEAD + today means configure would change nothing."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+    paths, current, folder = _stamp_plan(tmp_path)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    _write_stamp(folder, f"{today}+abc123456")
+    assert build.configure_needed(paths, current) is False
+
+
+def test_configure_runs_when_the_stamp_names_another_commit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A stale-commit stamp configures: the b32b66343 bug stays impossible."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+    paths, current, folder = _stamp_plan(tmp_path)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    _write_stamp(folder, f"{today}+7494a0f16")
+    assert build.configure_needed(paths, current) is True
+
+
+def test_configure_runs_when_the_stamp_is_from_another_day(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+    paths, current, folder = _stamp_plan(tmp_path)
+    _write_stamp(folder, "2026-01-01+abc123456")
+    assert build.configure_needed(paths, current) is True
+
+
 def test_clean_then_build_only_when_asked(tmp_path: Path) -> None:
     async def check() -> None:
         paths = make_paths(tmp_path)

@@ -24,12 +24,14 @@ the present engine is backed up, the new one is copied over
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -109,18 +111,52 @@ def build_folder(lab, current: plan.Plan) -> Path:
     return Path(lab.dev_root) / folder
 
 
-def configure_needed(lab, current: plan.Plan) -> bool:
-    """Always True: every engine build press configures first (2026-12-10).
+def _head_sha(dev_root) -> str:
+    """The commit the next binary would name, or '' when git cannot say."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short=9", "HEAD"],
+            cwd=str(dev_root), capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
 
-    The build stamp (commit + UTC time) and the binary name ``hyper_<commit>``
-    are read at configure time in CMakeLists.txt.  A build-only press on an
-    already-configured folder would compile the new sources but keep the old
-    stamp and name whenever no CMake file changed, silently breaking the
-    speed safe guard (every result recoverable by commit).  Configure costs
-    seconds against minutes of compile, so it runs on every press; the build
-    itself stays incremental.
+
+def _stamp_current(lab, current: plan.Plan) -> bool:
+    """True when the folder's stamp header already names HEAD and today (UTC).
+
+    The stamp is date+commit (d6a930a9a), so this is exact: a match proves a
+    configure now would rewrite the header byte-for-byte, i.e. change nothing.
+    A dirty tree is still safe: CMake reconfigures itself inside ``--build``
+    when a CMake file changed, and the stamp it writes is the same string.
     """
-    return True
+    header = build_folder(lab, current) / "generated" / "hyper_build_stamp.hpp"
+    try:
+        text = header.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    match = re.search(r'HYPER_BUILD_ID "([^"]+)"', text)
+    sha = _head_sha(lab.dev_root)
+    if not match or not sha:
+        return False
+    stamp_date, _, stamp_sha = match.group(1).partition("+")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return stamp_date == today and stamp_sha == sha
+
+
+def configure_needed(lab, current: plan.Plan) -> bool:
+    """Configure unless the stamp proves this press would change nothing.
+
+    The build stamp and the binary name ``hyper_<commit>`` are read at
+    configure time in CMakeLists.txt, so a build-only press after a commit
+    would compile new sources under the old name (the b32b66343 bug).  The
+    safe fast path (2026-12-10): skip configure only when the stamp header
+    already names HEAD and today's date — then configure is a no-op rewrite
+    and the build-only press takes seconds, as it used to.  Anything else
+    (no stamp, old commit, old date, no git) configures.
+    """
+    return not _stamp_current(lab, current)
 
 
 def folder_report(lab, current: plan.Plan) -> FolderReport:
@@ -994,6 +1030,11 @@ def _run_build(
                 return BuildOutcome(
                     False, "Configure", code, env_lines=env_result.lines
                 )
+        else:
+            log(
+                f"[skip] configure engine ({label}): stamp already names "
+                "HEAD and today; configure would rewrite it unchanged."
+            )
         log(f"[stage] build engine ({label})")
         code = runner.run(part.build, log, cwd=root, env=env_result.env)
         if _stopped(runner):

@@ -181,6 +181,83 @@ namespace {
 // the CPU's (moe()).  Bounded by the lane's buffers and by one add_scaled()'s rows.
 constexpr int kSplitRows = 8;
 
+// Owner order 2026-12-11: the CPU is the compensation lane, not a second compute lane.  At most this share of a
+// token's routed expert touches may be computed on the host; the rest of the misses are left to the copy-first
+// queue (their miss was already recorded for the follower at its miss site, moe.cpp's promo_e) and, when no copy
+// arrives this call, to the weight-ranked tail-skip rule the layer already runs.  A routed touch is one token times
+// one of its n_used picks, so a decode token has 40 layers x 8 = 320 touches and lands about 16 of them here.
+// It is policy, not a tuning arm: no environment variable, no =0.  The share is deliberately well under a layer's
+// GPU time so a host product can never become the token's critical path (the join is moe_add()'s cpu_experts_join).
+constexpr double kCpuCompShare = 0.05;
+
+// The quota's carry: `frac` is the sub-one credit that crosses layers so 5% accumulates instead of rounding to zero
+// every layer, and `last_il` spots a new forward when the layer index goes back to 0.  Thread-local because an
+// engine's layers run on one thread (the same rule the pipe sums above follow).
+struct CpuCompCredit {
+    double frac = 0.0;   ///< whole CPU assignments already spent; the fraction rides to the next layer
+    int last_il = -1;    ///< the layer of the last moe() call, to reset at a forward's first layer
+};
+static thread_local CpuCompCredit g_cpu_comp;
+
+// This call's whole CPU assignments: the 5% credit plus the sub-one fraction the last layer did not spend.  A
+// forward's layers ascend, so a first layer, il == 0, or an il that went backwards starts a new forward.  Only
+// the fraction (< 1) crosses a layer, so a late layer cannot bank a burst and the host can never spike above the
+// share on one token.
+int cpu_comp_budget(int il, int n, int n_used) {
+    if (g_cpu_comp.last_il < 0 || il == 0 || il < g_cpu_comp.last_il) g_cpu_comp.frac = 0.0;
+    g_cpu_comp.last_il = il;
+    const double credit = g_cpu_comp.frac + kCpuCompShare * (double) n * (double) n_used;
+    const int whole = credit > 0.0 ? (int) credit : 0;   // floor: a partial credit never rounds up
+    g_cpu_comp.frac = credit - (double) whole;
+    return whole;
+}
+
+// Keep the highest-weighted `quota` entries of a CPU set and return the new count; the rest are the lowest and the
+// caller counts them as tail drops.  The order kept is the order the set already had, so a revert-and-control run
+// that keeps everything sees the same order.  `quota` is spent by the number actually assigned.
+int cpu_comp_cap(CpuExpert* host, int n_host, int& quota) {
+    const int allowed = std::min(n_host, quota);
+    quota -= allowed;
+    if (allowed >= n_host) return n_host;
+    bool keep[kCpuRows * kMaxUsed] = {};
+    for (int q = 0; q < allowed; ++q) {
+        int best = -1;
+        for (int i = 0; i < n_host; ++i) {
+            if (keep[i]) continue;
+            if (best < 0 || host[i].weight > host[best].weight) best = i;
+        }
+        if (best < 0) break;
+        keep[best] = true;
+    }
+    int kept = 0;
+    for (int i = 0; i < n_host; ++i)
+        if (keep[i]) host[kept++] = host[i];
+    return kept;
+}
+
+// The mixed card lane's CPU set is its miss list, in the router's own order; keep the highest weighted `quota` of
+// it and let the caller count the rest as tail drops.  Bounded by the lane's own rr = rows * picks (card_rows(),
+// never above kCpuRows * kMaxUsed).
+int cpu_comp_cap_miss(qwen4::MixedMiss* miss, int n_miss, int& quota) {
+    const int allowed = std::min(n_miss, quota);
+    quota -= allowed;
+    if (allowed >= n_miss) return n_miss;
+    bool keep[kCpuRows * kMaxUsed] = {};
+    for (int q = 0; q < allowed; ++q) {
+        int best = -1;
+        for (int i = 0; i < n_miss; ++i) {
+            if (keep[i]) continue;
+            if (best < 0 || miss[i].w > miss[best].w) best = i;
+        }
+        if (best < 0) break;
+        keep[best] = true;
+    }
+    int kept = 0;
+    for (int i = 0; i < n_miss; ++i)
+        if (keep[i]) miss[kept++] = miss[i];
+    return kept;
+}
+
 // HYPER_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
 // request.  It is a diagnostic only: unset, none of it runs (the flag is read once at start-up).
 bool moe_time_on() {
@@ -802,6 +879,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     int promo_e[kCpuRows * kMaxUsed];
     int n_promo = 0;
     if (miss_promote) promo_used.assign((size_t) n_expert_, 0);
+    // Owner order 2026-12-11: this call's CPU-compensation quota, in whole expert assignments.  The helper drips
+    // 5% of a layer's routed touches in and carries only the sub-one fraction to the next layer.
+    int cpu_quota = cpu_comp_budget(il, n, n_used_);
     for (int at = 0; at < n; at += kCpuRows) {
         const int m = std::min(kCpuRows, n - at);
         struct Cached {
@@ -1012,6 +1092,20 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             int kept = 0;
             for (int i = 0; i < n_host; ++i)
                 if (!taken[i]) host[kept++] = host[i];
+            n_host = kept;
+        }
+        // Owner order 2026-12-11: cap the CPU compensation.  The split lane has already moved its experts to the
+        // card, so host[] is now the CPU set and only this call's quota may run there.  The kept entries are the
+        // router's highest weighted, so the dropped ones are the lowest - the weight-ranked rule tail_skip already
+        // runs.  A dropped miss is not lost: it was recorded for the follower at its miss site (promo_e), so the
+        // copy that makes it a GPU hit on its next touch is already asked; the drop only refuses to also pay for its
+        // bytes on the host this call.  That is copy-first escalation, never an unbounded CPU queue.
+        // The bound rides the tail rule, it does not replace it: an exact run (--tail-skip 0, no skip-weight) drops
+        // nothing by contract, so the quota stands down there and the CPU computes every miss as it always did.
+        const bool tail_drops = opt_.tail_skip > 0 || opt_.tail_skip_auto || opt_.skip_weight > 0.f;
+        if (!block_pass_ && n_host > 0 && tail_drops) {
+            const int kept = cpu_comp_cap(host, n_host, cpu_quota);
+            stats_.tail_experts += n_host - kept;   // the named tail counter: a quota drop is a tail drop
             n_host = kept;
         }
         stats_.gpu_experts += n_cached + n_split;
@@ -2072,6 +2166,16 @@ int Engine::moe_card_seam(Layer& L, int il, int n) {
         n_miss = kept;
         stats_.tail_experts += n_drop;
     }
+    // Owner order 2026-12-11: this lane's CPU set is its miss list, so it is capped on the same 5% credit moe()
+    // uses.  The highest weighted misses stay on the host; the rest are tail drops, and their copy is still
+    // queued by the cache's own admission - the join here is the same moe_add() the host path uses.
+    int cpu_quota = cpu_comp_budget(il, n, n_used_);
+    const bool tail_drops = opt_.tail_skip > 0 || opt_.tail_skip_auto || opt_.skip_weight > 0.f;
+    if (tail_drops && n_miss > 0) {
+        const int kept = cpu_comp_cap_miss(miss, n_miss, cpu_quota);
+        stats_.tail_experts += n_miss - kept;
+        n_miss = kept;
+    }
     if (n_miss > 0) {
         // The list as the host reads it: the count in the first word, then a miss's id, weight and token.
         qwen4::mixed_write_list(g_mixed.h_list, miss, n_miss);
@@ -2394,6 +2498,16 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
                 if (!drop[(size_t) miss[i].row * n_used_ + (size_t) miss[i].place]) miss[kept++] = miss[i];
             n_miss = kept;
             stats_.tail_experts += n_drop;
+        }
+        // Owner order 2026-12-11: this lane's CPU set is its miss list, so it is capped on the same 5% credit
+        // moe() uses.  The highest weighted misses stay on the host; the rest are tail drops, and their copy is
+        // still queued by the cache's own admission - the join here is the same moe_add() the host path uses.
+        int cpu_quota = cpu_comp_budget(il, n, n_used_);
+        const bool tail_drops = opt_.tail_skip > 0 || opt_.tail_skip_auto || opt_.skip_weight > 0.f;
+        if (tail_drops && n_miss > 0) {
+            const int kept = cpu_comp_cap_miss(miss, n_miss, cpu_quota);
+            stats_.tail_experts += n_miss - kept;
+            n_miss = kept;
         }
         if (n_miss > 0) {
             // The list as the host reads it: the count in the first word, then a miss's id, weight and token.

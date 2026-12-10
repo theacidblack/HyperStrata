@@ -161,10 +161,14 @@ def remove_folder(lab, current: plan.Plan) -> tuple[bool, str]:
 # The environment
 # --------------------------------------------------------------------------
 def _append_path(current: str, folder: str) -> str:
+    if not folder:
+        return current  # an empty PATH entry would mean the current folder
     return f"{current}{os.pathsep}{folder}" if current else folder
 
 
 def _prepend_path(current: str, folder: str) -> str:
+    if not folder:
+        return current  # an empty PATH entry would mean the current folder
     return f"{folder}{os.pathsep}{current}" if current else folder
 
 
@@ -231,10 +235,6 @@ def environment(
         env.pop("CL", None)
         lines.append("[env] CL cleared so a stale value cannot break cl.exe.")
 
-    if venv_scripts and Path(venv_scripts).is_dir():
-        env["PATH"] = _append_path(env.get("PATH", ""), venv_scripts)
-        lines.append(f"[env] lab tools added to PATH: {venv_scripts}")
-
     os_name = plan._host_os(host)
     if os_name != "windows":
         lines.append("[env] no vcvars on this system; the environment passes through.")
@@ -285,6 +285,7 @@ def environment(
     # installed still wins.
     if venv_scripts and Path(venv_scripts).is_dir():
         env["PATH"] = _append_path(env.get("PATH", ""), venv_scripts)
+        lines.append(f"[env] lab tools added to PATH: {venv_scripts}")
 
     # MSBuild's reused nodes outlive the build and hold the log pipe open, so
     # the Build screen waited minutes after the compiler was done.  One build
@@ -803,8 +804,13 @@ def _vision_fresh(root: Path, folder: Path) -> bool:
     CMake file under tools/vision is up to date; anything newer, or a missing binary, runs
     the stage exactly as before.
     """
-    binary = folder / "bin" / "Release" / "strata-vision.exe"
-    if not binary.exists():
+    binary = None
+    for part in (("bin", "Release"), ("Release",), ("bin",), ()):
+        candidate = folder.joinpath(*part, platform.vision_name())
+        if candidate.is_file():
+            binary = candidate
+            break
+    if binary is None:
         return False
     stamp = binary.stat().st_mtime
     base = root / "tools" / "vision"

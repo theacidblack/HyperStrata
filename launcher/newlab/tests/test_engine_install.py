@@ -486,7 +486,7 @@ def test_migrate_copies_skips_and_never_deletes(tmp_path: Path) -> None:
     assert not (lab.lab_home / "presets.json").exists()
 
     ok, message = apply_migration(current, confirm=True)
-    assert ok and "copied" in message
+    assert ok and "imported" in message
     assert (lab.lab_home / "settings.json").is_file()
     assert (lab.lab_home / "packs" / "qwen" / "tokenizer" / "vocab.json").is_file()
     assert lab.runtime_models_file.read_text(encoding="utf-8") == "{\"models\": [\"newer\"]}"

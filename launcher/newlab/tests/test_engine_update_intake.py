@@ -104,7 +104,7 @@ def test_a_non_source_zip_shows_the_service_refusal(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "no CMakeLists.txt" in result.message
-    assert "project(hyper VERSION" in result.message
+    assert "launcher/" in result.message
     assert page.source_root is None
 
 

@@ -20,10 +20,12 @@ if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
 from hyperlab import catalog  # noqa: E402
+from hyperlab.actions import ActionResult  # noqa: E402
 from hyperlab.pages.settings.page import SettingsPage  # noqa: E402
 from hyperlab.pages.settings.report import KvRow  # noqa: E402
 from hyperlab.pages.settings.store import SettingsStore  # noqa: E402
 from hyperlab.services import cpu_topology as topo  # noqa: E402
+from hyperlab.services import lab_migrate, release_check  # noqa: E402
 from hyperlab.services import update  # noqa: E402
 from hyperlab.tokens import palette  # noqa: E402
 from hyperlab.tokens.theme import build_themes  # noqa: E402
@@ -111,7 +113,7 @@ def test_check_reports_newer_current_or_unavailable(lab: catalog.LabPaths) -> No
 
     page.check_update()
     assert page.last_message.startswith("new version 0.3.0")
-    assert "download and update" in page.last_message
+    assert "update engine" in page.last_message
     assert page._last_check.state == "newer"
     assert len(calls) == 1, "the check runs once per press"
 
@@ -192,8 +194,41 @@ def test_kept_engines_render_newest_first_and_use_moves_current(
     run(check())
 
 
+def test_the_update_dialog_opens_with_source_plus_rebuild_focused(lab: catalog.LabPaths) -> None:
+    from hyperlab.pages.settings.page import UpdateChoiceDialog
+
+    class Host(App):
+        def __init__(self) -> None:
+            super().__init__()
+            for theme in build_themes():
+                self.register_theme(theme)
+            self.theme = palette.DEFAULT_THEME
+
+    async def check() -> None:
+        app = Host()
+        async with app.run_test(size=(100, 30)) as pilot:
+            dialog = UpdateChoiceDialog(
+                "Update the engine",
+                "two ways",
+                cancel="Cancel",
+                choices=[
+                    ("source + rebuild (about 1-2 min)", "source"),
+                    ("source + ready engine (no build)", "bundle"),
+                    ("Cancel", None),
+                ],
+            )
+            app.push_screen(dialog)
+            await pilot.pause()
+            focused = dialog.focused
+            assert focused is not None
+            assert focused.id == "dialog-choice-0"
+
+    run(check())
+
+
 def test_a_dirty_clone_refuses_and_never_runs_a_git_pull(lab: catalog.LabPaths) -> None:
     calls: list[str] = []
+    builds: list[str] = []
 
     def runner(argv: list[str]) -> tuple[int, str, str]:
         joined = " ".join(argv)
@@ -210,13 +245,197 @@ def test_a_dirty_clone_refuses_and_never_runs_a_git_pull(lab: catalog.LabPaths) 
             return (0, "abc123\n", "")
         return (0, "", "")
 
-    page = make_page(lab, repo_runner=runner)
+    page = make_page(
+        lab, repo_runner=runner, build_action=lambda: builds.append("build")
+    )
     result = page.pull_repo()
 
     assert result.ok is False
     assert "uncommitted changes" in result.message
     assert "dirty" in result.message
     assert not any("pull" in call.split() for call in calls)
+    assert builds == [], "a refused pull must not start a build"
+
+
+def _clean_git():
+    def runner(argv: list[str]) -> tuple[int, str, str]:
+        joined = " ".join(argv)
+        if joined.endswith("--is-inside-work-tree"):
+            return (0, "true\n", "")
+        if "@{u}" in joined:
+            return (0, "priv/dev\n", "")
+        if "status" in argv:
+            return (0, "", "")
+        if "--abbrev-ref" in argv:
+            return (0, "dev\n", "")
+        if argv and argv[-1] == "HEAD":
+            return (0, "abc123\n", "")
+        if "rev-list" in argv:
+            return (0, "2\n", "")
+        if argv[-2:] == ["pull", "--ff-only"]:
+            return (0, "Fast-forward\n", "")
+        return (0, "", "")
+
+    return runner
+
+
+def test_a_clean_pull_chains_into_the_one_build_entry(lab: catalog.LabPaths) -> None:
+    builds: list[str] = []
+    page = make_page(
+        lab, repo_runner=_clean_git(), build_action=lambda: builds.append("build")
+    )
+
+    result = page.pull_repo()
+
+    assert result.ok is True, result.message
+    assert builds == ["build"], "a successful pull starts the build exactly once"
+    assert "rebuild is running" in result.message
+
+
+def test_the_update_choices_name_both_ways_and_default_to_source(
+    lab: catalog.LabPaths,
+) -> None:
+    page = make_page(lab)
+    labels = [label for label, _value in page.update_choices()]
+    assert "source + rebuild (about 1-2 min)" in labels
+    assert "source + ready engine (no build)" in labels
+
+    called: list[str] = []
+    page.pull_repo = lambda: called.append("source") or ActionResult(True, "pulled")
+    page.update_with_bundle = lambda: called.append("bundle")
+    page._record = lambda result: result
+
+    page._update_choice_answer("source")
+    page._update_choice_answer(None)
+
+    assert called == ["source"], "A never touches the bundle, cancel does nothing"
+
+
+def test_the_bundle_choice_refuses_a_release_for_another_family(
+    lab: catalog.LabPaths,
+) -> None:
+    from types import SimpleNamespace
+
+    builds: list[str] = []
+    page = make_page(
+        lab,
+        host_probe=lambda: SimpleNamespace(os="windows", gpu_cc="8.6"),
+        build_action=lambda: builds.append("build"),
+    )
+    page._record = lambda result: result
+    page.download_update = lambda: (_ for _ in ()).throw(
+        AssertionError("a mismatched bundle must not download")
+    )
+    page._last_check = release_check.CheckResult(
+        "newer",
+        release_check.Release(
+            "0.3.0", "cu12", "", "https://example.invalid/x.zip", "hyper-cu12.zip", ""
+        ),
+        "0.2.0",
+        "",
+    )
+
+    result = page.update_with_bundle()
+
+    assert not result.ok
+    assert "cu12" in result.message and "cuda13" in result.message
+    assert builds == [], "B never builds"
+
+
+def test_the_bundle_choice_downloads_the_matching_bundle_and_never_builds(
+    lab: catalog.LabPaths,
+) -> None:
+    from types import SimpleNamespace
+
+    builds: list[str] = []
+    page = make_page(
+        lab,
+        host_probe=lambda: SimpleNamespace(os="windows", gpu_cc="8.6"),
+        build_action=lambda: builds.append("build"),
+    )
+    page._record = lambda result: result
+    page.download_update = lambda: ActionResult(True, "downloading")
+    page._last_check = release_check.CheckResult(
+        "newer",
+        release_check.Release(
+            "0.3.0", "cu13", "", "https://example.invalid/x.zip", "hyper-cu13.zip", ""
+        ),
+        "0.2.0",
+        "",
+    )
+
+    result = page.update_with_bundle()
+
+    assert result.ok is True
+    assert page._pending_bundle.bundle == "cuda13"
+    assert builds == [], "B never builds"
+
+
+def test_migrate_imports_old_stores_and_never_an_engine(
+    lab: catalog.LabPaths, tmp_path: Path
+) -> None:
+    old = tmp_path / "old" / "hyper-lab"
+    old.mkdir(parents=True)
+    (old / "settings.json").write_text('{"mode": "old"}', encoding="utf-8")
+    (old / "models.json").write_text('[{"id": "m"}]', encoding="utf-8")
+    (old / "run").mkdir()
+    (old / "run" / "r.json").write_text("{}", encoding="utf-8")
+    old_build = old / "build"
+    old_build.mkdir()
+    (old_build / "hyper.exe").write_bytes(b"engine")
+
+    page = make_page(lab)
+    page._record = lambda result: result
+    page._push_later = lambda screen, callback: None
+    lab.settings_file.write_text('{"mode": "current"}', encoding="utf-8")
+
+    planned = page.migrate_old(str(tmp_path / "old"))
+    assert planned.ok
+    assert lab.settings_file.read_text(encoding="utf-8") == '{"mode": "current"}'
+
+    result = page.migrate_old(str(tmp_path / "old"), confirm=True)
+    assert result.ok, result.message
+    assert (lab.run_dir / "r.json").is_file()
+    assert not (lab.dev_root / "build" / "hyper.exe").exists(), "no engine binary is copied"
+
+
+def test_migrate_names_a_current_store_it_would_replace(
+    lab: catalog.LabPaths, tmp_path: Path
+) -> None:
+    import os
+
+    old = tmp_path / "old" / "hyper-lab"
+    old.mkdir(parents=True)
+    (old / "settings.json").write_text('{"mode": "old"}', encoding="utf-8")
+    lab.settings_file.write_text('{"mode": "current"}', encoding="utf-8")
+    os.utime(old / "settings.json", (2_000_000_000, 2_000_000_000))
+
+    page = make_page(lab)
+    page._record = lambda result: result
+    page._push_later = lambda screen, callback: None
+    planned = page.migrate_old(str(tmp_path / "old"))
+
+    text = lab_migrate.summary(planned.data)
+    assert "settings.json" in text
+    assert "replacing a current file" in text
+    assert lab.settings_file.read_text(encoding="utf-8") == '{"mode": "current"}', (
+        "nothing is replaced before the confirm"
+    )
+
+
+def test_migrate_says_nothing_to_migrate_and_lists_what_it_scanned(
+    lab: catalog.LabPaths, tmp_path: Path
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    page = make_page(lab)
+    page._record = lambda result: result
+
+    result = page.migrate_old(str(empty))
+
+    assert not result.ok
+    assert "nothing to migrate" in result.message
+    assert "settings.json" in result.message and "packs/" in result.message
 
 
 def test_mount_touches_no_network_and_runs_no_action(lab: catalog.LabPaths) -> None:

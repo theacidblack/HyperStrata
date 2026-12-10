@@ -23,11 +23,12 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
-from hyperlab import catalog, keymap, platform
+from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog
 from hyperlab.pages.base import LabPage
-from hyperlab.services import build_config, cpu_topology
+from hyperlab.services import build_config, bundle, cpu_topology, engines, zip_update
+from hyperlab.services import lab_migrate
 from hyperlab.services import release_check, repo_update, update
 from hyperlab.services.server import get_service
 from hyperlab.tokens import palette
@@ -69,6 +70,27 @@ def _engine_widget_id(entry_id: object) -> str:
     return safe or "engine"
 
 
+class UpdateChoiceDialog(Dialog):
+    """The two update ways, with the first (source + rebuild) focused on open.
+
+    ``Dialog`` marks its safe chip (Cancel) on mount.  Here A is the default
+    because it needs no signed bundle and works today; Enter with no move takes
+    it, and Cancel is still one arrow away.
+    """
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        # Dialog.focus() lands after this handler returns, so refocus on the
+        # next tick or the safe (Cancel) chip keeps the focus.
+        self.call_later(self._focus_first_choice)
+
+    def _focus_first_choice(self) -> None:
+        try:
+            self.query_one("#dialog-choice-0").focus()
+        except Exception:  # noqa: BLE001 - a dialog without chips keeps its safe one
+            pass
+
+
 class UpdateSection(Section):
     """UPDATE group: the check button, the kept engines and a repository pull.
 
@@ -99,17 +121,17 @@ class UpdateSection(Section):
         )
         yield KvRow(
             "download",
-            "download and update",
+            "update engine",
             value_id="settings-update-download",
             kind="action",
-            note="offered after a newer release, asks first, never installs",
+            note="asks first: source + rebuild (about 1-2 min), or source + ready engine (no build)",
         )
         yield KvRow(
             "pull rebuild",
             "pull and rebuild",
             value_id="settings-update-pull",
             kind="action",
-            note="fast-forwards this clone; refuses a dirty tree or no upstream",
+            note="source in place, then an incremental rebuild; refuses a dirty tree or no upstream",
         )
         yield Static("", id="settings-update-note", classes="note", markup=False)
 
@@ -201,6 +223,8 @@ class SettingsPage(LabPage):
         repo_runner=None,  # noqa: ANN001 - a fake for repo_update git calls
         engine_store=None,  # noqa: ANN001 - a real or fake EngineStore
         running_version=None,  # noqa: ANN001 - a callable in tests
+        build_action=None,  # noqa: ANN001 - the Build tab's own build entry
+        host_probe=None,  # noqa: ANN001 - a fake plan.detect_host in tests
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -212,6 +236,9 @@ class SettingsPage(LabPage):
         self.repo_runner = repo_runner
         self._engine_store = engine_store
         self._running_version = running_version
+        self.build_action = build_action
+        self.host_probe = host_probe
+        self._pending_bundle = None
         self._update_busy = False
         self._download_busy = False
         self._last_check = None
@@ -579,6 +606,9 @@ class SettingsPage(LabPage):
             return self.use_engine(entry_id)
         if row_id == "settings-reset-data":
             self.action_reset_lab()
+            return None
+        if row_id == "settings-migrate":
+            self.action_migrate()
             return None
         return None
 
@@ -1047,37 +1077,119 @@ class SettingsPage(LabPage):
         self._last_check = result
         message = str(result.message or "")
         if result.state == "newer":
-            message += "; press download and update to fetch it"
+            message += "; press update engine to choose source + rebuild or source + ready engine"
         return self._record(
             ActionResult(result.state != "unavailable", message, data=result)
         )
 
     def action_download_update(self) -> None:
-        """Ask, then fetch the newer release; nothing is built or installed."""
+        """Ask how to update: source + rebuild, or source + a ready engine."""
+        self._open_update_choice()
+
+    def update_choices(self) -> list[tuple[str, object]]:
+        """The two named ways plus Cancel, in the order the dialog shows them."""
+        return [
+            ("source + rebuild (about 1-2 min)", "source"),
+            ("source + ready engine (no build)", "bundle"),
+            ("Cancel", None),
+        ]
+
+    def _open_update_choice(self) -> None:
+        """The two named ways, with source + rebuild focused by default.
+
+        A is first and focused because it needs no signed bundle and works
+        today.  B is the release bundle this PC takes, installed without a
+        build.  Cancel changes nothing.
+        """
+        screen = UpdateChoiceDialog(
+            "Update the engine",
+            "source + rebuild (about 1-2 min): pull the source in place, keep "
+            "every preference, then an incremental build. "
+            "source + ready engine (no build): fetch the release bundle for "
+            "this PC and install its engine; nothing is compiled.",
+            cancel="Cancel",
+            choices=self.update_choices(),
+        )
+        self._push_later(screen, self._update_choice_answer)
+
+    def _update_choice_answer(self, choice) -> None:  # noqa: ANN001 - a choice value
+        if choice == "source":
+            self.pull_repo()
+            return
+        if choice == "bundle":
+            self.update_with_bundle()
+            return
+        self._record(ActionResult(True, "update cancelled; nothing was changed"))
+
+    def _host(self):
+        """This PC, from the injected probe or the real one."""
+        if self.host_probe is not None:
+            try:
+                return self.host_probe()
+            except Exception:  # noqa: BLE001 - a probe never stops an action
+                return plan.Host()
+        try:
+            return plan.detect_host()
+        except Exception:  # noqa: BLE001 - a probe never stops an action
+            return plan.Host()
+
+    def bundle_verdict(self):
+        """The bundle family this PC takes, from the same resolver as a build."""
+        host = self._host()
+        return bundle.verdict(host.gpu_cc, plan._host_os(host))
+
+    def update_with_bundle(self) -> ActionResult | None:
+        """Choice B: fetch this PC's release bundle, install its engine, no build."""
+        row = self.bundle_verdict()
+        if not row.ok:
+            return self._record(ActionResult(False, row.sentence))
         release = getattr(self._last_check, "release", None)
         if release is None or getattr(self._last_check, "state", "") != "newer":
-            self._announce(
+            return self._record(
                 ActionResult(
                     False,
-                    "press check for update first; there is no newer release to download",
+                    f"this PC takes the {row.bundle} bundle; press check for "
+                    "update first to fetch it",
                 )
             )
-            return
-        self._push_later(
-            Dialog(
-                f"Download {release.version}?",
-                "It fetches the release archive into the lab's updates folder. "
-                "It does not build, install or replace the running engine; the "
-                "build and install follow from the Build tab.",
-                confirm="Download",
-                cancel="Keep",
-            ),
-            self._download_answer,
-        )
+        expected = "cu" + row.family
+        if release.lane and release.lane != expected:
+            return self._record(
+                ActionResult(
+                    False,
+                    f"the release names {release.lane} but this PC takes the "
+                    f"{row.bundle} bundle; nothing was downloaded",
+                )
+            )
+        self._pending_bundle = row
+        return self.download_update()
 
-    def _download_answer(self, answer: bool | None) -> None:
-        if answer:
-            self.download_update()
+    def _install_bundle(self, archive: Path, row) -> ActionResult:  # noqa: ANN001
+        """Unpack the ready engine from the bundle and install it; never build."""
+        lab = self.store.paths()
+        plan_row = zip_update.inspect(archive)
+        if not plan_row.ok:
+            return self._record(ActionResult(False, plan_row.reason))
+        if plan_row.kind != "engine":
+            return self._record(
+                ActionResult(
+                    False,
+                    "the bundle holds source but no ready engine; use source + "
+                    "rebuild",
+                )
+            )
+        target, reason = zip_update.extract_engine(lab, archive, plan_row)
+        if target is None:
+            return self._record(ActionResult(False, reason))
+        ok, message, _backup = engines.install_engine(lab, target)
+        if ok:
+            host = self._host()
+            note = bundle.install_note(
+                host.gpu_cc, plan._host_os(host), target.name
+            )
+            if note:
+                message = f"{message}; {note}"
+        return self._record(ActionResult(ok, message))
 
     def download_update(self) -> ActionResult | None:
         release = getattr(self._last_check, "release", None)
@@ -1113,11 +1225,15 @@ class SettingsPage(LabPage):
         if isinstance(value, Exception):
             return self._record(ActionResult(False, str(value)))
         saved = Path(value)
+        pending = self._pending_bundle
+        self._pending_bundle = None
+        if pending is not None:
+            return self._install_bundle(saved, pending)
         return self._record(
             ActionResult(
                 True,
-                f"downloaded {saved.name} to {saved.parent}; open the Build tab "
-                "and press Enter to build the new engine",
+                f"downloaded {saved.name} to {saved.parent}; press update on the "
+                "Build tab to install or import it",
             )
         )
 
@@ -1164,13 +1280,37 @@ class SettingsPage(LabPage):
             return self._record(ActionResult(False, f"{summary}; {exc}"))
         except Exception as exc:  # noqa: BLE001 - one sentence, never a traceback
             return self._record(ActionResult(False, f"{summary}; the pull failed: {exc}"))
-        return self._record(
-            ActionResult(
-                True,
-                f"{summary}; {result.message()}; open the Build tab and press "
-                "Enter to build the new engine",
-            )
+        rebuilt = self.start_build()
+        tail = (
+            "the incremental rebuild is running on the Build tab"
+            if rebuilt
+            else "open the Build tab and press Enter to rebuild the engine"
         )
+        return self._record(
+            ActionResult(True, f"{summary}; {result.message()}; {tail}")
+        )
+
+    def build_action_hook(self):
+        """The Build tab's own build entry, so the lab has one build path."""
+        action = self.build_action
+        if action is None:
+            try:
+                page = self.app.query_one("#page-engine")
+            except Exception:  # noqa: BLE001 - no shell, no Build page
+                return None
+            action = getattr(page, "action_build", None)
+        return action if callable(action) else None
+
+    def start_build(self) -> bool:
+        """Chain a successful update into the one build path; True when it ran."""
+        action = self.build_action_hook()
+        if action is None:
+            return False
+        try:
+            action()
+        except Exception:  # noqa: BLE001 - a build that cannot start is reported
+            return False
+        return True
 
     # --- behaviour keys --------------------------------------------------
     def action_tick(self) -> ActionResult:
@@ -1414,6 +1554,55 @@ class SettingsPage(LabPage):
     def remove_hyperlab(self) -> ActionResult:
         ok, message = ops.remove_shim(self.shim_bin, self.path_value)
         return self._record(ActionResult(ok, message))
+
+    # --- migrate -------------------------------------------------------
+    def action_migrate(self) -> None:
+        """Ask for an old lab folder; the import names every current file it replaces."""
+        self._push_later(SourcePrompt(), self._migrate_answer)
+
+    def _migrate_answer(self, value: str | None) -> None:
+        if value:
+            self.migrate_old(value)
+
+    def migrate_old(self, path: str, confirm: bool = False) -> ActionResult:
+        """Import an older lab's stores into the current lab paths."""
+        lab = self.store.paths()
+        old = lab_migrate.find_old_lab(path)
+        if old is None:
+            return self._record(
+                ActionResult(
+                    False,
+                    f"nothing to migrate in {path}: no "
+                    f"{lab_migrate.scanned_names()} found",
+                )
+            )
+        plan = lab_migrate.plan_migration(old, lab)
+        if not plan["copy"] and not plan["skip"]:
+            return self._record(
+                ActionResult(
+                    False,
+                    f"nothing to migrate in {old}: no "
+                    f"{lab_migrate.scanned_names()} found",
+                )
+            )
+        if not confirm:
+            self._push_later(
+                Dialog(
+                    "Import an old lab?",
+                    lab_migrate.summary(plan),
+                    confirm="Import",
+                    cancel="Keep",
+                ),
+                lambda answer: self.migrate_old(path, confirm=True) if answer else None,
+            )
+            return ActionResult(
+                True,
+                f"ready to import from {old}; confirm the list",
+                data=plan,
+            )
+        ok, message = lab_migrate.apply_migration(plan, confirm=True)
+        self.reload()
+        return self._record(ActionResult(ok, message, data=plan))
 
     # --- reset ---------------------------------------------------------
     def reset_text(self) -> str:

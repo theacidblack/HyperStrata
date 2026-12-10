@@ -202,6 +202,8 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
         KeyRow("e", "e", "extra", "extra", kind="hidden", hint=False),
         KeyRow("f", "f", "folder", "folder", kind="hidden", hint=False),
         KeyRow("F", "F", "source", "source_build", kind="hidden", hint=False),
+        KeyRow("h", "h", "build from folder", "build_folder", kind="hidden", hint=False),
+        KeyRow("H", "H", "update from folder", "update_folder", kind="hidden", hint=False),
         KeyRow("v", "v", "pictures", "pictures", kind="hidden", hint=False),
         KeyRow("u", "u", "update", "update", kind="hidden", hint=False),
         KeyRow("l", "l", "versions", "versions", kind="hidden", hint=False),

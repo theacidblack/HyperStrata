@@ -528,9 +528,14 @@ def test_space_follows_the_cursor_and_never_touches_a_different_setting(
 def test_maintenance_rows_are_danger_rows_and_ask_first(lab: catalog.LabPaths) -> None:
     panel = MaintenancePanel()
     texts = panel.row_texts()
-    assert set(texts) == {"settings-lab-defaults", "settings-reset-data"}
-    for _row_id, (_value, note) in texts.items():
-        assert "asks first" in note
+    assert set(texts) == {
+        "settings-lab-defaults",
+        "settings-reset-data",
+        "settings-migrate",
+    }
+    for row_id in ("settings-lab-defaults", "settings-reset-data"):
+        assert "asks first" in texts[row_id][1]
+    assert "old folder" in texts["settings-migrate"][1]
 
     async def check() -> None:
         app = HyperLab(lab_paths=lab, splash=False, onboarding=False)

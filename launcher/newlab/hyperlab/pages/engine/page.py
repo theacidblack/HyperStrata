@@ -7,7 +7,8 @@ applied to the plan before the page builds it.
 
 Keys come from ``keymap.screen_keys("engine")``: B build, S start, o tuned,
 t target, p GPU picker, i CPU picker, c/C CUDA arch, k/K toolkit, g generator,
-j jobs, e extra, f folder, F source, v pictures (a note: they are always on),
+j jobs, e extra, f folder, F source, h build from a folder, H update the code
+from a folder, v pictures (a note: they are always on),
 u update, l versions, m migrate, r restart, Enter/space act on the row.
 """
 
@@ -30,7 +31,15 @@ from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog, KvRow
 from hyperlab.pages.base import LabPage
-from hyperlab.services import build, build_config, bundle, engines, linux_build, update_source
+from hyperlab.services import (
+    build,
+    build_config,
+    bundle,
+    engines,
+    linux_build,
+    update_source,
+    zip_update,
+)
 from hyperlab.tokens import palette
 from hyperlab.services.process import Runner
 from hyperlab.services.server import ServerService, get_service, port_is_open
@@ -1440,7 +1449,9 @@ class EnginePage(LabPage):
                 "Paste an engine file, a source folder or a .zip.",
                 hint=(
                     "Drag a path here (the terminal pastes the file's path) or "
-                    "type it. Enter accepts. Esc cancels."
+                    "type it. A code zip installs a ready engine at once, or "
+                    "replaces the source in place and rebuilds. Enter accepts. "
+                    "Esc cancels."
                 ),
             ),
             self._update_answer,
@@ -1575,6 +1586,13 @@ class EnginePage(LabPage):
             self._set_note(message)
             return ActionResult(False, _sentence(message))
         text = _clean_path(str(path))
+        candidate = Path(text).expanduser() if text else None
+        if (
+            candidate is not None
+            and candidate.is_file()
+            and candidate.suffix.lower() == ".zip"
+        ):
+            return self.import_update(candidate)
         info = update_source.inspect(text) if text else None
         if info is not None and info.usable:
             return self.intake_source(text)
@@ -1611,6 +1629,154 @@ class EnginePage(LabPage):
         except Exception:  # noqa: BLE001 - no screen in a headless call
             return ActionResult(False, "the install needs a confirm", data=target)
         return ActionResult(True, "the install needs a confirm", data=target)
+
+    def import_update(self, archive: str | Path) -> ActionResult:
+        """A code zip: a ready engine installs at once, source is replaced then built.
+
+        The shape is decided by :mod:`hyperlab.services.zip_update`: an engine
+        inside the zip goes through the existing install entry and nothing is
+        compiled; a source zip overwrites the code paths in place and then runs
+        the page's own build, so a configured folder takes the incremental path.
+        """
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
+        if self._server_alive():
+            message = "the engine is running; stop the server before an update"
+            self._set_note(message)
+            return ActionResult(False, _sentence(message))
+        plan_row = zip_update.inspect(archive)
+        if not plan_row.ok:
+            message = _sentence(plan_row.reason)
+            self._set_note(message)
+            return ActionResult(False, message)
+        lab = self._lab_paths()
+        if plan_row.kind == "engine":
+            target, reason = zip_update.extract_engine(lab, archive, plan_row)
+            if target is None:
+                message = _sentence(reason)
+                self._set_note(message)
+                return ActionResult(False, message)
+            self._set_note(f"the zip holds {plan_row.label}; installing it, no build.")
+            return self.install(target, confirm=True)
+        written, reason = zip_update.apply_source(lab, archive, plan_row)
+        return self._finish_source_update(written, reason)
+
+    def _finish_source_update(self, written: int, reason: str) -> ActionResult:
+        """After an in-place source update: refresh, then the one build path."""
+        if written <= 0:
+            message = _sentence(reason or "the update held no code files for this lab")
+            self._set_note(message)
+            return ActionResult(False, message)
+        # An in-place update builds this repository, never a folder picked by
+        # an earlier "build from folder" action.
+        self.source_root = None
+        self.reload()
+        built = self.build(confirm=True, background=True)
+        if not built.ok:
+            return built
+        return ActionResult(
+            True,
+            f"replaced {written} code file(s) in place; the incremental rebuild started",
+            data=built.data,
+        )
+
+    def action_build_folder(self) -> None:
+        self.ask_build_folder()
+
+    def ask_build_folder(self) -> None:
+        """h: pick a source folder and build it where it sits, out of tree."""
+        if self._refuse_engine_action():
+            return
+        self.app.push_screen(
+            AskScreen(
+                "Build from a folder",
+                "Paste a source folder anywhere: it is built in its own "
+                "build-hyper folder and the current code tree is untouched.",
+                hint="Enter accepts. Esc cancels.",
+            ),
+            self._build_folder_answer,
+        )
+
+    def _build_folder_answer(self, value: str | None) -> None:
+        if value:
+            self.build_from_folder(value)
+
+    def build_from_folder(self, path: str | Path) -> ActionResult:
+        """A folder update: a ready engine installs, source builds in its own tree."""
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
+        folder = Path(_clean_path(str(path))).expanduser()
+        plan_row = zip_update.inspect_folder(folder)
+        if not plan_row.ok:
+            message = _sentence(plan_row.reason)
+            self._set_note(message)
+            return ActionResult(False, message)
+        if plan_row.kind == "engine":
+            target, reason = zip_update.engine_in(folder, plan_row)
+            if target is None:
+                message = _sentence(reason)
+                self._set_note(message)
+                return ActionResult(False, message)
+            self._set_note(f"the folder holds {plan_row.label}; installing it, no build.")
+            return self.install(target, confirm=True)
+        applied = self.prepare_source_build(folder)
+        if not applied.ok:
+            return applied
+        built = self.build(confirm=True, background=True)
+        if not built.ok:
+            return built
+        return ActionResult(
+            True,
+            f"building from {folder} in {folder.name}/build-hyper; the present "
+            "engine is saved first",
+            data=built.data,
+        )
+
+    def action_update_folder(self) -> None:
+        self.ask_update_folder()
+
+    def ask_update_folder(self) -> None:
+        """H: replace the current code from a folder, then rebuild incrementally."""
+        if self._refuse_engine_action():
+            return
+        self.app.push_screen(
+            AskScreen(
+                "Update the code from a folder",
+                "Paste the folder holding the new code. The code directories "
+                "are replaced in place, preferences stay, and the engine rebuilds.",
+                hint="Enter accepts. Esc cancels.",
+            ),
+            self._update_folder_answer,
+        )
+
+    def _update_folder_answer(self, value: str | None) -> None:
+        if value:
+            self.update_from_folder(value)
+
+    def update_from_folder(self, path: str | Path) -> ActionResult:
+        """Replace this repository's code paths from a folder, then rebuild."""
+        refused = self._engine_refusal()
+        if refused is not None:
+            return refused
+        if self._server_alive():
+            message = "the engine is running; stop the server before an update"
+            self._set_note(message)
+            return ActionResult(False, _sentence(message))
+        folder = Path(_clean_path(str(path))).expanduser()
+        if not (
+            (folder / "CMakeLists.txt").is_file()
+            or (folder / "launcher").is_dir()
+        ):
+            message = _sentence(
+                f"{folder} is not a HyperStrata code update: it has no "
+                "CMakeLists.txt or launcher/ at its root"
+            )
+            self._set_note(message)
+            return ActionResult(False, message)
+        written, reason = zip_update.apply_source_folder(self._lab_paths(), folder)
+        return self._finish_source_update(written, reason)
 
     def _install_answer(self, answer: bool | None) -> None:
         if not answer:

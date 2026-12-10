@@ -1,7 +1,8 @@
-"""MAINTENANCE section: the two choices that change stored data.
+"""MAINTENANCE section: the choices that change or import stored data.
 
-Both ask first and both keep a dated copy under ``<lab home>/backup``.  They
-are not toggles and not values, so they carry the danger marker.
+Both resets ask first and keep a dated copy under ``<lab home>/backup``; the
+migrate row asks for an old folder first and names every current file it would
+replace.  None is a toggle or a value, so the resets carry the danger marker.
 """
 
 from __future__ import annotations
@@ -32,6 +33,12 @@ class MaintenancePanel(Section):
             value_id="settings-reset-data",
             kind="danger",
         )
+        yield KvRow(
+            "migrate old lab",
+            "-",
+            value_id="settings-migrate",
+            kind="action",
+        )
         yield Static("", id="settings-maintenance-note", classes="note", markup=False)
 
     def row_texts(self) -> dict[str, tuple[str, str]]:
@@ -46,6 +53,12 @@ class MaintenancePanel(Section):
                 "asks first - copies them to backup/reset-<stamp>, then clears them; "
                 "keeps model files, launchers, engine and settings",
             ),
+            "settings-migrate": (
+                "import an older lab's data",
+                "asks for the old folder - imports settings, models, presets, run "
+                "configs, packs and logs; names any current file it replaces; "
+                "never copies an engine",
+            ),
         }
 
     def section_note(self) -> str:
@@ -58,7 +71,8 @@ class MaintenancePanel(Section):
             except Exception:  # noqa: BLE001 - not mounted yet
                 continue
             if isinstance(row, KvRow):
-                row.set_kind("danger")
+                if row_id != "settings-migrate":
+                    row.set_kind("danger")
                 row.set_value(value, note)
         try:
             self.query_one("#settings-maintenance-note", Static).update(

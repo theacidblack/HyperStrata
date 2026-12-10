@@ -1,12 +1,38 @@
 # Install it on Windows, step by step
 
 This page is for a Windows PC that has never built a program and has never run a language model.
-You install five things, download one model file, and press keys in one window. The four check
-commands are optional; the lab probes the same tools. On Linux use
-[INSTALL-LINUX.md](INSTALL-LINUX.md); the screens and keys are the same.
+A prebuilt bundle asks for two things, the NVIDIA driver and Python; a source build asks for five.
+Either way you download one model file and press keys in one window. The four check commands are
+optional; the lab probes the same tools. On Linux use [INSTALL-LINUX.md](INSTALL-LINUX.md); the
+screens and keys are the same.
 
 The short path is [QUICKSTART.md](QUICKSTART.md). This page is the same path with every click
 named and every download linked.
+
+## Get and update HyperStrata
+
+This is the one path. Every other page points here instead of repeating it, and the Linux page runs
+the same steps with `apt` in place of `winget`.
+
+**Just run it, from a prebuilt bundle.** Download the bundle that matches your card (a source tree
+and a built engine together), unzip it into a folder you own, and double-click `hyper_lab.bat`.
+If Python is missing, either run `tools\install-prereqs.ps1` from an elevated PowerShell, or run
+`winget install Python.Python.3.12`. Then add your model folder on Models, and press `S` on the
+Build page (or `Enter` on Launchers) to start. A prebuilt bundle needs only the NVIDIA driver and
+Python 3.11 or newer: no CUDA toolkit and no C++ build tools. Bundles are not signed yet, so no
+public bundle is published today; until one is, use the next path.
+
+**Build it yourself, which is today's public path.** Run `tools\install-prereqs.ps1` from an
+elevated PowerShell in the `dev` folder; it installs only what is missing (`-CudaVersion 12.4` for a
+GTX 10 card). Then open `hyper_lab.bat` and press `B` on the Build page. The first build is the full
+compile for your card; later builds reuse what they can. This path needs the CUDA toolkit.
+
+**Update.** Settings > Update is the one place to update: it can take a newer source and rebuild it
+here, or take a newer source together with a ready engine. The Build page also takes a dropped `.zip`
+and builds from a source folder, and the update screens copy an old lab's model list and settings
+across. Stop the running model with `x` before any of these: a running engine holds `build\hyper.exe`.
+
+The rest of this page installs each item by click, for a PC that has nothing on it yet.
 
 ## What the PC needs
 
@@ -15,8 +41,8 @@ named and every download linked.
 | system | Windows 10 or 11, 64-bit | Windows 11 |
 | card | NVIDIA, compute 6.0 or newer (lanes `60`, `61` and `70` are PENDING and need CUDA 12.x; see [GPU_LANES.md](GPU_LANES.md)) | RTX 30 with 8 GB |
 | memory | 16 GB RAM | 32 GB RAM |
-| disk | 10 GB for the build, plus about 25 GB for a model | about 40 GB free |
-| network | one 36 MB source download during the build, plus the pinned Python packages on the first run | |
+| disk | about 10 GB for a source build, plus about 25 GB for a model | about 40 GB free |
+| network | one 36 MB source download during a source build, plus the pinned Python packages on the first run | |
 
 A PC below 32 GB of RAM still runs, more slowly: the model pages to disk. The lab compares the
 model size with the PC's RAM before a start and asks before it continues on a PC with less RAM than
@@ -92,20 +118,30 @@ path.
 
 ## Step 6. Get the program
 
+Use the two short paths in [Get and update HyperStrata](#get-and-update-hyperstrata) above: a
+release bundle if one is published for your card, otherwise branch `dev` as a source tree.
+
 The tree that holds the lab is the development branch, `dev`. The public repository's default
 branch is `main`, and the green **Code** button downloads that branch: an older program with no
 `hyper_lab.bat`, no `launcher/` and a different server. Following this page from that ZIP will not
 work.
 
-Until the development branch is published, there is no public download of the program this page
-describes. A collaborator with access checks out `dev` and works from that tree. A shallow clone is
-enough: the build fetches one pinned source archive, and nothing in the lab reads git history.
+Until the development branch is published, the only public source of the program this page describes
+is branch `dev`, and no signed bundle exists yet. A collaborator with access checks out `dev` and
+works from that tree. A shallow clone is enough: the build fetches one pinned source archive, and
+nothing in the lab reads git history.
+
+If the tree came as a `.zip`, Windows marks every file as downloaded. Right-click the archive, choose
+**Properties**, tick **Unblock**, then extract. If a tool or the lab is blocked later, right-click
+the file and choose **Unblock**.
 
 When you have the tree, put it in a folder of your own, for example `D:\HyperStrata`. Keep it out of
 `Program Files`. The program writes its data in a folder named `hyper-lab` beside the tree, and both
 folders need write rights.
 
 ## Step 7. Build the engine
+
+Skip this step on a prebuilt bundle: its engine is already in `build\hyper.exe`. For a source tree:
 
 1. Double-click `hyper_lab.bat`.
 2. If Windows shows a blue "Windows protected your PC", press **More info**, then **Run anyway**.
@@ -115,10 +151,11 @@ folders need write rights.
    once and usually takes a few minutes. The console prints nothing while it works. Later starts
    skip this step.
 4. A full-window terminal opens on a short first-start checklist. Its keys are on screen:
-   `s` Setup, `e` Build page, `b` build now, `t` a second private Python, `esc` close. `Enter`
+   `s` Setup, `e` Build page, `B` build now, `t` a second private Python, `esc` close. `Enter`
    only closes the card.
-5. Press `b` to build. The first build compiles the whole engine for your card and downloads one
-   36 MB source archive. It is the slow part; later builds reuse what they can.
+5. Press `B` to build. The first build compiles the whole engine for your card and downloads one
+   36 MB source archive. It is the slow part; later builds reuse what they can. On a prebuilt
+   bundle the Engine step is already done and this build is not needed.
 6. If a tool is missing, the Build page names it. Install it, close the window, and open the lab
    again.
 
@@ -139,6 +176,7 @@ large one can come in parts. The families below are the tested ones.
 | Cyber-Tiel Coder | [search](https://huggingface.co/models?search=Cyber-Tiel%20GGUF) | `...MTP-UD-Q4_K_M.gguf` |
 | Flint 40B-A2.5B | [search](https://huggingface.co/models?search=Flint-40B%20GGUF) | `...UD-Q4_K_XL.gguf` |
 | Inkling-2-Mini | [search](https://huggingface.co/models?search=Inkling-2-Mini%20GGUF) | `...UD-Q4_K_M.gguf` |
+| Qwen4-35B-A3B | see [MODELS.md](MODELS.md) | see [MODELS.md](MODELS.md) |
 
 The size of each file is on [MODELS.md](MODELS.md).
 
@@ -230,6 +268,15 @@ background.
 | a model row says "missing" | the file was moved or deleted | Models, `o`, point at the new folder |
 | a request with a picture is refused | that family has no picture path | use a text-only model for pictures, or another family |
 | port 8080 is in use | an old server is still alive | close its window, or wait about a minute |
+| "Windows protected your PC" or "Smart App Control" | the lab and the engine are unsigned | **More info**, then **Run anyway**; for the engine, turn Smart App Control off (Windows Security > App & browser control) |
+| `python` is not found, or the lab stops before its window | Python 3.11 or newer is not on PATH | `winget install Python.Python.3.12`, or install from [python.org](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked, then open a new terminal |
+| a bundle download needs the CUDA toolkit on a fresh PC | it does not: a prebuilt bundle needs only the driver and Python | install nothing else; only a source build needs the toolkit |
+| the engine starts with `this engine was built for sm_120` or `sm_XX is not a lane this engine builds for` | the bundle or build does not match this card | take the other CUDA major for this card (see step 1 of the canonical path), or rebuild with the card's lane |
+| `git pull` refuses with "the clone has uncommitted changes; commit or stash them" | the working tree is dirty | commit or stash your edits, or install the newer source as a `.zip` through Settings > Update instead |
+| an update says the engine file cannot be replaced | the model is still running and holds `build\hyper.exe` | press `x` to stop the model, then update again |
+| antivirus flags a fresh `hyper.exe` | an unsigned, newly written binary | do not disable the antivirus; when a release ships `SHA256SUMS`, compare the file's SHA-256 against it, and otherwise treat it as your own local build |
+| Migrate says "no models.json or packs found in that folder" | that folder is not an old lab's data folder | point Migrate at the folder that holds `models.json` or `packs`, usually the old `hyper-lab` |
+| the build stops for lack of disk space | a source build needs about 10 GB free | free about 10 GB on the drive that holds the tree, then build again |
 
 ## Next
 

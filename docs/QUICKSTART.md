@@ -4,6 +4,12 @@ One page, from a bare PC to a stopped model. The click-by-click Windows version 
 [INSTALL.md](INSTALL.md); the Linux version is [INSTALL-LINUX.md](INSTALL-LINUX.md). The full
 detail is in [../README.md](../README.md).
 
+**Get and update.** A prebuilt bundle needs only the NVIDIA driver and Python 3.11 or newer: unzip
+it, open `hyper_lab.bat`, add a model folder, press `S`. A source build runs
+`tools\install-prereqs.ps1` first, then `B` in the lab. Update from Settings > Update (source and
+rebuild, or source and ready engine). The canonical path, with every edge case, is
+[INSTALL.md#get-and-update-hyperstrata](INSTALL.md#get-and-update-hyperstrata).
+
 ![The lab, first start](img/lab-boot.png)
 
 ## 1. Install these once
@@ -16,7 +22,10 @@ detail is in [../README.md](../README.md).
 | [Python](https://www.python.org/downloads/) 3.11 or newer | tick "Add python.exe to PATH" | `sudo apt install python3 python3-venv` |
 | [git](https://git-scm.com/downloads) | needed once, to clone branch `dev` | needed once, to clone branch `dev` |
 | Ninja | only for cards below compute 7.5 | `sudo apt install ninja-build` |
-| [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) | version by card, the one table is [GPU_LANES.md](GPU_LANES.md) | the NVIDIA apt repo, see [INSTALL-LINUX.md](INSTALL-LINUX.md) |
+| [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), source build only | version by card, the one table is [GPU_LANES.md](GPU_LANES.md) | the NVIDIA apt repo, see [INSTALL-LINUX.md](INSTALL-LINUX.md) |
+
+A prebuilt bundle skips everything except the NVIDIA driver and Python. A source build needs the
+whole table.
 
 Keep about 10 GB of disk free for the build, and 25 GB more for a model. The CUDA toolkit depends on
 the card. RTX 30 is `86`, RTX 40 is `89`, RTX 50 is `120` with CUDA 13.0 or newer. RTX 20 is `75`.
@@ -24,8 +33,9 @@ GTX 10 is `61` and needs CUDA 12.x only, because CUDA 13 has no code for it. Lan
 need CUDA 13.0 or newer.
 
 The tree that holds the lab is the development branch, `dev`. The public repository's default branch
-is `main`, and its Download ZIP gives an older program with no lab. Until `dev` is published, there
-is no public download of this program. A shallow clone is enough.
+is `main`, and its Download ZIP gives an older program with no lab. Bundles are not signed yet, so
+until `dev` is published the source tree on `dev` is the only public download. A shallow clone is
+enough, and a published bundle needs no clone at all.
 
 Close and reopen the terminal after installing, so `PATH` is current. Then open the lab.
 
@@ -37,7 +47,7 @@ before the window appears: about 210 MB, in `hyper-lab\venv` on Windows and `hyp
 It needs network once and usually
 takes a few minutes; the console prints nothing while it works.
 
-The lab opens on a short first-start checklist with its own keys: press `b` to build, `e` for the
+The lab opens on a short first-start checklist with its own keys: press `B` to build, `e` for the
 Build page, `s` for Setup, or `esc` to close. `Enter` only closes the card. On the Build page, `B`
 builds and `S` starts the selected model. The first build downloads about 36 MB of llama.cpp once,
 then compiles for this card only. When it finishes, the lab opens the model folder step. Settings
@@ -58,6 +68,7 @@ the `unsloth` result, open **Files**, and download one file:
 | Cyber-Tiel Coder | [search](https://huggingface.co/models?search=Cyber-Tiel%20GGUF) | `...MTP-UD-Q4_K_M.gguf` |
 | Flint 40B-A2.5B | [search](https://huggingface.co/models?search=Flint-40B%20GGUF) | `...UD-Q4_K_XL.gguf` |
 | Inkling-2-Mini | [search](https://huggingface.co/models?search=Inkling-2-Mini%20GGUF) | `...UD-Q4_K_M.gguf` |
+| Qwen4-35B-A3B | see [MODELS.md](MODELS.md) | see [MODELS.md](MODELS.md) |
 
 A split model comes as several files named `...-00001-of-00002.gguf`, `...-00002-of-00002.gguf`
 and so on. Download every part into one folder, and point the lab at the first one. Put the file

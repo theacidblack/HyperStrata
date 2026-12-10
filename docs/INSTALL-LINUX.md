@@ -7,6 +7,17 @@ the same as on Windows; the commands, the CUDA package and the paths differ. The
 The short path is [QUICKSTART.md](QUICKSTART.md). This page is the same path with every package and
 download named.
 
+## Get and update HyperStrata
+
+The one path is in [INSTALL.md](INSTALL.md#get-and-update-hyperstrata); this is the same path on
+Linux. Download the `cuda12` or `cuda13` bundle for your card, unzip it into a folder you own, then
+run `./hyper_lab.sh` (once: `chmod +x hyper_lab.sh`). A prebuilt bundle needs only the NVIDIA driver
+and `python3` with `python3-venv`: no CUDA toolkit and no compiler. Bundles are not signed yet, so no
+public bundle is published today; until one is, build from source with
+`sudo apt install build-essential cmake ninja-build python3 python3-venv`, then press `B` in the lab.
+Update from Settings > Update (source and rebuild, or source and ready engine), or drop a `.zip` on
+the Build page. Stop the model with `X` first: a running engine holds `build/hyper`.
+
 ## What the PC needs
 
 | item | what you need |
@@ -22,19 +33,21 @@ download named.
 | disk | 10 GB for the build, plus about 25 GB for a model |
 | network | once, for the pinned source archive and the pinned Python packages |
 
-aarch64 is refused. Lane 121 (GB10) is REFUSED: custom kernels are needed for this card; the owner will not write them now or later.
-kernels land. Use an x86-64 host.
+aarch64 is refused. Lane 121 (GB10) is REFUSED: custom kernels are needed for this card, and they do
+not exist. Use an x86-64 host.
 
 ## Where the code comes from
 
 The tree that holds the lab is the development branch, `dev`. The public repository's default
 branch is `main`, and its Download ZIP gives an older program with no `hyper_lab.sh` and no
-`launcher/`. Until the development branch is published, there is no public download of the program
-this page describes. A collaborator with access checks out `dev`.
+`launcher/`. Bundles are not signed yet, so until the development branch is published the source
+tree on `dev` is the only public download of the program this page describes. A collaborator with
+access checks out `dev`.
 
 A shallow clone is enough: the build fetches one pinned source archive, and nothing in the lab reads
 git history. Keep the tree in a folder you own, not in a system path. The lab writes data beside the
-tree and builds inside it.
+tree and builds inside it. A release bundle needs no clone at all, only the unzip in the section
+above.
 
 ## Step 1. Install the NVIDIA driver
 
@@ -130,7 +143,7 @@ packages, so it needs network once and usually takes a few minutes. The console 
 while it works. Later starts skip this step. To force a clean package install later, delete that
 folder and start the lab again.
 
-The first screen is a short checklist with its own keys: `b` opens Build and starts a build, `e`
+The first screen is a short checklist with its own keys: `B` opens Build and starts a build, `e`
 opens Build without starting, `s` opens Setup, `t` creates a second Python under `hyper-lab`, and
 `esc` closes. `Enter` closes the card without doing anything. The normal path does not need `t`.
 
@@ -212,6 +225,9 @@ PENDING.
 | the configure refuses lane 100 or higher | the toolkit is older than 13.0 | install CUDA 13.0 or newer |
 | `ldd build/hyper` prints `not found` | the runtime library is not beside the binary | copy `libcublas.so*` beside it, or set `LD_LIBRARY_PATH` to the toolkit `lib64` |
 | port 8080 is in use | an old server is alive | stop it; the port can stay held for about 60 s |
+| the engine stops with `this engine was built for sm_120` or `sm_XX is not a lane this engine builds for` | the bundle or build does not match this card | take the other CUDA major for the card, or rebuild with the card's lane |
+| `git pull` refuses with "the clone has uncommitted changes; commit or stash them" | the working tree is dirty | commit or stash the edits, or install the newer source as a `.zip` through Settings > Update |
+| an update cannot replace `build/hyper` | the model is still running and holds it | stop the model with `X`, then update again |
 
 ## Next
 

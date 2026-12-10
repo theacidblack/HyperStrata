@@ -18,7 +18,6 @@ the hardware demands it. Every release is an experimental candidate, not a produ
 the memory-starved tier, one 8 GB card and 32 GB of RAM, where a 35B or 40B model does not fit in
 VRAM. Getting a long context out of that small a card is the research question.
 
-![The lab, first start](docs/img/lab-boot.png)
 
 ## What this repo is
 
@@ -43,59 +42,99 @@ between builds. A speed belongs to one binary and one arch; a number from anothe
 question, not an answer. Only the four families below are supported. Any other GGUF architecture
 is refused by name, before it loads.
 
-## What you need first
+## Get HyperStrata running
 
-Install these before anything else. The lab checks every one of them and names whatever is
-missing. Installer links are in [docs/INSTALL.md](docs/INSTALL.md) for Windows and
-[docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md) for Linux.
+One path, six steps. The long version, click by click, is [docs/INSTALL.md](docs/INSTALL.md) on
+Windows and [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md) on Linux.
+
+1. **Download the release bundle for your GPU.** A bundle carries a source tree and a built engine
+   together. Pick by the CUDA major your card needs: `cuda12` covers lanes `60`, `61` and `70` and
+   also runs `75` to `90`; `cuda13` covers `75` to `90` and the Blackwell lanes `100`, `103` and
+   `120`. Two bundles exist per OS:
+
+   | card | bundle |
+   | --- | --- |
+   | GTX 10, P100, V100 (lanes `60`, `61`, `70`) | `cuda12` |
+   | GTX 16 and RTX 20 through H100 (lanes `75` to `90`) | either; `cuda13` is the newer toolkit |
+   | B100, B200, GB200, B300, GB300, RTX 50 (lanes `100`, `103`, `120`) | `cuda13` only |
+
+   So the four downloads are `cuda12` and `cuda13`, each on Windows and on Linux. An RTX 30 card
+   (lane `86`) takes either.
+2. **Unzip it anywhere you own.** For example `D:\HyperStrata` or `$HOME/HyperStrata`. Keep it out of
+   `Program Files` and out of a read-only path: the lab writes `hyper-lab` beside the tree and
+   builds inside it.
+3. **You need two things: the NVIDIA driver and Python 3.11 or newer.** A prebuilt bundle needs no
+   CUDA toolkit and no C++ build tools. Get Python on Windows with
+   `winget install Python.Python.3.12`, or from
+   [python.org/downloads](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked.
+   On Linux: `sudo apt install python3 python3-venv`.
+4. **Open `hyper_lab.bat`** on Windows, or `./hyper_lab.sh` on Linux (run `chmod +x hyper_lab.sh`
+   once if a copy lost the executable bit). If Windows Smart App Control blocks the unsigned lab,
+   press **More info**, then **Run anyway**. The first start makes a private Python environment,
+   about 210 MB, and needs network once.
+5. **Add your model folder.** Files are named in [docs/MODELS.md](docs/MODELS.md). `Tab` to Models,
+   press `o`, then `a` to add a folder (or `t` to type a path, `b` to browse), `Enter` to scan, `s` to
+   save.
+6. **Press `S` on the Build page**, or `Enter` on Launchers, to start the selected model. The chat
+   page opens at `http://127.0.0.1:8080`. Details are in [Start a model](#start-a-model) below.
+
+Bundles are not signed yet, so no public bundle is published today. Until one is, build from source
+with the three steps below; the rest of this page is the same program either way.
+
+1. Install the prerequisites with `tools\install-prereqs.ps1` from an elevated PowerShell in the
+   `dev` folder (`-CudaVersion 12.4` for a GTX 10 card). The script installs only what is missing.
+2. Open `hyper_lab.bat` and press `B` on the Build page. The first build is the full compile for your
+   card; later builds reuse what they can.
+3. Add a model folder and press `S`, as in steps 5 and 6 above.
+
+A source build also needs the CUDA toolkit, a C++ toolchain, CMake and (below compute 7.5) Ninja. The
+lab checks each one and names whatever is missing. The full route, including the agent and the
+by-hand ways, is in [docs/BUILD-WAYS.md](docs/BUILD-WAYS.md).
 
 | item | Windows | Linux |
 | --- | --- | --- |
 | NVIDIA card | one card from the table below | same |
 | NVIDIA driver | from [nvidia.com](https://www.nvidia.com/Download/index.aspx) | the distribution driver package |
-| CUDA toolkit | **required to build**; version by card, the one table is [docs/GPU_LANES.md](docs/GPU_LANES.md) | same |
-| C++ toolchain | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" (MSVC v143 and the Windows SDK) | `build-essential` (GCC) |
-| CMake | [3.24 or newer](https://cmake.org/download/), on PATH | `cmake`, 3.24 or newer |
-| Ninja | only for cards below compute 7.5 | `ninja-build`, always |
 | Python | [3.11 or newer](https://www.python.org/downloads/windows/), on PATH | `python3` and `python3-venv`, 3.11 or newer |
-| git | [git for Windows](https://git-scm.com/download/win); needed once, to get branch `dev` | `git`; needed once, to get branch `dev` |
 | memory | 32 GB RAM, 8 GB VRAM; 16 GB runs, more slowly | same |
-| disk | 10 GB for the build, 25 GB per model | same |
-| network | once, for the pinned source archive | same |
+| disk | about 10 GB for a source build, about 25 GB per model | same |
+| CUDA toolkit (source build only) | version by card, the one table is [docs/GPU_LANES.md](docs/GPU_LANES.md) | same |
+| C++ toolchain (source build only) | [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" (MSVC v143 and the Windows SDK) | `build-essential` (GCC) |
+| CMake (source build only) | [3.24 or newer](https://cmake.org/download/), on PATH | `cmake`, 3.24 or newer |
+| Ninja (source build only) | only for cards below compute 7.5 | `ninja-build`, always |
 
-Checks: `nvidia-smi`, `nvcc --version`, `cmake --version`, `python --version`. On Windows the C++
-tools also appear as the Start menu entry "x64 Native Tools Command Prompt for VS 2022". On Linux,
-`gcc --version` and `ninja --version` confirm the toolchain.
+Checks: `nvidia-smi`, `python --version`, then `nvcc --version` and `cmake --version` for a source
+build. On Windows the C++ tools also appear as the Start menu entry "x64 Native Tools Command Prompt
+for VS 2022". On Linux, `gcc --version` and `ninja --version` confirm the toolchain.
 
-Git is needed once, to clone branch `dev`. After the tree is on disk nothing reads it.
+Git is needed only to fetch branch `dev` yourself. After the tree is on disk nothing reads it, and a
+bundle needs no git at all.
+
+## Updating
+
+Settings > Update is the one place. It asks for a newer source and rebuilds it here, or takes a newer
+source together with a ready engine. The same screen also takes a dropped `.zip` on the Build page,
+builds from a source folder, and imports an old lab's model list and settings with Migrate. Stop the
+running model with `x` first: a running engine holds `build\hyper.exe`. Nothing updates itself, and
+up to three engine builds are kept beside the current one.
 
 ## Where the code comes from
 
 The tree that holds the lab is the development branch, `dev`. The public repository's default
 branch is `main`, and its Download ZIP gives an older program with no lab: no `hyper_lab.bat`, no
-`launcher/`, and a different server. Until the development branch is published, there is no public
-download of the program this page describes. A collaborator with access checks out `dev`.
+`launcher/`, and a different server. Until the development branch is published, the only public
+source of the program this page describes is branch `dev`, and no signed bundle exists yet. A
+collaborator with access checks out `dev`.
 
 A shallow clone is enough. The build fetches one pinned source archive, and nothing in the lab reads
 git history.
 
-## Install, build, run
-
-1. **Install** the items above. A card with no CUDA toolkit can run nothing; the toolkit is not
-   optional.
-2. **Build** the engine. There are three ways, each with a Windows and a Linux page:
-   open the lab and press build, ask an agent, or run the commands by hand. Start with
-   [docs/BUILD-WAYS.md](docs/BUILD-WAYS.md). For the agent way, hand it the repository: `AGENTS.md`
-   is written for that agent. It installs the missing tools, builds, runs the lab once to prove it
-   opens, and reports what it installed. You end up using the lab, not a shell.
-3. **Pick a model and start it.** Files are named in [docs/MODELS.md](docs/MODELS.md); the start
-   is in [Start a model](#start-a-model) below. The lab does the tokenizer pack and the run
-   config for you.
+## Cards and CUDA lanes
 
 The build carries code for the card it names, so the CUDA toolkit depends on the card. The one
 toolkit table is [docs/GPU_LANES.md](docs/GPU_LANES.md). In short: lanes `60`, `61` and `70` need
 CUDA 12.x, lanes `75` to `90` take CUDA 12.x or 13.x, and lanes `100` and up need CUDA 13.0 or
-newer.
+newer. A prebuilt bundle is chosen by the same rule, in step 1 above.
 
 | card | arch value |
 | --- | --- |
@@ -137,9 +176,11 @@ the folder beside `dev`. It installs about 35 pinned
 packages, so it needs network once and usually takes a few minutes. The console prints nothing
 while it works; on Windows the window can look frozen. Later starts skip this step.
 
-The first screen is a short checklist with its own keys: `b` opens Build and starts a build, `e`
-opens Build without starting, `s` opens Setup, `t` creates a second Python under `hyper-lab`, and
-`esc` closes. `Enter` closes the card without doing anything. The normal path does not need `t`.
+The first screen is a short checklist with its own keys: `B` starts a build, `e` opens the Build
+page without starting, `s` (or `o`) opens Setup, `t` creates a second Python under `hyper-lab`, and
+`esc` closes. `Enter` closes the card without doing anything. The normal path does not need `t`. A
+prebuilt engine passes the Engine step by itself, so the card never asks for a build it does not
+need.
 
 ### Start it from any terminal on Windows
 
@@ -196,7 +237,6 @@ or `refused` with the reason. `THIS PC` shows the card and its compute capabilit
 version, the CPU, every installed toolkit, and each tool found or missing. You do not need to read a
 compiler flag; open `EXACT COMMANDS` only when you want the command itself.
 
-![The Build tab](docs/img/lab-build.png)
 
 | row | meaning |
 | --- | --- |
@@ -282,9 +322,9 @@ update to 0.2.1 from 0.2.0 (newer); build <root> (812 files, 4.1 MB) y/n
 `y` unpacks the source into the lab's updates folder and makes it the source the Build screen
 builds; `n` writes nothing. `B` on the Build screen builds it, and the present engine is saved
 first. A rebuilt version reads `rebuild 0.2.0 from 0.2.0`; an older one reads `install 0.2.0
-instead of 0.2.1`, so an old tree is never shown as a new engine. A file dropped into a terminal
-arrives as pasted text, so "drag and drop" means dropping the path into this prompt, not onto a
-window.
+instead of 0.2.1`, so an old tree is never shown as a new engine. A path dropped into a terminal
+arrives as pasted text, so in this prompt "drag and drop" means pasting the path. The Build page
+itself also takes a dropped `.zip`.
 
 **The release check.** On Settings, move to `check for update` in the Update group and press
 `Enter`. Only then does the lab read the public repository's newest release and compare its
@@ -401,13 +441,13 @@ author is `unsloth`, open its **Files** tab, and download one file:
 | Cyber-Tiel Coder | [search](https://huggingface.co/models?search=Cyber-Tiel%20GGUF) | `...MTP-UD-Q4_K_M.gguf` | 21.0 GB |
 | Flint 40B-A2.5B | [search](https://huggingface.co/models?search=Flint-40B%20GGUF) | `...UD-Q4_K_XL.gguf` | 23.3 GB |
 | Inkling-2-Mini | [search](https://huggingface.co/models?search=Inkling-2-Mini%20GGUF) | `...UD-Q4_K_M.gguf` | 15.5 GB |
+| Qwen4-35B-A3B | see [MODELS.md](docs/MODELS.md) | see [MODELS.md](docs/MODELS.md) | see [MODELS.md](docs/MODELS.md) |
 
 A large model can come as several files ending `-00001-of-00002.gguf`, `-00002-of-00002.gguf`
 and so on. Download every part into one folder, and start the launcher whose file name ends in
 `-00001-of-...`. Put the file or the parts in a folder of your own, and keep about 25 GB free on
 that drive.
 
-![The Models tab](docs/img/lab-models.png)
 
 Unsloth GGUF files are the ones this engine was built and measured with. Start with a Q4_K file:
 the larger quants run, but they leave less RAM for Windows or your desktop.
@@ -418,11 +458,16 @@ the larger quants run, but they leave less RAM for Windows or your desktop.
 | Cyber-Tiel Coder 35B-A3B (a Qwen3.6 distill) | `qwen35moe` | MTP-UD-Q4_K_M | 21.0 GB |
 | Flint 40B-A2.5B | `flint` | UD-Q4_K_XL | 23.3 GB |
 | Inkling-2-Mini | `inkling2` | UD-Q4_K_M | 15.5 GB |
+| Qwen4-35B-A3B | `qwen4exp` | see [MODELS.md](docs/MODELS.md) | see [MODELS.md](docs/MODELS.md) |
 
 A finetune or distill of one of these arches has a good chance: it keeps the family's architecture
 and the engine runs it through the same path. A file with another architecture is refused, and the
 lab does not list it. `clover_moe` files also run, through the Qwen3.6 path; no Clover file was
 tested here.
+
+Qwen4-35B-A3B is the fourth family and the primary model. Its MTP block and its picture path are not
+implemented yet, and its speed is untuned and PENDING; the facts are in
+[docs/MODELS.md](docs/MODELS.md).
 
 Pictures need a paired `mmproj` file for the same model. Without one, the launcher is text only.
 Flint has no picture path at all: its architecture has no projector, and a request with a picture
@@ -441,7 +486,6 @@ weights are read, the experts are warmed into RAM, and the server starts. Nothin
 is a guessed number. Load time is PENDING: no measured load time is published, because it depends
 on the file, the disk and the RAM.
 
-![The load screen](docs/img/lab-load.png)
 
 When the engine answers its health check the Server page opens by itself and the log follows at
 five lines a second. `x` asks to cancel a load. `Esc` leaves the screen; the load keeps going.
@@ -527,7 +571,6 @@ paths, `Space` turns run logs on or off (on is the default; with them off a run 
 `hyperlab` command, `m` picks cores or threads mode, `c` opens the core picker, `Enter` changes the
 selected row, and `Ctrl+S` saves.
 
-![The Settings tab](docs/img/lab-settings.png)
 
 ## Folders and pictures
 
@@ -570,7 +613,6 @@ On Linux the same layout works with forward slashes, for example `/models/Qwen3.
 
 The CPU pin is a Settings choice. It is not a launcher field.
 
-![The core map](docs/img/lab-cores.png)
 
 The picker draws a map of the physical cores, read from the CPU topology. Turn on the ones the
 model may use. In cores mode a count takes cores from the highest number down, so the map fills
@@ -606,6 +648,7 @@ They are two different things, and the lab keeps them apart:
 | Qwen3.6 / Cyber-Tiel | yes | yes, only for a file that has no block |
 | Inkling 2 | no | yes, a dflash file, and only with `q4_0` KV |
 | Flint | no | no |
+| Qwen4 | not yet | not yet |
 
 A draft file is offered only when its name carries a draft marker (`draft`, `mtp`, `dspark`,
 `dflash`), it is under 200 MB and under a quarter of the model file, and its family and vocabulary

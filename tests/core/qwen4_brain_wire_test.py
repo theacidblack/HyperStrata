@@ -22,10 +22,19 @@ probation window (`Weights::probation`, a written-token window) and the adaptive
 byte budget scaled by its measured precision (`stage_budget_ * max(stage_conf(), stage_min_share_)`).
 Weakening either would let guesses spend bytes without evidence.
 
-A limit this test records rather than wires (needs a card-slot fill path, out of this slice): a
-brain Preload claims a HOST pool slot, so it lands in Ram even when the planner asked for Vram
-(pool.cpp, BrainCopyPort).  A guess is therefore a cheap CPU read, not a VRAM hit, until that path
-exists; the source keeps that fact next to the claim.
+A limit the earlier slice recorded is CLOSED here: a brain Preload no longer lands only in Ram.
+`BrainCopyPort::apply` now takes a card slot for a Vram move through the same swap table the demand
+miss-promote uses (`ask_vram`), and a copy that has already arrived is claimed at the predicted
+layer's own tick, before its router reads the cache, so the promise "predicted means a GPU token"
+has a real path.  The admission rules are the demand path's (least-rated victim, not protected or
+imminent, not routed this call, `swap_wins` or the classic margins, one free entry of the `n_swap_`
+table) plus one explicit priority: a brain fill leaves `kBrainSwapReserve` free entries for the
+demand asks that come later in the same call, because a miss the CPU already paid for is worth more
+than a guess.  A refusal falls back to today's host-pool claim.
+
+Confirmation stays honest: `brain_fill_resident` marks an expert resident only when it sits in
+`layers_[].slot` (VRAM); a Ram or in-flight expert is 0, so a guess staged in RAM never counts as a
+hit in `correct_layer`/`precision`.  The net-load KPI and the brain's hit map stay distinct.
 
 Source-shape only (no card, no model, no build).
 """
@@ -99,12 +108,64 @@ def main() -> int:
     s.has(evict_cpp, "return p >= kPolicyStageAt && bytes <= stage_room();",
           "a stage still needs the prediction threshold and the byte room, never one without the other")
 
-    # --- 4. What the copy actually is: a host-pool claim, recorded rather than glossed over.
-    s.has(pool_cpp, "if (e->pool_claim(m.layer, (std::size_t) m.expert) == Engine::Claim::NoSlot) "
-                    "return false;",
-          "a brain Preload is a host-pool claim, the only copy path this engine has")
+    # --- 4. What the copy actually is: a card slot through the same economy, with a host fallback.
+    # The Vram move asks the swap table first, and only falls back to the host-pool claim when that refuses.
+    s.has(pool_cpp, "if (card && ask_vram(m.layer, m.expert, used, bytes)) {",
+          "a Vram move first asks for a card slot through the swap economy")
+    s.has(pool_cpp, "const Engine::Claim c = e->pool_claim(m.layer, (std::size_t) m.expert);",
+          "the host-pool claim is now the fallback, kept for a refused fill")
+    s.has(pool_cpp, "if (c == Engine::Claim::NoSlot) return false;",
+          "a refused host claim still stops the walk and stays queued, as before")
+    s.has(pool_cpp, "const bool card = e->n_swap_ > 0 && e->swap_ != nullptr && !e->freeze_experts_ && !e->spec_hold_ &&",
+          "the card path is off exactly where the demand ask is off (freeze, spec, read-active)")
+    # The admission rules are the demand path's, plus the demand-first reservation.
+    s.has(pool_cpp, "constexpr int kBrainSwapReserve = 2;",
+          "brain fills leave the demand miss-promote free swap entries (explicit priority)")
+    s.has(pool_cpp, "if (n_free <= kBrainSwapReserve) return false;",
+          "a brain fill never spends the reserved entries")
+    s.has(pool_cpp, "if (g.coming_[x] != 0 || g.in_flight_swap(il, ex) != nullptr) return true;",
+          "an expert already on its way is not asked for twice")
+    s.has(pool_cpp, "if (g.policy_ && (g.policy_->is_protected(xo) || g.policy_->imminent(xo))) continue;",
+          "the victim is never a pass-protected or imminent resident")
+    s.has(pool_cpp, "if (used != nullptr && used[(size_t) o] != 0) continue;",
+          "the victim is never an expert this call will route")
+    s.has(pool_cpp, "if (!g.policy_->swap_wins(x, b, xo, b, g.best_il_.empty() ? 0.f : g.best_il_[(size_t) il], g.n_swap_))",
+          "admission is the policy's own swap_wins, priced at the real slot size")
+    s.has(pool_cpp, "if (g.expert_rating(il, x) < need * best) return false;",
+          "with no policy the classic 1.25x/1.15x margins decide, as follow() does")
+    s.has(pool_cpp, "if (g.swap_[(size_t) j].at.load() == Engine::Swap::kFree) s = &g.swap_[(size_t) j];",
+          "only a free entry of the n_swap_ table is taken: the slot budget is never exceeded")
+    s.has(pool_cpp, "uint8_t*& given = g.layers_[(size_t) il].slot[(size_t) victim];",
+          "the victim's slot changes hands exactly as the demand ask hands it over")
+    s.has(pool_cpp, "s->at.store(Engine::Swap::kAsked);",
+          "the follower thread is asked; this thread never copies")
+    s.has(pool_cpp, "g.swap_cv_.notify_one();",
+          "the follower is woken under swap_m_, as the demand path wakes it")
+    s.has(pool_cpp, "std::lock_guard<std::mutex> l(g.swap_m_);",
+          "the ask is made under swap_m_, the same discipline as the promo ask")
+    # A copy that has already arrived is claimed at the predicted layer's tick, before its router reads.
+    s.has(pool_cpp, "if (s.at.load() != Swap::kSent || s.il != il) continue;",
+          "an arrived copy for this very layer is claimed at the tick, before the router reads it")
+    s.has(pool_cpp, "for (int j = 0; j < n_swap_ && !freeze_experts_; ++j) {",
+          "a frozen run claims no arrival, so an identity arm keeps its card/CPU split")
+    s.has(pool_cpp, "const cudaError_t arrived = cudaEventQuery(s.done);",
+          "the tick takes a completed upload only: a query, never a wait")
+    s.lacks(pool_cpp, "cudaStreamWaitEvent(cs(st_), s.done",
+            "no stream wait is added to the engine thread's tick")
+    # Confirmation honesty: only VRAM is resident to the brain; Ram never counts as a hit.
+    s.has(pool_cpp, "row[e] = L.slot[(size_t) e] ? 1u : 0u;",
+          "the brain's resident map is VRAM only, so a guess staged in Ram never counts as a hit")
+    s.has(pool_cpp, "if (to == Home::Vram && !coming_.empty() && coming_[x] != 0) continue;",
+          "a fill already in flight is not re-listed, so one copy is not graded as granted every tick")
+    s.has(pool_cpp, "lim.slots.vram_slots = cache_experts_ > 0 ? cache_experts_ : 0;",
+          "the executor still seeds its card capacity from the real slot count (F1), not -1")
+    s.has(pool_cpp, "landed = L.slot[(std::size_t) m.expert] ? Home::Vram : m.from;",
+          "an in-flight fill keeps its source tier in the record; the claim flips it to Vram")
     s.has(pool_cpp, "lim.ms_budget = (double) std::max(1, conductor_->budget()) * copy_ms;",
           "the predicted mass (budget) still caps the copy budget the executor spends")
+    # No new arm: the card fill is on whenever the brain is, refused when the demand ask is off.
+    s.lacks(pool_cpp, "getenv(\"HYPER_BRAIN_FILL",
+            "the card fill adds no arm; it rides HYPER_BRAIN and the existing gates")
 
     # --- 5. Session memory: the hot profile loads by default and seeds the cache fill, while the
     #        brain's own tiers start cold.  Both facts are stated where they live.

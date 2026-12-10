@@ -126,7 +126,40 @@ template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
     if (L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
     f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
 }
+
+// follow()'s admission margins, repeated here for the reason moe.cpp repeats them: they live in
+// runtime/engine/decode.cpp's anonymous namespace, and a brain fill must reach the same decision a
+// demand miss reaches, or the two claimants disagree about one slot and thrash it between them.
+constexpr double kBrainPromoteRatingMargin = 1.25;   // follow()'s kRatingMargin
+constexpr double kBrainPromoteRatingGuard = 1.15;    // follow()'s kRatingGuard against a workhorse resident
+
+// PRIORITY, stated once.  A demand miss-promote is the critical path: its bytes have already been paid
+// for on the CPU and its copy makes the next touch a GPU hit.  A brain fill is a prediction, so it is
+// second.  Brain asks happen earlier in moe() (the conductor tick, before this layer's row loop) than
+// the demand asks (after it), so a brain fill must leave the demand path entries to take: it never
+// spends the last kBrainSwapReserve free entries of the n_swap_ table.  When fewer are free it stops
+// and its experts fall back to today's host-pool claim.
+constexpr int kBrainSwapReserve = 2;
 }  // namespace
+
+// One expert on its way into the cache.  The definition is repeated from runtime/engine/experts.cpp
+// (the same tokens, the C++ one-definition rule's allowance for a class in several translation units),
+// because this file now reads the swap table: the brain's preload asks through it.
+struct Engine::Swap {
+    enum { kFree, kAsked, kSent };
+    std::atomic<int> at{kFree};
+    int il = 0, e = 0;
+    uint8_t* slot = nullptr;       // where it goes in VRAM: the slot of the expert it replaces
+    bool adds = false;             // the slot was empty (grow_cache()): the cache holds one more
+    cudaEvent_t done = nullptr;    // marks its upload
+    int32_t from = -1;             // the pool_ slot it is copied from, held (pool_pin_) until it has arrived
+    bool mapped = true;            // else read from the files
+    int64_t takes = -1;            // the expert (layer * n_expert + expert) given its place in kept_, or -1
+    int64_t gets = -1;             // the expert given `from` once it has arrived, or -1
+    int pin = -1;                  // R04: its entry in prefetch_pin_/prefetch_st_, or -1 for the old path
+    bool ahead = false;            // R04: a predicted expert, so its copy may take a pool entry
+    double sched_start = -1.0;     // HYPER_SCHEDULE=1: the planner's start for it; -1 when the arm is off
+};
 
 // The slots grow_cache() left to the follower that it has not asked for yet, filled here: the cache is about to
 // be cut or sized again, and an empty slot of it is lost to both.
@@ -228,34 +261,160 @@ bool Engine::prefetch_wanted() {
 }
 
 // The net-load executor's copy path (runtime/net_load/executor.hpp): one move, carried by the engine's own
-// claim/evict so the lane and the brain share one loader.  A move to VRAM is pool_claim() (a queue, never a wait);
-// an eviction is brain_evict()'s pool release.  A refused claim is reported false and stays queued in order.
-// The path also reports where the bytes actually landed: this engine has no standalone card-slot fill, so a claim
-// fills a host pool slot and the move lands in Ram even when the planner asked for Vram.  That placed tier is
-// what the executor records, so the record and tier_now() agree (adaptive-systems-audit, F1).
+// claim/evict so the lane and the brain share one loader.  A move to VRAM takes a card slot through the SAME
+// swap economy a demand miss uses (ask_vram(), below): the layer's least-rated unprotected resident gives its
+// slot, the n_swap_ table supplies one free entry, and the follower thread does the copy.  When admission
+// refuses (no worthwhile victim, no free entry beyond the demand reservation, a frozen/deferred run) the move
+// falls back to today's host-pool claim, which still helps: fast CPU compute, and the expert is staged for a
+// later promotion.  An eviction is brain_evict()'s pool release.  A refused claim is reported false and stays
+// queued in order.
+//
+// The path reports where the bytes actually went.  A granted card fill is still in flight when apply() returns,
+// so the record keeps its source tier; it flips to Vram at the claim, when tier_now() reads the slot.  Saying
+// Vram here would raise the executor's fill tally once per replacing fill and never lower the victim's, and its
+// physical-slot check would in time defer every promotion.  The physical slot bound is the swap economy's
+// (n_swap_ entries, one victim's slot each), not the executor's tally.  A host claim is recorded as Ram, so the
+// record and tier_now() agree (adaptive-systems-audit, F1).
 struct BrainCopyPort final : hyper::net_load::CopyPort {
     Engine* e = nullptr;
     double copy_ms = 0.146;
+    // The experts this call is about to route, per layer, so a slot the router will read is never the victim:
+    // cur_used is this layer's routing (brain_prefetch computed it from the same scores), view_used is the
+    // lookahead's predicted routing for the layer after it.  -1/null for any other layer (an adapt or decay
+    // intent); that move has no such guarantee and takes the ordinary least-rated victim.
+    int cur_il = -1;
+    int view_il = -1;
+    const uint8_t* cur_used = nullptr;
+    const uint8_t* view_used = nullptr;
+
+    // Ask the follower for a VRAM slot for (il, ex) through the swap table the miss-promote path uses.  True
+    // when a copy was asked, or was already in flight, or the expert is already resident.  All the admission
+    // rules are the demand path's, plus one reservation: kBrainSwapReserve entries are left for the demand
+    // asks that come later in this same moe() call (the priority stated at kBrainSwapReserve).  Under swap_m_,
+    // exactly like the promo ask; the follower does the copy, so nothing here touches CUDA.
+    bool ask_vram(int il, int ex, const uint8_t* used, unsigned long long* bytes) {
+        Engine& g = *e;
+        const size_t ne = (size_t) g.n_expert_;
+        const size_t x = (size_t) il * ne + (size_t) ex;
+        const Layer& L = g.layers_[(size_t) il];
+        *bytes = (unsigned long long) L.slot_bytes;
+        if (L.slot[(size_t) ex] != nullptr) return true;   // already on the card
+        std::lock_guard<std::mutex> l(g.swap_m_);
+        // Already on its way: that is the answer, not a second copy of the same bytes.
+        if (g.coming_[x] != 0 || g.in_flight_swap(il, ex) != nullptr) return true;
+        int n_free = 0;
+        for (int j = 0; j < g.n_swap_; ++j) n_free += g.swap_[(size_t) j].at.load() == Engine::Swap::kFree;
+        if (n_free <= kBrainSwapReserve) return false;   // the demand path's reservation
+        // The least-rated resident this call will not route, never one the pass protects, never one its own
+        // rhythm says is due again now, never one already handed over.  Same scan the demand ask runs.
+        int victim = -1;
+        double best = 0.0;
+        for (int o = 0; o < g.n_expert_; ++o) {
+            const size_t xo = (size_t) il * ne + (size_t) o;
+            if (L.slot[(size_t) o] == nullptr || g.coming_[xo] != 0) continue;
+            if (used != nullptr && used[(size_t) o] != 0) continue;
+            if (g.policy_ && (g.policy_->is_protected(xo) || g.policy_->imminent(xo))) continue;
+            const double r = g.expert_rating(il, xo);
+            if (victim < 0 || r < best) {
+                victim = o;
+                best = r;
+            }
+        }
+        if (victim < 0) return false;
+        const size_t xo = (size_t) il * ne + (size_t) victim;
+        if (g.policy_) {
+            const float b = (float) L.slot_bytes;
+            if (!g.policy_->swap_wins(x, b, xo, b, g.best_il_.empty() ? 0.f : g.best_il_[(size_t) il], g.n_swap_))
+                return false;
+        } else {
+            // The classic rule follow() runs without a policy: 1.25x the resident's rating, and 1.15x more
+            // against a workhorse in the layer's top used slice.
+            double need = kBrainPromoteRatingMargin;
+            if ((size_t) il < g.used_thresh_.size() && g.used_raw(il, xo) > g.used_thresh_[(size_t) il])
+                need *= kBrainPromoteRatingGuard;
+            if (g.expert_rating(il, x) < need * best) return false;
+        }
+        Engine::Swap* s = nullptr;
+        for (int j = 0; j < g.n_swap_ && s == nullptr; ++j)
+            if (g.swap_[(size_t) j].at.load() == Engine::Swap::kFree) s = &g.swap_[(size_t) j];
+        if (s == nullptr) return false;
+        // The slot changes hands exactly as the demand ask hands it over: the victim leaves layers_[].slot now,
+        // the follower's copy fills it, and the claim sets it back.  No VRAM is allocated.
+        s->il = il;
+        s->e = ex;
+        uint8_t*& given = g.layers_[(size_t) il].slot[(size_t) victim];
+        s->slot = given;
+        given = nullptr;
+        s->adds = false;
+        g.staged_il_ = -1;   // the staging buffer holds what was not cached
+        g.coming_[x] = 1;
+        s->from = -1;
+        if (!g.pool_of_.empty()) {
+            const int32_t v = g.pool_of_[x];
+            if (v >= 0 && g.pool_state_[(size_t) v].load(std::memory_order_acquire) == 0) {
+                s->from = v;
+                ++g.pool_pin_[(size_t) v];
+            }
+        }
+        s->takes = -1;
+        s->gets = -1;
+        s->pin = -1;
+        s->ahead = true;        // a prediction, not a miss: R04 may give its copy a pool entry of its own
+        s->sched_start = -1.0;
+        s->mapped = !g.pool_ || (x < g.kept_.size() && g.kept_[x] != 0);
+        if (g.policy_) g.policy_->note_evicted(xo);
+        if (g.pool_ && s->from >= 0 && xo < g.kept_.size() && g.kept_[xo] == 0) s->gets = (int64_t) xo;
+        if (g.pool_ && x < g.kept_.size() && g.kept_[x] != 0) {
+            g.kept_[x] = 0;
+            g.kept_[xo] = 1;
+            s->takes = (int64_t) xo;
+        }
+        s->at.store(Engine::Swap::kAsked);
+        g.swap_cv_.notify_one();
+        return true;
+    }
+
     bool apply(const hyper::net_load::Move& m, unsigned long long* bytes, double* ms,
                hyper::expert_brain::Home* placed) override {
         using hyper::expert_brain::Home;
         const Layer& L = e->layers_[(std::size_t) m.layer];
         const std::size_t x = (std::size_t) m.layer * (std::size_t) e->n_expert_ + (std::size_t) m.expert;
+        Home landed = Home::Nvme;
         if (m.to == Home::Vram) {
-            if (e->pool_claim(m.layer, (std::size_t) m.expert) == Engine::Claim::NoSlot) return false;
-            *bytes = (unsigned long long) L.slot_bytes;
-            *ms = copy_ms;
+            // The card path is off exactly where the demand ask is off (a frozen, speculative or read-active
+            // run, or no swap table): there the move keeps today's host-pool claim, so an identity arm moves
+            // no expert split and a brain Preload is still a fast CPU read.
+            const bool card = e->n_swap_ > 0 && e->swap_ != nullptr && !e->freeze_experts_ && !e->spec_hold_ &&
+                              !e->read_active_ && !e->block_pass_;
+            const uint8_t* used = m.layer == cur_il ? cur_used : (m.layer == view_il ? view_used : nullptr);
+            if (card && ask_vram(m.layer, m.expert, used, bytes)) {
+                // Asked (the follower will copy it) or already on its way.  While in flight the record stays at
+                // its source; tier_now() flips it to Vram at the claim.  See the note above on why Vram here
+                // would drift the executor's tally.
+                landed = L.slot[(std::size_t) m.expert] ? Home::Vram : m.from;
+                *ms = copy_ms;
+            } else {
+                const Engine::Claim c = e->pool_claim(m.layer, (std::size_t) m.expert);
+                if (c == Engine::Claim::NoSlot) return false;
+                // The same three facts tier_now() reads: layers_[].slot is the card, kept_ and pool_of_ are RAM.
+                landed = L.slot[(std::size_t) m.expert]
+                             ? Home::Vram
+                             : ((!e->kept_.empty() && e->kept_[x]) || (e->pool_ && e->pool_of_[x] >= 0))
+                                   ? Home::Ram
+                                   : Home::Nvme;
+                *bytes = (unsigned long long) L.slot_bytes;
+                *ms = copy_ms;
+            }
         } else {
             e->brain_evict(m.layer, m.expert);
+            landed = L.slot[(std::size_t) m.expert]
+                         ? Home::Vram
+                         : ((!e->kept_.empty() && e->kept_[x]) || (e->pool_ && e->pool_of_[x] >= 0)) ? Home::Ram
+                                                                                                   : Home::Nvme;
             *bytes = (unsigned long long) L.slot_bytes;
             *ms = 0.0;
         }
-        if (placed != nullptr) {
-            // The same three facts tier_now() reads: layers_[].slot is the card, kept_ and pool_of_ are RAM.
-            if (L.slot[(std::size_t) m.expert]) *placed = Home::Vram;
-            else if ((!e->kept_.empty() && e->kept_[x]) || (e->pool_ && e->pool_of_[x] >= 0)) *placed = Home::Ram;
-            else *placed = Home::Nvme;
-        }
+        if (placed != nullptr) *placed = landed;
         return true;
     }
 };
@@ -264,11 +423,28 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
 // (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the
 // engine's real state: this layer's routed ids, the one lookahead view this engine predicts, the engine's own
 // residency, and the timing the engine measured (one slot's H2D at copy_ms_per_byte_, route_ms_ for a layer).  The
-// conductor's actions run in its fixed order - Preloads value-descending through pool_claim(), then Evicts
-// value-ascending through brain_evict() - and in no other order.
+// conductor's actions run in its fixed order - Preloads value-descending, then Evicts value-ascending - and in no
+// other order; the net-load executor carries them out, a Preload to VRAM through the card's swap economy (the
+// demand miss's own), an Evict through brain_evict().
 void Engine::brain_prefetch(int il, int n, size_t part) {
     if (!brain_on_ || !conductor_ || !pool_ || block_pass_ || n <= 0 || n > 16) return;
     if (n_used_ <= 0 || n_used_ > kMaxUsed) return;
+    // A card slot this lane asked for at an earlier layer, whose upload has already finished, is claimed here,
+    // before this layer's router reads the cache.  The owner's promise is that a predicted expert is in VRAM
+    // when the router asks: without this the upload would wait for the next eval's follow() and this layer's
+    // routing would still be a CPU miss.  Only a completed upload is taken (cudaEventQuery, never a wait), so
+    // no token blocks here and no copy runs on this thread; the follower still does every copy, and follow()
+    // claims whatever is left at the eval boundary.  It is the same arrival path, claim_swap().  A frozen run
+    // (HYPER_FREEZE_EXPERTS / HYPER_SPEC_FIXED) claims nothing, exactly as follow() claims nothing: the split
+    // between the card's experts and the CPU's is that request's first token's, so an identity arm keeps its bits.
+    for (int j = 0; j < n_swap_ && !freeze_experts_; ++j) {
+        Swap& s = swap_[(size_t) j];
+        if (s.at.load() != Swap::kSent || s.il != il) continue;
+        const cudaError_t arrived = cudaEventQuery(s.done);
+        if (arrived == cudaEventNotReady) continue;
+        ck(arrived, "expert upload");
+        claim_swap(s);
+    }
     const size_t ne = (size_t) n_expert_;
     const int per_row = n_used_;
     float* const tmp = route_tmp_.data();
@@ -392,6 +568,11 @@ void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyp
         const Home from = netload_rec_[(std::size_t) a.layer * ne + (std::size_t) a.expert].tier;
         const Home to = a.kind == hyper::expert_brain::ActKind::Preload ? Home::Vram : Home::Nvme;
         if (from == to) continue;
+        // A card copy is already on its way (this lane's earlier tick, or the demand miss-promote's ask): listing
+        // it again would grade one fill as granted at every tick it stays in flight.  coming_ is set only by the
+        // swap ask paths, so it means exactly "on its way into a card slot".
+        const std::size_t x = (std::size_t) a.layer * ne + (std::size_t) a.expert;
+        if (to == Home::Vram && !coming_.empty() && coming_[x] != 0) continue;
         // This engine has no standalone VRAM evict (the follower's trade owns a card slot), so an evict of a
         // resident card expert is left alone rather than poked into a hole, exactly as brain_evict() does.
         if (a.kind == hyper::expert_brain::ActKind::Evict && from == Home::Vram) continue;
@@ -422,9 +603,40 @@ void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyp
     lim.slots.nvme_slots = -1;
     lim.slot_bytes = (unsigned long long) slot_bytes;
     lim.copy_ms = copy_ms;
+    // The experts this call is about to route, so a card slot the router will read is never the victim of a
+    // fill: this layer's ids (the same ones brain_prefetch() priced), and the lookahead's predicted routing for
+    // the next MoE layer (brain_cand_, filled by the view this tick).  Any other layer an adapt or decay intent
+    // names has no such guarantee and takes the ordinary least-rated victim.  Thread-local because the vectors
+    // are reused every tick and never outlive this execute() call.
+    static thread_local std::vector<uint8_t> used_cur, used_view;
+    used_cur.assign(ne, 0);
+    for (int r = 0; r < n; ++r)
+        for (int k = 0; k < per_row; ++k) {
+            const int ex = ids[(std::size_t) r * (std::size_t) per_row + (std::size_t) k];
+            if (ex >= 0 && ex < n_expert_) used_cur[(std::size_t) ex] = 1;
+        }
+    int view_layer = -1;
+    used_view.assign(ne, 0);
+    {
+        int j = il + 1;
+        while (j < n_layer_ && !layers_[(std::size_t) j].moe) ++j;
+        if (j < n_layer_) {
+            view_layer = j;
+            const int* cand = brain_cand_.data();
+            for (int r = 0; r < n; ++r)
+                for (int k = 0; k < per_row; ++k) {
+                    const int ex = cand[(std::size_t) r * (std::size_t) per_row + (std::size_t) k];
+                    if (ex >= 0 && ex < n_expert_) used_view[(std::size_t) ex] = 1;
+                }
+        }
+    }
     BrainCopyPort port;
     port.e = this;
     port.copy_ms = copy_ms;
+    port.cur_il = il;
+    port.cur_used = used_cur.data();
+    port.view_il = view_layer;
+    port.view_used = used_view.data();
     const hyper::net_load::ExecResult netload_res =
         netload_exec_.execute(netload_moves_.data(), (int) netload_moves_.size(), netload_rec_.data(),
                               (int) netload_rec_.size(), lim, port);

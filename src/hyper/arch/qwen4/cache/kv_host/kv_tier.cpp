@@ -336,6 +336,11 @@ int KvTier::resolve(int layer, const int32_t* sel, int n_sel, int32_t tf, int32_
     const int slot_base = seq * (cfg_.slots_per_layer / cfg_.max_sequences);
     const int* blocks = reinterpret_cast<const int*>(sel);
     pt.begin_call(blocks, sel ? n_sel : 0, epoch, 0);
+    // The claim walk below has its own duplicate rule, so it takes its own pass: begin_call()'s
+    // pass stamped the same ids, and reusing it would call every block a duplicate.  This replaces
+    // the former per-id scan of all earlier ids (quadratic in a 513-block selection, once a row a
+    // layer, on the host-KV prefill path).
+    if (sel && n_sel > 0) pt.new_pass();
 
     int claimed = 0;
     int written = 0;
@@ -343,16 +348,13 @@ int KvTier::resolve(int layer, const int32_t* sel, int n_sel, int32_t tf, int32_
         const int b = sel[k];
 
         // The page table counts a duplicate once; do the same here so a repeated overflow is not
-        // counted twice.
-        bool duplicate = false;
-        for (int j = 0; j < k; ++j) {
-            if (sel[j] == b) {
-                duplicate = true;
-                break;
-            }
+        // counted twice.  An id outside the table is skipped either way (begin_call counted it),
+        // so it needs no stamp.
+        if (b >= 0 && b < cfg_.max_blocks) {
+            if (!pt.first_seen(b, 0)) continue;
+        } else {
+            continue;
         }
-        if (duplicate) continue;
-        if (b < 0 || b >= cfg_.max_blocks) continue;  // begin_call already counted it a miss
 
         if (pt.resident(b, 0)) {
             pt.mark_in_use(b, 0);

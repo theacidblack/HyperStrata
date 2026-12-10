@@ -6,6 +6,7 @@
 // never disagree.  Res is the authority for where a block's bytes live; a slot is the VRAM detail.
 #include "page_table.hpp"
 
+#include <algorithm>
 #include <cstddef>
 
 namespace hyper {
@@ -20,6 +21,10 @@ PageTable::PageTable(int slots, int max_blocks, int seqs)
              static_cast<std::size_t>(seqs < 1 ? 1 : seqs)),
       slot_(static_cast<std::size_t>(slots < 1 ? 1 : slots)),
       in_use_(static_cast<std::size_t>(slots < 1 ? 1 : slots), 0),
+      seen_(static_cast<std::size_t>(max_blocks < 1 ? 1 : max_blocks) *
+                static_cast<std::size_t>(seqs < 1 ? 1 : seqs),
+            0u),
+      tick_(0),
       hits_(0),
       host_hits_(0),
       cold_hits_(0),
@@ -35,6 +40,8 @@ void PageTable::reset() {
         slot_[s] = Slot{};
         in_use_[s] = 0;
     }
+    std::fill(seen_.begin(), seen_.end(), 0u);
+    tick_ = 0;
     occupied_ = 0;
     hits_ = host_hits_ = cold_hits_ = misses_ = 0;
     evictions_ = overflow_ = 0;
@@ -53,25 +60,42 @@ int PageTable::begin_call(const int* blocks, int n, unsigned long long epoch, in
     if (!blocks || n <= 0) return 0;
 
     // A sequence outside the table cannot be resident: every block is a miss, never an out-of-bounds
-    // write.  This is a refused shape, not a normal path.
+    // write.  This is a refused shape, not a normal path, so it keeps the plain duplicate rule.
     const bool seq_ok = seq >= 0 && seq < seqs_;
+    if (!seq_ok) {
+        for (int k = 0; k < n; ++k) {
+            bool duplicate = false;
+            for (int j = 0; j < k; ++j) {
+                if (blocks[j] == blocks[k]) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) ++misses_;
+        }
+        return hits_;
+    }
 
+    new_pass();  // this selection's duplicate pass; resolve() takes another pass of its own
     for (int k = 0; k < n; ++k) {
         const int block = blocks[k];
 
-        bool duplicate = false;
-        for (int j = 0; j < k; ++j) {
-            if (blocks[j] == block) {
-                duplicate = true;
-                break;
+        // An id outside the table is not stamped (seen_ indexes in-range ids only).  It cannot be
+        // resident, so it is counted once and its duplicate rule stays the linear check it always
+        // had; a QSA selection never produces one.
+        if (block < 0 || block >= max_blocks_) {
+            bool duplicate = false;
+            for (int j = 0; j < k; ++j) {
+                if (blocks[j] == block) {
+                    duplicate = true;
+                    break;
+                }
             }
-        }
-        if (duplicate) continue;
-
-        if (block < 0 || block >= max_blocks_ || !seq_ok) {
-            ++misses_;  // an id outside the table cannot be resident
+            if (duplicate) continue;
+            ++misses_;
             continue;
         }
+        if (!first_seen(block, seq)) continue;
 
         BlockState& st = block_[at(block, seq)];
         st.epoch = epoch;
@@ -173,6 +197,21 @@ void PageTable::end_call() {
     }
     // The idempotency window closes with the call: the next begin_call scores afresh.
     begun_ = false;
+}
+
+void PageTable::new_pass() {
+    if (++tick_ == 0) {
+        std::fill(seen_.begin(), seen_.end(), 0u);
+        ++tick_;
+    }
+}
+
+bool PageTable::first_seen(int block, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return false;
+    unsigned int& mark = seen_[at(block, seq)];
+    if (mark == tick_) return false;
+    mark = tick_;
+    return true;
 }
 
 Res PageTable::residence(int block, int seq) const {

@@ -87,7 +87,7 @@ def main() -> int:
     # --- the seam: the host tier's claim loop, gated, with today's loop as the fallback.
     s.has(attend, '#include "cache/kv_host/gather.hpp"', "the call site includes the gather")
     s.has(attend, '#include "cache/kv_host/append_ring.hpp"', "the call site can ask the append ring")
-    s.has(attend, "if (basinkv_gather_armed() && !recording_ && got > 0) {",
+    s.has(attend, "if (kv_host::basinkv_gather_armed() && !recording_ && got > 0) {",
           "the arm is gated, and a recorded call keeps today's path (no malloc in a capture)")
     s.lacks(attend, "kv_host::AppendRing::armed()",
             "slice 2 drops the ring-armed refusal: the gather runs with the ring on")

@@ -85,6 +85,15 @@ public:
     // it cleared; a slot whose ref bit is clear becomes evictable, oldest epoch first).
     void end_call();
 
+    // O(1) duplicate detection for one call's selection.  begin_call() took the selection and
+    // resolve() walks it again; each pass calls new_pass() to start a fresh tick, then first_seen()
+    // answers true for the first sight of a (seq, block) in that pass.  The old check compared
+    // every id against all earlier ids, which is quadratic in the selection (513 ids, twice a row
+    // a layer) and was a host cost on the host-KV prefill path.  An id outside the table is never
+    // stamped; its callers keep their own duplicate rule for it.
+    void new_pass();
+    bool first_seen(int block, int seq = 0);
+
     // Host-side residency, independent of the VRAM slot pool.
     Res residence(int block, int seq = 0) const;       // Res::Missing when the id is out of range
     void set_residence(int block, Res r, int seq = 0); // the caller moves a block after a copy; out of range is a no-op
@@ -128,6 +137,12 @@ private:
     std::vector<BlockState> block_;
     std::vector<Slot> slot_;
     std::vector<unsigned char> in_use_;  // this call's pins, kept out of Slot to keep Slot as declared
+    // The duplicate pass: seen_ holds, for each (seq, block), the tick of the last pass that visited
+    // it.  tick_ is advanced by new_pass(); a match is a duplicate.  tick_ wrapping only makes one
+    // stale tick read as a duplicate; it wraps after 4,294,967,295 passes, so the reset it triggers
+    // is unreachable in a run and costs nothing.
+    std::vector<unsigned int> seen_;
+    unsigned int tick_ = 0;
     int hits_;
     int host_hits_;
     int cold_hits_;

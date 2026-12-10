@@ -441,7 +441,7 @@ void Engine::brain_prefetch(int il, int n, size_t part) {
         Swap& s = swap_[(size_t) j];
         if (s.at.load() != Swap::kSent || s.il != il) continue;
         const cudaError_t arrived = cudaEventQuery(s.done);
-        if (arrived == cudaEventNotReady) continue;
+        if (arrived == cudaErrorNotReady) continue;
         ck(arrived, "expert upload");
         claim_swap(s);
     }

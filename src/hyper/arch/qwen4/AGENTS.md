@@ -116,6 +116,10 @@ It is model weights, not a cache that may be dropped.
 - It is never uploaded to VRAM and never held whole in private RAM.
 - A change that makes the table resident in private RAM or VRAM is a defect.
   A read-only mapping is not residency.
+- `HYPER_PLE_RAM=1` is the opt-in preload for machines with spare RAM: it advises and touches the
+  mapped extent into the OS file cache at open. Unset/off keeps the default NVMe demand path; the
+  cached pages stay evictable, and this is not a private or VRAM copy. `HYPER_PLE_MMAP=0` remains the
+  unbuffered positioned NVMe control.
 
 Numbers to preserve: 16 rows a token (1,152 bytes of useful rows); measured
 decode cost 43.2-45.1 KiB a token, flat; private bytes flat at 8100 MB over 400

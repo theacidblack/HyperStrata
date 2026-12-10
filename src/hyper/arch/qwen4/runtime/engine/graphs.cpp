@@ -363,7 +363,7 @@ bool Engine::moe_card_probe(Layer& L, int il, int n) {
     return false;
 }
 
- and only an attention layer's key moves with the room()
+// A head's slot is banded by the room() band, and only an attention layer's key moves with the room()
 // band: a gated delta net answers 0 at every call width (qwen4.hpp head_key()).  Asking the key at a width past
 // every context separates the two here, so the sweep below never takes a gated delta net's live key-0 graph.
 bool Engine::head_sized_by_room(int il) const {

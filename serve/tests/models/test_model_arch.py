@@ -36,10 +36,12 @@ def test_hyper_arch_reaches_the_family_tables():
     svc = service()
     svc.apply_settings(model_settings(HYPER))
     assert svc.model_arch == "qwen4exp"
-    assert archs.model_card_sampling(svc.model_arch, True) == archs.MODEL_CARD_SAMPLING["qwen4"]
+    assert archs.model_card_sampling(svc.model_arch, True) == archs.MODEL_CARD_SAMPLING["qwen4"]["thinking"]
     assert (archs.mechanism_note(svc.model_arch, {"HYPER_QWEN4_QSA": "0"})
             .startswith("qwen4 mechanism: "))
-    assert archs.vision_support(svc.model_arch)[1] == "this model has no picture path; qwen4exp reads text only"
+    projector, reason = archs.vision_support(svc.model_arch)
+    assert "qwen3vl" in projector and "mmproj-BF16" in projector       # archs.VISION["qwen4"]
+    assert reason is None
 
 
 def test_hyper_model_card_sampling_is_reachable():
@@ -56,7 +58,7 @@ def test_hyper_without_arch_stays_unknown():
 
 def test_non_hyper_engines_keep_their_arch_or_default():
     assert model_settings({"exe": "hyper.exe", "arch": "flint"})["model_arch"] == "flint"
-    assert model_settings({"exe": "hyper.exe"})["model_arch"] == archs.default_arch()
+    assert model_settings({"exe": "hyper.exe"})["model_arch"] is None   # hyper without arch stays unknown (test_hyper_without_arch_stays_unknown)
 
 
 def test_arch_is_the_only_key_that_differs_between_engines():

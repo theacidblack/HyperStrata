@@ -155,3 +155,6 @@ desktop.ini
 
 # local loop workbench output (generated, never source)
 /loop_bench.jsonl
+
+.commandcode/
+

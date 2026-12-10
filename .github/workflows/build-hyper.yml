@@ -12,6 +12,12 @@
 #                  WINDOWS_CERT_PASSWORD; sign hyper.exe with signtool before upload.
 #   TODO(signing): Linux detached signature - secrets LINUX_GPG_PRIVATE_KEY and
 #                  LINUX_GPG_PASSPHRASE; sign hyper and attach hyper.asc to the artifact.
+#   TODO(release): the `release` job below already collects the four fat artifacts,
+#                  attests their provenance and writes SHA256SUMS plus a release body.
+#                  Enable it on tags by adding this under `on:`:
+#                    push:
+#                      tags: ['v*']
+#                  It does not publish (no gh release create) until signing exists.
 #
 # Fat build note: each artifact carries every CUDA lane reachable by its toolkit.
 # The CPU side is currently pinned by the build tree to the runner's own instruction set
@@ -148,4 +154,85 @@ jobs:
           path: |
             build-hyper/hyper
             build-hyper/*.so*
+          if-no-files-found: error
+
+  # Release-trust stage. Dormant for the same reason as the builds above: the workflow
+  # is manual-only. It gathers the four fat artifacts, attests their provenance, and
+  # writes a combined SHA256SUMS plus the release body. It does NOT publish anything:
+  # there is no `gh release create` until signing exists. Enable it on tags by adding
+  # the `push: tags: ['v*']` trigger noted at the top of this file.
+  release:
+    name: release trust (provenance + checksums)
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Four artifacts: Windows and Linux, CUDA 12 and CUDA 13. The names are unique
+      # per OS, so merge-multiple flattens them into one directory without collisions.
+      - name: download the four fat artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hyper-*-fat
+          path: dist
+          merge-multiple: true
+
+      # Provenance for every binary. Users check it with:
+      #   gh attestation verify <file> --repo <owner/repo>
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum hyper-* | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      # Honest release text. No speed claim, no "stable", no "production-ready".
+      - name: release body
+        run: |
+          cat > RELEASE_BODY.md <<'EOF'
+          # HyperStrata ${{ github.ref_name }}
+
+          Built by CI from tag `${{ github.ref_name }}` at commit `${{ github.sha }}`.
+          Four fat artifacts: Windows and Linux, CUDA 12 and CUDA 13.
+
+          ## Verify
+
+          ```
+          gh attestation verify hyper-cuda12-windows-fat.exe --repo ${{ github.repository }}
+          ```
+
+          Use each downloaded file name. The attestation proves this file was built by
+          this workflow from this tag. Checksums are in `SHA256SUMS`.
+
+          ## Unsigned build warning
+
+          This build is NOT code-signed. Windows SmartScreen may block it: choose
+          "More info" then "Run anyway", or right-click the file, Properties, Unblock.
+          Verify the checksum and the attestation first if the warning is unexpected.
+
+          ## Prefer source
+
+          Build on your own PC: run `tools/install-prereqs.ps1`, open the lab and press B.
+          The native build is also the fastest build for your machine.
+
+          HyperStrata is experimental. No speed claim is made here.
+          EOF
+          cat RELEASE_BODY.md
+
+      - name: upload checksums and release body
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyper-release-metadata
+          path: |
+            dist/SHA256SUMS
+            RELEASE_BODY.md
           if-no-files-found: error

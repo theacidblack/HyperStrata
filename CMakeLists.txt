@@ -10,6 +10,22 @@
 cmake_minimum_required(VERSION 3.24)
 project(hyper VERSION 0.2.0 LANGUAGES CXX)
 add_compile_definitions(HYPER_VERSION="${PROJECT_VERSION}")
+# Build stamp (owner order 2026-12-10): every engine prints HYPER_BUILD_ID next to its version, so a
+# binary in the wild names the commit it was built from and the UTC time the build was configured.
+# The lab reads it back through --version; a stamp older than the last commit means a stale binary.
+string(TIMESTAMP HYPER_BUILD_STAMP_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
+set(HYPER_BUILD_COMMIT "nogit")
+find_package(Git QUIET)
+if(Git_FOUND)
+  execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short=9 HEAD
+                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                  OUTPUT_VARIABLE HYPER_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE
+                  ERROR_QUIET)
+  if(NOT HYPER_BUILD_COMMIT)
+    set(HYPER_BUILD_COMMIT "nogit")
+  endif()
+endif()
+add_compile_definitions(HYPER_BUILD_ID="${HYPER_BUILD_STAMP_UTC}+${HYPER_BUILD_COMMIT}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line.  `$<CONFIG:Release>`, not CMAKE_BUILD_TYPE: that variable is empty under the
 # Visual Studio multi-config generator, which is the documented Windows path, so the old test never applied there.

@@ -312,6 +312,20 @@ def test_probe_is_cached_and_a_failure_is_one_sentence(tmp_path: Path) -> None:
     assert dead.cached is True
 
 
+def test_probe_reads_the_build_stamp_line(tmp_path: Path) -> None:
+    # The binary prints "build <UTC>+<commit>" under its version line; the probe must surface it so
+    # the lab can show which commit and when a binary was built. Without the line, build stays empty.
+    engine = tmp_path / "hyper-stamped.exe"
+    engine.write_bytes(b"engine")
+
+    def runner(argv, timeout):
+        return 0, b"hyper 0.2.0\nbuild 2026-12-10T21:47:00Z+abc1234def\ncuda arch 86\n", b""
+
+    info = engines.probe_version(engine, runner=runner)
+    assert info.version == "0.2.0"
+    assert info.build == "2026-12-10T21:47:00Z+abc1234def"
+
+
 def test_probe_failure_names_a_reason_not_a_traceback(tmp_path: Path) -> None:
     engine = tmp_path / "hyper-dead.exe"
     engine.write_bytes(b"not an executable on purpose")

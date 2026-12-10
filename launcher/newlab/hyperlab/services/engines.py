@@ -84,6 +84,7 @@ class VersionInfo:
     arch: tuple[str, ...] = ()
     cached: bool = False
     error: str = ""
+    build: str = ""  # the binary's HYPER_BUILD_ID line: UTC configure time + commit sha
 
 
 _PROBE_CACHE: dict[tuple[str, int, int], VersionInfo] = {}
@@ -344,6 +345,9 @@ def add_row(
         if info.version:
             row["version"] = info.version
             row["label"] = f"hyper {info.version}"
+            if info.build:
+                row["build"] = info.build
+                row["label"] = f"hyper {info.version} [{info.build}]"
         if info.arch and not row.get("arch"):
             row["arch"] = list(info.arch)
     elif not row.get("label"):
@@ -494,7 +498,7 @@ def probe_version(
     key = (str(target).lower(), stat.st_size, int(stat.st_mtime))
     cached = _PROBE_CACHE.get(key)
     if cached is not None:
-        return VersionInfo(cached.version, cached.arch, True, cached.error)
+        return VersionInfo(cached.version, cached.arch, True, cached.error, cached.build)
     text = ""
     error = ""
     try:
@@ -521,15 +525,19 @@ def probe_version(
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         error = f"the engine could not be asked for its version: {_one_line(exc)}"
     version = ""
+    build = ""
     arch: tuple[str, ...] = ()
     for line in text.splitlines():
         match = re.match(r"^\s*hyper\s+(\S+)\s*$", line)
         if match:
             version = match.group(1)
+        match = re.match(r"^\s*build\s+(\S+)\s*$", line)
+        if match:
+            build = match.group(1)
         match = re.match(r"^\s*cuda arch ([0-9;,\s]+?)\s*$", line)
         if match:
             arch = _arch_list([part for part in re.split(r"[;,]", match.group(1)) if part.strip()])
-    info = VersionInfo(version, arch, False, error)
+    info = VersionInfo(version, arch, False, error, build)
     if len(_PROBE_CACHE) > 64:
         _PROBE_CACHE.clear()
     _PROBE_CACHE[key] = info

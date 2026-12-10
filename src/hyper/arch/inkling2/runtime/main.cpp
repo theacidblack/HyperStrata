@@ -73,6 +73,9 @@
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
 #endif
+#ifndef HYPER_BUILD_ID
+#define HYPER_BUILD_ID "unstamped"
+#endif
 
 namespace {
 
@@ -2205,7 +2208,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--version" || a == "-V") {
-            std::printf("hyper %s\ncuda arch %s\n", HYPER_VERSION, hyper::core::compiled_gpu_archs());
+            std::printf("hyper %s\nbuild %s\ncuda arch %s\n", HYPER_VERSION, HYPER_BUILD_ID, hyper::core::compiled_gpu_archs());
             return 0;
         }
         // --warm: bring up the CUDA driver, the card's primary context and cuBLAS, then exit.  The lab runs it once at

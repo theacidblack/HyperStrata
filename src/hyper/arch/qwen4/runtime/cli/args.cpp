@@ -24,6 +24,9 @@
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
 #endif
+#ifndef HYPER_BUILD_ID
+#define HYPER_BUILD_ID "unstamped"
+#endif
 
 namespace hyper::cli {
 
@@ -86,7 +89,7 @@ int parse_args(int argc, char** argv, Args& out) {
             return argv[++i];
         };
         if (a == "--version" || a == "-V") {
-            std::printf("hyper %s\ncuda arch %s\n", HYPER_VERSION, hyper::core::compiled_gpu_archs());
+            std::printf("hyper %s\nbuild %s\ncuda arch %s\n", HYPER_VERSION, HYPER_BUILD_ID, hyper::core::compiled_gpu_archs());
             return 0;
         }
         // --defaults: print the run defaults this binary was built with, one row a line, then exit.  A lab

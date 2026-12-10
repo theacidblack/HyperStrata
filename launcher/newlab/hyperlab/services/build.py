@@ -110,16 +110,17 @@ def build_folder(lab, current: plan.Plan) -> Path:
 
 
 def configure_needed(lab, current: plan.Plan) -> bool:
-    """True only when this build folder has no CMake cache yet.
+    """Always True: every engine build press configures first (2026-12-10).
 
-    Owner rule (2026-12-10): a folder with no cache takes the full configure
-    then build.  A folder that is already configured takes ``cmake --build``
-    only; CMake re-runs its own configure inside the build when a CMakeLists or
-    ``*.cmake`` file changed, which is correct and cheap.  A settings change
-    (generator, lanes, toolkit) lands in a different folder by ``plan``, so it
-    finds no cache and takes the full path.
+    The build stamp (commit + UTC time) and the binary name ``hyper_<commit>``
+    are read at configure time in CMakeLists.txt.  A build-only press on an
+    already-configured folder would compile the new sources but keep the old
+    stamp and name whenever no CMake file changed, silently breaking the
+    speed safe guard (every result recoverable by commit).  Configure costs
+    seconds against minutes of compile, so it runs on every press; the build
+    itself stays incremental.
     """
-    return not (build_folder(lab, current) / "CMakeCache.txt").is_file()
+    return True
 
 
 def folder_report(lab, current: plan.Plan) -> FolderReport:
@@ -987,11 +988,6 @@ def _run_build(
                 return BuildOutcome(
                     False, "Configure", code, env_lines=env_result.lines
                 )
-        else:
-            log(
-                f"[skip] configure engine ({label}): the folder is already "
-                "configured; CMake reconfigures itself when its files change."
-            )
         log(f"[stage] build engine ({label})")
         code = runner.run(part.build, log, cwd=root, env=env_result.env)
         if _stopped(runner):

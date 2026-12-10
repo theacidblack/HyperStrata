@@ -465,6 +465,21 @@ def test_clean_report_names_size_and_cache(tmp_path: Path) -> None:
     assert "CMakeCache.txt is missing" in report.sentence
 
 
+def test_configure_runs_even_when_the_cache_exists(tmp_path: Path) -> None:
+    """Every build press configures, so the stamp and binary name name HEAD.
+
+    Fails on revert: the build-only shortcut kept the configure-time commit
+    stamp whenever a source-only commit changed no CMake file (2026-12-10).
+    """
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    folder = tmp_path / current.build_dir
+    folder.mkdir(parents=True)
+    (folder / "CMakeCache.txt").write_text("cache", encoding="utf-8")
+    assert build.configure_needed(paths, current) is True
+
+
 def test_clean_then_build_only_when_asked(tmp_path: Path) -> None:
     async def check() -> None:
         paths = make_paths(tmp_path)
@@ -714,8 +729,12 @@ def test_a_build_that_finds_no_cache_configures_then_builds(tmp_path: Path) -> N
     assert any("[stage] configure engine" in line for line in lines)
 
 
-def test_a_build_that_finds_a_cache_runs_only_the_build(tmp_path: Path) -> None:
-    """A configured folder must not see ``cmake -S`` again on B."""
+def test_a_build_that_finds_a_cache_still_configures(tmp_path: Path) -> None:
+    """Every press configures, even on a configured folder (2026-12-10).
+
+    The stamp and the ``hyper_<commit>`` name are configure-time values; a
+    build-only press after a source-only commit named the old commit.
+    """
     paths = make_paths(tmp_path)
     settings = build_config.BuildSettings(
         lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
@@ -727,6 +746,7 @@ def test_a_build_that_finds_a_cache_runs_only_the_build(tmp_path: Path) -> None:
     runner = RecordingRunner(
         {
             vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
             tuple(current.build): (["[1/1] linking hyper"], 0),
         }
     )
@@ -736,16 +756,16 @@ def test_a_build_that_finds_a_cache_runs_only_the_build(tmp_path: Path) -> None:
     )
     assert outcome.ok, outcome
     ran = [call[0] for call in runner.calls]
+    assert tuple(current.command) in ran
     assert tuple(current.build) in ran
-    assert tuple(current.command) not in ran
-    assert not [cmd for cmd in ran if cmd and cmd[0] == "cmake" and cmd[1:2] == ["-S"]]
-    assert any("[skip] configure engine" in line for line in lines)
+    assert ran.index(tuple(current.command)) < ran.index(tuple(current.build))
+    assert any("[stage] configure engine" in line for line in lines)
 
 
-def test_a_newer_cmake_file_still_takes_the_build_only_path(
+def test_a_newer_cmake_file_configures_before_the_build(
     tmp_path: Path,
 ) -> None:
-    """CMake reconfigures itself inside the build; the lab adds no rerun."""
+    """A changed CMakeLists reaches configure exactly once, from the lab press."""
     paths = make_paths(tmp_path)
     settings = build_config.BuildSettings(
         lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
@@ -760,7 +780,8 @@ def test_a_newer_cmake_file_still_takes_the_build_only_path(
     runner = RecordingRunner(
         {
             vcvars_key(): (["PATH=C:\\VS"], 0),
-            tuple(current.build): (["-- Configuring done", "[1/1] linking"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
+            tuple(current.build): (["[1/1] linking"], 0),
         }
     )
     lines: list[str] = []
@@ -769,8 +790,9 @@ def test_a_newer_cmake_file_still_takes_the_build_only_path(
     )
     assert outcome.ok, outcome
     ran = [call[0] for call in runner.calls]
+    assert tuple(current.command) in ran
     assert tuple(current.build) in ran
-    assert tuple(current.command) not in ran
+    assert ran.index(tuple(current.command)) < ran.index(tuple(current.build))
 
 
 def test_the_job_count_does_not_move_the_build_folder() -> None:

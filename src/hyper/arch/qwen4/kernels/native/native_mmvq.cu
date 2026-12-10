@@ -2336,7 +2336,7 @@ __global__ void native_mmvq_rows_down_kernel(MmvqRowsDown rows, int n_in, int n_
     const int total = start[g + 1] - g0;
     const int id = rows.plan[id_off + g];
     if (total < 1 || total > kMmvqRowsDownRowsMax) return;   // the wrapper refuses this by name first
-    const typename F::Block* w = static_cast<const typename F::Block*>(
+    const typename F::Block* w = reinterpret_cast<const typename F::Block*>(
         reinterpret_cast<const uint8_t*>(rows.table[id]) + rows.w_offset);
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -2347,8 +2347,8 @@ __global__ void native_mmvq_rows_down_kernel(MmvqRowsDown rows, int n_in, int n_
         const Q81Block* xs[kMmvqRowsDownChunk];
         float* ys[kMmvqRowsDownChunk];
         for (int ee = 0; ee < nent; ++ee) {
-            xs[ee] = static_cast<const Q81Block*>(
-                static_cast<const uint8_t*>(rows.x) +
+            xs[ee] = reinterpret_cast<const Q81Block*>(
+                reinterpret_cast<const uint8_t*>(rows.x) +
                 std::size_t(rows.plan[src_off + g0 + off + ee]) * rows.x_stride);
             ys[ee] = rows.y + std::size_t(rows.plan[dst_off + g0 + off + ee]) * rows.y_stride;
         }

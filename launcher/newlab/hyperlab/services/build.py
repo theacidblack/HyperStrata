@@ -687,7 +687,7 @@ def _vision_stage(
     build = ["cmake", "--build", str(folder), "--target", "hyper-vision"]
     if current.generator == "vs":
         build += ["--config", "Release"]
-    build += ["--parallel", str(settings.jobs or 2)]
+    build += ["--parallel", str(settings.jobs or max(2, (os.cpu_count() or 4) - 1))]
     code = runner.run(build, on_line, cwd=str(root), env=dict(env))
     if _stopped(runner):
         return False

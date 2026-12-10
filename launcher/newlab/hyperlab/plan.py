@@ -1467,7 +1467,7 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     else:
         exe_path = str(Path(build_dir) / exe_name)
 
-    jobs = _text(request.jobs).strip() or "2"
+    jobs = _text(request.jobs).strip() or str(max(2, (os.cpu_count() or 4) - 1))
     build = ["cmake", "--build", build_dir]
     if generator == "vs":
         build += ["--config", "Release"]

@@ -1360,6 +1360,52 @@ def test_a_build_log_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
     assert not outcome.ok, "the build itself still runs and still reports the failure"
 
 
+def test_the_pictures_build_takes_the_same_host_job_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The vision stage built at 2 when jobs was unset, so it now follows the PC.
+
+    Unset jobs means max(2, cores - 1); an explicit value still wins.
+    """
+    from types import SimpleNamespace
+
+    lab = SimpleNamespace(
+        dev_root=tmp_path,
+        lab_home=tmp_path / "lab",
+        engine_file=tmp_path / "build" / "hyper",
+    )
+    (tmp_path / "tools" / "vision").mkdir(parents=True)
+    llama = tmp_path / "lab" / "src" / "llama.cpp"
+    llama.mkdir(parents=True)
+    (llama / "CMakeLists.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "build-vision").mkdir()
+    (tmp_path / "build-vision" / "hyper-vision").write_bytes(b"encoder")
+
+    calls: list[list[str]] = []
+
+    class Runner:
+        def run(self, argv, log, **kwargs):  # noqa: ANN001
+            calls.append(list(argv))
+            return 0
+
+    monkeypatch.setattr(build.os, "cpu_count", lambda: 8)
+    settings = build_config.BuildSettings(vision="1")
+    current = SimpleNamespace(generator="ninja")
+    ok = build._vision_stage(
+        current, settings, lab, Runner(), {}, [].append, plan.Host(os="linux")
+    )
+    assert ok
+    assert calls[-1][-2:] == ["--parallel", "7"]
+
+    calls.clear()
+    settings = build_config.BuildSettings(vision="1", jobs="6")
+    ok = build._vision_stage(
+        current, settings, lab, Runner(), {}, [].append, plan.Host(os="linux")
+    )
+    assert ok
+    assert calls[-1][-2:] == ["--parallel", "6"]
+
+
 def test_the_picture_encoder_takes_the_host_file_name(tmp_path: Path) -> None:
     """On Linux the encoder is `hyper-vision` and installs as `hyper-vision`."""
     from types import SimpleNamespace

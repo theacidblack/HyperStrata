@@ -18,7 +18,7 @@ LAUNCHER_DIR = NEWLAB_DIR.parent
 if str(NEWLAB_DIR) not in sys.path:
     sys.path.insert(0, str(NEWLAB_DIR))
 
-from hyperlab.services import args  # noqa: E402
+from hyperlab.services import args, presets  # noqa: E402
 
 # dev/docs/LAUNCHERS.md, "Canonical launcher per arch".
 CANON: dict[str, dict[str, str]] = {
@@ -112,7 +112,13 @@ def test_every_arch_row_carries_the_canon() -> None:
 
 def test_the_shipped_preset_agrees_with_the_canon() -> None:
     rows = json.loads((LAUNCHER_DIR / "presets.json").read_text(encoding="utf-8"))
-    by_family = {str(row.get("family")): row.get("fields", {}) for row in rows}
+    # The Qwen4 concurrency rows (Qwen4 131k conc3, Qwen4 256k conc1..4) are extra
+    # arms of the same family; the canon check reads the one base row per family.
+    by_family = {
+        str(row.get("family")): row.get("fields", {})
+        for row in rows
+        if "conc" not in str(row.get("name", ""))
+    }
     for arch, canon in CANON.items():
         family = {
             "qwen35moe": "qwen36",
@@ -241,5 +247,49 @@ def test_the_lab_writes_no_legacy_drafter_names() -> None:
     assert "--lookup" not in names
     assert "--no-draft" not in names
     assert {"--draft", "--mtp", "--ngram"} <= names
+
+
+def test_the_shipped_qwen4_256k_concurrency_presets() -> None:
+    """Four Qwen4 arms, one per runner count: 262144 context and that many runners.
+
+    Owner order 2026-12-10: a preset sets the context per runner, so every one of
+    the four rows carries the full 262144 and only ``sequences`` moves.  They are
+    clones of the Qwen4 131k row: every other field matches, which is how an
+    engine tuning change reaches all four arms at once.  Qwen4 names the runner
+    count with ``--parallel`` (never the legacy ``--batch``), so the row's
+    ``sequences`` ladder is asserted on the argv too.
+    """
+    entries, _note = presets.read_presets(LAUNCHER_DIR / "presets.json")
+    by_name = {
+        str(entry.get("name")): entry
+        for entry in entries
+        if str(entry.get("family")) == "qwen4"
+    }
+    baseline = by_name["Qwen4 131k"]["fields"]
+    for count in (1, 2, 3, 4):
+        name = f"Qwen4 256k conc{count}"
+        assert name in by_name, name
+        fields = by_name[name]["fields"]
+        assert fields["ctx"] == 262144, name
+        assert fields["sequences"] == count, name
+        assert fields["expert_hit_target"] == 85, name
+        for key, value in baseline.items():
+            if key in ("ctx", "sequences"):
+                continue
+            assert fields[key] == value, (name, key, fields.get(key), value)
+
+        row = {
+            "id": "row-qwen4exp",
+            "name": "Qwen4",
+            "family": "qwen4",
+            "arch": "qwen4exp",
+            "gguf": "qwen4exp.gguf",
+        }
+        args.initialize(row)
+        presets.apply_preset(row, by_name[name])
+        argv = args.model_engine_args(row)
+        assert "--batch" not in argv, (name, argv)
+        assert argv[argv.index("--max-context") + 1] == "262144", (name, argv)
+        assert argv[argv.index("--parallel") + 1] == str(count), (name, argv)
 
 

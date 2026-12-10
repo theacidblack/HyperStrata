@@ -261,6 +261,74 @@ def test_configure_vs_windows_86() -> None:
     assert result.blockers == []
 
 
+def test_unset_jobs_build_at_the_host_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset jobs means max(2, cores - 1), the same PC rule as pc_jobs.
+
+    An empty jobs field used to build at 2, so a plain lab B press left most
+    of the CPU idle.
+    """
+    monkeypatch.setattr(plan.os, "cpu_count", lambda: 8)
+    result = plan.plan(
+        plan.BuildRequest(arch="auto", toolkit="auto", floor="auto"),
+        host(
+            os_name="windows",
+            arch="AMD64",
+            isa="avx2",
+            cc="8.6",
+            toolkits=(TK133, TK129),
+            vs=("13.3",),
+        ),
+    )
+    assert result.build[-2:] == ["--parallel", "7"]
+
+
+def test_unset_jobs_never_drops_below_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A one-core host still gets 2, and no core count means 4-1 = 3."""
+    monkeypatch.setattr(plan.os, "cpu_count", lambda: 1)
+    result = plan.plan(
+        plan.BuildRequest(arch="auto", toolkit="auto", floor="auto"),
+        host(
+            os_name="windows",
+            arch="AMD64",
+            isa="avx2",
+            cc="8.6",
+            toolkits=(TK133, TK129),
+            vs=("13.3",),
+        ),
+    )
+    assert result.build[-2:] == ["--parallel", "2"]
+    monkeypatch.setattr(plan.os, "cpu_count", lambda: None)
+    result = plan.plan(
+        plan.BuildRequest(arch="auto", toolkit="auto", floor="auto"),
+        host(
+            os_name="windows",
+            arch="AMD64",
+            isa="avx2",
+            cc="8.6",
+            toolkits=(TK133, TK129),
+            vs=("13.3",),
+        ),
+    )
+    assert result.build[-2:] == ["--parallel", "3"]
+
+
+def test_an_explicit_jobs_value_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An owner's own jobs setting wins byte-for-byte over the host count."""
+    monkeypatch.setattr(plan.os, "cpu_count", lambda: 8)
+    result = plan.plan(
+        plan.BuildRequest(arch="auto", toolkit="auto", floor="auto", jobs="6"),
+        host(
+            os_name="windows",
+            arch="AMD64",
+            isa="avx2",
+            cc="8.6",
+            toolkits=(TK133, TK129),
+            vs=("13.3",),
+        ),
+    )
+    assert result.build[-2:] == ["--parallel", "6"]
+
+
 def test_configure_ninja_linux_86() -> None:
     result = plan.plan(
         plan.BuildRequest(

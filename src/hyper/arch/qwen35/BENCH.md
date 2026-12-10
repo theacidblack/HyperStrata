@@ -8,6 +8,13 @@ The best three measured commits are kept, and the full history is never pruned.
 | --- | --- | --- | --- | --- | --- | --- |
 | - | PENDING | - | PENDING | PENDING | no record yet | - |
 
+## Dec 9 changes
+
+- **native_mmvq.cu:3277-3287**: `native_mmvq_slots_wide()` ON by default for CUDA. ROWS=2 kernel replaces 1-row-per-block trap at decode (87 GB/s → expected 200+ GB/s expert GEMV). HYPER_SLOTS_WARP=0 is the control arm.
+- **engine.cpp:6389-6393**: `per_eff` clamp to `rows_` in MoE loop. At decode `rows_=1`, `per=1` would overflow `xq_` if unclamped. The ROWS=2 occupancy win applies even at per_eff=1.
+- **server.py:3370-3389**: `reasoning_close_retry` — changed from `continue` + re-prefill to `break`. The old path re-prefilled the entire prompt including thinking content, causing the model to re-generate the same text and double-read context. The new path breaks after yielding `</think>`, letting the engine generate from its own state.
+- **qwen36-fast.json**: created with `--expert-hit-target 70`, `--expert-policy adaptive`, `--expert-admit v2`, `--expert-stage-mib 128`, `--expert-swaps 128`, `--ram-experts-mib 6144`. Compares against the old `qwen36-c6f136d6.json` (classic policy, 64 swaps, -1 RAM). HYPER_SLOTS_WARP=1 in env.
+
 The best three are pinned as tags; a tag is never moved or deleted; if a better build arrives, it becomes a new tag and the oldest of the four loses its place but keeps its tag.
 
 ## What is pinned

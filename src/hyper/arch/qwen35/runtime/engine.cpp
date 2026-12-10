@@ -1634,6 +1634,7 @@ void Engine::copy_seq(int from, int to) {
         images_ = images;
         ++images_set_;
         ahead_pos_ = -1;
+        ahead_tok_ = 0;
         hold(home);
     }
     if (next_) next_->copy_seq(from, to);
@@ -4495,6 +4496,7 @@ void Engine::alloc() {
         bound_ = s;
         pos_ = kv_rows_ = kv_reach_ = 0;
         ahead_pos_ = -1;
+        ahead_tok_ = 0;
         state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
         ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
         if (draft_) hn_ = state_ + rec_n_;
@@ -4785,6 +4787,7 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
+    ahead_tok_ = 0;
     if (next_) next_->reset();
 }
 
@@ -4837,6 +4840,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     load_extra(src + state_n_ * sizeof(float), pos);
     pos_ = pos;
     ahead_pos_ = -1;
+    ahead_tok_ = 0;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
@@ -6387,10 +6391,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
             // the scratch holds rows_ experts' values, and a launch's down rows stay inside one add_scaled's kSumRows
             const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
+            // per cannot exceed rows_ because the xq_ buffer is sized from rows_: at decode rows_=1, xq_ + c.row * xq_row
+            // would overflow per row if per > rows_. The ROWS=2 occupancy win from SLOTS_WARP still applies even
+            // at per_eff=1 (2 output rows a block). The loop uses per_eff to stay within scratch bounds.
             const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
+            const int per_eff = per > rows_ ? rows_ : per;
             ScaledRows sum{};
-            for (int i0 = 0; i0 < n_cached; i0 += per) {
-                const int m = std::min(per, n_cached - i0);
+            for (int i0 = 0; i0 < n_cached; i0 += per_eff) {
+                const int m = std::min(per_eff, n_cached - i0);
                 kernels::MmvqSlots gate_up{}, up{}, down{};
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
@@ -7669,6 +7677,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         use(seqs[i]);
         pos_ = at[(size_t) i] + 1;
         ahead_pos_ = -1;
+        ahead_tok_ = 0;
     }
     use(home);
     stats_.tokens += n;
@@ -7711,6 +7720,7 @@ void Engine::keep_step(const int* kept) {
         if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
         pos_ += k;
         ahead_pos_ = -1;
+        ahead_tok_ = 0;
         stats_.tokens += k;
     }
     // The rows each sequence kept, exactly once, then the accepted count.  A row is `base` + its place in the
@@ -8697,6 +8707,9 @@ void Engine::keep(int n) {
             spec_capture_ = false;
             pos_ -= from;
         }
+    } else {
+        // All window tokens kept: advance pos_ so after_answer() can create the checkpoint (engine.pos() == kept.seq().size())
+        pos_ = n;
     }
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
     // The rows the window kept, exactly once: each place of each MoE layer's routing, then the accepted count.  The
@@ -8827,6 +8840,7 @@ void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     }
     copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
+    ahead_tok_ = 0;
 }
 
 // One token through the draft block, at pos() + i.  The first token's row is then what draft_rows() would leave

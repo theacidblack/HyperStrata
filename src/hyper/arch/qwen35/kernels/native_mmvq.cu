@@ -3280,7 +3280,9 @@ bool native_mmvq_slots_wide() {
 #if defined(__HIPCC__)
         return v == nullptr || v[0] != '0';
 #else
-        return v != nullptr && v[0] == '1';
+        // CUDA default: ROWS=2 kernel for better occupancy at decode (1-row-per-block = 87 GB/s)
+        // HYPER_SLOTS_WARP=0 is the control arm that goes back to ROWS=8.
+        return v != nullptr && v[0] != '0';
 #endif
     }();
     return on;

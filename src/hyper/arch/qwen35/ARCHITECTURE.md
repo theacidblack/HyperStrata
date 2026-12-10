@@ -156,7 +156,7 @@ below it, a decode step.
 | `--mtp on\|off` | on where the file has a block | use the model's own draft block |
 | `--mtp-guesses N` | 3 | guesses a round |
 | `--window N` | 8 | pass ceiling: token plus guesses |
-| `--ngram*` | on, 7 guesses, match 3 | repeat lookup |
+| `--ngram*` | on, 7 guesses, match 2 | repeat lookup |
 | `--tail-skip N` | 2 shipped | drop a below-place expert only when it would come from the CPU |
 | `HYPER_SSM_A_SIGN` | unset: from the arch string | `normal` or `flipped`; any other value is refused |
 | `HYPER_GDN_MMA` | unset/0: off | `1` offers the chunked GDN prefill when the build has it (`HYPER_GDN_MMA=1` is also the build definition) |

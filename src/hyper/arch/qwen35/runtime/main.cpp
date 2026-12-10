@@ -552,7 +552,7 @@ struct SpecOpts {
     bool ngram = true;      // the suffix lookup
     int mtp_guesses = 3;    // most tokens the block may guess in a round
     int ngram_guesses = 7;  // most tokens the suffix lookup may fill
-    int ngram_match = 3;    // shortest repeat worth proposing from
+    int ngram_match = 2;    // shortest repeat worth proposing from
 };
 
 struct Session {
@@ -1904,13 +1904,13 @@ void usage() {
                  "                         written: the one that is known and guesses at the ones after it, which\n"
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
                  "                         the block guesses 3)\n"
-                 "  --lookup N             older name for --ngram-match (default 3, 0 = never)\n"
+                 "  --lookup N             older name for --ngram-match (default 2, 0 = never)\n"
                  "  --draft on|off         a separate draft head from --draft-model (default off; not with --mtp)\n"
                  "  --mtp on|off           the model's own draft block (default on where the file has one)\n"
                  "  --mtp-guesses N        most tokens the block may guess in a round (default 3, 0 to 7)\n"
                  "  --ngram on|off         the suffix lookup; independent of the block (default on)\n"
                  "  --ngram-guesses N      most tokens the suffix lookup may fill (default 7, 0 to 7)\n"
-                 "  --ngram-match N        the shortest repeat worth proposing from (default 3, 0 = never)\n"
+                 "  --ngram-match N        the shortest repeat worth proposing from (default 2, 0 = never)\n"
                  "  --no-draft             older name for --mtp off and --draft off\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for a file that carries its own draft block\n"
@@ -2008,9 +2008,9 @@ void usage() {
                  "                         --top-probs of the same answer under other settings\n"
                  "  --tail-skip N          an expert outside VRAM that every token of a window ranks at place N+1\n"
                  "                         or later among its experts is left out: faster, and the answers move a\n"
-                 "                         little (default 0 = none is; setup gives 2)\n"
+                 "                         little (default 2 = the shipped decode lever; 0 = none is)\n"
                  "  --tail-skip auto       drop only in a decode call, only place 3 or later, and only under 6%% of\n"
-                 "                         a token's experts' weight; a prompt read is exact (the setup default)\n"
+                 "                         a token's experts' weight; a prompt read is exact\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
                  "  --cache-bias F         %s: a token's router scores get F added for each expert in VRAM\n"
@@ -2184,7 +2184,7 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
-    int top_probs = 0, ngram_match = 3, mtp_guesses = 3, ngram_guesses = 7, image_pad = -1, check = 0;
+    int top_probs = 0, ngram_match = 2, mtp_guesses = 3, ngram_guesses = 7, image_pad = -1, check = 0;
     bool mtp_on = true, draft_head_on = false, ngram_on = true;
     std::string images, pinned, cpu_cores, cpu_threads;
     std::vector<int32_t> ids, eos, follow;

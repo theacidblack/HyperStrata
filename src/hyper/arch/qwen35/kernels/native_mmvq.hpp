@@ -150,8 +150,7 @@ struct MmvqSlots {
 bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
 // Whether the slots launches take a warp per row group where a row's blocks fit one warp (an expert's IQ4_XS down
 // projection of 512 values), and hyper gives them its cached experts 32 at a time instead of 8.  The same bits
-// either way.  On by default on HIP (measured on an RX 7800 XT), off by default on CUDA (not measured there);
-// HYPER_SLOTS_WARP=0 turns it off, =1 on.
+// either way.  On by default on HIP and CUDA; HYPER_SLOTS_WARP=0 turns it off, =1 forces it on.
 bool native_mmvq_slots_wide();
 // native_mmvq_slots with the matrices the card picked, so that the launch needs nothing of the host (a decode
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the

@@ -149,9 +149,9 @@ struct Options {
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
-    int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
+    int tail_skip = 2;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
-                                  ///< HYPER_ROUTE_TAIL_SKIP); 0: none is
+                                  ///< HYPER_ROUTE_TAIL_SKIP); 2: shipped decode default; 0: none is
     bool tail_skip_auto = false;  ///< --tail-skip auto: drop only in a decode call, only place 2 and later, and only
                                   ///< under a small weight share (hyper/core/tail_policy.hpp); 0 does the same
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under

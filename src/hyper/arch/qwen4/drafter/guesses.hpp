@@ -192,7 +192,7 @@ private:
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
     // HYPER_SPEC_TRACE=1: one line a round with what the gate weighed.  Off by default; a probe, not a clock.
     const bool trace_ = std::getenv("HYPER_SPEC_TRACE") != nullptr;
-    double p_[spec::DraftPolicy::kMaxT] = {};        // this round's per-guess confidence, for that line
+    float p_[spec::DraftPolicy::kMaxT] = {};         // this round's per-guess confidence, for that line (float: probs() hands it to the cost window, which takes const float*)
     int np_ = 0;
     // of the round
     bool blocks_ = false;

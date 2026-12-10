@@ -140,6 +140,7 @@ FLAG_DOCS: dict[str, str] = {
     "HYPER_QWEN4_HEAD_SUBSET": "Draft head scores only candidates.",
     "HYPER_QWEN4_PLE_SPLIT": "PLE split; gather stays the control.",
     "HYPER_QWEN4_PLE_LATENCY": "Warm PLE rows on the prefault pool.",
+    "HYPER_PLE_RAM": "Warm the mapped PLE table into OS RAM; off streams from NVMe.",
     "HYPER_QWEN4_KEEPWARM": "Keeps VRAM warm while idle.",
     "HYPER_QWEN4_CACHE_FLOOR": "Never shrinks below the safe floor.",
     "HYPER_QWEN4_PHASE_WARM": "Keeps the cache on a small prompt.",
@@ -1045,6 +1046,14 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         why="on is the compiled default; the row writes 1 or 0.",
         row_set=True,
         choices={"on": "warm the rows ahead.", "off": "warm nothing ahead."},
+    ),
+    "HYPER_PLE_RAM": _env(
+        "Preloads the read-only PLE mapping into the OS file cache on machines with spare RAM; "
+        "pages stay evictable and are never a private or VRAM copy.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={"on": "warm the mapping at open.", "off": "stream pages on demand."},
     ),
     "HYPER_QWEN4_KEEPWARM": _env(
         "Keeps VRAM resident while idle so a later request does not re-upload.",

@@ -207,6 +207,9 @@ inline constexpr bool kEnvStageRingDefault = false;    // engine/stage.cpp: only
 inline constexpr bool kEnvChunkAutoDefault = qwen4::kChunkAutoDefault;  // experts/chunk_auto.hpp: only =1 enables it
 inline constexpr int kEnvDraftMaxDefault = 3;          // engine/decode.cpp: unset, empty or not 1..8 keeps 3
 inline constexpr bool kEnvPleMmapDefault = qwen4::kPleMmapDefault;  // ple/qwen4_ple.hpp: mapping is the default
+// ple/reader/qwen4_ple_reader.cpp: HYPER_PLE_RAM=1 is an opt-in OS file-cache preload of the mapped table;
+// off/unset streams pages on demand and never makes a private or VRAM resident copy.
+inline constexpr bool kEnvPleRamDefault = false;
 // ple/qwen4_ple.hpp: ON by default (kPleEarlyIssueDefault); only the exact word "0" leaves the issue at layer 0's
 // head, and the reader is model/qwen4.cpp's own rule.
 inline constexpr bool kEnvPleEarlyIssueDefault = qwen4::kPleEarlyIssueDefault;
@@ -374,6 +377,7 @@ inline std::string default_head_subset(const Args&) {
 }
 inline std::string default_ple_split(const Args&) { return default_on_off(kEnvPleSplitDefault); }
 inline std::string default_ple_latency(const Args&) { return default_on_off(kEnvPleLatencyDefault); }
+inline std::string default_ple_ram(const Args&) { return default_on_off(kEnvPleRamDefault); }
 inline std::string default_ple_early_issue(const Args&) { return default_on_off(kEnvPleEarlyIssueDefault); }
 inline std::string default_ple_cache_rows(const Args&) { return std::to_string(kEnvPleCacheRowsDefault); }
 inline std::string default_fast_bind(const Args&) { return default_on_off(kEnvFastBindDefault); }
@@ -636,6 +640,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"ple-latency", default_ple_latency, "environment arm: HYPER_QWEN4_PLE_LATENCY=0 skips the row warm (default on)"},
         {"ple-early-issue", default_ple_early_issue, "environment arm: HYPER_QWEN4_PLE_EARLY_ISSUE=0 keeps the issue at layer 0's head; unset issues a call's PLE rows at the top of the forward, before the embed and layer 0 (default on)"},
         {"ple-cache-rows", default_ple_cache_rows, "environment arm: HYPER_QWEN4_PLE_CACHE_ROWS=N caps the PLE row cache at N rows, converted at the table's stride and clamped to the 608 MiB default budget; =0 or unset keeps --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB (default 0, off)"},
+        {"ple-ram", default_ple_ram, "environment arm: HYPER_PLE_RAM=1 warms the mapped PLE table into the OS file cache at open; pages stay evictable and are never a private/VRAM copy (default off)"},
         {"fast-bind", default_fast_bind, "environment arm: HYPER_QWEN4_FAST_BIND=1 makes a sequence bind a pointer swap instead of re-deriving the cache shape; =0 re-derives (default on)"},
         {"batch-heads", default_batch_heads, "environment arm: HYPER_QWEN4_BATCH_HEADS=1 runs a step's rows through one head call a layer; =0 keeps per-row heads (default on, takes effect under HYPER_QWEN4_QSA=2)"},
         {"multi-seg-batch", default_multi_seg_batch, "environment arm: HYPER_QWEN4_MULTI_SEG_BATCH=1 asks for one capture/launch over every active --batch slot's window, each slot its own segment (Poly poly.13 0ca03e8); slice 1 carries the arm and its dispatch - no segment-aware kernel yet, so an armed step names its blocker and runs today's per-row launches (default off)"},

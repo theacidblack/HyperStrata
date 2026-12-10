@@ -55,6 +55,7 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
         "HYPER_QWEN4_HEAD_SUBSET",
         "HYPER_QWEN4_PLE_SPLIT",
         "HYPER_QWEN4_PLE_LATENCY",
+        "HYPER_PLE_RAM",
         "HYPER_QWEN4_KEEPWARM",
         "HYPER_QWEN4_CACHE_FLOOR",
         "HYPER_QWEN4_PHASE_WARM",

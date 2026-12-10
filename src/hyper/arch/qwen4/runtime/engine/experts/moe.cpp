@@ -1314,7 +1314,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // layer and a width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
                 const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
                 if (q81_epi)
-                    kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, m, limit, es, false, st_);
+                    experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, m, limit, es, false, st_);
                 else
                     experts_act(g_, h_, n_ff_exp_, m, limit, &es);
                 if (!q81_epi)
@@ -1432,7 +1432,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             // layer and a width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
             const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
             if (q81_epi)
-                kernels::experts_act_q8_1(g_split_, nullptr, q8_split_, n_ff_exp_, n_split, limit, es, false, st_);
+                experts_act_q8_1(g_split_, nullptr, q8_split_, n_ff_exp_, n_split, limit, es, false, st_);
             else
                 experts_act(g_split_, act, n_ff_exp_, n_split, limit, &es);
             if (!q81_epi)
@@ -1971,7 +1971,7 @@ void Engine::moe_card_pre(Layer& L, int il, int n, Engine::CardCut cut) {
     // width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
     const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
     if (q81_epi)
-        kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
+        experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
     else
         experts_act(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], &es);
     if (!L.h_s_down.empty()) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
@@ -2263,7 +2263,7 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
     // layer and a width that is not whole blocks keep today's pair byte for byte.
     const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
     if (q81_epi)
-        kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
+        experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
     else
         experts_act(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], &es);
     if (!L.h_s_down.empty()) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);

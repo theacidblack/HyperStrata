@@ -17,6 +17,7 @@
 #include "experts/qwen4_shexp.hpp"
 #include "ple/qwen4_ple.hpp"
 #include "ple/qwen4_ple_block.hpp"
+#include "cache/kv_host/gather.hpp"  // basinkv_gather_armed() (hyper::kv_host)
 #include "attention/qwen4_attend_mask.hpp"
 #include "attention/qwen4_attend_flash.hpp"
 #include "attention/qwen4_qsa.hpp"
@@ -536,7 +537,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         // byte for byte; the slab slot is the same one resolve() named, so the
                         // answer cannot move and the KV format is untouched.
                         bool gathered = false;
-                        if (basinkv_gather_armed() && !recording_ && got > 0) {
+                        if (kv_host::basinkv_gather_armed() && !recording_ && got > 0) {
                             const int quota = kv_host_.slots_per_sequence();
                             if (quota <= 0 || kv_planes_ < 1 || kv_planes_ > 4) {
                                 basin_gather_fallback("the host KV tier is not shaped for a gather");

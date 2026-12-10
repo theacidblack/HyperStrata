@@ -1028,8 +1028,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const size_t cb_row = (size_t) n_expert_ + 1;
     const int32_t* d_tok = tab_;
     const int32_t* d_place = d_tok + cap;
-    int32_t* d_bounds = d_place + cap;   // the four plan locals below are repointed at the F3 S3 switch
-    int32_t* d_rel = d_bounds + n_expert_ + 1;
+    const int32_t* d_bounds = d_place + cap;   // the four plan locals below are repointed at the F3 S3 switch
+    const int32_t* d_rel = d_bounds + n_expert_ + 1;
     const float* d_w = (const float*) (d_rel + 2 * n_expert_ + 2);
     int32_t* d_cb = (int32_t*) (d_w + cap);
     int32_t* d_tb = d_cb + kClasses * cb_row;
@@ -1349,8 +1349,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // HYPER_QWEN4_MOE_FUSED_IQ=1: the IQ4_XS gate/up + Q5_K down pair (kernels/moe/moe_fused_iq.cu), its own arm,
     // off by default.  It runs only where the older pair did not: a guarded down keeps the unfused sequence (the
     // guard's rescale cannot touch a fused row), and a mixed layer or an NVFP4 scale row is refused by name.
-    const bool iq_ok = moe_fused_iq_on() && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && !guard &&
-                       moe_fused_iq_supported(n_embd_, n_ff_exp_, (uint32_t) L.gu_type, (uint32_t) L.d_type);
+    const bool iq_ok = qwen4::moe_fused_iq_on() && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && !guard &&
+                       qwen4::moe_fused_iq_supported(n_embd_, n_ff_exp_, (uint32_t) L.gu_type, (uint32_t) L.d_type);
     int holds = -1;   // the round in the buffer when this call is done
     bool iq_xq = false;   // this call's tokens are in the pair's Q8_1 image (xq_)
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
@@ -1621,7 +1621,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     ck(cudaMemcpyAsync(t->d_start, t->h_start, (size_t) (g + 1) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, cs(st_)),
                        "moe fused iq group table");
-                    MoeFusedIqArgs fa;
+                    qwen4::MoeFusedIqArgs fa;
                     fa.gu_type = (uint32_t) L.gu_type;
                     fa.down_type = (uint32_t) L.d_type;
                     fa.table = (const void* const*) t->d_ptr;
@@ -1640,8 +1640,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     fa.down_off = L.gu2();
                     fa.d_row = L.d_bytes / (size_t) n_embd_;
                     fa.limit = limit;
-                    moe_fused_iq_launch(fa, st_);
-                    if (moe_fused_iq_last_launches() == 2) run_iq[ri] = 1;
+                    qwen4::moe_fused_iq_launch(fa, st_);
+                    if (qwen4::moe_fused_iq_last_launches() == 2) run_iq[ri] = 1;
                 }
             }
         }
@@ -1751,7 +1751,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                         for (int g = g0; g < g0 + m; ++g) {
                             if (rows_of(g) <= 0) continue;
                             const int jj = g - g0;
-                            MoeFusedIqArgs fa;
+                            qwen4::MoeFusedIqArgs fa;
                             fa.gu_type = (uint32_t) L.gu_type;
                             fa.down_type = (uint32_t) L.d_type;
                             fa.table = (const void* const*) t->d_ptr;
@@ -1770,8 +1770,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                             fa.down_off = down_at + (size_t) jj * L.d_bytes - (size_t) jj * step;
                             fa.d_row = L.d_bytes / (size_t) n_embd_;
                             fa.limit = limit;
-                            moe_fused_iq_launch(fa, st_);
-                            if (moe_fused_iq_last_launches() != 2) done = false;
+                            qwen4::moe_fused_iq_launch(fa, st_);
+                            if (qwen4::moe_fused_iq_last_launches() != 2) done = false;
                         }
                         if (done) continue;   // the pair wrote this round's down rows; the unfused launches are fallback
                     }

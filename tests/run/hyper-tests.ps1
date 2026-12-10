@@ -54,7 +54,7 @@ $compiled = @(
     "traffic_test",
     "kv_park_store_test",
     "qwen4_idx_tier_test",
-    "qwen4_block_batch_test", "stage_plan_test", "dev_log_test", "dev_env_test", "halves_policy_test", "dev_steps_test", "qwen4_prefill_rules_test", "read_policy_test", "cache_policy_test", "env_policy_test", "net_load_classes_test", "net_load_report_test", "heat_map_test", "expert_tiers_test", "kv_page_table_test", "kv_prefix_test", "kv_lru_test", "kv_draft_ring_test", "kv_arena_test", "net_load_schedule_test", "qwen4_moe_count_parity_test", "activation_test"
+    "qwen4_block_batch_test", "stage_plan_test", "dev_log_test", "dev_env_test", "halves_policy_test", "dev_steps_test", "qwen4_prefill_rules_test", "read_policy_test", "cache_policy_test", "env_policy_test", "net_load_classes_test", "net_load_report_test", "heat_map_test", "expert_tiers_test", "draft_prefetch_test", "kv_page_table_test", "kv_prefix_test", "kv_lru_test", "kv_draft_ring_test", "kv_arena_test", "net_load_schedule_test", "qwen4_moe_count_parity_test", "activation_test"
 )
 $exeNames = @("$compiled.exe", $compiled)
 $searchDirs = @(

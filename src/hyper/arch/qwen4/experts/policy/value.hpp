@@ -478,6 +478,12 @@ public:
     /// The same for a window given outright.  Public so a test can drive exact ids without a token stream.
     void context_predict_window(const std::uint32_t* win);
 
+    /// The same for the window that ends at token `row` of the call armed by context_begin().  A verify
+    /// window's draft tokens are future rows, so a caller that has them before the router runs (decode.cpp)
+    /// can propose their experts here.  It only reads the table and writes the guessed-row channel; it never
+    /// stores a row, so an unconfirmed draft can never teach the table.
+    void context_predict_row(int row);
+
     /// Count the expert set of one routed row against the window of ids that ends at that row.
     void context_learn_row(int layer, int row, const int* ids, int n);
 

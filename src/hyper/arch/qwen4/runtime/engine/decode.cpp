@@ -876,6 +876,22 @@ void Engine::window(const int32_t* tokens, int t) {
         const size_t need = layers_.size() * (size_t) std::max(opt_.window, t) * (size_t) n_used_;
         if (spec_ids_.size() < need) spec_ids_.assign(need, -1);
         else std::fill(spec_ids_.begin(), spec_ids_.begin() + (ptrdiff_t) (layers_.size() * (size_t) t * n_used_), -1);
+        // Draft-fed expert preload.  The guesses after row 0 are future token-window inputs: the suffix that
+        // ends at each guess is exactly what the token-window predictor keys on, so ask it now, before run()
+        // routes the window, which said what followed that suffix the last time it was accepted.  The answer
+        // lands in the guessed-row channel (predicted_), the same probation channel the captured next row
+        // uses; a predicted expert is copied through the existing pool-ahead/prefetch path (follow() sets a
+        // swap's `ahead` from predicted(), and the stage budget bounds how many probation copies may be in
+        // flight).  It stores no table row: keep() is still the only learner, and only for the rows it keeps,
+        // so a rejected draft's set merely fades (fade_prediction) and can never teach a later window.
+        // Bounded to one verify window: rows 1..t-1 (t <= opt_.window), each proposing what its own layer
+        // table holds, so the set is at most (t-1) * layers * kPolicyLayerMax experts, never a deeper guess.
+        // HYPER_EXPERT_PREFETCH=1 arms it, because that is the arm that gives a predicted copy the pool's
+        // in-flight copy stream; unset keeps today's path byte for byte.
+        if (prefetch_on_ && cache_gen_ >= 2 && pred_context_) {
+            policy_->context_begin(tokens, t);
+            for (int row = 1; row < t; ++row) policy_->context_predict_row(row);
+        }
     }
     try {
         run(tokens, t);

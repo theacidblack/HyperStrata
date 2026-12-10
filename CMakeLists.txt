@@ -799,6 +799,15 @@ if(HYPER_BUILD_TESTS)
   hyper_add_suite_test(expert_tiers_test tests/core/expert_tiers_test.cpp src/hyper/arch/qwen4/experts/brain/tiers.cpp)
   target_include_directories(expert_tiers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 
+  # the draft-fed expert prediction: a verify window's guesses are future token-window inputs, and the
+  # context predictor may propose their experts without ever teaching a table (no GPU, no model)
+  hyper_add_suite_test(draft_prefetch_test tests/core/draft_prefetch_test.cpp
+    src/hyper/arch/qwen4/experts/policy/value.cpp
+    src/hyper/arch/qwen4/experts/policy/admit.cpp
+    src/hyper/arch/qwen4/experts/policy/evict.cpp
+    src/hyper/arch/qwen4/experts/policy/predictors.cpp)
+  target_include_directories(draft_prefetch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # the KV host tier's residency: the VRAM slot pool, CLOCK, overflow, the Vram/Ram/Nvme tiers (no GPU)
   hyper_add_suite_test(kv_page_table_test tests/core/kv_page_table_test.cpp src/hyper/arch/qwen4/cache/kv_host/page_table.cpp)
   target_include_directories(kv_page_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)

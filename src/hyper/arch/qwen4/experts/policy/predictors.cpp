@@ -143,6 +143,13 @@ void ExpertPolicy::context_predict() {
     context_predict_window(win);
 }
 
+void ExpertPolicy::context_predict_row(int row) {
+    if (!pred_context_ || context_.empty() || row < 0) return;
+    std::uint32_t win[kPolicyContextIds];
+    context_window(row, win);
+    context_predict_window(win);
+}
+
 void ExpertPolicy::context_predict_window(const std::uint32_t* win) {
     if (!pred_context_ || context_.empty() || !win) return;
     const std::size_t nl = layers();

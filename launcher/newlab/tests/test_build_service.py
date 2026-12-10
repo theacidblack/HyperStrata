@@ -497,38 +497,50 @@ def _stamp_plan(tmp_path: Path):
     return paths, current, folder
 
 
-def test_configure_skips_when_the_stamp_names_head_and_today(
-    tmp_path: Path, monkeypatch
-) -> None:
+def _git_head_sha(root: Path) -> str:
+    """A real one-commit repo at ``root``; returns its short HEAD sha."""
+    import subprocess
+
+    def git(*args: str) -> str:
+        out = subprocess.run(
+            ["git", *args], cwd=str(root), capture_output=True, text=True, check=True
+        )
+        return out.stdout.strip()
+
+    git("init", "-q")
+    (root / "marker.txt").write_text("x\n", encoding="utf-8")
+    git("add", "marker.txt")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "head")
+    return git("rev-parse", "--short=9", "HEAD")
+
+
+def test_configure_skips_when_the_stamp_names_head_and_today(tmp_path: Path) -> None:
     """Fast path: stamp == HEAD + today means configure would change nothing."""
     from datetime import datetime, timezone
 
-    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+    sha = _git_head_sha(tmp_path)
     paths, current, folder = _stamp_plan(tmp_path)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    _write_stamp(folder, f"{today}+abc123456")
+    _write_stamp(folder, f"{today}+{sha}")
     assert build.configure_needed(paths, current) is False
 
 
-def test_configure_runs_when_the_stamp_names_another_commit(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_configure_runs_when_the_stamp_names_another_commit(tmp_path: Path) -> None:
     """A stale-commit stamp configures: the b32b66343 bug stays impossible."""
     from datetime import datetime, timezone
 
-    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+    sha = _git_head_sha(tmp_path)
     paths, current, folder = _stamp_plan(tmp_path)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    _write_stamp(folder, f"{today}+7494a0f16")
+    stale = "000000000" if sha != "000000000" else "111111111"
+    _write_stamp(folder, f"{today}+{stale}")
     assert build.configure_needed(paths, current) is True
 
 
-def test_configure_runs_when_the_stamp_is_from_another_day(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(build, "_head_sha", lambda root: "abc123456")
+def test_configure_runs_when_the_stamp_is_from_another_day(tmp_path: Path) -> None:
+    sha = _git_head_sha(tmp_path)
     paths, current, folder = _stamp_plan(tmp_path)
-    _write_stamp(folder, "2026-01-01+abc123456")
+    _write_stamp(folder, f"2026-01-01+{sha}")
     assert build.configure_needed(paths, current) is True
 
 

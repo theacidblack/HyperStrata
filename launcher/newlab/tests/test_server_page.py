@@ -442,11 +442,13 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.view == "live"
             assert not page.query_one("#server-files").display
 
-            # `l` opens the Files view in this page, not the Logs tab.
+            # `l` opens the Files browser (the log list) in this page, not the
+            # Logs tab.
             page.action_open_logs()
             await pilot.pause()
             assert page.app.shown == []
             assert page.view == "files"
+            assert page.files_page.open_viewer is False
             assert page.query_one("#server-files").display
             assert page.files_page.display
             # One timer: the host's tick, never the child's own (V-SRV-28).
@@ -467,16 +469,88 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.files_page.cycle_level().ok
             assert page.files_page.follow(False).ok
 
-            # Esc closes the viewer first, then returns to the live tail.
-            assert page.back() is True
-            assert page.view == "files"
-            assert page.files_page.open_viewer is False
+            # Esc from the log returns to the records in one key.
             assert page.back() is True
             assert page.view == "live"
             assert not page.query_one("#server-files").display
             assert page.stream.display
 
     run(check())
+
+
+def test_a_live_server_opens_on_its_server_log_tail_without_a_key(
+    tmp_path: Path,
+) -> None:
+    """Owner order: a launch shows the straight server log, no Enter press."""
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(
+        " ready  http://127.0.0.1:8099/v1\n"
+        " hyper serve: prompt 14259 tokens = 0 reused + 14259 read in 7169 ms\n",
+        encoding="utf-8",
+    )
+    engine = tmp_path / "lab" / "logs" / "qwen-test.engine.log"
+    engine.write_text("hyper: load: 12% (weights)\n", encoding="utf-8")
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (120, 36)) as pilot:
+            await pilot.pause(0.3)
+            page.reload()
+            await pilot.pause()
+            # The launch steps straight onto the run's own server log tail.
+            assert page.land_on_run_log() is True
+            await pilot.pause()
+            # No key, no Enter: the tail of the run's own server log is open.
+            assert page.view == "files"
+            assert page.files_page.open_viewer is True
+            assert page.files_page.follower.path == log
+            assert page.query_one("#server-files").display
+            assert not page.query_one("#server-live").display
+            # The engine log is never the tail shown on this page.
+            painted = "\n".join(page.files_page.panel._painted or [])  # noqa: SLF001
+            assert "(weights)" not in painted, painted
+            assert "14259" in painted, painted
+
+    run(check())
+
+
+def test_the_launch_lands_on_the_log_tail_not_the_request_records(
+    tmp_path: Path,
+) -> None:
+    """The shell's launch step selects the tail view itself, no key handler."""
+    from hyperlab.shell.lifecycle import LifecycleMixin
+
+    class Page:
+        def __init__(self) -> None:
+            self.landed = 0
+
+        def land_on_run_log(self) -> bool:
+            self.landed += 1
+            return True
+
+    class Shell(LifecycleMixin):
+        def __init__(self) -> None:
+            self.page = Page()
+
+        def _page_widget(self, page: str | None = None):
+            return self.page if page == "server" else None
+
+    shell = Shell()
+    assert shell._show_run_log() is True  # noqa: SLF001
+    assert shell.page.landed == 1
+
+    class NoLog(Page):
+        def land_on_run_log(self) -> bool:
+            self.landed += 1
+            return False
+
+    no_log_shell = Shell()
+    no_log_shell.page = NoLog()
+    # No log yet: the caller keeps its load-overlay fallback.
+    assert no_log_shell._show_run_log() is False  # noqa: SLF001
+    assert no_log_shell.page.landed == 1
 
 
 def test_rows_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:

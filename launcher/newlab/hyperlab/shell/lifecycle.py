@@ -250,10 +250,10 @@ class LifecycleMixin:
         if state in ("loading", "starting"):
             self._dismiss_pushed("unload")
             self._unload_shown = False
-            # A launch lands on the Server tab's log view: the run log is the
-            # one thing a person watches during a load, so the animated load
-            # overlay is not pushed over it.  The overlay stays only as the
-            # fallback for a start that has written no log yet.
+            # A launch lands on the Server tab's server log tail: the run log
+            # is the one thing a person watches during a load, and it is shown
+            # straight away, with no Enter or l press.  The load overlay is
+            # only the fallback for a start that has written no log yet.
             if (
                 state != self._pushed_phase
                 and self.current_page == "launchers"
@@ -262,7 +262,8 @@ class LifecycleMixin:
                 self.land_on_page("server")
             if not self._load_dismissed:
                 # Prefer the run log: it is the one view a load needs.  When a
-                # log exists, open it and engage the page so keys land on it.
+                # log exists, land on its tail and engage the page so keys land
+                # on it.
                 if self._show_run_log():
                     self._apply_level("page")
                 else:
@@ -288,21 +289,18 @@ class LifecycleMixin:
         self._pushed_phase = state
 
     def _show_run_log(self) -> bool:
-        """Open the run log on the Server page; False when there is none yet.
+        """Land the launch on the Server page's log tail; False when none yet.
 
-        The log view is the only view a load needs, so a start goes straight
-        to it.  A log that does not exist yet is not an error here: the caller
-        falls back to the load overlay until the engine writes its first line.
+        The live tail of the run's own server log is the only view a load
+        needs, so a start goes straight to it, with no Enter or l press.  A
+        log that does not exist yet is not an error here: the caller falls
+        back to the load overlay until the engine writes its first line.
         """
         page = self._page_widget("server")
         if page is None:
             return False
         try:
-            if page.service.log_path() is None:
-                return False
-            # Open the log view; keep the engaged page the launch already gave
-            # the user, so a key still lands on the page, not the tab row.
-            return bool(page.show_files())
+            return bool(page.land_on_run_log())
         except Exception:  # noqa: BLE001 - a missing log is the overlay's job
             return False
 

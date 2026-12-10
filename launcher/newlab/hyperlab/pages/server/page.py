@@ -9,10 +9,12 @@ request as a record: time, kind, prompt tokens, prefill rate, output tokens,
 decode rate, total time, cache reuse and drafts.  A slow answer says SLOW; a
 failure says FAILED with its reason.
 
-This page never shows the engine or build log.  That text - process output,
-load stages, option errors - belongs to the Build page and to the file log,
-which is one key away (``l`` or Enter) inside this tab.  Keeping them apart is
-the point: a person watching a server wants requests, not console lines.
+A launch opens the Server page straight on its own server log tail: those
+lines are what a launch is watched for, so no key is pressed to reach them.
+The request records are one key away (Esc); the log browser list is ``l`` and
+Enter reopens the run log.  This page never shows the engine or build log.
+That text - process output, load stages, option errors - belongs to the Build
+page and to the log browser, never to the serving view.
 
 Probes, HTTP GETs, sensor reads, log reads and stages run on workers, never on
 the key loop: the health check, a start, a stop, the port probe after a stop,
@@ -280,8 +282,46 @@ class ServerPage(LabPage):
         self.view = "live"
         self._apply_view()
 
+    def _run_log_path(self) -> Path | None:
+        """The live run's server log, only once the file itself exists."""
+        try:
+            log = self.service.log_path()
+        except Exception:  # noqa: BLE001 - no service, no log
+            return None
+        if log is None:
+            return None
+        path = Path(log)
+        return path if path.is_file() else None
+
+    def _open_tail(self) -> None:
+        """Open the run's own log as the live tail; no Enter needed."""
+        log = self._run_log_path()
+        if log is None:
+            return
+        self._quiet_hosted_logs()
+        try:
+            self.files_page.open_file(log)
+        except Exception:  # noqa: BLE001 - the viewer may not be mounted yet
+            try:
+                self.files_page.show_run(log)
+            except Exception:  # noqa: BLE001 - a missing list is not fatal
+                pass
+
+    def land_on_run_log(self) -> bool:
+        """Land on the server log tail; False when the run has no log yet.
+
+        The caller falls back to the load overlay until the engine writes its
+        first line.
+        """
+        if self._run_log_path() is None:
+            return False
+        self.view = "files"
+        self._apply_view()
+        self._open_tail()
+        return True
+
     def _apply_view(self) -> None:
-        """Show exactly one view: the live tail or the log Files browser."""
+        """Show exactly one view: the request records or the log view."""
         try:
             live = self.query_one("#server-live", Vertical)
             files = self.query_one("#server-files", Vertical)
@@ -312,6 +352,7 @@ class ServerPage(LabPage):
     def show_files(self) -> bool:
         """Open the Files view inside this page, not another tab."""
         self.view = "files"
+        self.files_page.open_viewer = False
         self._apply_view()
         self._quiet_hosted_logs()
         self.files_page.reload()
@@ -319,7 +360,7 @@ class ServerPage(LabPage):
         return True
 
     def show_live(self) -> bool:
-        """Return to the live/frozen tail."""
+        """Return to the request records."""
         self.view = "live"
         self._apply_view()
         self.reload()
@@ -1079,8 +1120,13 @@ class ServerPage(LabPage):
         return bool(self.stream.rows())
 
     def back(self) -> bool:
-        """Esc inside Files closes the viewer, then returns to the live tail."""
+        """Esc leaves the log: the viewer returns straight to the records."""
         if self.view == "files":
+            if self.files_page.open_viewer:
+                # The run log is the default launch view, so one Esc puts the
+                # request records back on screen (they are one key away).
+                self.show_live()
+                return True
             if self.files_page.back():
                 return True
             self.show_live()

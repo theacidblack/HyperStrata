@@ -23,6 +23,7 @@
 #ifndef HYPER_QWEN4_EXPERTS_BRAIN_TIERS_HPP
 #define HYPER_QWEN4_EXPERTS_BRAIN_TIERS_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -62,6 +63,47 @@ struct Weights {
     float decay_half_life = 32.f;
 };
 
+/// The half-life law, as pure functions so a host test can pin every case without a card.
+///
+/// The defect this replaces (adaptive audit #2, 2026-12-10): the target was four times a hit-weighted mean
+/// reuse gap.  Every routed expert is a hit whether it is resident or not, so that mean is exactly
+/// experts / top_k - 256 / 8 = 32 written tokens at this model - in every workload, warm or cold.  The
+/// target was therefore 4 * 32 = 128, the half_min floor, for the whole life of a run: the recorded harm
+/// (hit 83-87% -> 53-56%, decode 38.8 -> 26.2 t/s) at a steady 85% hit rate.  The law below speaks the
+/// same units core/expert_policy.hpp's target_half_life() speaks: the median of the per-expert reuse gaps,
+/// which is the set's own rhythm and does not move with the hit rate.
+inline constexpr float kHalfGapPerHalf = 4.f;    ///< kPolicyGapPerHalf: the half-life is this many typical gaps
+inline constexpr float kHalfStepShare = 0.25f;   ///< kPolicyHalfStep: the most one pass may move it
+/// The pass runs once this many written tokens (kPolicyAdaptEvery), never per token, and needs this many
+/// measured per-expert gaps before it may move: a handful of gaps is not a rhythm.
+inline constexpr long long kHalfAdaptEvery = 256;
+inline constexpr int kHalfMinSamples = 8;
+/// At or above this measured hit rate the cache is warm, and a half-life that is being hit is not a
+/// half-life to shorten: a warm target is never below the current value.  Steady hits can now only hold
+/// or lengthen the memory, never walk it to the floor.
+inline constexpr float kHalfWarmHit = 0.75f;
+
+/// One half-life step, pure.  The target is clamped into [lo, hi]; a warm cache never targets below its
+/// current value; and the step is at most kHalfStepShare of the current value, so one pass cannot jump.
+inline float half_life_step(float half, float target, float lo, float hi, bool warm) {
+    const float l = lo <= hi ? lo : hi;
+    const float h = lo <= hi ? hi : lo;
+    float t = std::clamp(target, l, h);
+    if (warm && t < half) t = half;
+    const float most = half * kHalfStepShare;
+    const float step = std::clamp(t - half, -most, most);
+    return std::clamp(half + step, l, h);
+}
+
+/// The median of n > 0 floats, in place through nth_element: no allocation, no full sort, and one
+/// deterministic answer for any input including duplicates.
+inline float median_gap(float* v, int n) {
+    if (v == nullptr || n <= 0) return 0.f;
+    const int mid = n / 2;
+    std::nth_element(v, v + mid, v + n);
+    return v[mid];
+}
+
 /// One expert's verdict for one adaptation pass.
 struct Decision {
     int layer = 0;
@@ -95,15 +137,17 @@ public:
     /// halves instead, so the clock and the decay run once a token rather than once a layer.
     void observe(int layer, const int* ids, int n, int rows);
 
-    /// The cheap half: this layer's routed experts for this observation.  Records hits, visits, last_hit and
-    /// heat, and advances the reuse-gap EWMA.  It does NOT advance the clock, decay heat, move the half-life or
-    /// adapt, so calling it once per routed layer (40 a token) costs O(routed) a call, not O(seen) a call.
-    /// `rows` is the token count this layer carried, used only for the layer's routed-token count.
+    /// The cheap half: this layer's routed experts for this observation.  Records hits, visits, last_hit,
+    /// heat and each expert's own reuse gap (an EWMA in written tokens).  It does NOT advance the clock,
+    /// decay heat, move the half-life or adapt, so calling it once per routed layer (40 a token) costs
+    /// O(routed) a call, not O(seen) a call.  `rows` is the token count this layer carried, used only for
+    /// the layer's routed-token count.
     void observe_layer(int layer, const int* ids, int n, int rows);
 
-    /// The expensive half: advance the written-token clock by `rows`, decay every tracked expert's heat once
-    /// by that many rows, and move the half-life once toward the gaps the cheap half recorded since the last
-    /// advance.  Call it once per token (or per call that is a token), never once per layer.
+    /// The expensive half: advance the written-token clock by `rows`, decay every tracked expert's heat
+    /// once by that many rows, and - once kHalfAdaptEvery written tokens with a fresh gap sample - move
+    /// the half-life one clamped step toward four times the median per-expert gap (see move_half_life()).
+    /// Call it once per token (or per call that is a token), never once per layer.
     void advance(int rows);
 
     /// Set a prediction set for a layer: experts to try next, moved to Predict.  A new set replaces the old one
@@ -141,8 +185,9 @@ public:
     Sub tier_of(int layer, int expert) const;
     float score_of(int layer, int expert) const;
     long long clock() const { return clock_; }
-    /// The adaptive heat half-life in written tokens (moved once per advance() from the gap EWMA).
-    /// The brain is its sole writer when armed; residency reads it as the pool's swap half-life.
+    /// The adaptive heat half-life in written tokens: one clamped step per kHalfAdaptEvery written tokens
+    /// toward four times the median per-expert reuse gap.  The brain is its sole writer when armed;
+    /// residency reads it as the pool's swap half-life.
     float half_life() const { return half_; }
     const char* name() const { return "brain"; }
 
@@ -195,6 +240,7 @@ public:
 private:
     struct Slot {
         float heat = 0.f;
+        float gap = 0.f;          // this expert's own reuse gap, an EWMA in written tokens (0 = never seen twice)
         long long last_hit = -1;
         long long predict_at = -1;
         int visits = 0;
@@ -209,6 +255,9 @@ private:
     int index_of(int layer, int expert) const;
     float score_slot(const Slot& s, int layer) const;
     int adapt_enabled(Decision* out, int out_cap);
+    /// One half-life pass: median of the measured per-expert gaps, one clamped step, warm caches never
+    /// shrink.  Called from advance() at kHalfAdaptEvery written tokens, so it never runs per token.
+    void move_half_life();
 
     int n_layer_ = 0;
     int n_expert_ = 0;
@@ -230,8 +279,9 @@ private:
     long long clock_ = 0;
     long long total_visits_ = 0;
     float half_ = 256.f;
-    float ewma_gap_ = -1.f;
-    bool gap_dirty_ = false;   // a reuse gap was recorded since the last advance(), so half_ owes a move
+    long long half_adapt_at_ = 0;   // written tokens since the last half-life pass (kHalfAdaptEvery, never per token)
+    bool gap_dirty_ = false;   // a reuse gap was recorded since the last pass, so half_ owes a move
+    std::vector<float> gap_scratch_;   // n_layer * n_expert, reserved once: the pass's median buffer
     unsigned long long seed_ = 0x9E3779B97F4A7C15ull;
     float prec_hit_ = 0.f;      // decayed hits in the precision window
     float prec_pred_ = 0.f;     // decayed predictions in the precision window

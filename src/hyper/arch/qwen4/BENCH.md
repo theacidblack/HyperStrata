@@ -17,7 +17,7 @@ under `qwen4-ms-hunt/` prices it stage by stage.
 | `HYPER_QWEN4_GEMV_GROUP=8` | `moe.cpp:903-910` | force per=8 entries per expert GEMV launch | decode: 1-row→8-row per group |
 | `kQsaSelCtas`/`kQsaSelectSlicesCap` 32→64 | `select.cu:22`, `qwen4_qsa.hpp:85` | QSA selector slices spread more CTA work | 32→64 slices, rows=1 was 348 us |
 | Expert complement OFF | `experts_fill.cpp:703` | remove dead weight (no caller, pins 6 Gib RAM) | file cache freed for PLE table |
-| Hit-target dead band -0.06→-0.15 | `residency.cpp:749-755` | widens negative edge so target 70 vs 83% stays in band | half-life stops walking to 128 |
+| Brain half-life law (audit #2) | `experts/brain/tiers.cpp` (`move_half_life`), `tiers.hpp` (`half_life_step`, `median_gap`) | target = 4 x median per-expert reuse gap, one 25% step per 256 written tokens, a warm cache (precision >= 0.75) never shrinks | steady hits stop pinning the half-life at the 128 floor |
 | `--ram-experts-mib 6144` + `--expert-swaps 128` | `qwen4-fast.json` | RAM pool for misses, more swaps | 12.5%→~20%+ resident |
 | Draft depth 3 + ngram auto | `qwen4-fast.json` | more tokens per pass | +20% throughput |
 

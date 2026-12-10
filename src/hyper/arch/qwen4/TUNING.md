@@ -37,7 +37,7 @@ Each is ON by default once its result is bit-identical or measured; `=0` is the 
 | `HYPER_SLOTS_WARP` | **on** | ROWS=2 kernel occupancy for expert GEMV — fixes the 1-row-per-block trap at decode |
 | `HYPER_QWEN4_GEMV_GROUP` | **8** | force per=8 in MoE path — avoids 1-row per block occupancy (was 1) |
 | `HYPER_QWEN4_EXPERT_COMPLEMENT` | **off** | dead weight: no caller, pins 6 GiB RAM |
-| `HYPER_QWEN4_HIT_DEAD` | **-0.15** | hit-target dead band negative edge (was -0.06: target 70 vs 83-87% measured walked half-life to 128) |
+| `HYPER_QWEN4_HIT_DEAD` | **retired** | never in the tree: the dead-band patch was the lobotomy's casualty. The ratchet is fixed in the brain's own law (median gap, warm hold), not a residency knob |
 | `HYPER_QWEN4_SELECT_CAPTURE` | see above | - |
 
 ## Controls that are not performance

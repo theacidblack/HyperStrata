@@ -18,11 +18,10 @@ namespace {
 // count is the one unit this file can honour without inventing a cadence.
 constexpr int kSustainPasses = 3;
 
-// The reuse-gap EWMA's weight for one new gap, and the most one hit may move the half-life.  The half-life is
-// four typical gaps, matching core/expert_policy.hpp (kPolicyGapPerHalf), and steps at most a quarter a hit.
+// The reuse-gap EWMA's weight for one new gap.  The half-life itself is four typical gaps
+// (kHalfGapPerHalf, matching core/expert_policy.hpp) and steps at most a quarter a pass; both live in
+// tiers.hpp so a host test can pin them.
 constexpr float kGapAlpha = 0.20f;
-constexpr float kGapPerHalf = 4.f;
-constexpr float kHalfStep = 0.25f;
 
 // The per-step correction's own numbers.  The probability EWMA is bounded (a is 1/64, so one hit moves it
 // by at most 1/64) and the precision window decays 1/16 a layer, about sixteen layers of memory: fast
@@ -32,10 +31,16 @@ constexpr float kPrecDecay = 1.0f / 16.0f;
 
 // std::clamp is undefined when lo > hi, so the bounds are ordered before they are used.  A non-positive floor
 // falls back to 1 token, below which every decay factor would be zero.
+void half_bounds(const Weights& w, float& lo, float& hi) {
+    lo = std::min(w.half_min, w.half_max);
+    hi = std::max(w.half_min, w.half_max);
+    if (!(lo > 0.f)) lo = 1.f;
+    if (hi < lo) hi = lo;
+}
+
 float clamp_half(float v, const Weights& w) {
-    const float lo = std::min(w.half_min, w.half_max);
-    const float hi = std::max(w.half_min, w.half_max);
-    if (!(lo > 0.f)) return hi > 0.f ? hi : 1.f;
+    float lo = 0.f, hi = 0.f;
+    half_bounds(w, lo, hi);
     return std::clamp(v, lo, hi);
 }
 
@@ -58,6 +63,7 @@ Brain::Brain(int n_layer, int n_expert, Weights w) {
     pred_at_.assign((std::size_t) n_layer_, 0);
     pred_live_.assign((std::size_t) n_layer_, 0);
     pred_hits_.assign((std::size_t) n_layer_, 0);
+    gap_scratch_.reserve(n);   // the half-life pass's median buffer: reserved once, never grown on the hot path
     half_ = clamp_half(256.f, w_);
 }
 
@@ -109,13 +115,36 @@ void Brain::advance(int rows) {
         // 2. advance the written-token clock.
         clock_ += (long long) rows;
     }
-    // 3. Half-life follows the session, one move per advance rather than one per hit: the gap EWMA the cheap
-    //    half recorded since the last advance names four typical gaps, and H steps at most a quarter of the way.
-    if (gap_dirty_ && ewma_gap_ > 0.f) {
-        const float target = clamp_half(kGapPerHalf * ewma_gap_, w_);
-        half_ = clamp_half(half_ + kHalfStep * (target - half_), w_);
-        gap_dirty_ = false;
+    // 3. Half-life: the set's own rhythm, one median pass a cadence, never per token.  The target is four
+    //    times the median per-expert reuse gap.  Why not the mean: every routed expert is a hit whether it
+    //    is resident or not, so a hit-weighted mean gap is exactly experts/top_k - 256/8 = 32 written tokens
+    //    at this model - in every workload.  4 * 32 = 128, the floor, every run: the one-way ratchet the
+    //    adaptive audit found (2026-12-10) and the recorded hit collapse it caused.  The median gap is the
+    //    set's rhythm and does not move with the hit rate; half_life_step() keeps the move clamped and holds
+    //    a warm cache's value, so steady 85% hits can only hold or lengthen the memory.
+    if (rows > 0) half_adapt_at_ += (long long) rows;
+    if (gap_dirty_ && half_adapt_at_ >= kHalfAdaptEvery) {
+        half_adapt_at_ = 0;
+        move_half_life();
     }
+}
+
+// One half-life pass.  gap_scratch_ is reserved in the constructor, so this allocates nothing and runs once
+// per kHalfAdaptEvery written tokens: the pass cost is amortised to a fraction of an operation a token.
+void Brain::move_half_life() {
+    gap_dirty_ = false;
+    gap_scratch_.clear();
+    for (int idx : seen_) {
+        const float g = slot_[(std::size_t) idx].gap;
+        if (g > 0.f) gap_scratch_.push_back(g);
+    }
+    const int n = (int) gap_scratch_.size();
+    if (n < kHalfMinSamples) return;   // a handful of gaps is not a rhythm: leave the half-life where it is
+    const float target = kHalfGapPerHalf * median_gap(gap_scratch_.data(), n);
+    float lo = 0.f, hi = 0.f;
+    half_bounds(w_, lo, hi);
+    const bool warm = precision() >= kHalfWarmHit;
+    half_ = half_life_step(half_, target, lo, hi, warm);
 }
 
 void Brain::observe_layer(int layer, const int* ids, int n, int rows) {
@@ -135,12 +164,14 @@ void Brain::observe_layer(int layer, const int* ids, int n, int rows) {
         }
         // The reuse gap is measured against the clock the last advance left, so two hits inside one token
         // group see a zero gap and do not feed the EWMA; a real gap is at least one token, which is the unit
-        // the half-life speaks.
+        // the half-life speaks.  It is kept per expert, so the half-life pass can take its median: one global
+        // mean over all hits is degenerate (every route is a hit, so the mean is experts/top_k in every
+        // workload) and pinned the half-life at the floor.
         if (s.last_hit >= 0) {
             const long long d = clock_ - s.last_hit;
             if (d > 0) {
                 const float fd = (float) d;
-                ewma_gap_ = ewma_gap_ > 0.f ? ewma_gap_ * (1.f - kGapAlpha) + fd * kGapAlpha : fd;
+                s.gap = s.gap > 0.f ? s.gap * (1.f - kGapAlpha) + fd * kGapAlpha : fd;
                 gap_dirty_ = true;
             }
         }

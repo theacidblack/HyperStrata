@@ -745,8 +745,10 @@ void Engine::adapt_half() {
         }
         // Lobotomy (2026-12-10): the hit-target nudge is gone. It was a third writer on the half-life
         // (after adapt_half_life() above and the brain's own gap EWMA), and at target 70 against a
-        // measured 83-87% it walked the memory to its floor every request. One writer remains:
-        // adapt_half_life(). hit_avg_ is still averaged above for the log lines below.
+        // measured 83-87% it walked the memory to its floor every request. The writer now is the brain's
+        // own reuse-gap law while it is armed (gap-EWMA median, clamped step, and a warm cache never
+        // shrinks), and adapt_half_life() while it is not. hit_avg_ is still averaged above for the log
+        // lines below.
         answer_written_ = 0;
         workload_changed_ = false;
         const int want = (int) std::lround(brain_on_ && conductor_ ? conductor_->half_life()

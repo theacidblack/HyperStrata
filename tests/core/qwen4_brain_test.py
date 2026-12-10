@@ -58,6 +58,7 @@ def main() -> int:
     stats_hpp = (SRC / "experts/brain/brain_stats.hpp").read_text(encoding="utf-8")
     cond_hpp = (SRC / "experts/brain/conductor.hpp").read_text(encoding="utf-8")
     cond_cpp = (SRC / "experts/brain/conductor.cpp").read_text(encoding="utf-8")
+    arms_hpp = (SRC / "experts/arms.hpp").read_text(encoding="utf-8")
     defaults = (SRC / "runtime/cli/defaults.hpp").read_text(encoding="utf-8")
     main_cpp = (SRC / "runtime/cli/main.cpp").read_text(encoding="utf-8")
 
@@ -80,6 +81,17 @@ def main() -> int:
           "the stock top-k still yields to the brain, so one claimant per slot pool")
     s.has(moe_cpp, "if (brain_on_) {\n            brain_prefetch(il, n, part);",
           "the decode site still steps the conductor only under the arm")
+
+    # --- 1b. The comment truth: the arm is on by default, so no site spells it as an opt-in.
+    # Reverting a comment to "HYPER_BRAIN=1" makes these fail.
+    for name, text in (("moe.cpp", moe_cpp), ("pool.cpp", pool_cpp), ("arms.hpp", arms_hpp)):
+        s.lacks(text, "HYPER_BRAIN=1", f"{name}'s comments no longer spell the arm as an opt-in")
+    s.has(moe_cpp, "With the brain on (HYPER_BRAIN unset arms it, =0 disarms)",
+          "moe's comment says the current truth: on by default, =0 disarms")
+    s.has(pool_cpp, "With the brain on (HYPER_BRAIN unset arms it, =0 disarms)",
+          "pool's comment says the current truth: on by default, =0 disarms")
+    s.has(arms_hpp, "on by default, =0 disarms it",
+          "the arms record's removal note says the current truth")
     s.has(decode_cpp, "if (conductor_) conductor_->activation_request_end(hit_avg_ > 0.f ? hit_avg_ : 0.f, "
                        "conductor_->last_depth());",
           "the request boundary the stats line prints from is the engine's existing one")

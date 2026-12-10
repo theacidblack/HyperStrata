@@ -260,7 +260,7 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
     }
 };
 
-// HYPER_BRAIN=1: one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
+// With the brain on (HYPER_BRAIN unset arms it, =0 disarms), one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
 // (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the
 // engine's real state: this layer's routed ids, the one lookahead view this engine predicts, the engine's own
 // residency, and the timing the engine measured (one slot's H2D at copy_ms_per_byte_, route_ms_ for a layer).  The

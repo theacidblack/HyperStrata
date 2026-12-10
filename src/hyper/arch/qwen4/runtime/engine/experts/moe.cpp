@@ -690,7 +690,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         rekeep();
         pool_reseed();
     }
-    // HYPER_BRAIN=1: with the arm on, the conductor decides the pool's preload/evict set at every routed layer and
+    // With the brain on (HYPER_BRAIN unset arms it, =0 disarms), the conductor decides the pool's preload/evict set at every routed layer and
     // replaces the stock top-k.  It is cheap per layer because its own cadence (set_layer_cadence, set at load)
     // records this layer's hits only; the clock, the heat decay and adapt() run once per token group.  Off, the
     // stock pool_ahead()/prefetch_ahead() block below is the old block unchanged - one bool test is the whole cost.

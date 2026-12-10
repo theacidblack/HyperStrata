@@ -12,17 +12,20 @@
 #                  WINDOWS_CERT_PASSWORD; sign hyper.exe with signtool before upload.
 #   TODO(signing): Linux detached signature - secrets LINUX_GPG_PRIVATE_KEY and
 #                  LINUX_GPG_PASSPHRASE; sign hyper and attach hyper.asc to the artifact.
-#   TODO(release): the `release` job below already collects the four fat artifacts,
+#   TODO(release): the `release` job below already collects the four fat binaries
+#                  into four source-plus-engine bundles, attests their provenance,
+#                  and writes a
 #                  attests their provenance and writes SHA256SUMS plus a release body.
 #                  Enable it on tags by adding this under `on:`:
 #                    push:
 #                      tags: ['v*']
 #                  It does not publish (no gh release create) until signing exists.
 #
-# Fat build note: each artifact carries every CUDA lane reachable by its toolkit.
-# The CPU side is currently pinned by the build tree to the runner's own instruction set
-# (GGML_NATIVE is forced ON by CMakeLists.txt); a fully fat CPU build needs that pin
-# lifted before a published artifact could run on any PC.
+# Fat build note: each artifact carries every CUDA lane reachable by its toolkit, plus every CPU
+# instruction variant selected at run time (HYPER_FAT_BUILD=ON).  The lane lists are toolkit-defined
+# and overlap on purpose: 75/80/86/89/90 run on either toolkit, so both artifacts carry them and the
+# user picks the artifact that matches their own toolkit.  Keep the overlap; do not deduplicate.
+# The default source build stays native (GGML_NATIVE=ON); only this shipping mode is fat.
 #
 # No GPU is present on either runner: these are compile checks plus artifacts, not runs
 # and not speed numbers.
@@ -41,6 +44,8 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
+      # archs: toolkit-defined lists that overlap on purpose.  75/80/86/89/90 run on CUDA 12 and 13;
+      # each artifact keeps them, and the user picks the artifact for their toolkit.  Do not merge.
       matrix:
         include:
           - label: cuda12
@@ -75,13 +80,27 @@ jobs:
           -G "Visual Studio 17 2022" -A x64
           -DCMAKE_BUILD_TYPE=Release
           -DHYPER_ENABLE_CUDA=ON
-          -DGGML_NATIVE=ON
+          -DHYPER_FAT_BUILD=ON
           -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}"
           -DHYPER_EXPERIMENTAL_SM60=${{ matrix.sm60 }}
           -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler
 
       - name: build hyper
         run: cmake --build build-hyper --config Release --target hyper --parallel
+
+      # MSVC links the shared CUDA runtime (CUDA::cudart). Ship it beside the engine,
+      # with cuBLAS (CMake copies the cuBLAS DLLs already), so the bundle runs with
+      # only the NVIDIA driver installed. nvcuda.dll is the driver itself: never bundle it.
+      # TODO(bundle): confirm whether the MSVC runtime DLLs (vcruntime140, msvcp140)
+      # must ship too on a bare Windows install; they are not staged here.
+      - name: stage CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:CUDA_PATH 'bin'
+          Get-ChildItem -Path $bin -Filter 'cudart64_*.dll' | Copy-Item -Destination 'build-hyper\Release' -Force
+          Get-ChildItem -Path $bin -Filter 'cublas64_*.dll' | Copy-Item -Destination 'build-hyper\Release' -Force
+          Get-ChildItem -Path $bin -Filter 'cublasLt64_*.dll' | Copy-Item -Destination 'build-hyper\Release' -Force
+          Get-ChildItem 'build-hyper\Release' -Filter '*.dll' | Select-Object -ExpandProperty Name
 
       # Kept for the later signed release. Never runs automatically: the workflow is
       # manual-only until signing exists.
@@ -140,12 +159,33 @@ jobs:
           cmake -S . -B build-hyper
           -DCMAKE_BUILD_TYPE=Release
           -DHYPER_ENABLE_CUDA=ON
-          -DGGML_NATIVE=ON
+          -DHYPER_FAT_BUILD=ON
           -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}"
           -DHYPER_EXPERIMENTAL_SM60=${{ matrix.sm60 }}
 
       - name: build hyper
         run: cmake --build build-hyper --target hyper --parallel "$(nproc)"
+
+      # Linux links cudart statically (CUDA::cudart_static). cuBLAS stays shared:
+      # copy the ldd-resolved libraries into lib/ and set an $ORIGIN/lib rpath so the
+      # bundle runs with only the driver installed. libcuda is the driver itself and
+      # is never bundled. patchelf is installed on the runner, not assumed.
+      - name: stage shared CUDA libraries and rpath
+        run: |
+          sudo apt-get install -y --no-install-recommends patchelf
+          mkdir -p build-hyper/lib
+          ldd build-hyper/hyper | awk '/=>/ {print $3}' | while read -r lib; do
+            case "$lib" in
+              *libcublas.so*|*libcublasLt.so*) cp -L "$lib" build-hyper/lib/ ;;
+            esac
+          done
+          if [ -n "$(ls -A build-hyper/lib)" ]; then
+            patchelf --set-rpath '$ORIGIN/lib' build-hyper/hyper
+          else
+            echo "no shared CUDA libraries resolved; rpath left unchanged"
+          fi
+          ls -l build-hyper/lib
+          ldd build-hyper/hyper | grep -Ei 'cublas|cudart|cuda' || true
 
       - name: upload artifact
         uses: actions/upload-artifact@v4
@@ -153,12 +193,13 @@ jobs:
           name: hyper-${{ matrix.label }}-linux-fat
           path: |
             build-hyper/hyper
+            build-hyper/lib/*
             build-hyper/*.so*
           if-no-files-found: error
 
   # Release-trust stage. Dormant for the same reason as the builds above: the workflow
-  # is manual-only. It gathers the four fat artifacts, attests their provenance, and
-  # writes a combined SHA256SUMS plus the release body. It does NOT publish anything:
+  # is manual-only. It gathers the four fat binaries into four source-plus-engine
+  # bundles, attests their provenance, and writes a combined SHA256SUMS plus the release body. It does NOT publish anything:
   # there is no `gh release create` until signing exists. Enable it on tags by adding
   # the `push: tags: ['v*']` trigger noted at the top of this file.
   release:
@@ -173,25 +214,65 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Four artifacts: Windows and Linux, CUDA 12 and CUDA 13. The names are unique
-      # per OS, so merge-multiple flattens them into one directory without collisions.
-      - name: download the four fat artifacts
+      # Four binaries: Windows and Linux, CUDA 12 and CUDA 13. Keep the artifact
+      # directories intact: both Windows binaries are hyper.exe, so merging would
+      # overwrite one with the other.
+      - name: download the four fat binaries
         uses: actions/download-artifact@v4
         with:
           pattern: hyper-*-fat
-          path: dist
-          merge-multiple: true
+          path: artifacts
 
-      # Provenance for every binary. Users check it with:
+      # Each bundle is the complete product source (git archive of HEAD: engines, lab,
+      # server) with the matching fat engine placed at the lab's standard path,
+      # build/hyper.exe on Windows and build/hyper on Linux. Users unzip and run.
+      # Binaries are never committed: they are assembled here in CI only.
+      - name: assemble four bundles
+        run: |
+          set -euo pipefail
+          mkdir -p bundles work
+          for dir in artifacts/hyper-*-fat; do
+            art="$(basename "$dir")"
+            case "$art" in
+              *windows*) os="windows"; bin="hyper.exe" ;;
+              *) os="linux"; bin="hyper" ;;
+            esac
+            case "$art" in
+              *cuda12*) major="12" ;;
+              *) major="13" ;;
+            esac
+            work="work/$os-cuda$major"
+            rm -rf "$work"
+            mkdir -p "$work"
+            git archive HEAD | tar -x -C "$work"
+            mkdir -p "$work/build"
+            # Preserve lib/ (Linux rpath points there); Windows files are flat.
+            cp -a "$dir"/. "$work/build/"
+            if [ ! -f "$work/build/$bin" ]; then
+              found="$(find "$work/build" -type f -name "$bin" | head -n 1)"
+              test -n "$found"
+              from="$(dirname "$found")"
+              find "$from" -maxdepth 1 -type f -exec mv {} "$work/build/" \;
+            fi
+            test -f "$work/build/$bin"
+            if [ "$os" = "windows" ]; then
+              ( cd "$work" && zip -qr "$GITHUB_WORKSPACE/bundles/hyper-$os-cuda$major-bundle.zip" . )
+            else
+              tar -czf "bundles/hyper-$os-cuda$major-bundle.tar.gz" -C "$work" .
+            fi
+          done
+          ls -l bundles
+
+      # Provenance for every bundle. Users check it with:
       #   gh attestation verify <file> --repo <owner/repo>
       - name: attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*
+          subject-path: bundles/*
 
       - name: checksums
         run: |
-          cd dist
+          cd bundles
           sha256sum hyper-* | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
@@ -202,12 +283,39 @@ jobs:
           # HyperStrata ${{ github.ref_name }}
 
           Built by CI from tag `${{ github.ref_name }}` at commit `${{ github.sha }}`.
-          Four fat artifacts: Windows and Linux, CUDA 12 and CUDA 13.
+          Four bundles: the complete product source with the matching fat engine
+          already in place.
+
+          ## Assets
+
+          - `hyper-windows-cuda12-bundle.zip`
+          - `hyper-windows-cuda13-bundle.zip`
+          - `hyper-linux-cuda12-bundle.tar.gz`
+          - `hyper-linux-cuda13-bundle.tar.gz`
+
+          Each bundle is the complete product source (engines, lab and server) plus the
+          built `hyper` engine at the lab's standard path: `build/hyper.exe` on Windows,
+          `build/hyper` on Linux.
+
+          ## Run
+
+          1. Unzip the bundle.
+          2. Open `hyper_lab.bat` on Windows, or `hyper_lab.sh` on Linux.
+          3. Pick a model and run. No compiler is needed.
+
+          Requirements: an NVIDIA GPU with its driver installed, and Python 3.11 or
+          newer for the lab. On Windows one line installs Python:
+          `winget install Python.Python.3.12`. The full setup script
+          `tools/install-prereqs.ps1` covers every prerequisite. No CUDA toolkit and
+          no C++ build tools are needed to run a bundle.
+
+          The source inside is the complete product. Rebuild it anytime with
+          `tools/install-prereqs.ps1` and press B in the lab.
 
           ## Verify
 
           ```
-          gh attestation verify hyper-cuda12-windows-fat.exe --repo ${{ github.repository }}
+          gh attestation verify hyper-windows-cuda12-bundle.zip --repo ${{ github.repository }}
           ```
 
           Use each downloaded file name. The attestation proves this file was built by
@@ -219,20 +327,22 @@ jobs:
           "More info" then "Run anyway", or right-click the file, Properties, Unblock.
           Verify the checksum and the attestation first if the warning is unexpected.
 
-          ## Prefer source
-
-          Build on your own PC: run `tools/install-prereqs.ps1`, open the lab and press B.
-          The native build is also the fastest build for your machine.
-
           HyperStrata is experimental. No speed claim is made here.
           EOF
           cat RELEASE_BODY.md
+
+      - name: upload the four bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyper-bundles
+          path: bundles/hyper-*-bundle.*
+          if-no-files-found: error
 
       - name: upload checksums and release body
         uses: actions/upload-artifact@v4
         with:
           name: hyper-release-metadata
           path: |
-            dist/SHA256SUMS
+            bundles/SHA256SUMS
             RELEASE_BODY.md
           if-no-files-found: error

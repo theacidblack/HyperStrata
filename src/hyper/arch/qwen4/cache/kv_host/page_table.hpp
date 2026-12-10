@@ -81,8 +81,35 @@ public:
     // Mark a block's resident slot as in use this call (so CLOCK cannot evict it).
     void mark_in_use(int block, int seq = 0);
 
+    // --- K1 slice 2: the pin hold --------------------------------------------------------------
+    // in_use_ dies with the call (begin_call and end_call both clear it), so a slot resolve() named
+    // for row r is unprotected the moment resolve() returns: row r+1's resolve may evict it while
+    // row r's attention has not run yet.  A pin is that protection, kept OUTSIDE the call window:
+    //   - begin_call() and end_call() never touch a pin, so a pin taken by row r's resolve survives
+    //     row r+1's begin_call/claim/end_call;
+    //   - victim() never returns a pinned slot, so claim() cannot hand row r's slot to another block
+    //     and fill_block_rows() cannot remap row r's positions onto it (the exact corruption the
+    //     async-ahead gather would cause);
+    //   - the pin is reference counted, because two rows of one chunk may name the same block.  A
+    //     caller pins the blocks it resolved and unpins exactly that list; pin/unpin are symmetric
+    //     and a block with no slot is a no-op on both sides.
+    // A pin is per (sequence, block) like every other row here, and each sequence owns its own table
+    // built on its own slab quota, so a pin can only protect a slot inside its own sequence's range
+    // and can never keep another sequence from evicting its own block.  This is the invariant that
+    // lets the gather move to a second stream (slice 3) without touching the allocation policy.
+    // set_residence() refuses to free a pinned slot: an explicit demotion cannot invalidate a hold.
+    // pin() returns the slot it pinned, or -1 when the block holds none.
+    int pin(int block, int seq = 0);
+    // One pin released.  Decrements only when the block holds a slot and its count is above zero, so
+    // an unbalanced unpin is a no-op, never an underflow.
+    void unpin(int block, int seq = 0);
+    // The pin count of a raw slot index, for the tests and for a caller that holds slots rather than
+    // blocks.  Out of range is 0.
+    int pinned(int slot) const;
+
     // End of call: clear in-use marks, apply the CLOCK second chance (a slot whose ref bit is set has
-    // it cleared; a slot whose ref bit is clear becomes evictable, oldest epoch first).
+    // it cleared; a slot whose ref bit is clear becomes evictable, oldest epoch first).  Pins are
+    // NOT cleared here: that is the whole point of the hold (see pin()).
     void end_call();
 
     // O(1) duplicate detection for one call's selection.  begin_call() took the selection and
@@ -137,6 +164,9 @@ private:
     std::vector<BlockState> block_;
     std::vector<Slot> slot_;
     std::vector<unsigned char> in_use_;  // this call's pins, kept out of Slot to keep Slot as declared
+    // K1 slice 2: the pin hold, one count a slot.  It is NOT cleared by begin_call()/end_call():
+    // that is what lets a slot resolved for row r stay out of row r+1's victim choice.  See pin().
+    std::vector<unsigned int> pin_;
     // The duplicate pass: seen_ holds, for each (seq, block), the tick of the last pass that visited
     // it.  tick_ is advanced by new_pass(); a match is a duplicate.  tick_ wrapping only makes one
     // stale tick read as a duplicate; it wraps after 4,294,967,295 passes, so the reset it triggers

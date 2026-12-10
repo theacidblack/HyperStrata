@@ -456,6 +456,19 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             // K1 (HYPER_QWEN4_BASINKV_GATHER=1, off): the chunk's claim lists, staged for one gather.
             std::vector<int32_t> gblocks((size_t) qwen4::kQsaTopBlocks + 1);
             std::vector<int32_t> gslots((size_t) qwen4::kQsaTopBlocks + 1);
+            // K1 slice 2: the staging ring.  When the arm is on, the sequence's slab quota is split
+            // into kStagingStages contiguous halves, one chunk's blocks are pinned into the half its
+            // chunk index names, and that half is released exactly when the chunk that used it is
+            // reused (kStagingStages chunks later).  So while attention reads chunk N, chunk N+1's
+            // blocks are already resolved and pinned, and the next resolve cannot take either half.
+            // The chunk width is cut to one half below; arm off keeps one stage, today's width.
+            const bool hold_pins = kv_host::basinkv_gather_armed() && !recording_;
+            const int ring = hold_pins ? kv_host::kStagingStages : 1;
+            std::vector<std::vector<int32_t>> stage_blocks(
+                (size_t) kv_host_.max_sequences() * (size_t) ring);
+            std::vector<int32_t> chunk_blocks;
+            chunk_blocks.reserve((size_t) qwen4::kQsaTopBlocks + 1);
+            std::vector<int> chunk_no((size_t) kv_host_.max_sequences(), 0);
             // The tier reads the selection here, so idx_run must have filled it on the host.  A card
             // selection writes idx_sel_ only; reading it as a host vector was the 2026-12-09 crash.
             if (idx_hsel_.size() < (size_t) n * (size_t) qwen4::kQsaTopBlocks ||
@@ -465,9 +478,11 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                     "selector ran on the card; HYPER_QWEN4_QSA_SELECT=0 or HYPER_KV_HOST=0 avoids it");
             // One chunk's selection union must fit the sequence's own slab quota, so chunk_rows leaves one
             // slot spare for the trailing block.  The quota, not the whole slab, is the bound: a sequence may
-            // only claim inside its range and may only evict its own blocks.
+            // only claim inside its range and may only evict its own blocks.  With the staging ring armed
+            // the width is cut to one stage's half of that quota, because two chunks are live at once.
+            const int quota = kv_host_.slots_per_sequence();
             const int chunk_rows =
-                std::max(1, (kv_host_.slots_per_sequence() - 1) / (qwen4::kQsaTopBlocks + 1));
+                std::max(1, (quota / ring - 1) / (qwen4::kQsaTopBlocks + 1));
             // A batched head's rows may belong to different sequences, and the tier keys its row table, its
             // page table and its arena by sequence, so a row resolves on its own sequence's table at its own
             // position.  A call with no row table keeps the bound sequence and counts up from pos, exactly as
@@ -488,6 +503,17 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                     throw std::runtime_error("the host KV tier has no row table for this attention block");
                 for (int c0 = r0; c0 < r0 + run; c0 += chunk_rows) {
                     const int cr = std::min(chunk_rows, r0 + run - c0);
+                    const int stage_idx = seq * ring + (chunk_no[(size_t) seq] % ring);
+                    if (hold_pins) {
+                        // This chunk's stage is the one the chunk `ring` before it used: its read is long
+                        // complete (its attention was enqueued first on this stream), so the stage is
+                        // free.  Releasing before the resolve below is what makes the half available;
+                        // the other stage stays pinned, so the next chunk's blocks still cannot be taken.
+                        std::vector<int32_t>& old = stage_blocks[(size_t) stage_idx];
+                        kv_host_.unpin(ord, old.data(), (int) old.size(), seq);
+                        old.clear();
+                    }
+                    chunk_blocks.clear();
                     for (int r = 0; r < cr; ++r) {
                         const int rr = c0 + r;
                         const int64_t rp = row_pos(rr);
@@ -506,6 +532,8 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                                 throw std::runtime_error("the host KV tier cannot hold a dense selection");
                             for (int b = 0; b <= last; ++b) ext[(size_t) m++] = b;
                         }
+                        if (hold_pins)
+                            chunk_blocks.insert(chunk_blocks.end(), ext.begin(), ext.begin() + m);
                         // HYPER_QWEN4_KV_PREFETCH (off by default; the scheduler exists only when armed).  The
                         // scheduler records each block resolve() actually places (land() at the fetch below), so
                         // its residency stays exact.  The forecast call that used to run here was dead: it
@@ -538,7 +566,6 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         // answer cannot move and the KV format is untouched.
                         bool gathered = false;
                         if (kv_host::basinkv_gather_armed() && !recording_ && got > 0) {
-                            const int quota = kv_host_.slots_per_sequence();
                             if (quota <= 0 || kv_planes_ < 1 || kv_planes_ > 4) {
                                 basin_gather_fallback("the host KV tier is not shaped for a gather");
                             } else {
@@ -608,6 +635,17 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                             for (int c = 0; c < got; ++c) pf->land(resolved[(size_t) c].block);
                         }
                     }
+                    if (hold_pins) {
+                        // Everything this chunk resolved (resident + freshly claimed) is held until its
+                        // stage is reused `ring` chunks later.  The list is exactly what the row tables
+                        // of this chunk point at, so a later resolve can neither evict one of these slots
+                        // nor remap a position of this chunk's read onto another block.
+                        std::vector<int32_t>& stage = stage_blocks[(size_t) stage_idx];
+                        stage.assign(chunk_blocks.begin(), chunk_blocks.end());
+                        kv_host_.pin(ord, stage.data(), (int) stage.size(), seq);
+                    }
+                    ++chunk_no[(size_t) seq];
+                    chunk_blocks.clear();
                     const int64_t cpos = row_pos(c0);
                     const size_t rowoff = (size_t) c0 * (size_t) n_head_ * (size_t) head_dim_;
                     const float* cq = q_ + rowoff;
@@ -655,6 +693,16 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                     }
                 }
                 r0 += run;
+            }
+            if (hold_pins) {
+                // The call leaves no pin behind: every stage is released after the last chunk's
+                // attention was enqueued on this stream, so the next call's resolve starts from the
+                // same eviction state the arm-off path leaves.
+                for (int si = 0; si < (int) stage_blocks.size(); ++si) {
+                    std::vector<int32_t>& sb = stage_blocks[(size_t) si];
+                    kv_host_.unpin(ord, sb.data(), (int) sb.size(), si / ring);
+                    sb.clear();
+                }
             }
         } else {
             // One row's sparse read from a cache pointer set and a position.  The bound path hands it this

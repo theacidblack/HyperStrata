@@ -21,6 +21,7 @@ PageTable::PageTable(int slots, int max_blocks, int seqs)
              static_cast<std::size_t>(seqs < 1 ? 1 : seqs)),
       slot_(static_cast<std::size_t>(slots < 1 ? 1 : slots)),
       in_use_(static_cast<std::size_t>(slots < 1 ? 1 : slots), 0),
+      pin_(static_cast<std::size_t>(slots < 1 ? 1 : slots), 0u),
       seen_(static_cast<std::size_t>(max_blocks < 1 ? 1 : max_blocks) *
                 static_cast<std::size_t>(seqs < 1 ? 1 : seqs),
             0u),
@@ -39,6 +40,7 @@ void PageTable::reset() {
     for (int s = 0; s < slots_; ++s) {
         slot_[s] = Slot{};
         in_use_[s] = 0;
+        pin_[s] = 0;
     }
     std::fill(seen_.begin(), seen_.end(), 0u);
     tick_ = 0;
@@ -199,6 +201,30 @@ void PageTable::end_call() {
     begun_ = false;
 }
 
+int PageTable::pin(int block, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return -1;
+    const int s = block_[at(block, seq)].slot;
+    if (s < 0 || s >= slots_) return -1;
+    ++pin_[s];
+    // A held slot is also a used slot: it keeps its reference bit so the CLOCK sweep cannot make it
+    // a candidate in the same call either.  Pinning without this would let the sweep clear the bit and
+    // the next begin_call's claim pick it the moment the pin is released.
+    slot_[s].ref = true;
+    return s;
+}
+
+void PageTable::unpin(int block, int seq) {
+    if (block < 0 || block >= max_blocks_ || seq < 0 || seq >= seqs_) return;
+    const int s = block_[at(block, seq)].slot;
+    if (s < 0 || s >= slots_) return;
+    if (pin_[s] > 0) --pin_[s];
+}
+
+int PageTable::pinned(int slot) const {
+    if (slot < 0 || slot >= slots_) return 0;
+    return static_cast<int>(pin_[slot]);
+}
+
 void PageTable::new_pass() {
     if (++tick_ == 0) {
         std::fill(seen_.begin(), seen_.end(), 0u);
@@ -225,6 +251,9 @@ void PageTable::set_residence(int block, Res r, int seq) {
     BlockState& st = block_[at(block, seq)];
     // A block demoted off VRAM cannot keep a slot; free it so the two views stay in step.
     if (r != Res::Vram && st.slot >= 0) {
+        // A pinned slot is a hold the caller has not released (K1 slice 2).  An explicit demotion may
+        // not free it under the reader: leave the residency as it was and let the caller release first.
+        if (pin_[st.slot] > 0) return;
         const int s = st.slot;
         slot_[s] = Slot{};
         in_use_[s] = 0;
@@ -268,6 +297,7 @@ int PageTable::victim() const {
     for (int s = 0; s < slots_; ++s) {
         if (slot_[s].block < 0) continue;
         if (in_use_[s]) continue;     // pinned this call
+        if (pin_[s] != 0) continue;   // held across the call by resolve()'s pin (K1 slice 2)
         if (slot_[s].ref) continue;   // touched this call, never a victim
         if (best < 0 || slot_[s].epoch < best_epoch) {
             best = s;

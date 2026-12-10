@@ -415,7 +415,30 @@ int KvTier::resolve(int layer, const int32_t* sel, int n_sel, int32_t tf, int32_
     return claimed;
 }
 
-Stats KvTier::stats() const { return stats_; }
+int KvTier::pin(int layer, const int32_t* blocks, int n, int seq) {
+    if (!on_ || layer < 0 || layer >= cfg_.layers || seq < 0 || seq >= cfg_.max_sequences || !blocks ||
+        n <= 0)
+        return 0;
+    PageTable& pt = tables_[static_cast<std::size_t>(seq) * static_cast<std::size_t>(cfg_.layers) +
+                             static_cast<std::size_t>(layer)];
+    int held = 0;
+    for (int k = 0; k < n; ++k) {
+        // Out-of-range and duplicate ids are harmless: pin() answers the block's own slot, so a
+        // duplicate counts twice and unpin() of the same list counts it back down.
+        if (pt.pin(blocks[k], 0) >= 0) ++held;
+    }
+    return held;
+}
 
+void KvTier::unpin(int layer, const int32_t* blocks, int n, int seq) {
+    if (!on_ || layer < 0 || layer >= cfg_.layers || seq < 0 || seq >= cfg_.max_sequences || !blocks ||
+        n <= 0)
+        return;
+    PageTable& pt = tables_[static_cast<std::size_t>(seq) * static_cast<std::size_t>(cfg_.layers) +
+                             static_cast<std::size_t>(layer)];
+    for (int k = 0; k < n; ++k) pt.unpin(blocks[k], 0);
+}
+
+Stats KvTier::stats() const { return stats_; }
 }  // namespace kv_host
 }  // namespace hyper

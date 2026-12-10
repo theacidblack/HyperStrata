@@ -79,6 +79,14 @@ struct Claim {
     int slot;
 };
 
+// K1 slice 2: the staging ring's depth.  Two stages is the double buffer the pipeline needs: while
+// attention reads stage s, the next chunk's gather writes stage s^1, and stage s is only reused by
+// the chunk after next.  The stage partition is taken out of the sequence's own slab quota (never a
+// second pool), so the bound is arithmetic: one stage may hold (quota / kStagingStages) blocks and
+// the armed chunk width is chosen from that half.  With the arm off the depth is 1 and the chunk
+// width, the slot indices and every byte are the old ones.
+inline constexpr int kStagingStages = 2;
+
 // Cumulative across calls.  hits/host_hits/misses/evictions/overflow are the page table's
 // selection buckets; claimed counts the blocks actually placed in the slab.
 struct Stats {
@@ -163,6 +171,23 @@ public:
     int resolve(int layer, const int32_t* sel, int n_sel, int32_t tf, int32_t tl,
                 unsigned long long epoch, int32_t* row_slot_h, Claim* out, int out_cap,
                 CallKind kind = CallKind::Unknown, int tokens = 0, int seq = 0);
+
+    // --- K1 slice 2: the staging hold ------------------------------------------------------------
+    // Hold the slab slots of every in-range block in `blocks` on sequence `seq`'s table for `layer`.
+    // This is the staging pipeline's allocator half: a chunk's blocks stay out of the victim choice
+    // until its stage is reused, so the next chunk's resolve cannot evict them.  Returns how many
+    // slots were held (0 when the tier is off or every block holds no slot).  unpin() releases the
+    // same list; the two are symmetric and an unbalanced unpin is a no-op.  Both are pure host
+    // bookkeeping: no device work and no allocation, which is why they may run on the attention path.
+    //
+    // Prefix retention is the same call, not a second mechanism: the conversation checkpoint is the
+    // turn boundary the server already knows (runtime/cli/serve.cpp:263, printed as RESUME at
+    // serve.cpp:852), so a session load pins every block below that position and a follow-up turn
+    // reads its prefix from the slab instead of refetching it.  The engine owns WHERE that boundary
+    // is; this class owns only the hold.  A pinned prefix is bounded by the sequence's quota and is
+    // released by the same unpin() when the session is replaced.
+    int pin(int layer, const int32_t* blocks, int n, int seq = 0);
+    void unpin(int layer, const int32_t* blocks, int n, int seq = 0);
 
     Stats stats() const;
 

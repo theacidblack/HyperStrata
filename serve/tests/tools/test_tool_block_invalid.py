@@ -67,6 +67,20 @@ class InvalidToolBlock(unittest.TestCase):
         self.assertEqual(content(evs), "Before")
         self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
 
+    def test_a_run_of_empty_wrappers_is_dropped_not_chat_text(self):
+        # 2026-12-10: a model emitting "<tool_call><tool_call><tool_call>..." leaked each tag into
+        # chat as content.  An empty wrapper before another wrapper is stray, dropped like noise.
+        raw = "Before\n<tool_call><tool_call><tool_call>" + CALL.split("\n", 1)[1]
+        p, evs = run_parser(raw)
+        self.assertNotIn("<tool_call>", content(evs))
+        self.assertIn("Before", content(evs))
+
+    def test_a_stray_think_closer_in_the_answer_is_not_chat_text(self):
+        p, evs = run_parser("Answer one</think>Answer two")
+        self.assertNotIn("</think>", content(evs))
+        self.assertIn("Answer one", content(evs))
+        self.assertIn("Answer two", content(evs))
+
     def test_known_tool_with_tools_declared_passes(self):
         p, evs = run_parser("Before\n" + CALL)
         self.assertFalse(p.turn_end)

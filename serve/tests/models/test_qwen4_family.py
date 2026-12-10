@@ -101,6 +101,23 @@ class StopIds(Qwen4Service):
                 self.assertEqual(text, "a")
                 self.assertEqual(done["finish"], "stop")
 
+    def test_a_file_naming_only_its_eos_does_not_stop_on_endoftext(self):
+        # A Qwen3.6-like pack: <|im_end|> is one token and the GGUF names eos=248046 only; 248044 is its
+        # BOS.  The server stop set must be the file's own keys, not im_end plus endoftext (2026-12-10:
+        # that wider set cut replies mid-sentence and reported a natural stop).
+        class Qwen36Tokens(Qwen4Tokens):
+            def encode(self, text, parse_special=False, plain=()):
+                if parse_special and text in self.SPECIALS:
+                    return [self.SPECIALS[text]]
+                return super().encode(text, parse_special, plain)
+
+        tok = Qwen36Tokens()
+        svc = Service(MockEngine(tok, "hi"), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.model_arch = "qwen35moe"
+        svc.add_family_stop_ids()
+        self.assertIn(248046, svc.stop_ids)
+        self.assertNotIn(248044, svc.stop_ids)
+
     def test_another_family_keeps_its_own_stop_set(self):
         from serve.server import ByteTokenizer
         tok = ByteTokenizer()

@@ -1507,6 +1507,11 @@ class OutputParser:
                     self.opening = False
                 for tag in self.noise:
                     self.buf = self.buf.replace(tag, "")
+                # A stray </think> in the answer (the template writes one per turn; a model that
+                # re-opens its thinking mid-answer leaves the closer in content) is a tag, not text:
+                # consume it here instead of leaking it into chat (2026-12-10).
+                if self.think_end:
+                    self.buf = self.buf.replace(self.think_end, "")
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
@@ -1581,9 +1586,17 @@ class OutputParser:
                 close = self.buf.find(CALL_END, i + len(CALL_START))
                 nested = self.buf.find(CALL_START, i + len(CALL_START))
                 if nested >= 0 and (close < 0 or nested < close):
-                    # another <tool_call> before any closer: this one is prose that names the tag, as before
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                    # Another <tool_call> before any closer.  An empty wrapper (nothing but whitespace
+                    # between the tags) is a stray tag, not prose naming the tag: drop it instead of
+                    # flushing each of a run of empty wrappers into chat as literal text (2026-12-10).
+                    between = self.buf[i + len(CALL_START):nested]
+                    if not between.strip():
+                        if i:
+                            out.append(Event("content", self._track(self.buf[:i])))
+                        self.buf = self.buf[nested:]
+                    else:
+                        out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                        self.buf = self.buf[i + len(CALL_START):]
                     continue
                 if (after and not after.startswith(FUNC_START) and not FUNC_START.startswith(after)
                         and not alt_form):

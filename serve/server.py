@@ -1289,15 +1289,18 @@ class Service:
         end a reply, and how it writes a tool call."""
         self.parser_cls, self._force_text, self.text_open_ids = OutputParser, None, []
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
-        im_end = tokenizer.encode(IM_END, parse_special=True)
-        if len(im_end) == 1:
-            self.stop_ids = set(im_end + tokenizer.encode("<|endoftext|>", parse_special=True))
-        else:   # not a ChatML model (GLM): the ids its GGUF names for the end of the text, the turn and the message
-            special = getattr(tokenizer, "special_ids", None) or {}
-            self.stop_ids = {special[k] for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
-                                                  "tokenizer.ggml.eom_token_id") if k in special}
-        # these are exactly the engine's default --eos-ids (a ChatML model's <|im_end|> and <|endoftext|>, else the
-        # GGUF's eos, eot and eom): what it ends a slot's reply on.  The model-specific stops added below are not.
+        # The stop set is exactly the file's own eos/eot/eom - the same three keys the engine's --eos-ids
+        # reads.  Adding <|endoftext|> unconditionally (the old ChatML shortcut) cut Qwen3.6 replies
+        # mid-sentence: for that file 248044 is the BOS token, not a stop, and the server stopped on a
+        # token the engine would have continued past (2026-12-10).  Qwen4's second stop comes from its
+        # family row below, where it belongs.  Only a pack naming none of the three falls back to <|im_end|>.
+        special = getattr(tokenizer, "special_ids", None) or {}
+        self.stop_ids = {special[k] for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+                                              "tokenizer.ggml.eom_token_id") if k in special}
+        if not self.stop_ids:
+            im_end = tokenizer.encode(IM_END, parse_special=True)
+            if len(im_end) == 1:
+                self.stop_ids = set(im_end)
         if self.stop_ids:
             self.engine.eos_ids = frozenset(self.stop_ids)
         self.add_family_stop_ids(tokenizer)              # serve/archs.py's rows: Qwen4 stops on both end tokens

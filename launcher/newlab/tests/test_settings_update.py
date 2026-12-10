@@ -166,16 +166,16 @@ def test_kept_engines_render_newest_first_and_use_moves_current(
             holder = page.query_one("#settings-engines")
             order = [page.row_id(row) for row in holder.query(KvRow)]
             assert order == [
-                "settings-update-engine-0.3.0-cu13",
-                "settings-update-engine-0.2.0-cu13",
-                "settings-update-engine-0.1.0-cu13",
+                "settings-update-engine-0-3-0-cu13",
+                "settings-update-engine-0-2-0-cu13",
+                "settings-update-engine-0-1-0-cu13",
             ]
             rows = {
                 page.row_id(row): str(row.value)
                 for row in holder.query(KvRow)
             }
-            assert rows["settings-update-engine-0.3.0-cu13"].endswith("current")
-            assert rows["settings-update-engine-0.2.0-cu13"].endswith("kept")
+            assert rows["settings-update-engine-0-3-0-cu13"].endswith("current")
+            assert rows["settings-update-engine-0-2-0-cu13"].endswith("kept")
 
             result = page.use_engine("0.2.0-cu13")
             assert result.ok, result.message
@@ -186,8 +186,8 @@ def test_kept_engines_render_newest_first_and_use_moves_current(
                 page.row_id(row): str(row.value)
                 for row in holder.query(KvRow)
             }
-            assert rows["settings-update-engine-0.2.0-cu13"].endswith("current")
-            assert rows["settings-update-engine-0.3.0-cu13"].endswith("kept")
+            assert rows["settings-update-engine-0-2-0-cu13"].endswith("current")
+            assert rows["settings-update-engine-0-3-0-cu13"].endswith("kept")
 
     run(check())
 
@@ -240,3 +240,18 @@ def test_mount_touches_no_network_and_runs_no_action(lab: catalog.LabPaths) -> N
             assert page._last_check is None
 
     run(check())
+
+
+def test_engine_row_widget_id_sanitizes_version_dots():
+    # Kept-engine folder ids carry version dots ("0.2.0-cu13"); Textual widget
+    # ids reject dots, which crashed the lab screen. The row id must be sanitized.
+    from types import SimpleNamespace
+
+    from hyperlab.pages.settings.page import UpdateSection, _engine_widget_id
+
+    assert _engine_widget_id("0.2.0-cu13") == "0-2-0-cu13"
+    entry = SimpleNamespace(id="0.2.0-cu13", version="0.2.0", lane="cu13", built="", current=False)
+    rows = UpdateSection([entry]).engine_rows()
+    assert len(rows) == 1
+    assert rows[0]._value_id == "settings-update-engine-0-2-0-cu13"
+    assert "." not in rows[0]._value_id

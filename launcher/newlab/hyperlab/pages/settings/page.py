@@ -55,6 +55,20 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _engine_widget_id(entry_id: object) -> str:
+    """A Textual-safe widget suffix for a kept-engine id.
+
+    Folder names carry version dots (``0.2.0-cu13``); widget ids must be
+    ``[A-Za-z0-9_-]`` only, so dots and anything else become ``-``. The
+    activate handler maps the sanitized suffix back to the real entry id.
+    """
+    safe = "".join(
+        ch if ("a" <= ch <= "z" or "A" <= ch <= "Z" or "0" <= ch <= "9" or ch in "-_") else "-"
+        for ch in str(entry_id)
+    )
+    return safe or "engine"
+
+
 class UpdateSection(Section):
     """UPDATE group: the check button, the kept engines and a repository pull.
 
@@ -109,7 +123,7 @@ class UpdateSection(Section):
                 KvRow(
                     str(entry.version),
                     f"{entry.lane} - {'current' if entry.current else 'kept'}",
-                    value_id=f"settings-update-engine-{entry.id}",
+                    value_id=f"settings-update-engine-{_engine_widget_id(entry.id)}",
                     kind="info" if entry.current else "action",
                     note=note,
                 )
@@ -557,7 +571,12 @@ class SettingsPage(LabPage):
         if row_id == "settings-update-pull":
             return self.pull_repo()
         if row_id.startswith("settings-update-engine-"):
-            return self.use_engine(row_id[len("settings-update-engine-") :])
+            suffix = row_id[len("settings-update-engine-") :]
+            entry_id = next(
+                (str(entry.id) for entry in self._entries if _engine_widget_id(entry.id) == suffix),
+                suffix,
+            )
+            return self.use_engine(entry_id)
         if row_id == "settings-reset-data":
             self.action_reset_lab()
             return None

@@ -698,6 +698,28 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
     refresh_scores();
     refresh_partners();
+    // POLICY V3: growth is where the slot budget is spent, so the same proportional split follow() enforces is
+    // applied here.  The budget is the slots the cache holds now plus the ones `bytes` can buy, so a layer that is
+    // already at its share does not take the new room from one that is under it.  One expert's slot bytes is the
+    // unit; the first MoE layer names it.
+    const bool v3 = policy_ && policy_->policy_v3();
+    if (v3 && policy_) {
+        const size_t ne = (size_t) n_expert_;
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            for (int e = 0; e < n_expert_; ++e) policy_->set_resident((size_t) il * ne + (size_t) e, L.slot[(size_t) e] != nullptr);
+        }
+        size_t slot_bytes = 0;
+        for (const Layer& L : layers_)
+            if (L.trade >= 0 && L.slot_bytes > 0) {
+                slot_bytes = L.slot_bytes;
+                break;
+            }
+        const size_t add = slot_bytes > 0 ? bytes / slot_bytes : 0;
+        policy_->set_slot_budget((size_t) cached_ + add);
+        policy_->refresh();   // the split needs the mass refresh_scores() just rebuilt
+    }
     // HYPER_CACHE_ON_PROMPT (default on; =0 is the control arm): fold_read() has just put the prompt's own routing
     // into recent_ (and the policy's own counts through observe()), so the cache can be re-ranked to this turn before
     // the first answer token instead of waiting for follow()'s 64-written-token cadence to climb there from the
@@ -722,7 +744,18 @@ int Engine::grow_cache(size_t bytes, bool later) {
             if (prompt_arm && n_swap_ > 0) {
                 int free_slots = 0;
                 for (int j = 0; j < n_swap_; ++j) free_slots += swap_[(size_t) j].at.load() == Swap::kFree;
-                const int most = std::min(free_slots, kPromptSwapMax);
+                const int pair_cap = std::min(free_slots, kPromptSwapMax);
+                // LOW RESIDENCY (LEVER-cache-policy.md): below a quarter residency the re-rank pace is damped to 32
+                // pairs, 16 below an eighth and 0 at zero slots, the reference engine's rule; at or above a quarter
+                // the cap is kPromptSwapMax, exactly today's behaviour.  Residents are the slots cached_ already keeps
+                // and the table is the loaded MoE shape.  The residency rule is applied here, at the one re-rank in
+                // this file, because that is where a swap budget larger than 32 exists; follow()'s own per-token cap
+                // (4 in v3, 8 classic) is already below 16, so this is the budget the damper can actually hold.
+                int moe_experts = 0;
+                for (const Layer& L : layers_)
+                    if (L.moe) moe_experts += n_expert_;
+                const int most =
+                    core::policy_low_residency_swap_cap(pair_cap, (int) cached_, moe_experts);
                 const size_t ne = (size_t) n_expert_;
                 if (most > 0) {
                     in_.assign((size_t) n_trade_ * (size_t) most, Pick{});
@@ -856,6 +889,13 @@ int Engine::grow_cache(size_t bytes, bool later) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
+            // V3: a layer already at its share of the budget does not grow further; the room goes to a layer the
+            // routing actually favours.  A layer one slot from complete is exempt: completing it is the whole
+            // point of the budget, and its last slot is the one slot worth breaking a proportional split for.
+            if (v3 && policy_ && policy_->quota_known() &&
+                policy_->layer_residents((size_t) il) + 1 != policy_->layer_slots() &&
+                policy_->layer_residents((size_t) il) >= policy_->layer_quota((size_t) il))
+                continue;
             const double used = expert_rating(il, i);
             cands.push_back({il, e, used / (double) L.slot_bytes});
         }

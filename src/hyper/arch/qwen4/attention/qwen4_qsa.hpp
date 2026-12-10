@@ -10,8 +10,16 @@
 //
 // Keys are pooled over 4 tokens BEFORE the norm and BEFORE the RoPE, so the four tokens share one rotary
 // phase.  The selection is the attention mask: top 512 complete blocks, plus the trailing incomplete
-// block.  There is no sink and no local window.  The indexer cache is separate from the main KV:
+// block.  There is normally no sink and no local window.  The indexer cache is separate from the main KV:
 // a raw 128-wide key per token and a pooled 128-wide key per complete block.
+//
+// KV SELECTION WINDOW (kQsaWindowArm).  Off by default, a compiled constant and not a flag.  When on, the
+// 512-block budget is split 16 sink / 448 top / 48 local, so the first blocks and the newest sealed blocks
+// are attended even when the score does not rank them; the split is what lets a later change size the KV
+// slab by the working set instead of by the context.  It changes which tokens a long prompt and a long
+// decode can attend, so a run with the arm on answers differently from the control at long context.  The
+// arm is a selection split inside the same buffer, so no array grows and the control (sink = 0, local = 0)
+// reproduces the old selection exactly, byte for byte.
 //
 // INDEXER ROTATION (HYPER_QWEN4_IDX_ROTATE).  At q4_0 a key's outliers dominate the 4-bit round, so the
 // selected blocks drift from the f16 oracle.  Before each key is quantised, it is multiplied by the same
@@ -74,7 +82,87 @@ inline constexpr int kQsaCacheElemBytes = 2;        ///< f16 width; the default 
 inline constexpr int kQsaCacheLayers = 11;          ///< 10 trunk QSA layers plus the block-40 MTP layer
 inline constexpr int kQsaSparseAbove = 2048;        ///< tokens above which the sparse mask runs (qsa_mode 1)
 inline constexpr int kQsaSelectRowsCap = 8;         ///< the widest decode window a capture selection batches
-inline constexpr int kQsaSelectSlicesCap = 32;      ///< the widest per-row grid the capture selection splits over
+inline constexpr int kQsaSelectSlicesCap = 64;      ///< the widest per-row grid the capture selection splits over (widened from 32 for decode: rows=1 needs 64 slices to spread 32k blocks across more CTA work)
+
+/// The KV selection window arm.  Off by default and a compiled constant, not an environment arm: it cannot be
+/// switched on by accident.  When on, the kQsaTopBlocks budget is partitioned 16 sink / 448 top / 48 local,
+/// the split BasinKV reserves scaled from their B=16 tracks to our 4-token blocks.  It changes long-context
+/// answers (which tokens are attended), which is the point: it is the policy that lets the KV slab be sized
+/// by the working set later.  qsa_window_active() is the one place this constant is read.
+inline constexpr bool kQsaWindowArm = false;
+inline constexpr int kQsaWindowSinkBlocks = 16;   ///< blocks at the head always attended when the arm is on
+inline constexpr int kQsaWindowLocalBlocks = 48;  ///< blocks just before the open tail always attended
+
+/// How the top-block budget is partitioned when the window runs: `sink` head blocks, `sparse` blocks ranked by
+/// score, `local` blocks before the trailing incomplete block.  The three always sum to the budget, so the
+/// selection buffer is the same size with the arm off and on.
+struct QsaWindow {
+    int sink;
+    int sparse;
+    int local;
+};
+
+/// The window split for a budget of `n_top` blocks.  A budget too small to hold 16 + 48 falls back to the
+/// control partition (no sink, no local), so a --qsa-top override can never be made to reserve more than it has.
+inline constexpr QsaWindow qsa_window(int n_top = kQsaTopBlocks) {
+    if (n_top <= kQsaWindowSinkBlocks + kQsaWindowLocalBlocks) return QsaWindow{0, n_top > 0 ? n_top : 0, 0};
+    return QsaWindow{kQsaWindowSinkBlocks, n_top - kQsaWindowSinkBlocks - kQsaWindowLocalBlocks,
+                     kQsaWindowLocalBlocks};
+}
+
+/// The partition this build selects with.  The one read of kQsaWindowArm: off returns the control, spending the
+/// whole budget on the top blocks, and the selector's sink/local parameters stay 0/0.
+inline constexpr QsaWindow qsa_window_active(int n_top = kQsaTopBlocks) {
+    return kQsaWindowArm ? qsa_window(n_top) : QsaWindow{0, n_top, 0};
+}
+
+/// The concrete ranges one selection emits, derived once so the host oracle and every device kernel apply the
+/// same clamps.  `sink` head blocks and `local` tail complete blocks are reserved, `sparse` of the middle
+/// [sink, n_complete - local) fills the rest of the budget, and the total is what the selector writes.  The
+/// ranges can never overlap and the total never exceeds the budget, so a caller cannot reserve more slots than
+/// the selection buffer holds.  With sink 0 and local 0 the result is the control: `total` is the top-k count
+/// and the middle is the whole field.
+struct QsaWindowSpan {
+    int sink = 0;       ///< blocks [0, sink) always selected
+    int local = 0;      ///< blocks [mid_last, n_complete) always selected
+    int mid_first = 0;  ///< first middle block, == sink
+    int mid_last = 0;   ///< one past the last middle block, == n_complete - local
+    int mid = 0;        ///< middle blocks to rank
+    int sparse = 0;     ///< middle blocks the budget keeps
+    int total = 0;      ///< sink + sparse + local: the number of ids the selection emits
+};
+
+/// The window's ranges for `n_complete` scored blocks, a top budget of `n_top`, and the requested reservation.
+/// QSA_HD so the host oracle and the device kernels run the very same arithmetic; the clamps are the host rule
+/// written once: the budget is capped at kQsaTopBlocks, the sink at the field and the budget, and the local at
+/// what the field and the budget leave after the sink.
+QSA_HD inline constexpr int qsa_min_i(int a, int b) { return a < b ? a : b; }
+
+QSA_HD inline constexpr QsaWindowSpan qsa_window_span(int n_complete, int n_top, int sink_blocks,
+                                                      int local_blocks) {
+    QsaWindowSpan s;
+    const int n = n_complete < 0 ? 0 : n_complete;
+    const int budget = qsa_min_i(n_top < 1 ? 0 : n_top, kQsaTopBlocks);
+    if (sink_blocks <= 0 && local_blocks <= 0) {
+        // The control: no reservation, the whole field is the middle, and the top-k count is min(n_top, n),
+        // exactly the selector's old k.  Read n_top unclamped so the control is the pre-window selection even
+        // for an out-of-range budget the caller should never pass.
+        s.mid_last = n;
+        s.mid = n;
+        s.sparse = n_top > 0 ? qsa_min_i(n, n_top) : 0;
+        s.total = s.sparse;
+        return s;
+    }
+    s.sink = qsa_min_i(sink_blocks > 0 ? sink_blocks : 0, qsa_min_i(n, budget));
+    const int room = budget - s.sink;
+    s.local = qsa_min_i(local_blocks > 0 ? local_blocks : 0, qsa_min_i(n - s.sink, room));
+    s.mid_first = s.sink;
+    s.mid_last = n - s.local;
+    s.mid = s.mid_last > s.mid_first ? s.mid_last - s.mid_first : 0;
+    s.sparse = qsa_min_i(s.mid, budget - s.sink - s.local);
+    s.total = s.sink + s.sparse + s.local;
+    return s;
+}
 
 /// The indexer cache's storage.  q4_0 is the engine default: 72 bytes a 128-key instead of f16's 256, so 11
 /// layers cost 3.5x less VRAM and the score reads 3.5x fewer bytes.  q8_0 and f16 stay selectable.
@@ -317,8 +405,15 @@ inline constexpr int64_t qsa_score_stride(bool recorded, int64_t pos0, int64_t r
 /// score[b] belongs to block b; only complete, already-scored blocks are passed.  Ties break by the lower
 /// block index.  False on a bad argument: n_complete < 0, n_complete beyond the complete blocks at pos,
 /// or n_top < 1.  The tail is set even when every score is negative; it is never scored.
+///
+/// `sink_blocks` and `local_blocks` run the KV selection window: blocks [0, sink) and the last
+/// `local` complete blocks are emitted whether or not they rank, and the rest of the budget is the top
+/// blocks of the middle.  The result stays ascending, deduplicated, inside kQsaTopBlocks, and the trailing
+/// incomplete block is always kept.  Both default to 0, which is the control: the selection is the same
+/// bytes the selector produced before the window existed.
 bool qsa_select(const float* score, int n_complete, int64_t pos, QsaSelection* out,
-                int ratio = kQsaRatio, int n_top = kQsaTopBlocks);
+                int ratio = kQsaRatio, int n_top = kQsaTopBlocks, int sink_blocks = 0,
+                int local_blocks = 0);
 
 // ---------------------------------------------------------------------------------------------- device (CUDA)
 // attention/qsa/pool.cu, qsa/score.cu and qsa/select.cu.  Pool, score and selection run on the card;
@@ -449,10 +544,16 @@ struct QsaSelectWorkspace {
     uint64_t* tp_keys = nullptr;    ///< device: uint64_t[kQsaSelectRowsCap * max_blocks]
     uint64_t* tp_cand = nullptr;    ///< device: uint64_t[kQsaSelectRowsCap * kQsaSelectSlicesCap * kQsaTopBlocks]
     uint32_t* tp_bmp = nullptr;     ///< device: bitmap[kQsaSelectRowsCap], one per row
+    // The long decode pair's scratch (HYPER_QWEN4_QSA_MULTI): qsa_multi_scratch_ints() int32 words, one
+    // query's counters a query.  Allocated with the workspace so no launch allocates; null only when a build
+    // carries no multi-CTA kernels, and mt_ready() is the one read of that.
+    int32_t* mt = nullptr;          ///< device: int32[qsa_multi_scratch_ints(kQsaSelectRowsCap)]
 
     bool ready() const { return keys != nullptr && bmp != nullptr && scratch != nullptr && d_sel != nullptr; }
     /// True when the capture-safe two-pass scratch is present; a workspace that lacks it keeps the row kernel.
     bool tp_ready() const { return tp_keys != nullptr && tp_cand != nullptr && tp_bmp != nullptr; }
+    /// True when the long decode pair's scratch is present; a workspace that lacks it keeps today's kernels.
+    bool mt_ready() const { return mt != nullptr; }
 };
 
 /// Device bytes for a workspace over `max_blocks` blocks; 0 on a negative count.
@@ -466,9 +567,16 @@ void qsa_select_workspace_destroy(QsaSelectWorkspace* ws);
 
 /// Device-only selection, no host copy and no sync.  The caller must have sized ws for >= n_complete.  `at` is a
 /// device position, non-null in a recorded launch: the tail and the row's place come from the card.
-void qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSelection* d_out,
+///
+/// `sink_blocks`/`local_blocks` run the same KV selection window the host oracle does: the head blocks and the
+/// last complete blocks are reserved and the rest of the budget ranks the middle, with the ranges derived by
+/// qsa_window_span() so the card and the host cannot disagree.  Both default to 0, the control: the selection is
+/// the pre-window top-k, byte for byte.  False on a bad argument, an unusable workspace, or a window this lane
+/// cannot run (refused by name through platform/gpu_tier.hpp).
+bool qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSelection* d_out,
                        const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
-                       void* stream = nullptr, const long long* at = nullptr);
+                       void* stream = nullptr, const long long* at = nullptr, int sink_blocks = 0,
+                       int local_blocks = 0);
 
 /// Selection for `rows` queries in one launch.  Row r scores `d_score + r * score_stride` (score_stride is
 /// the score array's row length), starts at pos0 + r and writes d_out[r].  Each row takes the same one-CTA
@@ -477,7 +585,8 @@ void qsa_select_device(const float* d_score, int n_complete, int64_t pos, QsaSel
 /// fall back to one launch a row.  No host copy and no sync.  `at` as qsa_select_device's.
 bool qsa_select_device_rows(const float* d_score, int score_stride, int rows, int64_t pos0, QsaSelection* d_out,
                             const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
-                            void* stream = nullptr, const long long* at = nullptr);
+                            void* stream = nullptr, const long long* at = nullptr, int sink_blocks = 0,
+                            int local_blocks = 0);
 
 /// The same selection, written straight into the mask kernel's own layout, in one launch: row r's block ids go to
 /// d_sel + r * sel_stride in ascending order and padded with -1 from n_block to sel_stride, and
@@ -497,7 +606,7 @@ bool qsa_select_device_rows(const float* d_score, int score_stride, int rows, in
 bool qsa_select_device_rows_packed(const float* d_score, int score_stride, int rows, int64_t pos0, int32_t* d_sel,
                                    int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws,
                                    int ratio = kQsaRatio, int n_top = kQsaTopBlocks, void* stream = nullptr,
-                                   const long long* at = nullptr);
+                                   const long long* at = nullptr, int sink_blocks = 0, int local_blocks = 0);
 
 /// Whether a packed row-batch takes the cooperative multi-CTA selector instead of the one-CTA-a-row kernel.  A
 /// decode window at a long context does; a short context or a card without cooperative launch does not.  A test
@@ -510,10 +619,51 @@ bool qsa_decode_coop_select(int rows, int n_complete, bool coop);
 /// allocation failure (a caller may ignore it: the rows path then declines and the per-row one runs).
 bool qsa_select_rows_prepare(int max_blocks);
 
+// --------------------------------------------------------------------------- long decode (multi-CTA pair)
+// Strata's answer to an O(ctx) select, STRATA_SELECT_LONG (its core/verify.cpp:226-243, the scratch carve at
+// :1347-1348): a decode window's top-k runs several CTAs a query (block_topk_multi_hist/count/emit, six plain
+// launches through a caller-sized int32 scratch) and its block scores come from a shuffle-free 32-block tile
+// (block_scores_dx_kernel).  Both keep the plain kernels' ids and score bits.  Upstream gates the arm on the
+// scratch size: qsa_topk_multi_scratch_ints() returns 0 in a build without those kernels, so the caller carves
+// no scratch, no second graph is captured, and the arm is refused by name (verify.cpp:235-238).
+//
+// HYPER_QWEN4_QSA_MULTI arms the same pair here, read once and OFF by default.  The pair is carried since
+// 2026-12-10: the score half is the staged 32-block tile (score.cu, qsa_score_packed_stage_kernel) and the
+// select half is hist/count/emit over a query's block ranges across kQsaMultiCtas CTAs (select.cu).  Both
+// keep the plain kernels' ids and score bits: every key is the one qsa_order_key, and k comes from the same
+// qsa_window_span(), so a selection the pair takes is the one-CTA selection byte for byte.  The pair reads a
+// row's place from the card (`p[0] + row`), so a caller hands it a device position (Engine::at_); a call with
+// no device position keeps today's kernels.  The arm stays off because a multi-CTA select is correctness and
+// capture hygiene, and the measured A/B against 81 us has not been run.
+inline constexpr int kQsaMultiCtas = 32;         ///< CTAs a query, at most (upstream MT_NMAX)
+inline constexpr int kQsaMultiMaxQueries = 16;   ///< a call above this fills the card with one CTA a query
+inline constexpr bool kQsaMultiKernels = true;   ///< this build carries the long decode pair
+inline constexpr bool kQsaMultiArmDefault = false;  ///< the arm is off; no build may default it on unmeasured
+
+/// HYPER_QWEN4_QSA_MULTI, read once: true only for a non-zero value and only in a build that carries the pair.
+/// A build without it prints the reason once and stays off, exactly as upstream's select_long_on() does.
+bool qsa_multi_arm();
+
+/// The int32 word count the long decode pair's scratch needs for `nq` queries: 0 when this build carries no
+/// multi-CTA kernels, else one upstream-shaped block of counters a query.  The workspace is sized with it.
+int64_t qsa_multi_scratch_ints(int64_t nq);
+
+/// The gate a call passes before the pair may take it: the arm on, the scratch present, a decode window, and a
+/// block count past the point where one CTA a row stops paying.  Pure, so a test reads what the engine reads.
+bool qsa_multi_ok(int rows, int score_stride, const QsaSelectWorkspace& ws);
+
+/// The one place the long decode pair can take a call, asked before the capture pair in the packed row-batch
+/// selector.  False keeps today's path, unchanged: the arm off, the pair's scratch absent, a shape it does not
+/// carry, a KV selection window, or a call with no device position all fall through to today's kernels.
+bool qsa_multi_select_rows_packed(const float* d_score, int score_stride, int rows, int64_t pos0, int32_t* d_sel,
+                                  int sel_stride, int32_t* d_tail, const QsaSelectWorkspace* ws, int ratio,
+                                  int n_top, void* stream, const long long* at, int sink_blocks,
+                                  int local_blocks);
+
 /// Run the device selection and bring the result back to `out`.  Blocks until the copy is done.
 /// False on a bad argument (as qsa_select refuses), a workspace too small, or a CUDA error.
 bool qsa_select_gpu(const float* d_score, int n_complete, int64_t pos, QsaSelection* out,
                     const QsaSelectWorkspace* ws, int ratio = kQsaRatio, int n_top = kQsaTopBlocks,
-                    void* stream = nullptr);
+                    void* stream = nullptr, int sink_blocks = 0, int local_blocks = 0);
 
 }  // namespace hyper::qwen4

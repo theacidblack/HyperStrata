@@ -122,6 +122,50 @@ constexpr float kMtpDraftTopP = 0.95f;    ///< --mtp-top-p default: the nucleus 
 constexpr float kMtpDraftTemp = 0.7f;     ///< --mtp-temperature default: under 1 sharpens a guess
 constexpr int kMtpDraftMaxDepth = 3;      ///< --mtp-max-depth default and hard ceiling: 4 is never proposed
 
+// b75c4e75b2 (Niko1221/Strata, 2026-12-06): that engine defaults --draft-conf to 0.35 on the Ampere consumer lane
+// (sm_86).  This engine's draft-confidence knob is --mtp-min-p, and its unit differs: it is a share of the draft's
+// own top token, not the product of a selector's probabilities over a window.  The compiled constant is OFF, so
+// every run keeps kMtpDraftMinP; set it to true to try the sm_86 value on lane 86 only.  The reader is
+// runtime/cli/{defaults.hpp,main.cpp}, and mtp_min_p_default_for_lane() is the one rule both use.
+inline constexpr bool kMtpSm86DraftConfDefault = false;
+inline constexpr float kMtpDraftConfSm86 = 0.35f;   ///< the b75c4e75b2 value, used only when the constant above is true
+
+// DFlash2 (TODO.md R2, slice 1): Strata's opt-in GGUF drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 81 tensors,
+// pack 405.4 MB q4_0 / 222.7 MB q4_0+selector; upstream GGUF default --spec 6 --draft-conf 0.35, sm_75+).
+// Its tap is block-input (post-HC-mix, pre-attention), not this unit's mtp_h_ pre-final-mixer residual.
+// Slice 1 carried the arm and the session seam only; slice 2c adds the tap capture below (loader in
+// model/loader.cpp), but no forward or confidence gate exists yet, so an armed run still drafts through
+// block 40 exactly as today (runtime/cli/session.hpp, the DFlash2 seam).  --draft-conf is a product of selector probabilities
+// over the draft window; it is not kMtpDraftMinP above, whose unit is a share of the draft's own top
+// token (the note above makes the same distinction for the sm_86 value), so the gate lands with the
+// forward, not here.  Exact missing pieces are named at the seam.
+inline constexpr int kDflash2Spec = 6;        ///< upstream GGUF --spec default, for the later forward
+inline constexpr float kDflash2Conf = 0.35f;   ///< upstream --draft-conf default, product unit (see above)
+/// The DFlash2 arm: only the exact word "1" arms it; unset, empty and every other word keep block 40.
+inline bool dflash2_armed(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+inline bool dflash2_enabled() {
+    static const bool on = dflash2_armed(std::getenv("HYPER_QWEN4_DFLASH2"));
+    return on;
+}
+
+/// The pinned tap targets (slice 2c; dflash2-targets-check.md): RadixArk/Qwen4-35B-A3B-Dflash2
+/// config.json at rev e2d573467f835d61d460885e34eb2b0fdd52f187 names target_layer_ids
+/// [19, 23, 27, 31, 35], N=5. The fc.weight header shape ([2048, 10240]) is still unverified from the
+/// checkpoint header, so the loader's fc-count gate protects the tap (model/qwen4.cpp, dflash2_tap()).
+inline constexpr int kDflash2Count = 5;
+inline constexpr int kDflash2Targets[kDflash2Count] = {19, 23, 27, 31, 35};
+static_assert(kDflash2Targets[0] == 19 && kDflash2Targets[kDflash2Count - 1] == 35,
+              "the DFlash2 tap targets are the pinned-rev list [19, 23, 27, 31, 35]");
+
+/// The fc column a trunk layer taps, derived at the copy site: the tap is the post-HC-mix block input
+/// of layer t+1, so slot k iff il == kDflash2Targets[k] + 1. -1 for every other layer. No second
+/// (tap) list is stored anywhere; this derivation is the only +1.
+inline int dflash2_tap_slot(int il) {
+    for (int k = 0; k < kDflash2Count; ++k)
+        if (il == kDflash2Targets[k] + 1) return k;
+    return -1;
+}
+
 /// The top-p nucleus is found on a histogram of -log2(p / p_max), so one pass over the vocabulary suffices and no
 /// per-token sort is allocated.  A bin is kMtpBinWidth log2 units wide; a draft is therefore filtered to a bin, not
 /// to the token.  The host mirror below uses the same bins, so the test pins the rule the kernel implements.

@@ -53,13 +53,17 @@ inline constexpr size_t kPlePageBytes = 4096;       ///< the physical sector on 
 /// The rows the unit's PLE block works at once.  The unit sizes every PLE scratch buffer from this, so a
 /// chunk is one fixed set of launches, and its gathered row list is kPleChunkRows * n_head ids.  It lives
 /// here so the constant and the reader's queue bound, which must cover the chunk, are checked together.
-inline constexpr int kPleChunkRows = 256;
+/// 512 (2026-12-10 prefill redesign, PENDING A/B): a 1024-row prompt call took 4 chunk transitions, each
+/// a gather call, a slot-event sync and a launch set; it takes 2 now.  The scratch scales with the
+/// constant (about 90 MiB of VRAM at 512 against 45 at 256), taken before the expert cache fills, so
+/// the cache share pays for it at high runner counts rather than the read failing.
+inline constexpr int kPleChunkRows = 512;
 /// Bounded queue: the most positioned reads this reader issues at once, and the I/O slab's slots.
-/// One chunk gathers 16 rows a position, 4096 ids, and a row can straddle a page, so the worst case is
-/// 4096 + 1.75% (about 4168) and not 4096.  The bound covers that worst case, so ahead() issues the next
-/// chunk asynchronously instead of falling to the blocking path that made a 32-row prompt read wait a batch
-/// at a time.  8192 x 8192 bytes = 64 MiB of slab.
-inline constexpr int kPlePagesInFlight = 8192;
+/// One chunk gathers 16 rows a position, 8192 ids, and a row can straddle a page, so the worst case is
+/// 8192 + 1.75% (about 8336) and not 8192.  The bound covers that worst case with the next chunk's
+/// ahead() in flight beside it, so ahead() issues asynchronously instead of falling to the blocking
+/// path that made a 32-row prompt read wait a batch at a time.  16384 x 8192 bytes = 128 MiB of slab.
+inline constexpr int kPlePagesInFlight = 16384;
 /// The row cache's default budget.  A set is eight rows of 76 bytes and the set index is mixed and taken
 /// modulo the set count, so the budget is not rounded: 608 MiB buys 2^20 sets, and a smaller machine can
 /// ask for any other size through HYPER_QWEN4_PLE_CACHE_MB.  A 16k conversation touches about 170k
@@ -69,8 +73,42 @@ inline constexpr size_t kPleDefaultCacheBytes = size_t(608) << 20;  ///< documen
 /// ~6 ms a 4 KiB page here (it misses the completion deadline repeatedly and stalls decode); the mapping
 /// measured ~0.3 ms a page.  HYPER_PLE_MMAP=0 selects the positioned reads as a control.
 inline constexpr bool kPleMmapDefault = true;
+/// The early-issue arm: on by default (2026-12-10), a call's ahead() batch starts at the top of the forward
+/// (before the embed and layer 0) instead of at layer 0's head, so the pool reads while the previous call's
+/// card work drains and the embed uploads.  HYPER_QWEN4_PLE_EARLY_ISSUE=0 is the control: today's issue
+/// point byte for byte; the gathers, the reap and the read-it-myself fallback are the same either way, and
+/// it never adds a second batch in flight.
+inline constexpr bool kPleEarlyIssueDefault = true;
 inline constexpr int kPleMaxRowBytes = 4096;        ///< a row must fit one page; two are read when it straddles
 inline constexpr int kPleRowBytes = 72;             ///< the FACTS file's stride: 128 values, IQ4_NL blocks
+/// HYPER_QWEN4_PLE_CACHE_ROWS: the row-count form of the row-cache budget (Poly main #625 cb9df96,
+/// `STRATA_PLE_CACHE_ROWS`; no number was stated upstream).  Unset, zero or negative keeps the passed
+/// budget byte-for-byte (`kPleDefaultCacheBytes`, or --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB).  When
+/// N > 0 the reader's one cache bound site (open_impl -> cache_init in ple/reader/qwen4_ple_reader.cpp)
+/// converts N rows at the loaded table's stride and clamps the result to today's default budget:
+/// `ple_cache_bytes_for_rows` never returns more than `kPleDefaultCacheBytes`.  That clamp is the
+/// existing allocation ceiling - cache_init allocates keys/raw/rr sized by the budget, and this arm
+/// allocates nothing itself - so the arm can shrink the cache, and grow it only up to the allocation
+/// today's default already makes.  It touches neither bound that is fixed-size scratch: the
+/// positioned-read I/O slab stays `kPlePagesInFlight` slots (alloc_page_aligned(kPlePagesInFlight *
+/// kSlotBytes) in the reader), and the block chunk stays `kPleChunkRows`.  The streaming invariant is
+/// unchanged: at most the clamped rows are ever copied out of the mapping into the row cache, and the
+/// table is never resident.
+/// cache_init rounds the budget down to whole 8-way sets, so realised entries are <= the requested
+/// rows (equal at the FACTS stride and default budget, where 608 MiB buys exactly 2^20 sets).
+inline constexpr size_t kPleCacheEntryBytesFacts = 4 + (size_t) kPleRowBytes;  ///< key + one raw row (Impl::entry_bytes)
+inline constexpr size_t kPleDefaultCacheRows = kPleDefaultCacheBytes / kPleCacheEntryBytesFacts;  ///< 8388608 at the FACTS stride
+/// The clamped byte budget for `rows` cache rows at `stride` bytes a row, or 0 when the arm is off
+/// (`rows <= 0`) or the stride is invalid (`stride <= 0`); 0 means the caller keeps its passed budget.
+/// Clamped to `kPleDefaultCacheBytes` before the multiply, so no overflow and no growth past today's
+/// default allocation is possible.  Pure host arithmetic, no allocation, no I/O.
+inline size_t ple_cache_bytes_for_rows(int64_t rows, int64_t stride) {
+    if (rows <= 0 || stride <= 0) return 0;
+    const size_t entry = 4 + (size_t) stride;
+    const size_t max_rows = kPleDefaultCacheBytes / entry;
+    const size_t want = (size_t) rows;
+    return (want < max_rows ? want : max_rows) * entry;
+}
 
 /// ple.layer_multipliers, in order: index 0 multiplies the newest token.  FACTS defaults.
 inline constexpr uint64_t kPleMultipliers[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull};

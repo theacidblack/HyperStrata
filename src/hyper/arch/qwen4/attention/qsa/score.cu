@@ -538,6 +538,106 @@ __global__ void qsa_score_packed_window_kernel(const float* __restrict__ q, cons
     }
 }
 
+// A decode window's staged kernel: kernel A of the long-context pair (HYPER_QWEN4_QSA_MULTI, slice C-3A).  One CTA
+// holds a row tile (<= kQsaStageRows) and a 32-block tile; the tile's keys are dequantised to fp32 in shared once
+// and every row of the tile scores against them, so the per-element nibble extract, the address arithmetic and the
+// scale convert leave the inner loop.  The values are the window kernel's own fp32 values and the arithmetic is
+// unchanged - same (q0k0+q2k2) + (q1k1+q3k3), same __fmul_rn/__fadd_rn, same shfl steps 16..1, ReLU a head, head
+// sum in head order, scale - so a score is bit-identical.  fp32 staging only: an fp16 tile would round the key and
+// break identity (that is the tensor-core arm's tolerance gate, not this one).  The host admits a decode window
+// only; any other shape keeps the window or warp kernel below, untouched.
+constexpr int kQsaStageBlocks = 32;  ///< blocks one CTA stages in shared (design s3)
+constexpr int kQsaStageRows = 8;     ///< rows a staged CTA scores against one staged key tile
+constexpr int kQsaStageKeyBytes = kQsaStageBlocks * kQsaDim * (int) sizeof(float);   ///< 16,384 B
+constexpr int kQsaStageQueryBytes = kQsaHeads * kQsaDim * (int) sizeof(float);       ///< 2,048 B
+static_assert(kQsaStageKeyBytes == 16384, "the staged key tile is the design's 16 KiB budget");
+static_assert(kQsaStageQueryBytes == 2048, "the staged query row is the design's 2 KiB budget");
+
+template <bool At, int Fmt>
+__global__ void qsa_score_packed_stage_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
+                                              float* __restrict__ score, int score_stride, int rows,
+                                              long long pos0, int n_blocks, float scale, bool rot,
+                                              const long long* __restrict__ p) {
+    const int blk_lo = blockIdx.x * kQsaStageBlocks;
+    if (blk_lo >= n_blocks) return;
+    int blk_hi = blk_lo + kQsaStageBlocks;
+    if (blk_hi > n_blocks) blk_hi = n_blocks;
+    const int row_lo = blockIdx.y * kQsaStageRows;
+    if (row_lo >= rows) return;
+    int row_hi = row_lo + kQsaStageRows;
+    if (row_hi > rows) row_hi = rows;
+    const int row_n = row_hi - row_lo;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int warps = (int) (blockDim.x >> 5);
+    __shared__ float kst[kQsaStageBlocks * kQsaDim];
+    __shared__ float qsh[kQsaHeads * kQsaDim];
+
+    // Stage the tile once: 32 blocks x 128 = 4,096 fp32 values, 32 a thread at 128 threads.  Each key is read
+    // once and dequantised once for the whole row tile; the block loop below never dequantises again.
+    const size_t kb = (size_t) qsa_packed_key_bytes<Fmt>();
+    for (int t = tid; t < (blk_hi - blk_lo) * kQsaDim; t += (int) blockDim.x) {
+        const int j = t / kQsaDim, d = t - j * kQsaDim;
+        kst[t] = qsa_packed_elem<Fmt>(pooled + (size_t) (blk_lo + j) * kb, d);
+    }
+    __syncthreads();
+
+    // Each warp owns a quarter of the tile's blocks, as the window kernel owns a quarter of its chunk, so no
+    // barrier is paid inside the block loop.  A warp with an empty quarter falls through every barrier.
+    const int per = (blk_hi - blk_lo + warps - 1) / warps;
+    const int wlo = blk_lo + warp * per;
+    int whi = wlo + per;
+    if (whi > blk_hi) whi = blk_hi;
+
+    for (int rr = 0; rr < row_n; ++rr) {
+        const int row = row_lo + rr;
+        // This row's four query heads to shared once a CTA, then to registers once a warp, exactly as the
+        // window kernel does, so the register values and the rotation are the control's.
+        const float* qr = q + (size_t) row * (size_t) kQsaHeads * (size_t) kQsaDim;
+        for (int t = tid; t < kQsaHeads * kQsaDim; t += (int) blockDim.x) qsh[t] = qr[t];
+        __syncthreads();
+        float q0[kQsaHeads], q1[kQsaHeads], q2[kQsaHeads], q3[kQsaHeads];
+        for (int h = 0; h < kQsaHeads; ++h) {
+            const float* qh = qsh + (size_t) h * (size_t) kQsaDim;
+            q0[h] = qh[lane];
+            q1[h] = qh[lane + 32];
+            q2[h] = qh[lane + 64];
+            q3[h] = qh[lane + 96];
+        }
+        if (rot) {
+            for (int h = 0; h < kQsaHeads; ++h) {
+                float v[4] = {q0[h], q1[h], q2[h], q3[h]};
+                hyper::fwht_head_warp<4>(v, kQsaDim);
+                q0[h] = v[0];
+                q1[h] = v[1];
+                q2[h] = v[2];
+                q3[h] = v[3];
+            }
+        }
+        float* out = score + (size_t) row * (size_t) score_stride;
+        const int nc = int(((At ? p[0] : pos0) + row + 1) / kQsaRatio);
+        for (int b = wlo; b < whi; ++b) {
+            if (b >= nc) {   // a block this row has not completed: the sentinel the selector expects
+                if (lane == 0) out[b] = -INFINITY;
+                continue;
+            }
+            // The staged fp32 tile holds the same numbers qsa_packed_elem returned a block at a time.
+            const float* kt = kst + (size_t) (b - blk_lo) * (size_t) kQsaDim;
+            const float k0 = kt[lane], k1 = kt[lane + 32], k2 = kt[lane + 64], k3 = kt[lane + 96];
+            float acc = 0.f;
+            for (int h = 0; h < kQsaHeads; ++h) {
+                const float lo = __fadd_rn(__fmul_rn(q0[h], k0), __fmul_rn(q2[h], k2));
+                const float hi = __fadd_rn(__fmul_rn(q1[h], k1), __fmul_rn(q3[h], k3));
+                float s = __fadd_rn(lo, hi);
+                for (int step = 16; step > 0; step >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, step));
+                acc += s > 0.f ? s : 0.f;   // lane 0 holds the whole dot; the head sum is in head order
+            }
+            if (lane == 0) out[b] = acc * scale;
+        }
+        __syncthreads();   // before the next row rewrites qsh
+    }
+}
+
 // A prompt's kernel, the f16 warp kernel with a packed key load.
 template <bool At, int Fmt>
 __global__ void qsa_score_packed_warp_kernel(const float* __restrict__ q, const uint8_t* __restrict__ pooled,
@@ -743,6 +843,21 @@ void qsa_tc_read_env() {
     g_tc_env_read = true;
     const char* v = std::getenv("HYPER_QWEN4_IDX_TC");
     g_tc_env_on = v != nullptr && std::atoi(v) != 0;
+}
+
+// Slice C-3A: the score half of the long-context pair.  This file carries kernel A (the staged 32-block tile);
+// the select half landed in select.cu (slice C-3B) and kQsaMultiKernels (qwen4_qsa.hpp) is true, so the pair is
+// carried whole.  The two halves share the one arm name, and this constant is the score half's own gate: with the
+// arm set, a decode window's scores take the staged tile, while a selection is asked by its own dispatch.
+// Read once, like every other arm here.
+constexpr bool kQsaScoreStaged = true;
+
+bool qsa_score_stage_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_QSA_MULTI");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return kQsaScoreStaged && on;
 }
 
 }  // namespace
@@ -951,10 +1066,19 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
         }
     }
     g_tc_last_path = 0;
-    // HYPER_QWEN4_SCORE_KEYS=1: a prompt chunk's keys are read once a row tile instead of once a row.  The
-    // shape it serves is the packed prompt path (rows > kQsaWindowRows, any packed fmt); every other shape,
-    // and an unset or 0 flag, takes the kernels below unchanged.
-    if (rows > kQsaWindowRows && qsa_score_keys_arm()) {
+    // HYPER_QWEN4_SCORE_KEYS: a prompt chunk's keys are read once a row tile instead of once a row.  The
+    // shape it serves is the packed prompt path (rows > kQsaWindowRows, any packed fmt).  Beyond the arm,
+    // a call whose pooled keys no longer fit L2 takes it by construction: at 65536 blocks a q4_0 pool is
+    // 4.7 MiB a layer (more for q8_0), past this card's L2, so the warp kernel's per-row re-reads are DRAM
+    // traffic - 212 GB a 1024-row chunk at 512k against the tile's 26.5 GB (the kernel's own note above).
+    // The scores are bit-identical (same per-dot order), so the long-context gate moves no answer; an
+    // explicit HYPER_QWEN4_SCORE_KEYS=0 still forces the warp kernel at any length, for the A/B control.
+    static const bool score_keys_forced_off = [] {
+        const char* v = std::getenv("HYPER_QWEN4_SCORE_KEYS");
+        return v != nullptr && v[0] == '0' && v[1] == '\0';
+    }();
+    if (rows > kQsaWindowRows && !score_keys_forced_off &&
+        (qsa_score_keys_arm() || n_blocks >= 65536)) {
         const int tiles = (rows + kQsaScoreRowTile - 1) / kQsaScoreRowTile;
         int chunks = (2 * g_score_sms + tiles - 1) / tiles;
         if (chunks < 1) chunks = 1;
@@ -970,6 +1094,35 @@ void qsa_score_fmt(const float* q_heads, const void* pooled, float* score, int s
         } else {
             if (at) qsa_score_packed_keystat_kernel<true, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, at, rot);
             else qsa_score_packed_keystat_kernel<false, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks, scale, chunk, nullptr, rot);
+        }
+        return;
+    }
+    // Slice C-3A: a decode window's scores take the staged 32-block tile when the long arm is set.  The gate
+    // admits rows 1..8 and a packed format only; every other shape, and the arm off, falls through to today's
+    // window or warp kernel unchanged.  The tensor-core and key-stationary arms are asked first, so their own
+    // shapes keep their own kernels.
+    if (rows <= kQsaWindowRows && qsa_score_stage_arm()) {
+        const int tiles = (n_blocks + kQsaStageBlocks - 1) / kQsaStageBlocks;
+        const int row_tiles = (rows + kQsaStageRows - 1) / kQsaStageRows;
+        const dim3 grid((unsigned) tiles, (unsigned) row_tiles);
+        if (at) {
+            if (fmt == QsaCacheFmt::kQ8_0)
+                qsa_score_packed_stage_kernel<true, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(
+                    q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks,
+                    scale, rot, at);
+            else
+                qsa_score_packed_stage_kernel<true, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(
+                    q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks,
+                    scale, rot, at);
+        } else {
+            if (fmt == QsaCacheFmt::kQ8_0)
+                qsa_score_packed_stage_kernel<false, kQsaPackedQ8><<<grid, kQsaDim, 0, s>>>(
+                    q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks,
+                    scale, rot, nullptr);
+            else
+                qsa_score_packed_stage_kernel<false, kQsaPackedQ4><<<grid, kQsaDim, 0, s>>>(
+                    q_heads, (const uint8_t*) pooled, score, score_stride, rows, (long long) pos0, n_blocks,
+                    scale, rot, nullptr);
         }
         return;
     }

@@ -14,7 +14,9 @@ Qwen4-35B-A3B as its GGUF declares it: every shape key, every tensor and its
 bytes, the graph of one block, the GDN, QSA, MoE, hyper-connection and PLE
 maths, the KV and indexer arithmetic, and the per-token byte and FLOP totals.
 Read it before any optimization: the byte totals, not the FLOP totals, decide
-what is fast on this rig. `AGENTS.md` (this page) is the rule sheet for the code;
+what is fast on this rig. `ARCH.md` beside this page is the digest that comes
+first: shapes, byte totals, the 15 arithmetic traps, the lane/OS/CPU-instruction
+matrix, and the never-list. `AGENTS.md` (this page) is the rule sheet for the code;
 `MODEL.md` is the specification of the model the code must not misread.
 
 ## Compatibility resolver
@@ -131,12 +133,55 @@ decode steps.
   for any identity test or A/B. Without both, a repeat diverges.
 - `HYPER_QWEN4_PROFILE=1` (`all` arms every call) is off by default and free in
   a same-binary A/B (on 716.4, off 711.4 t/s, warm).
+- `HYPER_QWEN4_PLE_EARLY_ISSUE` is on by default (2026-12-10): it issues a call's PLE rows at the top of
+  the forward, before the embed and layer 0, instead of at layer 0's head. It moves only WHEN the read
+  starts: the layer-1 gather, the reap of the batch and the read-it-myself fallback are unchanged, the
+  batch is still one ahead() bounded by `kPlePagesInFlight`, and the rows are hashed by the same builder
+  the head used. `=0` is the control: the pre-flip issue point byte for byte. The layer-major prompt read (>= 1024 tokens) and the batched `step()`
+  are left where they issue today: `read_ids()` already queues that span before layer 0, and a step's rows
+  cross sequences. The per-call A/B is PENDING.
+- `HYPER_QWEN4_SPEC_COST` arms the cost-aware MTP verify window (TODO.md N4,
+  `spec/cost_window.hpp`): each draft's probability is priced through the measured
+  acceptance a(p), each verify width by its own measured round time in one of three
+  context buckets (< 6144, < 24576, longer, a round over 3x a width's cost counting
+  0.1 of a sample), and the chain goes on only while one or two more drafts could
+  still beat the best width seen. It chooses which rows are verified and nothing
+  else, so the answer is unchanged. On by default (2026-12-10 speed pass): unset and
+  empty stay on, and only 0/off/no disarm it, keeping the acceptance-only gear byte
+  for byte. Build and same-binary A/B are PENDING.
 - `HYPER_QWEN4_PROFILE=decode` samples a bounded window of 1..8-row calls
   (`HYPER_QWEN4_PROFILE_STEPS`, default 24) and prints one per-stage report with
   count, median, p90 and total, then the top-level sum against the wall per call.
   While the window is armed the engine runs its groups without graph capture,
   because an event inside a capture is illegal. Off by default; the default path
   reads one bool a call and nothing a stage.
+- `HYPER_QWEN4_LIN_PATH=1` prints one `lin_raw` line a call naming which of the six
+  decision classes the dense linear took, capped at 64 lines a process. Off is one cached
+  bool read a call. It is an instrument, and an instrument is not free: two same-binary
+  runs owe the proof that it costs nothing. Zero t/s expected, because it changes no
+  arithmetic. Purpose: prove dense Q8_0 prefill already takes the mmq-tc int8 path, so the
+  win is not a new kernel (R14 census,
+  `RAW/ref/qwen4-upstream-2026-12-10/w8a8-prefill-vs-ours.md`). Build and A/B are PENDING.
+- `HYPER_QWEN4_ROWS_PATH=1` prints one `ROWSPATH` line a down dispatch of a prompt's routed rows - the site
+  (a cached class run or a staged round), the launch's matrices, the rows its activation covers, its widest
+  expert and the path taken (mmq today) - capped at 64 lines a process. Both down `mmq_->mul` sites are
+  covered and the three other projections are not; off is one cached bool read a dispatch. It is an
+  instrument, and an instrument is not free: two same-binary runs owe the proof that it costs nothing.
+  Zero t/s expected, because it changes no arithmetic. Purpose: give the fused-down slice (F2) a number
+  before its A/B, since the prefill profile's one `experts` bucket mixes routing, staging, gate/up and down
+  (`RAW/ref/qwen4-upstream-2026-12-10/fused-down-f2-design.md` section 4). Build and A/B are PENDING.
+- `HYPER_QWEN4_PROMPT_EVENT_SYNC` (`runtime/prompt_event_sync.hpp`) is on by default (2026-12-10): it
+  takes three of `runtime/engine/prompt.cpp`'s 17 stream drains to events: the staging stream's last copy
+  and the rows stream's copies are recorded and waited on `st_`, so the drain the free path already takes
+  proves them, and one drain the file asked for twice is asked for once. The other 14 are host
+  dependencies and stay, each named in the code - including the two pinned embed refills, because `h_r_`
+  has writers outside a read and so its last copy is not provable from that file. `=0` is the control:
+  today's path statement for statement. Identity and the lab A/B are PENDING.
+- `HYPER_QWEN4_PREFILL_CHUNK` is numeric: 0/unset = the 1024 default (design S2
+  A/B, not a flip), >1024..4096 widens `rows_` and wins over prompt-batch and
+  chunk-auto, >4096 is refused by name. Control = unset. The gate is token
+  parity, not bit-equal logits. Build and same-binary A/B are PENDING;
+  test `qwen4_prefill_chunk_test.py`.
 
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token
@@ -317,6 +362,7 @@ Update these in the same session as the change:
 | an ecosystem gap or published-file finding | `TODO.md` W11 |
 | a measured number, or its loss | `BENCH.md` |
 | a model shape, a tensor, a quant map, a per-token byte or FLOP total | `MODEL.md` |
+| a shape, byte total, trap, lane/OS rule or measured stage cost a worker reads first | `ARCH.md` (the digest) and `MODEL.md` (the specification) |
 | structure, a moved file, a new module | `ARCHITECTURE.md`, `MODEL.md`, `docs/models/qwen4.md` |
 | a new flag, environment arm or default | `--help` in `runtime/cli/main.cpp`, the row in `runtime/cli/defaults.hpp`, and the owner requirement in `../AGENTS.md` |
 | a rule in this page | `AGENTS.md` section 8, 9 or 11 |
@@ -337,6 +383,13 @@ Windows and Linux are both supported (`docs/os/MATRIX.md`). Twelve GPU lanes exi
   (`experts/cpu_experts.cpp`), and a dense type with no GPU row is requantized to
   BF16 and read by the host gemv (`TODO.md` W9; `runtime/engine.cpp`, the host gemv
   fallback).
+- CPU instruction sets are a second matrix (`ARCH.md`, "CPU instruction sets"):
+  x86-64 SSE2 and ARM64 NEON are the correct-answer baseline, AVX2+FMA+F16C is the fast
+  x86 tier for the 8-row K-quant kernels, AVX-512 is optional with its own guard and the
+  same arithmetic. An ISA kernel is compiled in its own translation unit, checks the CPU
+  at run time, and returns false so the caller keeps ggml's portable `vec_dot` byte for
+  byte. Never gate correctness on an ISA; the scalar reference must agree with every SIMD
+  form and the parity test runs it too.
 - An unsupported architecture or a type with no path is refused by name, never
   `exit(1)` or a silent wrong answer (`AGENTS.md` section 6).
 - A change here must not move another engine's behaviour or speed

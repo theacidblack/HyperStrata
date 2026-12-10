@@ -285,6 +285,156 @@ void Engine::stage_events_free() {
     ev_slot_free_.clear();
 }
 
+namespace {
+
+// The ring's card side: STAGE pinned buffers, a done and a free event per slot, the copy stream the DMAs run on,
+// and per slot the base they land in - the engine's staging slice when a group binds one, else a buffer of the
+// ring's own.  The compute stream is st_, so a copy never serialises against it.
+class CudaStageRing final : public StageRingGpu {
+public:
+    cudaStream_t copy = nullptr;
+    cudaStream_t compute = nullptr;
+    std::vector<uint8_t*> dev;      ///< the base copy_dma_at() lands in this slot (its own buffer, or the engine's slice)
+    std::vector<uint8_t*> own;      ///< the slot's own buffer, mapped on first use and only when a group does not bind
+    std::vector<int> slice;         ///< per slot: the engine slice whose free event orders the copy (-1: own event)
+    std::vector<cudaEvent_t> done, free_event;
+    const std::vector<void*>* slice_free = nullptr;   ///< the engine's per-slice free events (ev_slot_free_)
+
+    void copy_wait_free(int slot) override {
+        const int s = slice[(size_t) slot];
+        // A bound group lands where a layer reads: its ordering is the slice's own free event, recorded by the
+        // consumer after the staged rounds, so the DMA can never land under the layer that is reading it.
+        if (s >= 0 && slice_free != nullptr && s < (int) slice_free->size() && (*slice_free)[(size_t) s]) {
+            ck(cudaStreamWaitEvent(copy, (cudaEvent_t) (*slice_free)[(size_t) s]), "the staging ring");
+            return;
+        }
+        ck(cudaStreamWaitEvent(copy, free_event[(size_t) slot]), "the staging ring");
+    }
+    void copy_dma(int slot, const void* pinned, std::size_t bytes) override {
+        ck(cudaMemcpyAsync(dev[(size_t) slot], pinned, bytes, cudaMemcpyHostToDevice, copy), "the staging ring");
+    }
+    void copy_dma_at(int slot, std::size_t offset, const void* pinned, std::size_t bytes) override {
+        ck(cudaMemcpyAsync(dev[(size_t) slot] + offset, pinned, bytes, cudaMemcpyHostToDevice, copy),
+           "the staging ring");
+    }
+    void copy_bind(int slot, void* dst_base, int bound_slice) override {
+        if (dst_base != nullptr) {
+            dev[(size_t) slot] = (uint8_t*) dst_base;
+            slice[(size_t) slot] = bound_slice;
+            return;
+        }
+        slice[(size_t) slot] = -1;
+        if (own[(size_t) slot] == nullptr) {   // only a private-slot group pays for a buffer of its own
+            // cudaMalloc rather than Engine::dmalloc: this class sits outside the engine's member scope, and
+            // stage_ring_free() returns the buffer to the driver itself (and no-ops the dev_allocs_ erase).
+            void* p = nullptr;
+            ck(cudaMalloc(&p, stage_bytes ? stage_bytes : 256), "the staging ring");
+            own[(size_t) slot] = (uint8_t*) p;
+        }
+        dev[(size_t) slot] = own[(size_t) slot];
+    }
+    void copy_done(int slot) override { ck(cudaEventRecord(done[(size_t) slot], copy), "the staging ring"); }
+    void compute_wait(int slot) override {
+        ck(cudaStreamWaitEvent(compute, done[(size_t) slot]), "the staging ring");
+    }
+    void compute_release(int slot) override {
+        // A bound slot's release is the engine's own slice free event, recorded by the consumer after it read
+        // the layer; recording a second one here would free the slot while the layer still reads it.
+        if (slice[(size_t) slot] >= 0) return;
+        ck(cudaEventRecord(free_event[(size_t) slot], compute), "the staging ring");
+    }
+    std::size_t stage_bytes = 0;
+    // The ring has no host sync.  Present only so the host fake can count one and fail the test.
+    void host_sync() override {}
+};
+
+}  // namespace
+
+// The ring's buffers and events, on the first seam call of a run.  The buffers are the engine's own
+// allocations (host_allocs_/dev_allocs_), so they go with the engine; the events and the copy stream are
+// this object's and stage_ring_free() ends them.  False leaves the caller on the old path.
+bool Engine::stage_ring_ensure() {
+    if (stage_ring_dev_) return true;
+    if (stage_bytes_ == 0 || st_ == nullptr) return false;
+    auto* d = new CudaStageRing();
+    d->compute = cs(st_);
+    stage_ring_dev_ = d;
+    stage_ring_slot_bytes_ = stage_bytes_;
+    stage_ring_pins_.assign((size_t) kStageRingSlots, nullptr);
+    d->stage_bytes = stage_bytes_;
+    d->own.assign((size_t) kStageRingSlots, nullptr);
+    d->dev.assign((size_t) kStageRingSlots, nullptr);
+    d->slice.assign((size_t) kStageRingSlots, -1);
+    d->done.assign((size_t) kStageRingSlots, nullptr);
+    d->free_event.assign((size_t) kStageRingSlots, nullptr);
+    // the read's per-slice free events: a group bound to a slice is ordered by that slice's event, not the ring's
+    if (!ev_slot_free_.empty()) d->slice_free = &ev_slot_free_;
+    bool ok = true;
+    ck(cudaStreamCreateWithFlags(&d->copy, cudaStreamNonBlocking), "the staging ring");
+    for (int s = 0; s < kStageRingSlots && ok; ++s) {
+        stage_ring_pins_[(size_t) s] = (uint8_t*) hmalloc(stage_ring_slot_bytes_, "the staging ring");
+        ok = cudaEventCreateWithFlags(&d->done[(size_t) s], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&d->free_event[(size_t) s], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) break;
+        // a slot never used yet is free; a recorded free event costs nothing to wait on
+        ck(cudaEventRecord(d->free_event[(size_t) s], d->compute), "the staging ring");
+    }
+    if (!ok) {
+        stage_ring_free();
+        return false;
+    }
+    stage_ring_.reset(d, stage_ring_pins_.data(), stage_ring_slot_bytes_);
+    return true;
+}
+
+// Ends the ring's events and its copy stream, and gives back the pinned buffers and any slot buffer of its own.
+// The stream is drained first so no DMA outlives the events it records.  The ring is rebuilt on the next read.
+void Engine::stage_ring_free() {
+    auto* d = (CudaStageRing*) stage_ring_dev_;
+    if (!d) return;
+    if (d->copy) cudaStreamSynchronize(d->copy);
+    for (cudaEvent_t e : d->done) if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : d->free_event) if (e) cudaEventDestroy(e);
+    if (d->copy) cudaStreamDestroy(d->copy);
+    for (uint8_t* p : stage_ring_pins_) {
+        if (!p) continue;
+        cudaFreeHost(p);
+        host_allocs_.erase(std::remove(host_allocs_.begin(), host_allocs_.end(), (void*) p), host_allocs_.end());
+    }
+    for (uint8_t* p : d->own) {
+        if (!p) continue;
+        cudaFree(p);
+        dev_allocs_.erase(std::remove(dev_allocs_.begin(), dev_allocs_.end(), (void*) p), dev_allocs_.end());
+    }
+    delete d;
+    stage_ring_dev_ = nullptr;
+    stage_ring_pins_.clear();
+}
+
+// HYPER_QWEN4_STAGE_RING seam.  One call per ring group, in order, from the prompt path that uses the ring: group
+// 0 starts the ring and issues group 0, every call waits the compute stream on the group's slot and issues the copy
+// for group + 1.  It never synchronises the host.  Returns the device base holding the group's experts, or nullptr
+// (arm off, or the ring could not stage it) so the caller keeps today's path.
+//
+// ONE AHEAD, NOT kStageRingLookahead.  The ring's own slots would carry two; the engine's slices are two, and a
+// group lands in the slice its layer reads, so a second same-parity group issued now would be ordered by a free
+// event the layer under way has not recorded yet.  One ahead is the deepest the slice model can take safely.
+uint8_t* Engine::stage_ring_group(int group, int groups, const StageRingCopy* copies) {
+    if (!stage_ring_arm_enabled()) return nullptr;
+    if (copies == nullptr || groups <= 0 || group < 0 || group >= groups) return nullptr;
+    if (!stage_ring_ensure()) return nullptr;
+    auto* d = (CudaStageRing*) stage_ring_dev_;
+    if (group == 0) {
+        stage_ring_.start(groups);
+        stage_ring_.issue(0, copies[0]);
+    }
+    const int slot = stage_ring_.consume(group);
+    if (slot < 0) return nullptr;
+    const int next = group + 1;
+    if (next < groups) stage_ring_.issue(next, copies[next]);
+    return d->dev[(size_t) slot];
+}
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.

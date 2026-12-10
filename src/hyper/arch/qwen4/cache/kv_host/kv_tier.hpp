@@ -26,6 +26,7 @@
 
 #include "arena.hpp"
 #include "page_table.hpp"
+#include "prefetch.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -165,6 +166,13 @@ public:
 
     Stats stats() const;
 
+    // The lookahead prefetch scheduler for (layer, seq), or nullptr when the arm is off
+    // (HYPER_QWEN4_KV_PREFETCH) or the indices are out of range.  Built in open() only when the arm is armed,
+    // so the default path allocates nothing.  It is pure host bookkeeping (prefetch.hpp): it decides which
+    // QSA-selected blocks to prefetch, in what order, and reports a block needed before its prefetch landed.
+    // The staging capacity is the sequence's slab quota, the small VRAM window a block is copied into.
+    PrefetchScheduler* prefetch_scheduler(int layer, int seq = 0);
+
 private:
     Config cfg_{};
     bool on_ = false;
@@ -190,6 +198,8 @@ private:
         void close();
     };
     std::vector<RowSlotTable> row_slot_;        // seq * layers + layer, one max_rows table a sequence a layer
+    // seq * layers + layer, one lookahead scheduler a sequence a layer.  Empty unless the prefetch arm is on.
+    std::vector<PrefetchScheduler> prefetchers_;
     Stats stats_{};
     // HYPER_KV_TIER_LOG=1 accumulators: resolve() is per layer per row, so the line is rate-limited.
     long long log_vram_ = 0;

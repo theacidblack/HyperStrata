@@ -1,6 +1,7 @@
 // src/hyper/arch/qwen4/drafter/qwen4_mtp.cu - the MTP block's input packing, inside the Qwen4 unit.
 #include "qwen4_mtp.hpp"
 
+#include "drafter/argmax_multi.hpp"
 #include "kernels/misc/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -187,6 +188,67 @@ __global__ void mtp_draft_kernel(const float* __restrict__ logits, int n, float 
     if (tid == 0) out->token = top, out->prob = kept > 0.f ? 1.f / kept : 1.f / z;
 }
 
+// The multi-block argmax's pick, in device memory: the value (also the kernel's `lmax`) and the row.
+struct MtpTop {
+    float val;
+    int32_t idx;
+};
+
+// The tail of the sampler when the multi-block argmax already found the minimum-index maximum: the mass, the min-p
+// rejection and the top-p nucleus, over the same values and in the same thread order as mtp_draft_kernel, so the
+// pick and its probability are the ones the one-block kernel computes for the same logits.
+__global__ void mtp_draft_from_top_kernel(const float* __restrict__ logits, int n, float inv_t, float top_p, float min_p,
+                                          const MtpTop* __restrict__ pick, MtpDraftPick* __restrict__ out) {
+    __shared__ float warp[32];
+    __shared__ float hist[kMtpBins];
+    __shared__ int reject;
+    const int tid = int(threadIdx.x), nt = int(blockDim.x);
+    if (tid < kMtpBins) hist[tid] = 0.f;
+    __syncthreads();
+    const float lmax = pick->val;
+    const int top = pick->idx;
+    if (top < 0 || !isfinite(lmax)) {
+        if (tid == 0) out->token = 0, out->prob = 0.f;   // no finite logit: a dropped draft, never an invalid id
+        return;
+    }
+    float q_sum = 0.f;
+    for (int i = tid; i < n; i += nt) q_sum += expf((logits[i] - lmax) * inv_t);
+    const float z = block_sum(q_sum, warp);
+    if (tid == 0) reject = (z <= 0.f || !isfinite(z) || (min_p > 0.f && 1.f / z < min_p)) ? 1 : 0;
+    __syncthreads();
+    if (reject) {
+        if (tid == 0) out->token = top, out->prob = 0.f;
+        return;
+    }
+    for (int i = tid; i < n; i += nt) {
+        const float q = expf((logits[i] - lmax) * inv_t);
+        int b = int(-log2f(q) / kMtpBinWidth);
+        b = min(max(b, 0), kMtpBins - 1);
+        atomicAdd(&hist[b], q);
+    }
+    __syncthreads();
+    float kept = 0.f;
+    const float need = fminf(fmaxf(top_p, 0.f), 1.f) * z;
+    for (int b = 0; b < kMtpBins; ++b) {
+        kept += hist[b];
+        if (kept >= need) break;
+    }
+    if (tid == 0) out->token = top, out->prob = kept > 0.f ? 1.f / kept : 1.f / z;
+}
+
+// The multi-block pick's device slot, allocated once and reused by every guess.
+MtpTop* top_once() {
+    static MtpTop* p = [] {
+        MtpTop* q = nullptr;
+        if (cudaMalloc((void**) &q, sizeof(MtpTop)) != cudaSuccess) {
+            cudaGetLastError();
+            return (MtpTop*) nullptr;
+        }
+        return q;
+    }();
+    return p;
+}
+
 }  // namespace
 
 bool mtp_head_subset(const void* weights, const void* x_q8_1, const int32_t* rows, float* logits, int n_in, int n_out,
@@ -212,6 +274,18 @@ void mtp_draft_pick(const float* logits, int n, float temperature, float top_p, 
                     void* stream) {
     if (!logits || !out || !stream || n <= 0) return;
     const float inv_t = 1.f / (temperature > 0.f ? temperature : 1.f);   // 0: greed, which no temperature moves
+    // HYPER_QWEN4_ARGMAX_MULTI=1: the ~151K logits are scanned across the card's blocks and the tickets merged, then
+    // this tail reads that (value, row) and computes the same mass, so the pick never disagrees with mtp_draft_kernel
+    // (arg_take is the same rule).  Off, argmax_multi_launch is never called and mtp_draft_kernel runs exactly as it
+    // always did.  A fallback (past the block cap) returns false and mtp_draft_kernel is the source; that only
+    // happens past 524288 logits, never at this model's vocabulary.
+    if (argmax_multi_enabled()) {
+        MtpTop* pick = top_once();
+        if (pick != nullptr && argmax_multi_launch(logits, n, &pick->val, &pick->idx, stream)) {
+            mtp_draft_from_top_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(logits, n, inv_t, top_p, min_p, pick, out);
+            return;
+        }
+    }
     mtp_draft_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(logits, n, inv_t, top_p, min_p, out);
 }
 

@@ -280,6 +280,7 @@ Engine::~Engine() {
     stage_join();
     stage_read_join();
     stage_events_free();
+    stage_ring_free();
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
@@ -304,7 +305,7 @@ Engine::~Engine() {
     doorbell::destroy(doorbell_block_);
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1],
-                    ev_hr_, ev_split_})
+                    ev_hr_, ev_prompt_, ev_split_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -323,6 +324,7 @@ Engine::~Engine() {
     }
     prefetch_book_.reset();
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
+    if (blas_ws_) cudaFree(blas_ws_);
     blas_destroy(blas_);
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
     if (up_) cudaStreamDestroy(cs(up_));
@@ -497,6 +499,44 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
                  il, name, n, sum, abs, h[0], h[1], h[2]);
 }
 
+// ---- HYPER_QWEN4_LIN_PATH: which path one dense projection takes (instrument; off) --------------------------
+//
+// It answers the one question the W8A8 census left open (RAW/ref/qwen4-upstream-2026-12-10/w8a8-prefill-vs-ours.md,
+// sections 5 and 6): on this build, is a dense prefill matrix already an integer tensor-core GEMM (mmq-tc), the
+// eight-column integer fallback (native_mmvq), or a float product (cublas/gemv)?  It prints one line a decision
+// and changes nothing else: no weight format, no kernel choice, no allocation, no launch order.
+//
+// Off by default, and free when off: note() reads one cached bool and returns before it formats anything.  The
+// first kLinPathCap decisions a process prints and one line closes the run, because a 1,024-token call takes a
+// decision a projection and one a column group of the fallback, so a whole read would be millions of lines.
+namespace {
+constexpr int kLinPathCap = 64;   // decisions printed a process, then the suppress line
+
+// Only the exact word "1" arms it (dflash2's and dmtp's rule); unset, empty and every other word leave it off.
+inline bool lin_path_env(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+
+// Read once: no launch path ever calls getenv.
+inline bool lin_path_on() {
+    static const bool on = lin_path_env(std::getenv("HYPER_QWEN4_LIN_PATH"));
+    return on;
+}
+
+// One line a decision.  w.type is the GGUF type id the matrix is resident in and n is the call's tokens; the door
+// hands this no tensor name and no layer, so the line names what it has.  Engine::lin() is called from the engine's
+// own thread only, so the counters are one writer's.
+void lin_path_note(const Dev& w, int n, const char* path) {
+    if (!lin_path_on()) return;   // the arm's branch: nothing below runs and nothing is formatted
+    static int shown = 0;
+    if (shown >= kLinPathCap) return;
+    ++shown;
+    std::fprintf(stderr, "LINPATH %d/%d type=%u out=%d in=%d n=%d -> %s\n", shown, kLinPathCap, w.type, w.n_out,
+                 w.n_in, n, path);
+    if (shown == kLinPathCap)
+        std::fprintf(stderr, "LINPATH cap %d reached: further dense projection decisions are not printed\n",
+                     kLinPathCap);
+}
+}  // namespace
+
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
@@ -520,14 +560,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 bf16_to_f32((const uint16_t*) w.p, wf_, count, st_);
                 wf = wf_;
             }
+            lin_path_note(w, n, "cublas");
             return gemm_f32(blas_, wf, x, y, w.n_in, w.n_out, per, n);
         }
-        if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
+        if (w.type == kTypeF32) {
+            lin_path_note(w, n, "gemv-f32");
+            return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
+        }
+        lin_path_note(w, n, "gemv-bf16");
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens.  admits() also
     // checks the chosen tile has a case in this binary; false falls through to native_mmvq() below.
     if (mmq_ && n >= kStageRows && Mmq::admits((int) w.type, w.n_out, w.n_in)) {
+        lin_path_note(w, n, "mmq-tc");
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
         // left as it was for whatever reads it next (both exact): its product comes out divided by the same.
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
@@ -548,8 +594,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     // row's dot across n blocks.  A false return is a refused shape or format and falls through untouched, so the
     // unset arm runs byte for byte the code it ran before.
     if (kernels::native_mmvq_splitk() > 1 && n <= 3 &&
-        kernels::native_mmvq_splitk_run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, splitk_, splitk_floats_, st_))
+        kernels::native_mmvq_splitk_run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, splitk_, splitk_floats_, st_)) {
+        lin_path_note(w, n, "native_mmvq-splitk");
         return;
+    }
+    lin_path_note(w, n, "native_mmvq");
     // a launch takes up to 8 tokens, and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
     for (int at = 0; at < n; at += 8)

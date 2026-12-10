@@ -13,12 +13,15 @@
 //     size_t state_bytes() const;  void save_state(uint8_t*);  void load_state(const uint8_t*, int64_t pos);
 //     size_t row_bytes() const;    void save_rows(int64_t first, int64_t n, uint8_t*);
 //     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+//     size_t snapshot_quantum() const;  // 1: today; above 1: a parked blob's ends round to this boundary
 #pragma once
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -26,8 +29,23 @@
 #include <vector>
 
 #include "spill.hpp"
+#include "model/qwen4_layout.hpp"
 
 namespace hyper {
+
+/// What a disk_restore hook (CacheOptions) hands resume() when a parked file on disk can take the
+/// prompt up from a checkpoint: the file's tokens, the prompt length and checkpoint states the
+/// QPS2 meta carried, the whole row stream, and the mark resume() goes to.  Rows alone are never
+/// enough -- without a state at `at` the recurrent history cannot be rebuilt from the last token.
+struct DiskRestore {
+    std::vector<int32_t> tokens;
+    int64_t prompt = 0;
+    std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+    std::vector<uint8_t> rows;
+    uint64_t row_bytes = 0;
+    uint64_t state_bytes = 0;
+    int64_t at = 0;
+};
 
 struct CacheOptions {
     int checkpoints = 6;       ///< kept per conversation; 0: a prompt is reread unless it goes on from the last token
@@ -37,6 +55,7 @@ struct CacheOptions {
     int park_slots = 4;        ///< parked conversations at most
     int64_t park_min = 1024;   ///< a conversation with fewer tokens before its last checkpoint is not parked
     std::function<bool(size_t)> admit;   ///< whether the host can spare this many bytes; unset: it can
+    std::function<bool(const std::vector<int32_t>&, DiskRestore&)> disk_restore;  ///< disk-tier restore probe (session.cpp); unset: no disk restore, resume() re-reads as before
     FILE* log = nullptr;       ///< where parking is reported; the server reads these lines
 };
 
@@ -48,6 +67,32 @@ public:
 
     /// The tokens the engine has read.
     const std::vector<int32_t>& seq() const { return slots_[cur_].seq; }
+
+    /// The first prompt_len() tokens of the conversation are the prompt the client sent.
+    int64_t prompt_len() const { return cur().prompt; }
+
+    /// The checkpoints save() would write, as (pos, state bytes): the last two marks before the end
+    /// and the end mark, synthesized from the engine when no mark sits there (save()'s selection).
+    /// Empty: the engine holds no conversation; the engine must be at its end when the end state is
+    /// synthesized, which the disk writer checks before it calls this.
+    std::vector<std::pair<int64_t, std::vector<uint8_t>>> saved_marks() {
+        const Slot& s = cur();
+        std::vector<std::pair<int64_t, std::vector<uint8_t>>> out;
+        if (s.seq.empty()) return out;
+        const size_t state = e_.state_bytes();
+        out.reserve(marks_saved(s));
+        for (size_t k = first_saved(s); k < s.marks.size(); ++k) {
+            if (!s.marks[k].state) return {};
+            const uint8_t* b = s.marks[k].state->data();
+            out.emplace_back(s.marks[k].pos, std::vector<uint8_t>(b, b + state));
+        }
+        if (!at_end(s)) {
+            std::vector<uint8_t> b(state);
+            e_.save_state(b.data());
+            out.emplace_back(len(s), std::move(b));
+        }
+        return out;
+    }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     int64_t resume(const std::vector<int32_t>& ids) {
@@ -63,6 +108,47 @@ public:
         // The pinned conversation (pin()) gets the prompt further than any kept one: the engine takes a copy of it.
         if (const int64_t far = marked(pinned_, common(pinned_.seq, ids), n); far > at) return from_pinned(far);
         if (at == 0) {
+            // Nothing kept in RAM starts like this.  The disk tier gets its one chance here, before
+            // the re-read below: its hook, set only under HYPER_QWEN4_CONV_DISK, scans the park
+            // directory and hands back a candidate only when identity, meta and plane gates all
+            // pass.  Any refusal, or a candidate disk_prepare() will not take, leaves `at` at 0 and
+            // the statement-for-statement re-read runs, so the caller reads `ids` from token 0.
+            if (o_.disk_restore) {
+                DiskRestore cand;
+                bool offered = false;
+                try {
+                    offered = o_.disk_restore(ids, cand);
+                } catch (...) {
+                    offered = false;
+                }
+                Slot built;
+                if (offered && disk_prepare(cand, ids, built)) {
+                    if (!cur().seq.empty() && park(slots_.size())) cur_ = take(cur_);
+                    slots_[cur_] = std::move(built);
+                    cut(cur(), cand.at);
+                    try {
+                        e_.load_rows(cur().rows[0].blob->data(), 0, (int64_t) cand.tokens.size(), 0, cand.at);
+                        const uint8_t* state = state_at(cur(), cand.at);
+                        if (!state) throw std::bad_alloc();
+                        e_.load_state(state, cand.at);
+                    } catch (...) {
+                        // Mid-load truncation, as restore()'s Restored::cut: no conversation is held.
+                        slots_[cur_] = Slot{};
+                        try {
+                            e_.reset();
+                        } catch (...) {
+                        }
+                        return 0;  // mid-load cut: the caller re-reads from token 0
+                    }
+                    while (cur().marks.size() > (size_t) std::max(o_.checkpoints, 0)) {
+                        std::vector<int64_t> pos;
+                        for (const Checkpoint& m : cur().marks) pos.push_back(m.pos);
+                        cur().marks.erase(cur().marks.begin() + (std::ptrdiff_t) drop_of(pos));
+                    }
+                    cur().stamp = clock_;
+                    return cand.at;
+                }
+            }
             // nothing kept starts like this
             if (!cur().seq.empty() && park(slots_.size())) cur_ = take(cur_);
             slots_[cur_] = Slot{};
@@ -505,6 +591,47 @@ private:
         return at;
     }
 
+    // A disk candidate becomes a Slot without touching the engine or the current conversation:
+    // shapes against this engine, the marked() limit for `ids`, and the state at `at` present.
+    // False is an ordinary refusal: resume() falls through to today's re-read.  Deliberately no
+    // admit check for the states (read_start()'s precedent: admit refused every restore on a full
+    // PC); the installed rows count against park_mib through held()/fit() as usual.
+    bool disk_prepare(const DiskRestore& cand, const std::vector<int32_t>& ids, Slot& built) {
+        const int64_t tokens = (int64_t) cand.tokens.size();
+        if (tokens < 1 || cand.at < 1) return false;
+        if (cand.row_bytes != (uint64_t) e_.row_bytes() || cand.state_bytes != (uint64_t) e_.state_bytes())
+            return false;
+        if (cand.prompt < 0 || cand.prompt > tokens) return false;
+        const int64_t same = common(cand.tokens, ids);
+        const int64_t limit = ids.empty() ? -1 : std::min(same, (int64_t) ids.size() - 1);
+        if (cand.at > limit) return false;
+        if (cand.marks.empty() || cand.marks.size() > 64) return false;
+        if (cand.row_bytes == 0 || cand.rows.size() / (size_t) cand.row_bytes != (size_t) tokens ||
+            cand.rows.size() % (size_t) cand.row_bytes != 0)
+            return false;
+        Slot s;
+        s.seq = cand.tokens;
+        s.prompt = cand.prompt;
+        int64_t after = 0;
+        bool has_at = false;
+        for (const auto& [pos, bytes] : cand.marks) {
+            if (pos <= after || pos > tokens || bytes.size() != (size_t) cand.state_bytes) return false;
+            const BlobPtr b = blob((size_t) cand.state_bytes);
+            if (!b) return false;
+            std::memcpy(b->data(), bytes.data(), bytes.size());
+            s.marks.push_back({pos, b});
+            after = pos;
+            has_at = has_at || pos == cand.at;
+        }
+        if (!has_at) return false;
+        const BlobPtr rb = blob(cand.rows.size());
+        if (!rb) return false;
+        std::memcpy(rb->data(), cand.rows.data(), cand.rows.size());
+        s.rows.push_back({rb, 0, tokens, tokens});
+        built = std::move(s);
+        return true;
+    }
+
     static const uint8_t* state_at(const Slot& s, int64_t at) {
         for (const Checkpoint& m : s.marks)
             if (m.pos == at) return m.state->data();
@@ -604,11 +731,37 @@ private:
 
     // Copies the rows the current conversation still has only in the engine, up to its last checkpoint; what it
     // read after that cannot be come back to and is dropped.  False: it cannot be kept.
-    bool park(size_t keep) {
+    //
+    // A packed conversation row carries one pooled share a token (model/attend_store.cpp), so a blob must begin
+    // and end on a snapshot-quantum boundary: a block split across two blobs has no resident pooled row to read
+    // when the first is written.  When the engine reports a quantum q above 1, park ends at the last checkpoint
+    // that is also a boundary (the largest marks[k].pos with marks[k].pos % q == 0) and starts at saved(s)
+    // rounded down to one (from -= from % q): no block straddles the blob, and every block in it completed in
+    // the resident cache.  A range that is empty, or a conversation with no boundary checkpoint, is not parked.
+    // The bytes stay (end - from) * row_bytes, the same constant stride.  Unpacked, q is 1 and the body below is
+    // today's byte for byte.
+    //
+    // `floor` is the lowest place the blob may end at: the copy branch() takes at `at` resumes from the rows and
+    // the checkpoint at `at`, and a boundary below it can carry neither, so branch passes `at` and this answers
+    // false before any cut (the caller's own cut then keeps the checkpoint, as today).  -1 is no floor; every
+    // other caller uses it.
+    bool park(size_t keep, int64_t floor = -1) {
         Slot& s = cur();
         if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min) return false;
         const Clock::time_point t0 = Clock::now();
-        const int64_t end = s.marks.back().pos, from = saved(s);
+        const int64_t q = (int64_t) e_.snapshot_quantum();
+        int64_t end = s.marks.back().pos, from = saved(s);
+        if (q > 1) {
+            end = -1;
+            for (size_t k = s.marks.size(); k-- > 0;)
+                if (s.marks[k].pos % q == 0) { end = s.marks[k].pos; break; }
+            from -= from % q;
+            if (end < 0 || end < floor || from >= end) {
+                say("skipped", s.marks.back().pos, t0, slots_.size(),
+                    " (a packed blob ends on a snapshot-quantum boundary and none is left to save)");
+                return false;
+            }
+        }
         cut(s, end);
         const size_t bytes = (size_t) (end - from) * e_.row_bytes();
         const BlobPtr b = from < end && fit(bytes, keep) ? blob(bytes) : nullptr;
@@ -661,7 +814,7 @@ private:
     // saved.  False: it cannot be parked.
     bool branch(int64_t at) {
         const size_t from = cur_;
-        if (!park(slots_.size())) return false;
+        if (!park(slots_.size(), at)) return false;
         const size_t to = take(from);
         const Slot& a = slots_[from];
         Slot b;

@@ -359,6 +359,9 @@ void PleTable::Impl::pf_stop() {
 /// pages one at a time, exactly as before.
 void PleTable::Impl::prefetch_pages(size_t begin, size_t end) {
     if (!prefetch || begin >= end || map_base == nullptr) return;
+    // HYPER_PLE_PREFETCH_GUARD (2026-12-10): prevent crash when pages array is corrupted.
+    if (begin >= pages.size()) return;
+    if (end > pages.size()) end = pages.size();
 #if defined(_WIN32)
     const PrefetchFn fn = prefetch_virtual_memory();
     if (fn == nullptr) return;
@@ -375,6 +378,7 @@ void PleTable::Impl::prefetch_pages(size_t begin, size_t end) {
     // 256-range slices that made a cold page wait for the previous slice's round trip.  Count and
     // flags take their documented slots; the old call passed the count as flags, which Windows
     // rejects, so the prefetch never ran.
+    if (ranges.empty()) return;
     if (!fn(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0)) return;
     ++stats.prefetch_calls;
 #else

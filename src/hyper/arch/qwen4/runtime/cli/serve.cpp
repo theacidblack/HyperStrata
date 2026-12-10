@@ -6,6 +6,7 @@
 // session.hpp and session.cpp.
 #include "runtime/cli/session.hpp"
 #include "runtime/cli/cli.hpp"
+#include "runtime/cli/defaults.hpp"
 #include "cache/cache_policy.hpp"
 #include "cache/conversations.hpp"
 #include "runtime/cpu_pin_list.hpp"
@@ -50,8 +51,67 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
+
+// The per-token emit (2026-12-10 fused-lane trace): one hand-formatted line, one fd write.  The old
+// printf+fflush paid CRT FILE locking and formatting per token before the same syscall; at a 200 t/s
+// target (5 ms a token) every host-side brick on the token path is measured against that budget.
+// Every other stdout writer in this file fflushes after its line, so bypassing the FILE buffer here
+// cannot reorder output.
+inline void emit_token_line(int32_t id) {
+    char buf[24];
+    char* p = buf;
+    *p++ = 'T';
+    *p++ = ' ';
+    char digits[12];
+    int nd = 0;
+    if (id < 0) { *p++ = '-'; id = -id; }
+    uint32_t v = (uint32_t) id;
+    if (v == 0) digits[nd++] = '0';
+    while (v > 0) { digits[nd++] = char('0' + v % 10); v /= 10; }
+    while (nd > 0) *p++ = digits[--nd];
+    *p++ = '\n';
+#if defined(_WIN32)
+    _write(1, buf, (unsigned) (p - buf));
+#else
+    ssize_t wr = write(1, buf, (size_t) (p - buf));
+    (void) wr;
+#endif
+}
+
+// Batch-slot token line, same law as emit_token_line: one hand-formatted fd write per slot token, no
+// CRT FILE lock/format per token. BDONE lines stay printf (a slot ends once; the step's fflush flushes
+// them, and a BT fd write can never land after its own BDONE because both are issued in program order
+// and the BDONE printf is issued after the BT write returns).
+inline void emit_bt_line(size_t slot, int32_t id) {
+    char buf[40];
+    char* p = buf;
+    auto put_u64 = [&](uint64_t v) {
+        char digits[20];
+        int nd = 0;
+        if (v == 0) digits[nd++] = '0';
+        while (v > 0) { digits[nd++] = char('0' + v % 10); v /= 10; }
+        while (nd > 0) *p++ = digits[--nd];
+    };
+    *p++ = 'B'; *p++ = 'T'; *p++ = ' ';
+    put_u64((uint64_t) slot);
+    *p++ = ' ';
+    if (id < 0) { *p++ = '-'; put_u64((uint64_t) -(int64_t) id); }
+    else put_u64((uint64_t) id);
+    *p++ = '\n';
+#if defined(_WIN32)
+    _write(1, buf, (unsigned) (p - buf));
+#else
+    ssize_t wr = write(1, buf, (size_t) (p - buf));
+    (void) wr;
+#endif
+}
 
 bool parse_ids(const char* s, std::vector<int32_t>& out) {
     out.clear();
@@ -244,6 +304,69 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     return parse_ids(p, ids);
 }
 
+// R1 (TODO.md research port queue): Poly poly.13's multi-segment single-launch --batch windows (commit
+// 0ca03e8766d3, RAW/ref/qwen4-upstream-2026-12-10/poly13-census.md:188-210).  Every active slot's window
+// would go through a stage in ONE launch, each slot its own segment (its sequence, position, KV and
+// indexer cache), instead of one launch a row.  Upstream measured 5060 8 GB --batch 4 93.7 -> 100.4 t/s
+// at 6.34 GiB and 4090 --batch 16 585 -> 826 t/s; those are upstream's numbers, not this engine's.
+//
+// Where the seam is, and why slice 1 does not take it.  A step's rows are already gathered here (seqs,
+// feed, which), but the per-segment launches are inside the engine: one layer_head a row
+// (runtime/engine/graphs.cpp:893), and inside it the indexer store a row (model/attend.cpp:718), the
+// selection a row (model/attend.cpp:656) and the sparse read a row (model/attend.cpp:662).  Fusing them
+// needs a segment-aware kernel pair this tree does not carry, and a capture of that path is refused
+// today because the host KV tier's batched head drains the stream inside attn() (model/attend.cpp:380,
+// and the doorbell give-up at :369) - the reason attention layers already run eager with the tier on
+// (model/qwen4.cpp:609-616).  So the arm is read, its plan is named, and today's calls run unchanged.
+//
+// Next step, in the order the blocker demands it:
+//   1. one segment-aware kernel pair: the indexer store/pool/select and the sparse KV read take a per-row
+//      (sequence base pointer, position) descriptor array and cover the window in one launch, bit for
+//      bit the per-row loop they replace (attend.cpp:627-664, :718-722);
+//   2. that head's selection reaches the host without a stream drain, through the SelDoorbell poll
+//      already in attend.cpp:347-372, so the head may be captured (qwen4.cpp:609-616's refusal lifts
+//      for that one shape);
+//   3. graphs.cpp step() captures one graph per (layer, rows, the active segment list) in place of a
+//      row's head (:893-911) and launches it once a layer.
+// Only then may multi_seg_plan() report fused = true.
+struct MultiSegPlan {
+    bool fused = false;        // one capture/launch over the step's segments: not taken in slice 1
+    int segments = 0;          // active slots this step, one segment each
+    const char* seam = "";     // where today's per-segment launches are
+    const char* blocker = "";  // the first reason the one launch is not taken, file:line
+};
+
+MultiSegPlan multi_seg_plan(int segments) {
+    MultiSegPlan p;
+    p.segments = segments;
+    p.seam = "one layer_head a row (runtime/engine/graphs.cpp:893), and inside it a row a launch for the "
+             "indexer store (model/attend.cpp:718), the selection (model/attend.cpp:656) and the sparse "
+             "read (model/attend.cpp:662)";
+    if (segments < 2) {
+        p.blocker = "one active slot is one segment: there is no second segment to fuse, so the step stays "
+                    "the single row it is";
+        return p;
+    }
+    p.blocker = "no segment-aware sparse indexer/attention kernel in this tree (upstream poly.13 0ca03e8: "
+                "attn_chunk_v2_seg, verify_attn_seg, qsa_merge_seg), and the path cannot be captured: the "
+                "host KV tier's batched head drains the stream inside attn() (model/attend.cpp:380, "
+                "doorbell give-up :369), illegal inside cudaStreamBeginCapture - attention layers already "
+                "run eager for it (model/qwen4.cpp:609-616)";
+    return p;
+}
+
+// HYPER_QWEN4_MULTI_SEG_BATCH: the one compiled default (off) is runtime/cli/defaults.hpp's
+// kEnvMultiSegBatchDefault; unset is that default, and 0/off/no disarm.  Read once: a step asks it, and
+// the environment does not change under a run.
+bool multi_seg_batch_armed() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MULTI_SEG_BATCH");
+        if (!v || !*v) return hyper::cli::kEnvMultiSegBatchDefault;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
+    }();
+    return on;
+}
+
 // A batch slot (--batch): a request that goes on in a sequence of its own, slot b in sequence b + 1, written with
 // the others a token each at a time (Engine::step()).  Its prompt is read in sequence 0, which the conversation
 // cache knows, and copied over.
@@ -271,6 +394,16 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
         if (v != nullptr) return v[0] == '1' && v[1] == '\0';
         return engine.sequences() > 1;
     }();
+    // R1 (research port queue): HYPER_QWEN4_MULTI_SEG_BATCH=1 asks for one capture/launch over every
+    // active batch slot's window.  Slice 1 carries the arm and its dispatch: armed, the step names the
+    // blocker once and then runs today's engine calls byte for byte (multi_seg_plan(), above).  Read once,
+    // off by default, so a run that never names it pays the one bool it already paid.
+    const bool multi_seg = multi_seg_batch_armed();
+    // N4 batched-step feed: the arm is the engine's cached bool, asked once here.  Draft probabilities from
+    // the subset head are inflated (design spec-cost-plumbing-design.md section 4), so they are fed only when
+    // HYPER_QWEN4_HEAD_SUBSET is off; the round cost is fed regardless of the subset arm.
+    const bool spec_cost = engine.spec_cost();
+    const bool subset_off = !hyper::qwen4::head_subset_enabled();
     ss.dev_log = hyper::dev_log_enabled();
     hyper::DevRun dev_run;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
@@ -314,12 +447,16 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
     Sampler slot_sampler;
     std::vector<int> seqs, kept;
     std::vector<int32_t> feed, guess;
+    std::vector<float> guess_prob;
+    std::vector<char> spec_valid, spec_held;
     std::vector<size_t> which;
+    bool multi_seg_told = false;   // the arm's one report a run, not one a step
     const auto step = [&] {
         seqs.clear();
         feed.clear();
         which.clear();
         guess.clear();
+        guess_prob.clear();
         for (size_t b = 0; b < slots.size(); ++b)
             if (slots[b].active) {
                 seqs.push_back((int) b + 1);
@@ -328,10 +465,20 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
+        // The arm's one report a run: an armed step says why the segments are not one launch, then runs
+        // today's calls unchanged.  Off, this is the one bool read above.
+        if (multi_seg && !multi_seg_told) {
+            multi_seg_told = true;
+            const MultiSegPlan plan = multi_seg_plan((int) seqs.size());
+            std::fprintf(stderr, "hyper: qwen4 multi-seg batch: %d segments, single, seam: %s; blocker: %s\n",
+                         plan.segments, plan.seam, plan.blocker);
+        }
+        const Clock::time_point round_t0 = spec_cost ? Clock::now() : Clock::time_point{};
         try {
             if (guessing) {
                 guess.resize(seqs.size());
-                engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                guess_prob.resize(spec_cost && subset_off ? seqs.size() : 0);
+                engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data(), (spec_cost && subset_off) ? guess_prob.data() : nullptr);
                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
             } else {
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
@@ -343,9 +490,16 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             return false;
         }
         kept.assign(which.size(), 1);
+        int R = (int) which.size();
+        long long max_pos = 0;
+        if (spec_cost && guessing) {
+            spec_valid.assign(which.size(), 0);
+            spec_held.assign(which.size(), 0);
+        }
         for (size_t i = 0, row = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
             sl.held.push_back(feed[i]);
+            if (spec_cost && guessing) max_pos = std::max(max_pos, (long long) sl.held.size());
             const bool guessed = guessing && guess[i] >= 0;
             // A slot that ends is taken out of the write set and its tokens are forgotten, so a later request whose
             // prompt starts with them cannot adopt the failed sequence through from_slot().
@@ -361,6 +515,12 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
                 row += guessed ? 2 : 1;
                 continue;
             }
+            if (spec_cost && guessing) {
+                const bool held_i = guessed && t == guess[i];
+                R += guessed ? 1 : 0;
+                spec_valid[i] = guessed ? 1 : 0;
+                spec_held[i] = held_i ? 1 : 0;
+            }
             // a token for the slot: false when its answer ends with it
             const auto emit = [&](int32_t id, bool nonfinite) {
                 if (nonfinite) {
@@ -368,7 +528,7 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
                     return false;
                 }
                 ++sl.produced;
-                std::printf("BT %zu %d\n", which[i], (int) id);
+                emit_bt_line(which[i], id);   // one fd write a slot token (was printf; step fflush stays for BDONE)
                 const char* fin = hyper::core::batch_finish(
                     false, ss.is_eos(id), sl.stop, sl.produced, sl.max_new,
                     (long long) sl.held.size() + 2 <= engine.max_context());
@@ -395,6 +555,14 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
                 std::fflush(stdout);
                 return false;
             }
+        }
+        if (spec_cost && guessing) {
+            if (subset_off)
+                for (size_t i = 0; i < which.size(); ++i)
+                    if (spec_valid[i])
+                        engine.spec_cost_probs(&guess_prob[i], 1, spec_held[i] ? 1 : 0);
+            if (R <= hyper::spec::kCostMaxRows)
+                engine.spec_cost_round(R, ms_since(round_t0), max_pos);
         }
         std::fflush(stdout);
         return true;
@@ -658,8 +826,7 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
                 [&](int32_t t) {
                     if (ttft_ms <= 0.0) ttft_ms = ms_since(request_t0);
                     first = t;
-                    std::printf("T %d\n", (int) t);
-                    std::fflush(stdout);
+                    emit_token_line(t);
                     // The fair turn: one token is the primary answer's, and before it is fed the slots take one
                     // each (step() keeps their order and advances every active slot exactly one token).  bind(0) is
                     // the safe point: a speculative window's rows are not kept yet, and it refuses then, so a
@@ -713,6 +880,8 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
         const double tg = r.decode_ms > 0 ? 1000.0 * r.produced / r.decode_ms : 0.0;
         std::fprintf(stderr, "hyper serve: prompt %lld tokens = %lld reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s)",
                      n, (long long) r.resume, (long long) r.read, r.prompt_ms, pp, (long long) r.produced, r.decode_ms, tg);
+        if (const long long mff = engine.moe_fused_take())   // HYPER_QWEN4_MOE_FUSED: cached class runs the pair refused
+            std::fprintf(stderr, ", %lld fused fallbacks", mff);
         if (r.guessed > 0)   // MTP drafts: the ones guessed right of the total guesses made
             std::fprintf(stderr, ", drafts accepted %lld of %lld", (long long) r.guessed_right, (long long) r.guessed);
         // The net-load fragment is appended after every existing field, never before: the three

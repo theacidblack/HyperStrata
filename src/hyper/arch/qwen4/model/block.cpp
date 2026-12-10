@@ -16,6 +16,7 @@
 #include "qwen4_meta.hpp"
 #include "drafter/qwen4_mtp.hpp"
 #include "experts/qwen4_shexp.hpp"
+#include "experts/shexp_fold.hpp"
 #include "ple/qwen4_ple.hpp"
 #include "ple/qwen4_ple_block.hpp"
 #include "attention/qwen4_attend_mask.hpp"
@@ -25,6 +26,7 @@
 
 #include "runtime/runtime.hpp"
 #include "kernels/misc/kernels.hpp"
+#include "gdn/qwen4_gdn_wide64.hpp"
 #include "kernels/native/native_mmvq.hpp"
 
 #include "ggml.h"
@@ -156,10 +158,21 @@ void Qwen4::gdn(Block& B, int n) {
     } else if (gdn_fused_ && qwen4::gdn_use_fused(n)) {
         // Few rows (a decode call): one launch instead of four, same arithmetic, and the sigmoid(z) gate is
         // fused in.  The snapshots take the chain's two bases and the real bit, never a null with 0.
-        qwen4::gdn_fused(proj_, B.past, fp(B.conv), alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.norm), gated_,
-                         s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                         snap ? snap + (B.past - state_) : nullptr, snap ? snap + (B.s - state_) : nullptr,
-                         rec_n_, bits);
+        // S4c: under the row-table gates (the arm that allocates d_rowtab_, the table live, this call's rows
+        // being exactly the published Row list of one sequence - !two_seqs) the snapshot bit and slot are read
+        // per row from the device table, so a captured head survives a snapshot row.  Any gate fail, and rows
+        // without the table, keep today's scalars byte for byte.
+        const bool tab = d_rowtab_ != nullptr && rows_of_ != nullptr && n_rows_of_ == n;
+        if (tab)
+            qwen4::gdn_fused_tab(proj_, B.past, fp(B.conv), alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.norm),
+                                 gated_, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                                 snap ? step_snap_ + (B.past - state_) : nullptr,
+                                 snap ? step_snap_ + (B.s - state_) : nullptr, rec_n_, bits, d_rowtab_, 0);
+        else
+            qwen4::gdn_fused(proj_, B.past, fp(B.conv), alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.norm), gated_,
+                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                             snap ? snap + (B.past - state_) : nullptr, snap ? snap + (B.s - state_) : nullptr,
+                             rec_n_, bits);
     } else {
         // A prompt call that asks for no snapshot can take the chunked MMA: it normalizes q/k, folds the gates
         // and runs the recurrence over the whole call, instead of the row-at-a-time state kernel.  Snapshots and
@@ -177,12 +190,25 @@ void Qwen4::gdn(Block& B, int n) {
                                 v_heads_, k_heads_, n, rms_eps_, st_, false);
 #endif
         (void) done;
-        if (!done)
+        // HYPER_QWEN4_GDN_WIDE64 (off): the BF16 hi/lo MMA scan with the sigmoid(z) gate in its epilogue, for a
+        // call wide enough to amortise the tensor-core set-up.  It writes the gated output itself, so the axpy
+        // and mul_sigmoid below are skipped when it runs; a snapshot call and a recording stay on the chain,
+        // which is what the bit exists for.  Not bitwise with gdn_step (BF16 hi/lo drops the lo*lo term), so
+        // gdn_fused_ stays the fallback and this arm is the owner's A/B only.
+        bool wide = false;
+        if (!done && snap_bits_ == 0 && !recording_ && qwen4::gdn_wide64_on() && n >= 16 &&
+            qwen4::gdn_wide64_shape_ok(s_dim_, v_heads_, k_heads_, n)) {
+            wide = qwen4::gdn_wide64_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.norm), gated_,
+                                          s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+        }
+        if (!done && !wide)
             gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, ones_, fp(B.norm), gated_, s_dim_, v_heads_,
                      k_heads_, n, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr, rec_n_, bits);
         // undo the constant silu(1) gdn_step() applied, then apply the file's sigmoid(z)
-        axpy(gated_, 1.f / qwen4::kSiluOne, gated_, n * d_inner_, false, st_);
-        mul_sigmoid(gated_, z_, d_inner_, n, d_inner_, false, st_);
+        if (!wide) {
+            axpy(gated_, 1.f / qwen4::kSiluOne, gated_, n * d_inner_, false, st_);
+            mul_sigmoid(gated_, z_, d_inner_, n, d_inner_, false, st_);
+        }
     }
     lin(B.wo, gated_, ao_, n);
 }
@@ -221,6 +247,21 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
         const char* v = std::getenv("HYPER_QWEN4_HC2");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    // S9 (HYPER_QWEN4_HC_MERGE_INJECT): a read whose down product lands in hc_u_ leaves this call's raw inject
+    // gate rows there (u[t*stride + lr + c]), and the write-back can form b = 2*sigmoid(raw/4) from them instead
+    // of reading hc_b_*.  The two fused reads below fold that product into their own blocks and never write
+    // hc_u_, so the flag stays false there and the write-back keeps the stored b.  keep_raw() runs right after
+    // each down product, so no later branch can claim a raw row it did not leave.
+    hc_raw_ok_ = false;
+    hc_raw_rows_ = 0;
+    hc_raw_stride_ = 0;
+    auto keep_raw = [&] {
+        // Read once, in hc_merge_inject_enabled(): with the arm off a read pays no store and the site never asks.
+        if (!qwen4::hc_merge_inject_enabled()) return;
+        hc_raw_ok_ = true;
+        hc_raw_rows_ = n;
+        hc_raw_stride_ = stride;
+    };
     if (hc2_on && xh_in == nullptr && qwen4::hc2_matches(hc, e, lr) && down_inject.type == kGgmlQ8_0 &&
         up.type == kGgmlQ8_0 && down_inject.n_in == hc * e && down_inject.n_out == lr + hc && up.n_in == lr &&
         up.n_out == hc * e && qwen4::hc_read_fused2(resid, fp(norm), down_inject.p, up.p, hc_xh_, hc_lo_, b, h0, hc,
@@ -233,6 +274,7 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     // the down product reads the image it left in xq_, so the chain is down, pre, up, mean.
     if (xh_in != nullptr) {
         lin_head(down_inject, xh_in, hc_u_, n, xq_);
+        keep_raw();
         if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
             lin_head(up, hc_lo_, hc_gate_, n, q8_);
             mean(xh_in);
@@ -264,6 +306,7 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     if (qwen4::hc_read_fused_q8(n) && qwen4::hc_fast_enabled() && qwen4::hc_norm_q8(resid, fp(norm), hc_xh_, q8_,
                                                                                   hc, e, n, rms_eps_, st_)) {
         lin_head(down_inject, hc_xh_, hc_u_, n, q8_);
+        keep_raw();
         if (qwen4::hc_pre_q8(hc_u_, hc_lo_, b, q8_, hc, lr, stride, n, st_)) {
             lin_head(up, hc_lo_, hc_gate_, n, q8_);
             mean(hc_xh_);
@@ -276,6 +319,7 @@ void Qwen4::hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, 
     }
     qwen4::hc_norm(resid, fp(norm), hc_xh_, hc, e, n, rms_eps_, st_);
     lin(down_inject, hc_xh_, hc_u_, n);
+    keep_raw();
     qwen4::hc_pre(hc_u_, hc_lo_, b, hc, lr, stride, n, st_);
     lin(up, hc_lo_, hc_gate_, n);
     mean(hc_xh_);
@@ -420,12 +464,35 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     hc_tail_rows_ = 0;
     // The per-layer embedding sits at the top of block 1, before its delta-net sublayer: it reads the
     // four-stream residual and adds its result to all four streams.
+    // Issue this call's PLE pages at the first layer, so they fault under layer 0 instead of blocking
+    // ple_apply() at layer 1 (2026-12-10 latency audit; advisory, gather() reaps).  With
+    // HYPER_QWEN4_PLE_EARLY_ISSUE=1 the forward already issued them before the embed, and the flag it set is
+    // consumed here: a second ahead() would reap the first batch, which waits.  Unset, the flag is never set
+    // and this is the issue point it always was.
+    if (il == lo_ && lo_ + 1 == 1 && ple_on_) {
+        const bool issued_early = ple_early_issued_;
+        ple_early_issued_ = false;
+        if (!issued_early) ple_issue_ahead(n);
+    }
     if (il == 1 && ple_on_) ple_apply(n);
     {
         Profile::Dev dev(Stage::HcAttn, st_, n);
         hc_mix(r_, L.attn_norm, B.hc_attn_down_inject, B.hc_attn_up, hc_b_attn_, xn_, n, xq_,
                tail_norm ? hc_xh_ : nullptr);
     }
+    // DMTP tap (TODO.md R3 slice 2; dmtp-tap-slice2-design.md section 1): xn_ here is the post-HC-mix,
+    // pre-attention branch input - the source string's "post_next_hc_mix" site, taken after hc_mix wrote it
+    // and before the branch split below reads it.  One read-only device copy queued on st_, so it reads
+    // exactly the bytes that launch left; it writes no trunk buffer and changes no launch's arguments.  Arm
+    // off is one cached bool here: no call, no branch.  The FFN twin (the second hc_mix below) is NOT
+    // tapped: the design takes the block input and refuses the other reading by name.
+    if (qwen4::dmtp_tap_enabled()) dmtp_tap(il, n);
+    // DFlash2 tap (TODO.md R2 slice 2c; dflash2-slice2-design.md section 1): the same read-only site as
+    // the DMTP tap above - xn_ between the attn hc_mix and the branch split, before the FFN hc_mix below
+    // overwrites it - into the DFlash2 slot-major buffer, never a trunk buffer. Arm off is one cached
+    // bool here (no call taken); the tap layer is derived in dflash2_tap() (il == target + 1) and every
+    // other layer skips there.
+    if (qwen4::dflash2_enabled()) dflash2_tap(il, n);
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) {
         Profile::Dev dev(Stage::Gdn, st_, n);
@@ -437,11 +504,19 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     dbg("attn", il, ao_, n_embd_);
     // The attention branch's write-back and the MoE read's norm in one launch: the write-back, the grouped norm
     // and its Q8_1 image were three launches, and at one row each is a whole submission of the pass's fixed cost.
+    // S9: HYPER_QWEN4_HC_MERGE_INJECT=1 takes hc_merge_inject_norm first, the same one launch with b formed from
+    // the read's own raw gate rows in hc_u_ instead of read back from hc_b_attn_; its r, xh and image are
+    // hc_combine_norm_q8's bit for bit.  Any refusal - the arm off, a shape that is not 4/256/2048, a read that
+    // left no raw rows (the two fused reads) - runs the pair below unchanged.
     bool combined = false;
     {
         Profile::Dev dev(Stage::HcAttn, st_, n);
-        combined = qwen4::hc_combine_norm_q8(r_, ao_, hc_b_attn_, fp(L.ffn_norm), hc_xh_, xq_, shape_.hc, n_embd_,
-                                             n, rms_eps_, st_);
+        if (hc_raw_ok_ && hc_raw_rows_ == n)
+            combined = qwen4::hc_merge_inject_norm(r_, ao_, hc_u_, hc_raw_stride_, shape_.hc_lr, fp(L.ffn_norm),
+                                                   hc_xh_, xq_, shape_.hc, n_embd_, n, rms_eps_, st_);
+        if (!combined)
+            combined = qwen4::hc_combine_norm_q8(r_, ao_, hc_b_attn_, fp(L.ffn_norm), hc_xh_, xq_, shape_.hc,
+                                                 n_embd_, n, rms_eps_, st_);
         if (!combined) qwen4::hc_combine(r_, ao_, hc_b_attn_, shape_.hc, n_embd_, n, st_);
     }
     {
@@ -468,8 +543,19 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         // layer's hc_mix), or one (hc_combine_norm_q8 writes r, xh and its Q8_1 image).  The fused twin is the
         // same functions that one, in their order (qwen4_hc.cu), so r and xh are bit for bit the pair's and the
         // image is native_quantize_q8_1's.  The next block's read then skips its norm launch and reads hc_xh_/xq_.
+        // S9: HYPER_QWEN4_HC_MERGE_INJECT=1 takes hc_merge_inject_norm in its place, under the same window: the
+        // same one launch with b formed from this read's raw gate rows in hc_u_ instead of read back from
+        // hc_b_ffn_, and the same r, xh and image.  A refusal runs the pair below unchanged.
         bool fused = false;
-        if (tail_fuse_on() && il + 1 < hi_ && n > 0 && n <= qwen4::kHcFastRows) {
+        if (hc_raw_ok_ && hc_raw_rows_ == n && il + 1 < hi_ && n > 0 && n <= qwen4::kHcFastRows)
+            fused = qwen4::hc_merge_inject_norm(r_, fo_, hc_u_, hc_raw_stride_, shape_.hc_lr,
+                                                fp(layers_[(size_t) il + 1].attn_norm), hc_xh_, xq_, shape_.hc,
+                                                n_embd_, n, rms_eps_, st_);
+        if (fused) {
+            hc_tail_il_ = il + 1;
+            hc_tail_rows_ = n;
+        }
+        if (!fused && tail_fuse_on() && il + 1 < hi_ && n > 0 && n <= qwen4::kHcFastRows) {
             fused = qwen4::hc_combine_norm_q8(r_, fo_, hc_b_ffn_, fp(layers_[(size_t) il + 1].attn_norm), hc_xh_, xq_,
                                               shape_.hc, n_embd_, n, rms_eps_, st_);
             hc_tail_il_ = fused ? il + 1 : -1;
@@ -529,6 +615,43 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // same block readers the gate/up lin already used (Q8_1 input, Q8_0 weights, f32 gate row) and the layer's
     // own clamp.
     constexpr uint32_t kGgmlQ8_0 = 8;
+    // HYPER_QWEN4_SHEXP_FOLD=1: the six calls as two launches (experts/shexp_fold.cu).  The gate/up grid writes the
+    // shared expert's swiglu and Q8_1 image and the scalar gate's dot, the down grid writes its product times that
+    // gate's sigmoid, so the layer loses four launches a block.  Two things make it the chain's own arithmetic: the
+    // gate dot is gemv_kernel<float>'s 512-thread walk and block tree (what lin(sh_gate_inp) at n < kStageRows is),
+    // and the multiply is mul_sigmoid_kernel's own.  Anything else - a prompt batch, a gate row that is not F32 or
+    // carries a scale, a type or shape the fold has no row for - keeps the six calls below, in their own order.
+    static const bool shexp_fold_on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_SHEXP_FOLD");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (shexp_fold_on && n > 0 && n < kStageRows && xn_ != nullptr && xq_ != nullptr && h_ != nullptr &&
+        sg_ != nullptr && blocks_[(size_t) il].sh_gate_inp.type == kTypeF32 &&
+        blocks_[(size_t) il].sh_gate_inp.scale == 1.0f && blocks_[(size_t) il].sh_gate_inp.n_out == 1 &&
+        blocks_[(size_t) il].sh_gate_inp.n_in == n_embd_ && L.sh_gate.n_in == n_embd_ &&
+        L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_in == n_embd_ && L.sh_up.n_out == n_ff_shexp_ &&
+        L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ &&
+        (int) L.sh_down.type == qwen4::shexp_fold_down_type((int) L.sh_gate.type) &&
+        qwen4::shexp_fold_supported(n_ff_shexp_, n_embd_, (int) L.sh_gate.type)) {
+        qwen4::ShexpFoldArgs a;
+        a.xq_q8_1 = xq_;
+        a.xn = xn_;
+        a.sh_gate = L.sh_gate.p;
+        a.sh_up = L.sh_up.p;
+        a.sh_down = L.sh_down.p;
+        a.gate_inp = fp(blocks_[(size_t) il].sh_gate_inp);
+        a.clamp = clamp_shexp_[(size_t) il];
+        a.n_embd = n_embd_;
+        a.n_ff = n_ff_shexp_;
+        a.n_tok = n;
+        a.gu_type = (int) L.sh_gate.type;
+        a.d_type = (int) L.sh_down.type;
+        a.sh_hq = h_;
+        a.sh_sig = sg_;
+        a.sh_out = fo_;
+        a.stream = st_;
+        if (qwen4::shexp_fold_launch(a)) return;
+    }
     // The fused launch ran one block a row, which at a decode row is one SM on 3.1 MB of weights: measured
     // 2026-12-06, mode A, 11.4 t/s fused against **39.0 t/s** on the six calls.  It now runs three tiled launches
     // (hid/32 + 1 + e/32 blocks a row), so the six calls stay the default and the fused path is the control arm

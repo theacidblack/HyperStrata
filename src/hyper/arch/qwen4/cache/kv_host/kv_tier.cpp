@@ -29,6 +29,13 @@ const bool g_tier_log = [] {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }();
 
+// HYPER_QWEN4_KV_PREFETCH: the lookahead prefetch scheduler arm, off by default.  It is read once, at tier
+// open, so a run cannot change under itself and the default path allocates no scheduler at all.
+const bool g_prefetch_arm = [] {
+    const char* v = std::getenv("HYPER_QWEN4_KV_PREFETCH");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}();
+
 const char* tier_call_kind(CallKind k) {
     switch (k) {
         case CallKind::Prompt: return "prompt";
@@ -178,6 +185,16 @@ bool KvTier::open(const Config& c, std::string& err) {
         }
     }
 
+    // The lookahead scheduler, armed by HYPER_QWEN4_KV_PREFETCH only.  Its staging capacity is one sequence's
+    // slab quota: the small VRAM window a prefetched block is copied into.  Off by default, so an unarmed run
+    // allocates nothing here and the scheduler accessor returns nullptr.
+    if (g_prefetch_arm) {
+        prefetchers_.reserve(static_cast<std::size_t>(c.max_sequences) * static_cast<std::size_t>(c.layers));
+        for (int s = 0; s < c.max_sequences; ++s) {
+            for (int l = 0; l < c.layers; ++l) prefetchers_.emplace_back(quota);
+        }
+    }
+
     on_ = true;
     return true;
 }
@@ -186,6 +203,7 @@ void KvTier::close() {
     arenas_.clear();
     tables_.clear();
     row_slot_.clear();
+    prefetchers_.clear();
     cfg_ = Config{};
     stats_ = Stats{};
     on_ = false;
@@ -237,6 +255,15 @@ int32_t* KvTier::row_slot(int layer, int seq) {
     const std::size_t sl = static_cast<std::size_t>(seq) * static_cast<std::size_t>(cfg_.layers) +
                            static_cast<std::size_t>(layer);
     return row_slot_[sl].p;
+}
+
+PrefetchScheduler* KvTier::prefetch_scheduler(int layer, int seq) {
+    if (!on_ || prefetchers_.empty() || layer < 0 || layer >= cfg_.layers || seq < 0 ||
+        seq >= cfg_.max_sequences)
+        return nullptr;
+    const std::size_t sl = static_cast<std::size_t>(seq) * static_cast<std::size_t>(cfg_.layers) +
+                           static_cast<std::size_t>(layer);
+    return &prefetchers_[sl];
 }
 
 bool KvTier::append(int layer, int64_t pos, int n, const void* kq, const void* ks,

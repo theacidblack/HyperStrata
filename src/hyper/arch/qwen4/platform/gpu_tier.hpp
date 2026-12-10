@@ -93,6 +93,24 @@ inline const LaneRules* lane_rules(int cc) {
     return nullptr;
 }
 
+/// The QSA KV selection window's lane gate.  The window is the same radix select with the head and tail complete
+/// blocks given the +infinity order key: plain integer and float work, so every lane in kLaneRules runs it, and
+/// there is no tensor-core or cooperative-launch requirement (a lane without cooperative launch keeps the
+/// one-CTA/row selector, which carries the window too).  A lane with no row is not a lane this build made a
+/// selector for, so the window is refused by name there rather than run on a path that was never compiled.
+/// Returns null when `cc` may run the window, else the refusal line to print or throw.
+inline const char* qsa_window_refusal(int cc) {
+    if (lane_rules(cc) != nullptr) return nullptr;
+    return "qwen4 QSA selection window: lane not in kLaneRules (no selector compiled for it)";
+}
+
+/// The Ampere consumer lane (RTX 30-series, compute capability 8.6).  Named once here so a subsystem asks the
+/// resolver instead of comparing a capability itself.
+inline constexpr int kAmpereConsumerLane = 86;
+
+/// True on the Ampere consumer lane.  A kernel-default table asks this; it never tests the card itself.
+inline bool lane_is_ampere_consumer(int cc) { return lane_rules(cc) != nullptr && cc == kAmpereConsumerLane; }
+
 /// The row a kernel's PTX version stands for: the highest lane not above it.  A PTX of 87 runs as lane 86;
 /// a PTX below every row (or 0, an unreadable report) has none and takes the portable tier.
 inline const LaneRules* lane_rules_for_ptx(int ptx) {

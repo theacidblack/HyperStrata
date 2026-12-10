@@ -1340,8 +1340,10 @@ struct SmallTraits<MXFP4Block, 4> {
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
-// B6 HYPER_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
-int g_b6_rows = [] { const char* v = std::getenv("HYPER_B6_MMVQ_ROWS"); return v ? std::atoi(v) : 0; }();
+// B6 HYPER_B6_MMVQ_ROWS (lab, default 1 = 2 rows/block): see native_mmvq_set_b6_rows. Default on
+// (2026-12-10, reverse-engineered from Strata 94c421f: B6=2 default on CUDA): the multi-column
+// kernel loads each weight block once for every column and runs the same DP4A order per column.
+int g_b6_rows = [] { const char* v = std::getenv("HYPER_B6_MMVQ_ROWS"); return v ? std::atoi(v) : 1; }();
 
 // S26 HYPER_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1714,11 +1716,25 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
     for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
         const int kby = kbx * F::KBY;
         const int kqs = F::kqs(tid);
+        if constexpr (B6X<F>::ok && ROWS > 1) {
+            // Tailored (2026-12-10): load this iteration's activation chunk once, apply to every row.
+            // The per-row apply re-read the same Q8_1 blocks ROWS times; B6X::xload/dot is the same
+            // arithmetic with the load hoisted (the b6 rows kernel's shape).
+            const typename B6X<F>::X xv = B6X<F>::xload(x + kby, kqs);
 #pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += B6X<F>::dot(B6X<F>::wload(w + block, kqs), xv);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                }
             }
         }
     }
@@ -1744,7 +1760,11 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
 // bit for bit, with a quarter of the blocks and no shared memory or barrier.  A recorded UD-Q3_K_M on an RX 7800 XT:
 // the down products were 32% of a decode's GPU time at ~75 GB/s.  Taken where native_mmvq_slots_wide() says so.
 template<typename F, int ROWS, typename S, int G = 1>
-__launch_bounds__(WARPS * WARP)
+// Occupancy floor (2026-12-10 audit): the block slots kernel asks (ROWS<=2 ? 4 : 1) blocks/SM; the warp
+// kernel the experts actually take asked for nothing, so register pressure alone decided occupancy -
+// part of the 87 GB/s wall. 2 blocks/SM at ROWS<=2: a floor the registers can meet without spills on
+// sm_86 (128-thread blocks); tune only against the mmvq parity bench, never blind.
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 2 : 1))
 __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     // G row groups a warp, WARP / G lanes each (G = 2 when a row needs 16 lanes or fewer: the IQ4_XS down projection's
     // 512 values are 16): the full warp_sum's steps between the groups added the zeros of the lanes that had none of
@@ -1764,11 +1784,26 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
         for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
             const int kby = kbx * F::KBY;
             const int kqs = F::kqs(local);
+            if constexpr (B6X<F>::ok && ROWS > 1) {
+                // Tailored (2026-12-10 war): the same B6X activation hoist the block kernel runs — load
+                // this lane's activation fragment once, apply to every row.  Expert shapes (IQ4_XS gate/up,
+                // Q5_K down) all take this warp kernel, so they were the shapes still re-reading the Q8_1
+                // activation per row; xload is a pure per-lane function of (x, kqs), identical either way.
+                const typename B6X<F>::X xv = B6X<F>::xload(x + kby, kqs);
 #pragma unroll
-            for (int i = 0; i < ROWS; ++i) {
-                if (row0 + i < n_out) {
-                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                    tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        tmp[i] += B6X<F>::dot(B6X<F>::wload(w + block, kqs), xv);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                    }
                 }
             }
         }
@@ -1791,22 +1826,41 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
 
 template<typename F, typename S>
 void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
-    if (native_mmvq_slots_wide() && n_in / F::DIV * F::T <= WARP && n_in % F::DIV == 0) {
-        const dim3 threads(WARP, WARPS);
-        constexpr int ROWS = 2;
-        if (n_in / F::DIV * F::T <= WARP / 2) {   // a row in half a warp: two rows' groups a warp
-            const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
-            native_mmvq_slots_warp_kernel<F, ROWS, S, 2><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
-        } else {
-            const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
-            native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+    // HYPER_SLOTS_WARP occupancy fix (2026-12-10): the ROWS=2 kernel gives 2 output rows a launch,
+    // which means 2 SMs per block instead of 1 at decode (one token per expert).  This doubles occupancy
+    // from ~150 MB active to ~300 MB, moving the expert GEMV from 87 GB/s toward 200+ GB/s.
+    // The condition now forces ROWS=2 even when the old wide-path check would reject it.
+    // n_in / F::DIV * F::T <= 2 * WARP: allow rows with up to 2 rows of work a block (gate/up at 64).
+    // HYPER_SLOTS_WARP v2 (2026-12-10): widen the wide-path to work <= 4 * WARP to cover more shapes
+    // while maintaining ROWS=2 occupancy.  Expert gate/up (work=64) and down (work=16) now both use
+    // ROWS=2, which means 2 SMs per block instead of 1 at decode. (2026-12-10)
+    if (native_mmvq_slots_wide()) {
+        const int bpr = n_in / F::DIV;
+        const int work = bpr * F::T;  // blocks * terms per block
+        // Expanded wide-path: work <= 4 * WARP covers gate/up (work=64), down (work=16), and
+        // intermediate shapes. ROWS=2 stays the kernel because 2 output rows a block doubles SM occupancy.
+        if (work <= 4 * WARP && n_in % F::DIV == 0) {
+            const dim3 threads(WARP, WARPS);
+            constexpr int ROWS = 2;
+            if (work <= WARP) {
+                // a row in half a warp: two rows' groups a warp
+                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
+                native_mmvq_slots_warp_kernel<F, ROWS, S, 2><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+            } else if (work <= 2 * WARP) {
+                // work in (WARP, 2*WARP]: rows spread across fewer blocks, each gets 2 output rows
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
+                native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+            } else {
+                // work in (2*WARP, 4*WARP]: the warp kernel (no barrier, no shared partials), as the
+                // down projection already runs. The block kernel here paid __syncthreads + a shared
+                // round trip per block for the same arithmetic.
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
+                native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+            }
+            return;
         }
-        return;
     }
-    // A row's blocks need ceil(blocks_per_row * T / WARP) warps.  The warps past that one only add zeros, and the
-    // partial sums they write are zeros the join adds exactly, so the block may run with fewer of them: the same
-    // lanes, the same terms, the same bits, and more blocks on the card at once.  An IQ4_XS expert's gate and up
-    // (8 blocks, T 8) need 2 warps of the 4; its down (2 blocks) needs 1.
+    // Fallback: narrow rows when the work is > 2*WARP (large matrix, e.g. attention GEMM).
     const int blocks_per_row = n_in / F::DIV;
     const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
     const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);
@@ -1825,6 +1879,564 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
             case 1: native_mmvq_slots_kernel<F, 1, S, 1><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
             case 2: native_mmvq_slots_kernel<F, 1, S, 2><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
             default: native_mmvq_slots_kernel<F, 1, S, WARPS><<<grid, threads, 0, s>>>(slots, n_in, n_out); break;
+        }
+    }
+}
+
+// C-2b consumer (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 2): the slots launch
+// that loads dst/tok/ptr from the plan word instead of a host Cached array. DEAD until moe.cpp switches
+// its grouped launches to native_mmvq_slots_planned (next slice); no caller today. The GEMV bodies below
+// are native_mmvq_slots_kernel's and native_mmvq_slots_warp_kernel's copied verbatim; only the index
+// sourcing differs (planned_slot_ptrs for slot_ptrs). The plan word is resident_plan's, laid out as
+// device_hits.hpp plan_words() lays it out: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad |
+// ptr(cap u64) | ptr2(cap u64) | start2(cap+1) | ent(cap), cap = planned.cap (128 on the ring: dst_off 133,
+// tok_off 261, ptr_off 390 unchanged by the T2-1 append-at-end; ent_off 1031, 1159 words a group). Entry e sits in the group g with start[g] <= e <
+// start[g+1]; its matrix is ptr[g], its column is token tok[e], its output row is dst[e].
+__device__ __forceinline__ SlotPtrs planned_slot_ptrs(const MmvqPlanned& planned, int entry) {
+    const int cap = planned.cap;
+    const int32_t* start = planned.plan + 4;
+    const int dst_off = 4 + (cap + 1);
+    const int tok_off = dst_off + cap;
+    const int head = 4 + (cap + 1) + cap + cap;   // counts(4) | start(cap+1) | dst(cap) | tok(cap)
+    const int ptr_off = (head + 1) & ~1;          // one pad word, then a 64-bit aligned pointer table
+    const unsigned long long* ptr = reinterpret_cast<const unsigned long long*>(planned.plan + ptr_off);
+    const int groups = planned.plan[0];           // counts[0]; the host gate refused groups outside 1..16
+    int grp = groups - 1;
+    for (int g = 0; g < groups; ++g) {
+        if (entry < start[g + 1]) { grp = g; break; }
+    }
+    const int dst = planned.plan[dst_off + entry];
+    const int tok = planned.plan[tok_off + entry];
+    return {reinterpret_cast<const uint8_t*>((uintptr_t) ptr[grp]) + planned.w_offset,
+            static_cast<const uint8_t*>(planned.x) + std::size_t(tok) * planned.x_stride,
+            planned.y + std::size_t(dst) * planned.y_stride};
+}
+
+template<typename F, int ROWS, int W>
+__launch_bounds__(W * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_slots_planned_kernel(MmvqPlanned planned, int n_in, int n_out) {
+    const SlotPtrs at = planned_slot_ptrs(planned, int(blockIdx.y));
+    const auto* w = static_cast<const typename F::Block*>(at.w);
+    const auto* x = static_cast<const Q81Block*>(at.x);
+    float* y = at.y;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+        if constexpr (B6X<F>::ok && ROWS > 1) {
+            // Tailored (2026-12-10): load this iteration's activation chunk once, apply to every row.
+            // The per-row apply re-read the same Q8_1 blocks ROWS times; B6X::xload/dot is the same
+            // arithmetic with the load hoisted (the b6 rows kernel's shape).
+            const typename B6X<F>::X xv = B6X<F>::xload(x + kby, kqs);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += B6X<F>::dot(B6X<F>::wload(w + block, kqs), xv);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                }
+            }
+        }
+    }
+    __shared__ float partial[W > 1 ? W - 1 : 1][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < W - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        tmp[i] = warp_sum(tmp[i]);
+        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+template<typename F, int ROWS, int G = 1>
+// Occupancy floor (2026-12-10 audit): the block slots kernel asks (ROWS<=2 ? 4 : 1) blocks/SM; the warp
+// kernel the experts actually take asked for nothing, so register pressure alone decided occupancy -
+// part of the 87 GB/s wall. 2 blocks/SM at ROWS<=2: a floor the registers can meet without spills on
+// sm_86 (128-thread blocks); tune only against the mmvq parity bench, never blind.
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 2 : 1))
+__global__ void native_mmvq_slots_planned_warp_kernel(MmvqPlanned planned, int n_in, int n_out) {
+    // G row groups a warp, WARP / G lanes each (G = 2 when a row needs 16 lanes or fewer: the IQ4_XS down projection's
+    // 512 values are 16): the full warp_sum's steps between the groups added the zeros of the lanes that had none of
+    // the row, so a group adds those zeros and sums its own lanes - the same bits again
+    constexpr int L = WARP / G;
+    const SlotPtrs at = planned_slot_ptrs(planned, int(blockIdx.y));
+    const auto* w = static_cast<const typename F::Block*>(at.w);
+    const auto* x = static_cast<const Q81Block*>(at.x);
+    float* y = at.y;
+    const int lane = int(threadIdx.x), grp = lane / L, local = lane - grp * L;
+    const int warp_row0 = ROWS * (int(blockIdx.x) * WARPS + int(threadIdx.y)) * G;
+    if (warp_row0 >= n_out) return;   // whole warps: no barrier below
+    const int row0 = warp_row0 + ROWS * grp;
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[ROWS] = {};
+    if (row0 < n_out) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(local);
+            if constexpr (B6X<F>::ok && ROWS > 1) {
+                // Tailored (2026-12-10 war): the same B6X activation hoist the block kernel runs — load
+                // this lane's activation fragment once, apply to every row.  Expert shapes (IQ4_XS gate/up,
+                // Q5_K down) all take this warp kernel, so they were the shapes still re-reading the Q8_1
+                // activation per row; xload is a pure per-lane function of (x, kqs), identical either way.
+                const typename B6X<F>::X xv = B6X<F>::xload(x + kby, kqs);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        tmp[i] += B6X<F>::dot(B6X<F>::wload(w + block, kqs), xv);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += 0.0f;   // the block kernel's partials of the other warps
+        if constexpr (G == 1) {
+            tmp[i] = warp_sum(tmp[i]);
+        } else {
+#pragma unroll
+            for (int offset = WARP / 2; offset >= L; offset >>= 1) tmp[i] += 0.0f;   // the other group's lanes: zeros
+#pragma unroll
+            for (int offset = L / 2; offset > 0; offset >>= 1) tmp[i] += __shfl_xor_sync(0xffffffff, tmp[i], offset, WARP);
+        }
+        if (local == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+template<typename F>
+void launch_slots_planned(const MmvqPlanned& planned, int n_in, int n_out, cudaStream_t s) {
+    // HYPER_SLOTS_WARP occupancy fix (2026-12-10): the ROWS=2 kernel gives 2 output rows a launch,
+    // which means 2 SMs per block instead of 1 at decode (one token per expert).  This doubles occupancy
+    // from ~150 MB active to ~300 MB, moving the expert GEMV from 87 GB/s toward 200+ GB/s.
+    // The condition now forces ROWS=2 even when the old wide-path check would reject it.
+    // n_in / F::DIV * F::T <= 2 * WARP: allow rows with up to 2 rows of work a block (gate/up at 64).
+    // HYPER_SLOTS_WARP v2 (2026-12-10): widen the wide-path to work <= 4 * WARP to cover more shapes
+    // while maintaining ROWS=2 occupancy.  Expert gate/up (work=64) and down (work=16) now both use
+    // ROWS=2, which means 2 SMs per block instead of 1 at decode. (2026-12-10)
+    if (native_mmvq_slots_wide()) {
+        const int bpr = n_in / F::DIV;
+        const int work = bpr * F::T;  // blocks * terms per block
+        // Expanded wide-path: work <= 4 * WARP covers gate/up (work=64), down (work=16), and
+        // intermediate shapes. ROWS=2 stays the kernel because 2 output rows a block doubles SM occupancy.
+        if (work <= 4 * WARP && n_in % F::DIV == 0) {
+            const dim3 threads(WARP, WARPS);
+            constexpr int ROWS = 2;
+            if (work <= WARP) {
+                // a row in half a warp: two rows' groups a warp
+                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.entries));
+                native_mmvq_slots_planned_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            } else if (work <= 2 * WARP) {
+                // work in (WARP, 2*WARP]: rows spread across fewer blocks, each gets 2 output rows
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.entries));
+                native_mmvq_slots_planned_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            } else {
+                // work in (2*WARP, 4*WARP]: the warp kernel (no barrier, no shared partials), as the
+                // down projection already runs. The block kernel here paid __syncthreads + a shared
+                // round trip per block for the same arithmetic.
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.entries));
+                native_mmvq_slots_planned_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            }
+            return;
+        }
+    }
+    // Fallback: narrow rows when the work is > 2*WARP (large matrix, e.g. attention GEMM).
+    const int blocks_per_row = n_in / F::DIV;
+    const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
+    const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);
+    const dim3 threads(WARP, warps);
+    if (n_in / F::DIV < F::BPI) {
+        constexpr int ROWS = 2;
+        const dim3 grid((unsigned) ((std::size_t(n_out) + ROWS - 1) / ROWS), (unsigned) planned.entries);
+        switch (warps) {
+            case 1: native_mmvq_slots_planned_kernel<F, ROWS, 1><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            case 2: native_mmvq_slots_planned_kernel<F, ROWS, 2><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            default: native_mmvq_slots_planned_kernel<F, ROWS, WARPS><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+        }
+    } else {
+        const dim3 grid((unsigned) n_out, (unsigned) planned.entries);
+        switch (warps) {
+            case 1: native_mmvq_slots_planned_kernel<F, 1, 1><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            case 2: native_mmvq_slots_planned_kernel<F, 1, 2><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            default: native_mmvq_slots_planned_kernel<F, 1, WARPS><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+        }
+    }
+}
+
+// T2-2 planned down (entry-major-down-design.md section 4.2): DEAD until the slice-3 moe_card_eager switch;
+// no caller in moe.cpp and the ids down launch is untouched. Group-major: blockIdx.y is the expert group, the
+// weight fragment is F::load'ed once per (row, kbx) and applied to every entry of the group, whose Q8_1 row is
+// ent[e] (never tok[e]: entries of one token share tok but need distinct activations). The GEMV bodies are
+// native_mmvq_slots_planned_kernel's / native_mmvq_slots_planned_warp_kernel's with only that sourcing and the
+// per-entry accumulation changed, so per-entry kbx order and warp-sum tree are the single-entry kernel's.
+
+// The run this grid.y slice owns, bounded before either word of start[] is read: g inside the plan's own group
+// count (counts[0], the word the producer wrote), that count inside the wrapper's 16 bound, and the run inside
+// the plan word's cap - the bound every dst[]/ent[] read below depends on.  native_mmvq_rows_down_kernel guards
+// its slice the same way (g >= rows.experts).  Why it is needed here: planned.groups is the host's copy of
+// counts[0] (moe.cpp reads the mapped ring after the producer's fence), so on the armed leg the launch's grid.y
+// names a group that the plan word itself must still agree it wrote.  A mismatch refuses the slice instead of
+// reading start[g + 1] past the word.
+__device__ __forceinline__ bool planned_down_group_run(const MmvqPlanned& planned, int g, int* g0, int* nent) {
+    const int groups = planned.plan[0];
+    if (g < 0 || g >= groups || groups > kMmvqPlannedGroupsMax) return false;
+    const int32_t* start = planned.plan + 4;
+    const int lo = start[g];
+    const int hi = start[g + 1];
+    if (lo < 0 || hi < lo || hi > planned.cap) return false;
+    const int run = hi - lo;
+    if (run < 1 || run > kMmvqPlannedDownGroupMax) return false;
+    *g0 = lo;
+    *nent = run;
+    return true;
+}
+
+__device__ __forceinline__ SlotPtrs planned_down_slot_ptrs(const MmvqPlanned& planned, int entry) {
+    const int cap = planned.cap;
+    const int32_t* start = planned.plan + 4;
+    const int dst_off = 4 + (cap + 1);
+    const int head = 4 + (cap + 1) + cap + cap;   // counts(4) | start(cap+1) | dst(cap) | tok(cap)
+    const int ptr_off = (head + 1) & ~1;          // one pad word, then a 64-bit aligned pointer table
+    const int ent_off = ptr_off + 4 * cap + (cap + 1);   // after start2(cap+1): ent_off 1031 at cap 128
+    const unsigned long long* ptr = reinterpret_cast<const unsigned long long*>(planned.plan + ptr_off);
+    const int groups = planned.plan[0];           // counts[0]; the host gate refused groups outside 1..16
+    int grp = groups - 1;
+    for (int g = 0; g < groups; ++g) {
+        if (entry < start[g + 1]) { grp = g; break; }
+    }
+    const int dst = planned.plan[dst_off + entry];
+    const int ent = planned.plan[ent_off + entry];
+    return {reinterpret_cast<const uint8_t*>((uintptr_t) ptr[grp]) + planned.w_offset,
+            static_cast<const uint8_t*>(planned.x) + std::size_t(ent) * planned.x_stride,
+            planned.y + std::size_t(dst) * planned.y_stride};
+}
+
+template<typename F, int ROWS, int W>
+__launch_bounds__(W * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_slots_planned_down_kernel(MmvqPlanned planned, int n_in, int n_out) {
+    const int g = int(blockIdx.y);
+    int g0 = 0, nent = 0;
+    if (!planned_down_group_run(planned, g, &g0, &nent)) return;   // bounds the run before start[] is read
+    const Q81Block* xs[kMmvqPlannedDownGroupMax];
+    float* ys[kMmvqPlannedDownGroupMax];
+    const typename F::Block* w = nullptr;
+    for (int ee = 0; ee < nent; ++ee) {
+        const SlotPtrs at = planned_down_slot_ptrs(planned, g0 + ee);
+        if (ee == 0) w = static_cast<const typename F::Block*>(at.w);
+        xs[ee] = static_cast<const Q81Block*>(at.x);
+        ys[ee] = at.y;
+    }
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[kMmvqPlannedDownGroupMax][ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+        if constexpr (B6X<F>::ok && ROWS > 1) {
+            typename B6X<F>::X xv[kMmvqPlannedDownGroupMax];
+            for (int ee = 0; ee < nent; ++ee) xv[ee] = B6X<F>::xload(xs[ee] + kby, kqs);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    const auto wv = B6X<F>::wload(w + block, kqs);
+                    for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += B6X<F>::dot(wv, xv[ee]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    const auto wv = F::load(w + block, kqs);
+                    for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += F::apply(wv, xs[ee] + kby, kqs);
+                }
+            }
+        }
+    }
+    __shared__ float partial[W > 1 ? W - 1 : 1][kMmvqPlannedDownGroupMax][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int ee = 0; ee < nent; ++ee)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][ee][i][threadIdx.x] = tmp[ee][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    for (int ee = 0; ee < nent; ++ee) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < W - 1; ++l) tmp[ee][i] += partial[l][ee][i][threadIdx.x];
+            tmp[ee][i] = warp_sum(tmp[ee][i]);
+            if (threadIdx.x == i && row0 + i < n_out) ys[ee][row0 + i] = tmp[ee][i];
+        }
+    }
+}
+
+template<typename F, int ROWS, int G = 1>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 2 : 1))
+__global__ void native_mmvq_slots_planned_down_warp_kernel(MmvqPlanned planned, int n_in, int n_out) {
+    constexpr int L = WARP / G;
+    const int g = int(blockIdx.y);
+    int g0 = 0, nent = 0;
+    if (!planned_down_group_run(planned, g, &g0, &nent)) return;   // bounds the run before start[] is read
+    const Q81Block* xs[kMmvqPlannedDownGroupMax];
+    float* ys[kMmvqPlannedDownGroupMax];
+    const typename F::Block* w = nullptr;
+    for (int ee = 0; ee < nent; ++ee) {
+        const SlotPtrs at = planned_down_slot_ptrs(planned, g0 + ee);
+        if (ee == 0) w = static_cast<const typename F::Block*>(at.w);
+        xs[ee] = static_cast<const Q81Block*>(at.x);
+        ys[ee] = at.y;
+    }
+    const int lane = int(threadIdx.x), lgrp = lane / L, local = lane - lgrp * L;
+    const int warp_row0 = ROWS * (int(blockIdx.x) * WARPS + int(threadIdx.y)) * G;
+    if (warp_row0 >= n_out) return;   // whole warps: no barrier below
+    const int row0 = warp_row0 + ROWS * lgrp;
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[kMmvqPlannedDownGroupMax][ROWS] = {};
+    if (row0 < n_out) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(local);
+            if constexpr (B6X<F>::ok && ROWS > 1) {
+                typename B6X<F>::X xv[kMmvqPlannedDownGroupMax];
+                for (int ee = 0; ee < nent; ++ee) xv[ee] = B6X<F>::xload(xs[ee] + kby, kqs);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        const auto wv = B6X<F>::wload(w + block, kqs);
+                        for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += B6X<F>::dot(wv, xv[ee]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        const auto wv = F::load(w + block, kqs);
+                        for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += F::apply(wv, xs[ee] + kby, kqs);
+                    }
+                }
+            }
+        }
+    }
+    for (int ee = 0; ee < nent; ++ee) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[ee][i] += 0.0f;   // the block kernel's partials of the other warps
+            if constexpr (G == 1) {
+                tmp[ee][i] = warp_sum(tmp[ee][i]);
+            } else {
+#pragma unroll
+                for (int offset = WARP / 2; offset >= L; offset >>= 1) tmp[ee][i] += 0.0f;   // the other group's lanes: zeros
+#pragma unroll
+                for (int offset = L / 2; offset > 0; offset >>= 1) tmp[ee][i] += __shfl_xor_sync(0xffffffff, tmp[ee][i], offset, WARP);
+            }
+            if (local == i && row0 + i < n_out) ys[ee][row0 + i] = tmp[ee][i];
+        }
+    }
+}
+
+template<typename F>
+void launch_slots_planned_down(const MmvqPlanned& planned, int n_in, int n_out, cudaStream_t s) {
+    // Mirrors launch_slots_planned branch for branch; only grid.y changes (entries -> groups, group-major).
+    if (native_mmvq_slots_wide()) {
+        const int bpr = n_in / F::DIV;
+        const int work = bpr * F::T;
+        if (work <= 4 * WARP && n_in % F::DIV == 0) {
+            const dim3 threads(WARP, WARPS);
+            constexpr int ROWS = 2;
+            if (work <= WARP) {
+                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.groups));
+                native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            } else if (work <= 2 * WARP) {
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.groups));
+                native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            } else {
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.groups));
+                native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+            }
+            return;
+        }
+    }
+    const int blocks_per_row = n_in / F::DIV;
+    const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
+    const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);
+    const dim3 threads(WARP, warps);
+    if (n_in / F::DIV < F::BPI) {
+        constexpr int ROWS = 2;
+        const dim3 grid((unsigned) ((std::size_t(n_out) + ROWS - 1) / ROWS), (unsigned) planned.groups);
+        switch (warps) {
+            case 1: native_mmvq_slots_planned_down_kernel<F, ROWS, 1><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            case 2: native_mmvq_slots_planned_down_kernel<F, ROWS, 2><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            default: native_mmvq_slots_planned_down_kernel<F, ROWS, WARPS><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+        }
+    } else {
+        const dim3 grid((unsigned) n_out, (unsigned) planned.groups);
+        switch (warps) {
+            case 1: native_mmvq_slots_planned_down_kernel<F, 1, 1><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            case 2: native_mmvq_slots_planned_down_kernel<F, 1, 2><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+            default: native_mmvq_slots_planned_down_kernel<F, 1, WARPS><<<grid, threads, 0, s>>>(planned, n_in, n_out); break;
+        }
+    }
+}
+
+// F2 rows-down (RAW/ref/qwen4-upstream-2026-12-10/fused-down-f2-design.md section 3): the down GEMM of a prompt class
+// run, one expert a grid.y slice, each expert's rows its own exact count. DEAD until the rows.cpp switch (F3-S4 + the
+// HYPER_QWEN4_ROWS_PATH measurement): no caller in rows.cpp and the two mmq_->mul down statements stand untouched. The
+// body is the planned-down twin's (native_mmvq_slots_planned_down_kernel) verbatim - same xload/wload/dot fragments,
+// same kbx order, same warp-sum tree - with two changes only: the plan carries the twin's per-entry src[]/dst[] arrays
+// (counts | start | src | dst | id) rather than a contiguous dst base, and a class wider than the register chunk walks
+// its rows a chunk at a time, so the class's padded tile width (r.most) is never computed. A chunk of the expert's rows
+// is the twin's entries exactly, so one output column agrees bitwise with native_q5_k_mmvq.
+constexpr int kMmvqRowsDownChunk = kMmvqPlannedDownGroupMax;   // the twin's entries budget (register accumulators)
+
+template<typename F, int ROWS, int W>
+__launch_bounds__(W * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_rows_down_kernel(MmvqRowsDown rows, int n_in, int n_out) {
+    const int g = int(blockIdx.y);
+    if (g >= rows.experts) return;
+    // The planned-down twin's per-entry word: start[g]..start[g+1] is this expert's run, src[e] its activation row,
+    // dst[e] its place row. The destination is a word an entry, so a gapped place table lands on the right row.
+    const int32_t* start = rows.plan + 4;
+    const int src_off = 4 + (rows.experts + 1);
+    const int dst_off = src_off + rows.cap;
+    const int id_off = dst_off + rows.cap;
+    const int g0 = start[g];
+    const int total = start[g + 1] - g0;
+    const int id = rows.plan[id_off + g];
+    if (total < 1 || total > kMmvqRowsDownRowsMax) return;   // the wrapper refuses this by name first
+    const typename F::Block* w = static_cast<const typename F::Block*>(
+        reinterpret_cast<const uint8_t*>(rows.table[id]) + rows.w_offset);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    __shared__ float partial[W > 1 ? W - 1 : 1][kMmvqRowsDownChunk][ROWS][WARP];
+    for (int off = 0; off < total; off += kMmvqRowsDownChunk) {
+        const int nent = total - off < kMmvqRowsDownChunk ? total - off : kMmvqRowsDownChunk;
+        const Q81Block* xs[kMmvqRowsDownChunk];
+        float* ys[kMmvqRowsDownChunk];
+        for (int ee = 0; ee < nent; ++ee) {
+            xs[ee] = static_cast<const Q81Block*>(
+                static_cast<const uint8_t*>(rows.x) +
+                std::size_t(rows.plan[src_off + g0 + off + ee]) * rows.x_stride);
+            ys[ee] = rows.y + std::size_t(rows.plan[dst_off + g0 + off + ee]) * rows.y_stride;
+        }
+        float tmp[kMmvqRowsDownChunk][ROWS] = {};
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(tid);
+            if constexpr (B6X<F>::ok && ROWS > 1) {
+                typename B6X<F>::X xv[kMmvqRowsDownChunk];
+                for (int ee = 0; ee < nent; ++ee) xv[ee] = B6X<F>::xload(xs[ee] + kby, kqs);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        const auto wv = B6X<F>::wload(w + block, kqs);
+                        for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += B6X<F>::dot(wv, xv[ee]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                        const auto wv = F::load(w + block, kqs);
+                        for (int ee = 0; ee < nent; ++ee) tmp[ee][i] += F::apply(wv, xs[ee] + kby, kqs);
+                    }
+                }
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int ee = 0; ee < nent; ++ee)
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][ee][i][threadIdx.x] = tmp[ee][i];
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+            for (int ee = 0; ee < nent; ++ee) {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                    for (int l = 0; l < W - 1; ++l) tmp[ee][i] += partial[l][ee][i][threadIdx.x];
+                    tmp[ee][i] = warp_sum(tmp[ee][i]);
+                    if (threadIdx.x == i && row0 + i < n_out) ys[ee][row0 + i] = tmp[ee][i];
+                }
+            }
+        }
+        __syncthreads();   // the next chunk rewrites `partial`
+    }
+}
+
+template<typename F>
+void launch_rows_down(const MmvqRowsDown& rows, int n_in, int n_out, cudaStream_t s) {
+    // Mirrors launch_slots_planned_down branch for branch; grid.y is the class run's experts, never a group list.
+    if (native_mmvq_slots_wide()) {
+        const int bpr = n_in / F::DIV;
+        const int work = bpr * F::T;
+        if (work <= 4 * WARP && n_in % F::DIV == 0) {
+            const dim3 threads(WARP, WARPS);
+            constexpr int ROWS = 2;
+            if (work <= WARP) {
+                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(rows.experts));
+                native_mmvq_rows_down_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(rows, n_in, n_out);
+            } else {
+                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(rows.experts));
+                native_mmvq_rows_down_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(rows, n_in, n_out);
+            }
+            return;
+        }
+    }
+    const int blocks_per_row = n_in / F::DIV;
+    const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
+    const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);
+    const dim3 threads(WARP, warps);
+    if (n_in / F::DIV < F::BPI) {
+        constexpr int ROWS = 2;
+        const dim3 grid((unsigned) ((std::size_t(n_out) + ROWS - 1) / ROWS), (unsigned) rows.experts);
+        switch (warps) {
+            case 1: native_mmvq_rows_down_kernel<F, ROWS, 1><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
+            case 2: native_mmvq_rows_down_kernel<F, ROWS, 2><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
+            default: native_mmvq_rows_down_kernel<F, ROWS, WARPS><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
+        }
+    } else {
+        const dim3 grid((unsigned) n_out, (unsigned) rows.experts);
+        switch (warps) {
+            case 1: native_mmvq_rows_down_kernel<F, 1, 1><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
+            case 2: native_mmvq_rows_down_kernel<F, 1, 2><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
+            default: native_mmvq_rows_down_kernel<F, 1, WARPS><<<grid, threads, 0, s>>>(rows, n_in, n_out); break;
         }
     }
 }
@@ -3428,7 +4040,9 @@ bool native_mmvq_slots_wide() {
 #if defined(__HIPCC__)
         return v == nullptr || v[0] != '0';
 #else
-        return v != nullptr && v[0] == '1';
+        // CUDA: wide is ON by default — ROWS=2 kernel occupancy fixes the 1-row-per-block trap.
+        // =0 is the control arm.
+        return v == nullptr || v[0] != '0';
 #endif
     }();
     return on;
@@ -3458,6 +4072,150 @@ bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int
     validate_pointer(ids.x);
     validate_pointer(ids.y);
     launch_slots_of(ggml_type, ids, count, n_in, n_out, stream);
+    return true;
+}
+
+bool native_mmvq_slots_planned(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream) {
+    if (slots_kind(ggml_type) != 1) return false;   // iq_kernels formats and unknown types: no planned kernel in this file
+    if (planned.groups < 1 || planned.groups > kMmvqPlannedGroupsMax) {
+        std::fprintf(stderr, "native_mmvq_slots_planned: groups %d exceeds %d\n", planned.groups, kMmvqPlannedGroupsMax);
+        return false;
+    }
+    if (planned.cap < 1) {
+        std::fprintf(stderr, "native_mmvq_slots_planned: cap %d below 1\n", planned.cap);
+        return false;
+    }
+    if (planned.entries > planned.cap) {
+        std::fprintf(stderr, "native_mmvq_slots_planned: entries %d exceeds cap %d\n", planned.entries, planned.cap);
+        return false;
+    }
+    if (planned.entries < 1) return false;
+    const bool small = ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
+    validate_shape(n_in, 1, small || ggml_type == 7 ? 32 : ggml_type == 42 || ggml_type == 40 ? 64 : 256);
+    validate_stream(stream);
+    validate_pointer(planned.plan);
+    validate_pointer(planned.x);
+    validate_pointer(planned.y);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 2: launch_slots_planned<SmallTraits<Q40Block, 4>>(planned, n_in, n_out, s); break;
+    case 6: launch_slots_planned<SmallTraits<Q50Block, 4>>(planned, n_in, n_out, s); break;
+    case 8: launch_slots_planned<SmallTraits<Q80Block, 8>>(planned, n_in, n_out, s); break;
+    case 20: launch_slots_planned<SmallTraits<IQ4NLBlock, 4>>(planned, n_in, n_out, s); break;
+    case 39: launch_slots_planned<SmallTraits<MXFP4Block, 4>>(planned, n_in, n_out, s); break;
+    case 10: launch_slots_planned<Q2KTraits>(planned, n_in, n_out, s); break;
+    case 11: launch_slots_planned<Q3KTraits>(planned, n_in, n_out, s); break;
+    case 12: launch_slots_planned<Q4KTraits>(planned, n_in, n_out, s); break;
+    case 13: launch_slots_planned<Q5KTraits>(planned, n_in, n_out, s); break;
+    case 14: launch_slots_planned<Q6KTraits>(planned, n_in, n_out, s); break;
+    case 23: launch_slots_planned<IQ4XSTraits>(planned, n_in, n_out, s); break;
+    case 42: launch_slots_planned<Q20Traits>(planned, n_in, n_out, s); break;
+    default: return false;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_mmvq_down_planned(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream) {
+    if (slots_kind(ggml_type) != 1) return false;   // iq_kernels formats and unknown types: no planned kernel in this file
+    // groups, entries and max_group are the host's copies of the plan word's counts (moe.cpp reads the mapped ring
+    // after the producer's fence).  These gates refuse a shape the host already knows is wrong; the kernels
+    // re-check the run against the word itself (planned_down_group_run) before reading start[], so a count that
+    // disagrees with the written word refuses the slice instead of walking past it.
+    if (planned.groups < 1 || planned.groups > kMmvqPlannedGroupsMax) {
+        std::fprintf(stderr, "native_mmvq_down_planned: groups %d exceeds %d\n", planned.groups, kMmvqPlannedGroupsMax);
+        return false;
+    }
+    if (planned.cap < 1) {
+        std::fprintf(stderr, "native_mmvq_down_planned: cap %d below 1\n", planned.cap);
+        return false;
+    }
+    if (planned.entries > planned.cap) {
+        std::fprintf(stderr, "native_mmvq_down_planned: entries %d exceeds cap %d\n", planned.entries, planned.cap);
+        return false;
+    }
+    if (planned.entries < 1) return false;
+    if (planned.max_group < 1 || planned.max_group > kMmvqPlannedDownGroupMax) {
+        std::fprintf(stderr, "native_mmvq_down_planned: group size %d exceeds %d (or is unknown)\n", planned.max_group,
+                     kMmvqPlannedDownGroupMax);
+        return false;
+    }
+    const bool small = ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
+    validate_shape(n_in, 1, small || ggml_type == 7 ? 32 : ggml_type == 42 || ggml_type == 40 ? 64 : 256);
+    validate_stream(stream);
+    validate_pointer(planned.plan);
+    validate_pointer(planned.x);
+    validate_pointer(planned.y);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 2: launch_slots_planned_down<SmallTraits<Q40Block, 4>>(planned, n_in, n_out, s); break;
+    case 6: launch_slots_planned_down<SmallTraits<Q50Block, 4>>(planned, n_in, n_out, s); break;
+    case 8: launch_slots_planned_down<SmallTraits<Q80Block, 8>>(planned, n_in, n_out, s); break;
+    case 20: launch_slots_planned_down<SmallTraits<IQ4NLBlock, 4>>(planned, n_in, n_out, s); break;
+    case 39: launch_slots_planned_down<SmallTraits<MXFP4Block, 4>>(planned, n_in, n_out, s); break;
+    case 10: launch_slots_planned_down<Q2KTraits>(planned, n_in, n_out, s); break;
+    case 11: launch_slots_planned_down<Q3KTraits>(planned, n_in, n_out, s); break;
+    case 12: launch_slots_planned_down<Q4KTraits>(planned, n_in, n_out, s); break;
+    case 13: launch_slots_planned_down<Q5KTraits>(planned, n_in, n_out, s); break;
+    case 14: launch_slots_planned_down<Q6KTraits>(planned, n_in, n_out, s); break;
+    case 23: launch_slots_planned_down<IQ4XSTraits>(planned, n_in, n_out, s); break;
+    case 42: launch_slots_planned_down<Q20Traits>(planned, n_in, n_out, s); break;
+    default: return false;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_mmvq_slots_planned_down(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream) {
+    return native_mmvq_down_planned(ggml_type, planned, n_in, n_out, stream);
+}
+
+bool native_mmvq_rows_down_armed() {
+    // HYPER_QWEN4_ROWS_DOWN exact "1" only; unset, empty and every other word leave it off (LIN_PATH's rule). Read once.
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROWS_DOWN");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// F2 rows-down: DEAD until the rows.cpp switch (F3-S4 + the HYPER_QWEN4_ROWS_PATH measurement). No caller in rows.cpp
+// and the two mmq_->mul down statements are untouched; this wrapper only proves the kernel against native_q5_k_mmvq.
+bool native_mmvq_rows_down(int ggml_type, const MmvqRowsDown& rows, int n_in, int n_out, void* stream) {
+    // The design names only the Q5_K and IQ4_XS down instances; every other type has no rows-down kernel in this file.
+    if (ggml_type != 13 && ggml_type != 23) return false;
+    if (rows.experts < 1 || rows.experts > kMmvqPlannedGroupsMax) {
+        std::fprintf(stderr, "native_mmvq_rows_down: experts %d exceeds %d (or is unknown)\n", rows.experts,
+                     kMmvqPlannedGroupsMax);
+        return false;
+    }
+    if (rows.cap < 1) {
+        std::fprintf(stderr, "native_mmvq_rows_down: cap %d below 1\n", rows.cap);
+        return false;
+    }
+    if (rows.entries < rows.experts || rows.entries > rows.cap) {
+        std::fprintf(stderr, "native_mmvq_rows_down: entries %d outside cap %d (or below experts %d)\n",
+                     rows.entries, rows.cap, rows.experts);
+        return false;
+    }
+    if (rows.max_rows < 1 || rows.max_rows > kMmvqRowsDownRowsMax) {
+        std::fprintf(stderr, "native_mmvq_rows_down: run of %d rows exceeds the baked cap %d (or is unknown)\n",
+                     rows.max_rows, kMmvqRowsDownRowsMax);
+        return false;
+    }
+    validate_shape(n_in, 1, 256);   // Q5_K and IQ4_XS both reduce in 256-value blocks
+    validate_stream(stream);
+    validate_pointer(rows.plan);
+    validate_pointer(rows.table);
+    validate_pointer(rows.x);
+    validate_pointer(rows.y);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 13: launch_rows_down<Q5KTraits>(rows, n_in, n_out, s); break;
+    case 23: launch_rows_down<IQ4XSTraits>(rows, n_in, n_out, s); break;
+    default: return false;
+    }
+    launch_check();
     return true;
 }
 

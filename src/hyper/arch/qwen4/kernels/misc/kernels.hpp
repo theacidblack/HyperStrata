@@ -76,6 +76,11 @@ void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const
 /// A cuBLAS handle that enqueues on `stream`, for gemm_f32.  Throws std::runtime_error.
 void* blas_create(void* stream);
 void blas_destroy(void* blas);
+/// TRIM_STACK pack (94c421f4cb, PolyStrata 2026-12-08): an explicit 4 MiB cuBLAS workspace instead of the
+/// default pool, with CUBLAS_WORKSPACE_CONFIG=:16:8 set before the handle's first product.  The caller owns
+/// `ws` (cudaMalloc) and frees it before blas_destroy; both throw std::runtime_error on failure.
+void* blas_workspace_alloc(size_t bytes);
+void blas_set_workspace(void* blas, void* ws, size_t bytes);
 
 /// out = silu(min(gate, limit)) * clamp(up, -limit, limit).
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
@@ -91,6 +96,11 @@ struct ExpertScales {
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
+/// S10 (q81-epilogue-s10-design.md): swiglu_clamp_rows and native_quantize_q8_1 in one launch.  The epilogue
+/// writes q8_1 directly, `native_q8_1_bytes(n)` a row, block for block and bit for bit what the pair produces; `out`
+/// is written only when write_out is set (out may be null then).  Needs n % 32 == 0 and a multiple of 32 a row.
+void experts_act_q8_1(const float* gate_up, float* out, void* q8_1, int n, int rows, float limit,
+                      const ExpertScales& scales, bool write_out, void* stream);
 /// out = gelu(gate) * up, with the tanh form of GELU that ggml's CUDA backend computes.
 void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 /// geglu for rows that each hold n gate values and then n up values; out has n values a row.
@@ -116,12 +126,79 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
 /// cannot serve uses too; the two must agree row for row.
 void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, int n_expert, const int32_t* first,
                     const float* down, int32_t* tok, int32_t* place, float* w, int32_t* ex, void* stream);
+/// F3 S1 shadow hist (RAW/ref/qwen4-upstream-2026-12-10/gpu-grouping-f3-design.md section 2, K1): the per-expert
+/// counts of `rr` device-resident routed ids into `count` [n_expert] on the stream, zeroed by the call itself.
+/// One block a 256 picks: a shared hist[256] when n_expert <= 256 (block-end atomicAdd into count), global
+/// atomics a pick past that.  An out-of-range id is not counted and sets *err (null: no word) to 1.  Observe
+/// only: the caller still groups from the host counts; S2-S4 consume this buffer when they land.
+void moe_route_hist(const int32_t* ids, int rr, int n_expert, int32_t* count, int32_t* err, void* stream);
+/// F3 S2 shadow offsets (gpu-grouping-f3-design.md section 2, K2): one block, one thread, replicating the
+/// host grouping order (experts/moe_group.hpp build_groups/assign_group_rows, rows.cpp's cb/tb/rel loops and
+/// the slot-contiguous runs' most) from the S1 device counts and device copies of the host-known,
+/// ids-independent tables (chan order, ahead list, sent/on_cpu/slot-present flags, segment starts, the tile
+/// ladders).  Writes group/first/bounds/rel/cb/tb/most and scalars {n_cached, n_group, n_seg, n_round, rg,
+/// rc} into shadow buffers only; the caller still launches from the host plan.  cb's row stride is
+/// n_expert+1 and most's is n_thresh+1 classes.  Refused (no launch) past 1024 experts, the row table's cap.
+void moe_route_groups(const int32_t* count, int n_expert, const int32_t* chan, int n_chan, const int32_t* ahead,
+                      int n_ahead, const int32_t* sent, const int32_t* on_cpu, const int32_t* slot_present,
+                      const int32_t* seg_starts, int n_seg, const int32_t* thresh, int n_thresh,
+                      const int32_t* sthresh, int n_sthresh, int per_round, int tile_row, int tb_elems,
+                      int32_t* group, int32_t* first, int32_t* bounds, int32_t* rel, int32_t* cb, int32_t* tb,
+                      int32_t* most, int32_t* scalars, void* stream);
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
+
+// ---- the grouped expert path's fused pair (HYPER_QWEN4_MOE_FUSED=1, off by default) ----------------------------
+//
+// Two launches for a group of routed entries, where the sequence it replaces is four to six:
+//   1. moe_gu: every entry's gate and up rows, SwiGLU with the clamp, and the Q8_1 image of the result, one launch.
+//   2. moe_down: every entry's down rows into that entry's rows of `out`, one launch.
+// The routing combine stays moe_sum()/add_scaled(): it is the caller's own sum order, so the fused pair's numbers are
+// the unfused sequence's bits.  An entry is one expert applied to one token, and the entries with one expert id are
+// one group (`grp_start` gives the group's first entry, `grp_expert` its id), so a group's weight rows are read once
+// for the group's entries.  Q8_0, IQ4_XS, Q4_K and Q5_K weights only (each row the type's native_mmvq() bits): a
+// layer of another type, or a mixed gate/up layer, keeps today's path.
+struct MoeFusedArgs {
+    int gu_type = 8;                      ///< GGML type id of the gate and up rows (moe_fused_supported)
+    int d_type = 8;                       ///< GGML type id of the down rows
+    const void* const* table = nullptr;   ///< device: a routed expert's blob, its gate at +0 and its up at +up_off
+    const int32_t* grp_expert = nullptr;  ///< device: the expert id of each group [n_groups]
+    const int32_t* grp_start = nullptr;   ///< device: the group's first entry [n_groups + 1]
+    const int32_t* ent_tok = nullptr;     ///< device: the token row of each entry [count]
+    const int32_t* ent_slot = nullptr;    ///< device: where the entry's down row goes in out/hq [count]
+    const void* xq = nullptr;             ///< device: the call's Q8_1 activations, n_embd / 32 blocks a token
+    void* hq = nullptr;                   ///< device: scratch, n_ff / 32 Q8_1 blocks an entry (native_q8_1_bytes a row)
+    float* out = nullptr;                 ///< device: scratch, n_embd floats an entry
+    int n_groups = 0;                     ///< the groups this launch covers
+    int n_embd = 0;                       ///< the gate/up reduction width, a multiple of 32
+    int n_ff = 0;                         ///< an expert's intermediate width, a multiple of 32
+    std::size_t up_off = 0;               ///< the up matrix's byte offset in the blob
+    std::size_t gu_row = 0;               ///< the gate's (and the up's) bytes a row
+    std::size_t down_off = 0;             ///< the down matrix's byte offset in the blob
+    std::size_t d_row = 0;                ///< the down's bytes a row
+    float limit = 0.0f;                   ///< SwiGLU's clamp limit
+};
+
+/// True when the fused pair takes this layer: Q8_0, IQ4_XS, Q4_K or Q5_K gate, up and down weights, each width a
+/// whole number of that type's blocks (32 values for Q8_0, 256 for the K-quants and IQ4_XS) and of Q8_1 blocks.
+bool moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
+/// The fused pair.  False, with nothing launched, where a shape is outside the contract; the caller then runs the
+/// unfused sequence exactly as before.
+bool moe_fused_q8_0(const MoeFusedArgs& args, void* stream);
+/// The launches the last accepted moe_fused_q8_0() call enqueued: 2, or 0 for a refused one.  For the test.
+int moe_fused_last_launches();
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream);
+/// The DMTP tap's row copy (TODO.md R3 slice 2; RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md
+/// section 3): a call's `rows` rows of `width` floats copied into a tap ring, row r landing at
+/// (at ? *at : pos) + r, modulo `ring`.  dst points at the target layer's slot block (k * ring * width).  The
+/// destination row is read from the card when `at` is given because a decode group's launches are captured and
+/// a copy node cannot carry a per-round host address.  It copies floats and computes nothing: the tap never
+/// writes the trunk.
+void dmtp_tap_copy(const float* src, float* dst, int width, int rows, const long long* at, int64_t pos, int ring,
+                   void* stream);
 /// Up to 32 vectors of n values, each times its weight into its own sum, one after the other: acc[k] += x[k] * w[k]
 /// for k = 0, 1, ...  Two of them may have the same sum.
 struct ScaledRows {
@@ -233,6 +310,30 @@ struct Likeliest {
     float prob;
 };
 void likeliest(const float* logits, int n, Likeliest* out, void* stream);
+/// Fused decode pick (2026-12-10): one block a row over `rows` logit rows in device memory.  Greedy
+/// (temp <= 0) is the exact argmax likeliest() takes (smallest id on a tie).  Sampling draws from the
+/// temperature-scaled softmax restricted by the top-p nucleus (found on the same -log2 bins as the
+/// MTP draft pick, so the cut can differ from the host sampler's token-exact cumulative by one bin)
+/// and the min-p logit floor, with one host uniform a row.  Writes the picked id per row and the
+/// row's maximum logit (non-finite when the row holds a NaN or +inf: the caller's nonfinite arm).
+/// rows is any count the caller runs: a verify window's rows, or one row a batch slot (1..8 racers).
+void fused_pick_rows(const float* logits, int rows, int n, float temperature, float top_p, float min_p, int top_k,
+                     const float* uniforms, int32_t* out_ids, float* out_max, void* stream);
+/// The split arm of the fused pick (2026-12-10): HYPER_QWEN4_PICK_SPLIT=1 spreads each row's maximum and
+/// tie scan over that row's blocks, one (value, index) partial each, and the block that draws the row's last
+/// ticket merges them in id order - the larger value, and on equality the lower index, so the id is the
+/// one-block pick's, ties and NaN included.  One block a row leaves a one-row window on one SM of the card;
+/// the grid is sized from the card's SM count and the vocabulary, never a constant.  The histogram, the cut
+/// and the draw stay in the one block, so sampler semantics do not move.  ON by default (2026-12-10 speed
+/// pass: greedy identity vs the one-block kernel is the port's own claim, ties included); only `=0` runs
+/// fused_pick_rows' one-block kernel.  A shape the split cannot carry (more rows than a window, a vocabulary
+/// too short to slice) also keeps the one-block kernel, so the answer never depends on the arm.
+/// The rule is here, not in the .cu, so `--defaults` prints the arm's own answer without a link to the kernel.
+inline bool pick_split_parse(const char* value) {
+    if (value == nullptr || value[0] == '\0') return true;
+    return !(value[0] == '0' && value[1] == '\0');
+}
+bool pick_split_enabled();
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream,

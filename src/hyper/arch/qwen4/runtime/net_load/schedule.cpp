@@ -302,7 +302,13 @@ double Scheduler::plan(double now_ms) {
 
         if (done > t.deadline_ms) {
             if (t.cls == TransferClass::Mandatory) {
-                stats_.exposed_ms += done - t.deadline_ms;
+                // Wall time the engine can act on.  A deadline that is already behind `now` means the
+                // copy is late when the window starts; only the part of it still ahead of `now` is a
+                // stall this window can avoid.  Counting from the deadline adds history the engine
+                // can no longer touch, which is how a 12 MB/s lane produced an exposed figure of
+                // millions of milliseconds instead of one copy's cost.
+                const double from = t.deadline_ms > now_ms ? t.deadline_ms : now_ms;
+                if (done > from) stats_.exposed_ms += done - from;
             } else {
                 // Warm and Guess: issued anyway, but the deadline was missed.
                 ++stats_.late;

@@ -7,6 +7,9 @@
 #include "runtime/read_policy.hpp"
 #include "runtime/router_ahead.hpp"
 #include "runtime/net_load/policy.hpp"
+#include "runtime/engine/experts/chunk_auto.hpp"
+#include "runtime/engine/experts/prefill_chunk.hpp"
+#include "runtime/engine/experts/device_hits.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -348,6 +351,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (!last) {
             so.draft = false;
             so.draft_model.clear();
+            so.dflash2_model.clear();
         }
         if (first) {
             so.window = first->opt_.window;   // every card's windows are the first one's
@@ -521,9 +525,15 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    // Grouped decode (2026-12-10): g_/h_ hold one slots GROUP of entries, not one entry a token row.
+    // moe.cpp launches up to kSlots cached experts together (gate_up.y = g_ + j*2*ff per entry j); at rows_=1
+    // the old rows_-sized buffers capped the group at 1, so the slots kernel (m>1) never fired at decode and
+    // every expert took the lonely per-entry launch behind the 87 GB/s wall. Entries a layer = rows_ x n_used_.
+    const size_t ent_ff = ff / n;  // widest gate/up width in floats, one entry's worth
+    const size_t ent = n * (size_t) (n_used_ > 0 ? n_used_ : 1);
+    g_ = fbuf(ent * ent_ff);   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(ff);
+    h_ = fbuf(ent * ent_ff);
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -546,6 +556,73 @@ void Engine::shared_scratch() {
 
 // The sequence's state, the caches and every buffer, once the weights are known.
 void Engine::alloc() {
+    // HYPER_QWEN4_PREFILL_CHUNK (engine/experts/prefill_chunk.hpp): read once here, before chunk-auto
+    // and before any buffer is sized from rows_.  A value outside 1024..4096 is refused by name, never
+    // clamped or ignored; unset, "0" and 1024 keep today's chunk.  The widen itself is applied below,
+    // after chunk-auto, at the one call-size site rows_ is set from.
+    const prefill_chunk::Decision chunk_arm = prefill_chunk::decision();
+    if (chunk_arm.refusal) throw std::runtime_error(chunk_arm.refusal);
+    // HYPER_QWEN4_CHUNK_AUTO=1: the prompt chunk is the largest candidate {256, 512, 1024, 2048} whose buffers
+    // and stream ring fit the free VRAM above a hard reserve plus the expert-cache slots the prompt may lend.
+    // Off, opt_.prompt_batch is exactly what the parser set and rows_ is today's.  The decision is taken once,
+    // here, before the scratch is sized from rows_; the line is printed once, at the start, in a fixed form.
+    if (!opt_.dump && qwen4::chunk_auto_on()) {
+        qwen4::ChunkAutoInput in;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t probe = cudaMemGetInfo(&free_b, &total_b);
+        in.free_bytes = probe == cudaSuccess ? free_b : 0;
+        in.total_bytes = probe == cudaSuccess ? total_b : 0;
+        // The stream ring a read grows to, sized exactly as alloc_caches() sizes stage_wide_ below: the widened
+        // buffer exists only where VMM lending runs (vmm_ && !split_) and read_mib > 0 there, capped at one
+        // layer of experts. Charging the flat 2048 MiB default here forced the 256 floor on every 8 GB load
+        // (the phantom charge of the 2026-12-10 audit); the mirror makes the budget what the read will spend.
+        {
+            size_t one_expert = 0;
+            for (const Layer& L : layers_)
+                if (L.moe) one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
+            const bool widens = vmm_ && !split_;
+            const bool lend = widens;
+            const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib : opt_.stage_mib > 0 || !lend ? 0 : 2048;
+            if (widens && read_mib > 0 && one_expert > 0)
+                in.ring_bytes = std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert);
+        }
+        const size_t per_token = ((size_t) streams() + 4) * (size_t) n_embd_ +
+                                 3 * std::max({(size_t) n_ff_, (size_t) n_ff_shexp_,
+                                               size_t(2) * (size_t) n_ff_exp_});
+        in.row_bytes = per_token * sizeof(float);
+        for (const Layer& L : layers_)
+            if (L.moe) in.slot_bytes = std::max(in.slot_bytes, L.gu2() + L.d_bytes);
+        in.cached_slots = cached_;   // 0 at first alloc (the cache is sized after alloc()); the lend therefore
+                                     // stays 0 by construction until a resize re-runs this, and the ring charge
+                                     // above is the real budget term, not a phantom 2048 MiB
+        in.needed_slots = 0;
+        const qwen4::ChunkAutoDecision d = qwen4::choose_prompt_chunk(in);
+        if (!d.fallback) {
+            opt_.prompt_batch = d.chunk;
+            opt_.window = std::min(opt_.window, opt_.prompt_batch);
+        }
+        if (d.fallback)
+            std::fprintf(stderr,
+                         "hyper: qwen4 chunk auto: fallback, chunk %d (%s), budget %zu MiB, lent %d slots, "
+                         "reserve %zu MiB\n",
+                         d.chunk, d.reason, d.budget_bytes >> 20, d.lend_slots, d.reserve_bytes >> 20);
+        else
+            std::fprintf(stderr,
+                         "hyper: qwen4 chunk auto: chunk %d, budget %zu MiB, lent %d slots, reserve %zu MiB\n",
+                         d.chunk, d.budget_bytes >> 20, d.lend_slots, d.reserve_bytes >> 20);
+    }
+    // HYPER_QWEN4_PREFILL_CHUNK (prefill_chunk.hpp): an explicit value over today's 1024 replaces the
+    // chunk chunk-auto or --prompt-batch left, before rows_ is set from it below - the one call-size
+    // site (read() cuts calls of rows_ tokens, engine/prompt.cpp).  Unset, "0" and 1024 widen nothing,
+    // so that load is today's byte for byte.  Every rows_-sized buffer is allocated after this line
+    // from the widened rows_, inside the 4096 bound load.cpp already enforces for --prompt-batch.
+    if (!opt_.dump && prefill_chunk::widens(chunk_arm.rows)) {
+        opt_.prompt_batch = chunk_arm.rows;
+        opt_.window = std::min(opt_.window, opt_.prompt_batch);
+        std::fprintf(stderr, "hyper: qwen4 prefill chunk: HYPER_QWEN4_PREFILL_CHUNK=%d prompt chunk %d "
+                             "(today's default %d)\n",
+                     chunk_arm.rows, chunk_arm.rows, prefill_chunk::kDefault);
+    }
     // --dump-layers prints one token's stages
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
@@ -580,6 +657,13 @@ void Engine::alloc() {
     const size_t logit_rows = hyper::core::window_logit_rows(opt_.window, opt_.batch, opt_.batch_mtp);
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
+    // The fused pick's lane (2026-12-10): ids, maxima and uniforms a row — sized like the logits rows,
+    // taken with them, so the card's expert split cannot move with the arm.
+    h_picks_ = (int32_t*) hmalloc(logit_rows * sizeof(int32_t), "pinned memory");
+    h_pick_max_ = (float*) hmalloc(logit_rows * sizeof(float), "pinned memory");
+    h_uniforms_ = (float*) hmalloc(logit_rows * sizeof(float), "pinned memory");
+    d_picks_ = (int32_t*) dmalloc(logit_rows * sizeof(int32_t), "scratch");
+    d_pick_max_ = (float*) dmalloc(logit_rows * sizeof(float), "scratch");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -645,9 +729,42 @@ void Engine::alloc() {
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), streams() * n_embd_, 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    // q8_ holds one quantized activation row per GROUPED entry (moe.cpp down.x = q8_ + j*q8_row), so it is
+    // sized by entries (rows_ x n_used_), matching g_/h_ above; xq_ stays per token row (c.row indexes it).
+    q8_ = dmalloc(n * (size_t) (n_used_ > 0 ? n_used_ : 1) * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+
+    // HYPER_QWEN4_VERIFY_DEVICE_HITS=1 (off by default; runtime/engine/experts/device_hits.hpp): the device tables
+    // a resident hit plan is written into, allocated once and zeroed once.  The skip word is the 64 bytes
+    // upstream allocates (verify.cpp:1587); its slot offset table already exists here as d_slots_ (below, copied at
+    // moe.cpp:1621 and :1705), so it is not allocated a second time.  C-2a adds the mapped plan ring beside it.
+    // The plan is still not taken (the grouped-slot launches read the host's Cached array), so nothing else is
+    // spent: with the arm off - the compiled default - this block does not run and the load is today's, byte for
+    // byte.
+    if (qwen4::device_hits::armed()) {
+        d_skip_ = (uint32_t*) dmalloc(qwen4::device_hits::kSkipWordBytes, "scratch");
+        ck(cudaMemset(d_skip_, 0, qwen4::device_hits::kSkipWordBytes), "device hits skip word");
+        // C-2a: the mapped plan ring one layer's resident_plan() writes, plus the error word at its end, in ONE
+        // pinned mapped region (upstream verify.cpp:1292's buffer, which the host reads back through the mapping):
+        // kPlanGroups x plan_words(128) int32 = 16 x 1,159 x 4 = 74,176 B (ent appended, T2-1), and 4 B more for the word that sends a
+        // refused plan back to the host.  Mapped, not plain device memory, because the parity check is a host
+        // read; the region goes into host_allocs_, so an unarmed load allocates neither it nor the skip word.
+        const size_t ring_ints = (size_t) qwen4::device_hits::kPlanRingInts;
+        const size_t ring_bytes = (ring_ints + 1) * sizeof(int32_t);
+        ck(cudaHostAlloc((void**) &h_plan_ring_, ring_bytes, cudaHostAllocMapped), "device hits plan ring");
+        host_allocs_.push_back(h_plan_ring_);
+        ck(cudaHostGetDevicePointer((void**) &d_plan_ring_, h_plan_ring_, 0), "device hits plan ring");
+        ck(cudaMemset(d_plan_ring_, 0, ring_bytes), "device hits plan ring");
+        h_plan_err_ = (uint32_t*) (h_plan_ring_ + ring_ints);
+        d_plan_err_ = (uint32_t*) (d_plan_ring_ + ring_ints);
+        *h_plan_err_ = 0;
+        // C-2a: the residency word resident_plan() indexes, one int32 an expert (-1 a miss), rewritten for the
+        // layer in flight by the producer.  Armed-only, like the ring it feeds.
+        d_res_idx_ = (int32_t*) dmalloc((size_t) n_expert_ * sizeof(int32_t), "scratch");
+        ck(cudaMemset(d_res_idx_, 0, (size_t) n_expert_ * sizeof(int32_t)), "device hits residency");
+    }
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
+    h_r2_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");  // the grouped read alternates it with h_r_
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
@@ -663,6 +780,8 @@ void Engine::alloc() {
                             2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) * sizeof(int32_t);
         mq_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_embd_), "scratch");
         mq2_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_ff_exp_), "scratch");
+        // HYPER_QWEN4_MOE_FUSED: the pair's own Q8_1 image, a row an entry (36 bytes a 32-value block, not MMQ's 34)
+        mf_hq_ = dmalloc((size_t) rr * kernels::native_q8_1_bytes(n_ff_exp_), "scratch");
         if (mixed_tiles) mqu_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_embd_), "scratch");
         mqx_ = dmalloc(Mmq::q8_bytes(rows_, q_max), "scratch");
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");

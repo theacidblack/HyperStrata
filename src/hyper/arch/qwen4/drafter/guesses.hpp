@@ -60,33 +60,40 @@ struct Gate {
     }
 };
 
-// The MTP draft depth is a 1-2-3 gearbox on a clock, not a per-pass rule (owner decision 2026-12-09): the base is 1,
-// then 2, and 3 is a rare upside gear that is tried only while acceptance is high and the answer is not getting
-// slower.  Depth 4 and up is never proposed.  The clock is 2 seconds of generation: judging every pass makes the gear
-// chase the last guess, judging every turn hides a workload that changed inside an answer.
+// The MTP draft depth is a gearbox on a clock, not a per-pass rule (owner decision 2026-12-09, extended
+// 2026-12-10): the base is 1, then 2, and every gear above 2 is an upside gear tried only while acceptance is
+// high and the answer is not getting slower.  The ceiling is the verify window itself (DraftPolicy::kMaxT = 8
+// rows, window_budget.hpp kWindowMax): the gear climbs one step a 2-second period, so depth 8 is reached only
+// after sustained high acceptance at a rate that did not fall, and steps back down the moment either fails.
+// It never jumps: one gear a period in either direction, so a burst cannot walk the depth between tokens.
+// The clock is 2 seconds of generation: judging every pass makes the gear chase the last guess, judging every
+// turn hides a workload that changed inside an answer.
 namespace spec {
 
 inline constexpr double kGearPeriodS = 2.0;      ///< the decision clock: at most one gear change a period
 inline constexpr double kGearRise = 0.75;        ///< 1 -> 2: the kept share of the rows proposed that says it pays
-inline constexpr double kGearHigh = 0.85;        ///< 2 -> 3: the high share the rare upside gear must earn
+inline constexpr double kGearHigh = 0.85;        ///< 2 and up -> one more: the high share an upside gear must earn
 inline constexpr double kGearDrop = 0.55;        ///< under this kept share a gear goes down one step
 inline constexpr double kGearRateSlack = 0.98;   ///< "did not fall": within 2 percent of the window before it
-inline constexpr int kGearCeil = 3;              ///< depth 4 and up is never proposed
+inline constexpr int kGearCeil = 8;              ///< the verify window's row cap (DraftPolicy::kMaxT)
 
 /// One tick of the gearbox, pure so a host test drives it with a history and no engine.  `kept_share` is the last
 /// window's accepted rows over its proposed rows; `rate` is that window's own decode rate (kept tokens a second)
-/// and `prev_rate` the window before it (0: none yet, so no fall can be read).  A low kept share always steps down;
-/// the 2 -> 3 climb needs both the high share and a rate that did not fall, because a third row that writes slower
-/// than two has already lost whatever it guessed right.
+/// and `prev_rate` the window before it (0: none yet, so no fall can be read).  A low kept share always steps down
+/// one gear.  The climb from 1 needs the rise share; every climb above 2 (2 -> 3, 3 -> 4, ..., 7 -> 8) needs both
+/// the high share and a rate that did not fall, because a row that writes slower than the gear below it has already
+/// lost whatever it guessed right.  A rate fall blocks the climb out of 2 (it holds at the proven gear) and steps
+/// an upside gear (>= 3) down one the moment it is seen.
 inline int draft_gear_tick(int depth, int ceiling, double kept_share, double rate, double prev_rate) {
     const int ceil = std::clamp(ceiling, 1, kGearCeil);
     depth = std::clamp(depth, 1, ceil);
     const bool fell = prev_rate > 0.0 && rate < kGearRateSlack * prev_rate;
     int next;
-    if (depth > 1 && kept_share < kGearDrop) next = depth - 1;             // acceptance stopped paying
-    else if (depth == 3) next = fell ? 2 : 3;                              // the upside gear is dropped the moment
-    else if (depth == 2) next = (!fell && kept_share >= kGearHigh) ? 3 : 2;  // the rate falls under it
-    else next = kept_share >= kGearRise ? 2 : 1;
+    if (depth > 1 && kept_share < kGearDrop) next = depth - 1;              // acceptance stopped paying
+    else if (depth == 1) next = kept_share >= kGearRise ? 2 : 1;            // the rise out of the base gear
+    else if (depth == 2) next = (!fell && kept_share >= kGearHigh) ? 3 : 2; // climb blocked by a fall: hold at 2
+    else if (fell) next = depth - 1;                                        // upside gear: down the moment the rate falls
+    else next = kept_share >= kGearHigh ? depth + 1 : depth;                // climb one, earn the next next period
     return std::clamp(next, 1, ceil);   // the request's own ceiling binds every gear, including the rise out of 1
 }
 
@@ -161,6 +168,11 @@ public:
         }
         return ms;
     }
+
+    /// This round's guesses' probabilities, for the cost-aware window (N4, spec/cost_window.hpp): the
+    /// probability of the guess that was asked at place i, and how many were asked.
+    const float* probs() const { return p_; }
+    int prob_n() const { return np_; }
 
 private:
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }

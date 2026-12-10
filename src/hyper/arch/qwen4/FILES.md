@@ -413,7 +413,7 @@ carry the named paths.
 | `park_store.cpp` | 611 |
 | `park_store.hpp` | 132 |
 | `gather.cu` | 108 |
-| `gather.hpp` | 50 |
+| `gather.hpp` | 83 |
 
 ## cache/disk/ (10)
 

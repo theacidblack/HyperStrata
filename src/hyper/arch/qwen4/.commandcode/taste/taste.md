@@ -1,0 +1,10 @@
+- Prefers proven, low-risk easy wins to be implemented immediately as soon as they are spotted, rather than deferred until a full audit/plan is approved. Confidence: 0.85
+- Prefers the assistant to keep actively editing code rather than narrating intent and stopping; corrects it when it pauses ("U just stopped") without making progress, and explicitly says to just ship code and work non-stop, proactively continuing with the next improvement. Confidence: 0.98
+- Prefers surgical, high-quality changes — small, minimal, provable edits over broad sweeping rewrites. Confidence: 0.85
+- For prefill/inference optimization, insists each token stay cheap: must not pay huge per-token latency, especially at large context. Confidence: 0.85
+- Keep in mind concurrency can range from 1 to 8; don't assume a fixed/single concurrency level when making changes. Confidence: 0.85
+- Prioritizes hitting decode/prefill speed bars over god-file cleanup and other refactoring — defer cleanup, make the speed code changes now, and user will test later. Confidence: 0.8
+- When audit evidence and making changes conflict, keep audit over works ("keep audit > works") rather than proceeding with edits. Confidence: 0.65
+- When engine defaults are changed, also update the matching defaults embedded in the engine preset so the two stay in sync. Confidence: 0.75
+- Authorizes online research and consulting/reference implementations in Strata or PolyStrata when diagnosing and implementing proper fixes. Confidence: 0.7
+- Insists engine improvements and fixes be specifically tailored to Qwen4 — a Qwen4-only focus rather than generic/multi-architecture machinery or Qwen4 behavior bolted onto shared abstractions. Confidence: 0.7

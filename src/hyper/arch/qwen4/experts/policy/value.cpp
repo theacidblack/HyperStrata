@@ -9,6 +9,8 @@
 // The half-life follows the session: H -> 4 * median(reuse gap), one bounded step at a time.
 #include "experts/policy/value.hpp"
 
+#include <cstdlib>
+
 namespace hyper::core {
 
 void ExpertPolicy::resize(std::size_t experts, std::size_t per_layer) {
@@ -29,6 +31,21 @@ void ExpertPolicy::resize(std::size_t experts, std::size_t per_layer) {
     total_.assign(layers, 0.f);
     fast_total_.assign(layers, 0.f);
     slow_total_.assign(layers, 0.f);
+    // v3 state: one flag a byte, one count a layer, one quota a layer, one owner and stamp an expert.  Sized with
+    // the table so no v3 method allocates later.
+    resident_.assign(experts, 0);
+    residents_.assign(layers, 0u);
+    quota_.assign(layers, 0u);
+    seq_owner_.assign(experts, -1);
+    seq_at_.assign(experts, -1);
+    budget_ = 0;
+    active_ = 0;
+    // The environment is read here, once, where every other arm of this policy is sized: HYPER_QWEN4_POLICY_V3=0
+    // is the control arm and restores the old policy byte for byte.
+    policy_v3_ = kEnvPolicyV3Default;
+    if (const char* v = std::getenv("HYPER_QWEN4_POLICY_V3")) {
+        if (v[0] == '0' && v[1] == '\0') policy_v3_ = false;
+    }
     // The inner half-life cadence runs inside advance(), so the scratch vector target_half_life() sorts must
     // already own its capacity: one reserve here keeps the hot path allocation-free from the first step.
     gaps_.reserve(experts);
@@ -219,6 +236,63 @@ void ExpertPolicy::refresh() {
         fast_total_[l] += fast_[i];
         slow_total_[l] += slow_[i];
     }
+    if (!policy_v3_) return;
+    // The slot budget, split by routing mass.  Each layer's share is budget * mass / total mass, floored, and the
+    // slots the floors leave over go one each to the layers with the largest fractional part (ties to the lower
+    // layer index, so the split is the same on every run).  A table with no mass yet splits uniformly, which is
+    // the only sane cold-start reading of "proportional to what it receives".
+    if (quota_.size() != total_.size()) quota_.assign(total_.size(), 0u);
+    std::fill(quota_.begin(), quota_.end(), 0u);
+    if (budget_ > 0 && !total_.empty()) {
+        double sum = 0.0;
+        for (float v : total_) sum += (double) v;
+        const std::size_t n = total_.size();
+        if (!(sum > 0.0)) {
+            const std::size_t each = budget_ / n;
+            for (std::size_t l = 0; l < n; ++l) quota_[l] = (std::uint32_t) each;
+            for (std::size_t l = 0; l < n && budget_ % n > l; ++l) ++quota_[l];
+        } else {
+            std::size_t used = 0;
+            for (std::size_t l = 0; l < n; ++l) {
+                const double q = (double) budget_ * (double) total_[l] / sum;
+                const std::size_t f = (std::size_t) q;
+                quota_[l] = (std::uint32_t) f;
+                used += f;
+            }
+            // The slots the floors leave go one each to the largest remaining fractional part.  A layer that has
+            // already taken a leftover is still a candidate for the next one through its recorded award count,
+            // so this terminates and never reads a routing total it has written.
+            std::vector<std::uint32_t> given(n, 0u);
+            std::size_t left = budget_ > used ? budget_ - used : 0;
+            while (left > 0) {
+                std::size_t best = n;
+                double best_frac = -1.0;
+                for (std::size_t l = 0; l < n; ++l) {
+                    const double q = (double) budget_ * (double) total_[l] / sum;
+                    const double frac = q - (double) (std::size_t) q - (double) given[l];
+                    if (frac > best_frac) {
+                        best_frac = frac;
+                        best = l;
+                    }
+                }
+                if (best >= n) break;
+                ++quota_[best];
+                ++given[best];
+                --left;
+            }
+        }
+    }
+    // The active sequences: each distinct live owner.  O(experts), on the re-rank cadence, never per token.
+    std::int32_t seen[16];
+    std::size_t n_seen = 0;
+    for (std::size_t i = 0; i < size(); ++i) {
+        const std::int32_t s = seq_owner_[i];
+        if (s < 0 || clock_ - seq_at_[i] > kPolicyV3SeqIdle) continue;
+        bool known = false;
+        for (std::size_t k = 0; k < n_seen; ++k) known = known || seen[k] == s;
+        if (!known && n_seen < 16) seen[n_seen++] = s;
+    }
+    active_ = n_seen;
 }
 
 float ExpertPolicy::total() const {
@@ -237,7 +311,75 @@ float ExpertPolicy::value(std::size_t i) const {
     const float guess = std::max(predict_[i], predicted_[i]) * predict_gain();
     const float v = kPolicyFastWeight * hf + kPolicyMidWeight * hm + kPolicySlowWeight * hs +
                     kPolicyUsedWeight * lifetime_[i] + kPolicyPredictWeight * guess;
-    return std::clamp(v, 0.f, 1.f);
+    if (!policy_v3_) return std::clamp(v, 0.f, 1.f);
+    // V3 adds two bounded reasons on top, never instead of, the measured value: the last slot of a layer that is
+    // one expert from whole, and an expert a live sequence routed in its own last pass.  Both are constants, so
+    // the clamp is the only ceiling and an expert with enough measured value still outranks either bonus.
+    float add = 0.f;
+    if (!resident_.empty() && i < resident_.size() && resident_[i] == 0 && layer_ > 1) {
+        const std::size_t have = l < residents_.size() ? residents_[l] : 0;
+        // "One slot short": the layer is missing exactly its last expert and the layer is actually being routed.
+        // A layer with no mass is not completed on a bonus; that would buy a slot no token asks for.
+        if (have + 1 == layer_ && tm > 0.f) add += kPolicyV3CompletionBonus;
+    }
+    if (!seq_owner_.empty() && i < seq_owner_.size() && seq_owner_[i] >= 0 && active_ > 0 &&
+        clock_ - seq_at_[i] <= kPolicyV3SeqIdle)
+        add += kPolicyV3SeqBonus;
+    return std::clamp(v + add, 0.f, 1.f);
+}
+
+void ExpertPolicy::set_policy_v3(bool on) { policy_v3_ = on; }
+bool ExpertPolicy::policy_v3() const { return policy_v3_; }
+
+void ExpertPolicy::set_slot_budget(std::size_t slots) {
+    budget_ = slots;
+    if (quota_.size() != total_.size()) quota_.assign(total_.size(), 0u);
+    std::fill(quota_.begin(), quota_.end(), 0u);
+}
+std::size_t ExpertPolicy::slot_budget() const { return budget_; }
+
+bool ExpertPolicy::quota_known() const { return policy_v3_ && budget_ > 0 && quota_.size() == total_.size(); }
+
+std::size_t ExpertPolicy::layer_quota(std::size_t layer) const {
+    return layer < quota_.size() ? (std::size_t) quota_[layer] : 0u;
+}
+
+float ExpertPolicy::layer_mass(std::size_t layer) const {
+    return layer < total_.size() ? total_[layer] : 0.f;
+}
+
+void ExpertPolicy::set_resident(std::size_t i, bool on) {
+    if (i >= resident_.size()) return;
+    const std::uint8_t v = on ? 1u : 0u;
+    if (resident_[i] == v) return;
+    const std::size_t l = layer_index(i);
+    resident_[i] = v;
+    if (l >= residents_.size()) residents_.resize(l + 1, 0u);
+    if (on) {
+        ++residents_[l];
+    } else if (residents_[l] > 0) {
+        --residents_[l];
+    }
+}
+
+std::size_t ExpertPolicy::layer_residents(std::size_t layer) const {
+    return layer < residents_.size() ? (std::size_t) residents_[layer] : 0u;
+}
+
+std::size_t ExpertPolicy::layer_slots() const { return layer_; }
+
+void ExpertPolicy::note_sequence_expert(int seq, std::size_t i) {
+    if (seq < 0 || i >= seq_owner_.size()) return;
+    seq_owner_[i] = (std::int32_t) seq;
+    seq_at_[i] = clock_;
+}
+
+std::size_t ExpertPolicy::active_sequences() const { return policy_v3_ ? active_ : 0u; }
+
+std::size_t ExpertPolicy::sequence_share(int seq) const {
+    if (!policy_v3_ || budget_ == 0 || active_ == 0) return 0;
+    (void) seq;   // the share is equal across the active sequences; the id only names whose it is
+    return budget_ / (2u * active_);
 }
 
 float ExpertPolicy::miss_penalty() const { return penalty_; }
@@ -253,6 +395,17 @@ void ExpertPolicy::note_cost(float cpu_ms, float copy_ms) {
     cost_samples_ += 1.f;
     cpu_ms_ += kPolicyCostAlpha * (cpu_ms - cpu_ms_);
     copy_ms_ += kPolicyCostAlpha * (copy_ms - copy_ms_);
+}
+
+bool ExpertPolicy::fetch_armed() const {
+    static const bool on = [] {
+        // ON by default (2026-12-10 speed pass, Strata ADAPT_FETCH): a CPU-served expert may be
+        // admitted to VRAM on the ordinary rules instead of refused by serve_on_cpu. The refusal
+        // in admit.cpp/evict.cpp is the =0 control, byte for byte.
+        const char* v = std::getenv("HYPER_QWEN4_EXPERT_FETCH");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
 }
 
 bool ExpertPolicy::serve_on_cpu(std::size_t i, int upload_queue) const {

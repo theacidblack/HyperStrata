@@ -6,12 +6,15 @@
 #include "qwen4_ple.hpp"
 #include "qwen4_ple_impl.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "runtime/subsystem_log.hpp"
 
@@ -124,12 +127,48 @@ bool PleTable::gather(const uint32_t* rows, int n, float* out) {
     const size_t stride = (size_t) impl_->stride();
     impl_->raw_decode.resize((size_t) n * stride);
     if (!gather_raw(rows, n, impl_->raw_decode.data())) return false;
-    for (int i = 0; i < n; ++i)
-        if (!ple_dequant_row(impl_->meta.type, impl_->raw_decode.data() + (size_t) i * stride, impl_->meta.head_dim,
-                             out + (size_t) i * (size_t) impl_->meta.head_dim)) {
+    // The dequantise is one row at a time and independent per row, so a prompt chunk's thousands of
+    // rows split across cores byte for byte; a decode token's handful stays on this thread, where
+    // spawning threads would cost more than the decode saves.  Same rows, same arithmetic, same
+    // failure: any row that cannot decode fails the gather exactly as the serial loop did.
+    const int hd = impl_->meta.head_dim;
+    const auto decode_range = [&](int lo, int hi) {
+        for (int i = lo; i < hi; ++i)
+            if (!ple_dequant_row(impl_->meta.type, impl_->raw_decode.data() + (size_t) i * stride, hd,
+                                 out + (size_t) i * (size_t) hd))
+                return false;
+        return true;
+    };
+    unsigned workers = 1;
+    if (n >= 1024) {
+        workers = std::thread::hardware_concurrency();
+        if (workers == 0) workers = 1;
+        if (workers > 8) workers = 8;
+        while (workers > 1 && n / (int) workers < 256) --workers;
+    }
+    if (workers <= 1) {
+        if (!decode_range(0, n)) {
             impl_->last_error = "qwen4 ple: the row format could not be decoded";
             return false;
         }
+        return true;
+    }
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> pool;
+    const int span = (n + (int) workers - 1) / (int) workers;
+    for (unsigned w = 1; w < workers; ++w) {
+        const int lo = (int) w * span, hi = lo + span < n ? lo + span : n;
+        if (lo >= n) break;
+        pool.emplace_back([&, lo, hi] {
+            if (!decode_range(lo, hi)) failed.store(true, std::memory_order_relaxed);
+        });
+    }
+    if (!decode_range(0, span < n ? span : n)) failed.store(true, std::memory_order_relaxed);
+    for (auto& t : pool) t.join();
+    if (failed.load(std::memory_order_relaxed)) {
+        impl_->last_error = "qwen4 ple: the row format could not be decoded";
+        return false;
+    }
     return true;
 }
 

@@ -74,6 +74,33 @@ inline bool floor_applies(bool floor_on, bool phase_room_on, bool phase) {
     return floor_on && !(phase_room_on && phase);
 }
 
+// The staging-slice fund, pure so a host test pins it without a card.  A grouped read overlaps the
+// next layer's expert copy with the layer under way only when it holds a second staging slice; funded
+// from free VRAM alone that slice almost never exists (the cache takes the card to the reserve at
+// load), so every layer staged serially between computes.  The fund keeps the arena lend's own law -
+// a quarter of the cache and 768 MiB held back, at most 60% lent - applied to this runner's own cache,
+// so the share scales with concurrency and context automatically: one runner at 131k lends a slice,
+// eight runners or a 1M context hold too little cache to lend and keep today's serial staging instead
+// of failing to start.  `lend` is what free VRAM above `keep` does not cover; the caller shrinks the
+// cache by it and the read's restore grows the cache back.
+struct SliceFund {
+    int slices = 0;
+    size_t lend = 0;
+};
+inline SliceFund slice_fund(size_t free_b, size_t keep, size_t slice_bytes, int want, size_t cache_mapped) {
+    SliceFund r;
+    if (want <= 0 || slice_bytes == 0) return r;
+    const size_t free_above = free_b > keep ? free_b - keep : 0;
+    const size_t floor_b = cache_mapped / 4 > (size_t(768) << 20) ? cache_mapped / 4 : (size_t(768) << 20);
+    const size_t lend_cap = cache_mapped > floor_b ? std::min(cache_mapped - floor_b, cache_mapped / 5 * 3) : 0;
+    const size_t afford = (free_above + lend_cap) / slice_bytes;
+    const size_t n = afford < (size_t) want ? afford : (size_t) want;
+    r.slices = (int) n;
+    const size_t need = n * slice_bytes;
+    r.lend = need > free_above ? need - free_above : 0;
+    return r;
+}
+
 // The floor re-applied at the read's end: bytes the cache must take back before decode resumes, 0
 // when it already sits at or above the floor.  The average slot is taken from the cache as it
 // stands, as cache_shrink_bytes() takes it.

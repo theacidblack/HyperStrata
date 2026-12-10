@@ -8,6 +8,7 @@
 #include "runtime/router_ahead.hpp"
 #include "runtime/net_load/policy.hpp"
 #include "runtime/engine/keepwarm.hpp"
+#include "runtime/engine/experts/prefill_cpu_share.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
@@ -17,6 +18,7 @@
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq/mmq.hpp"
 #include "qwen4.hpp"
+#include "drafter/qwen4_mtp.hpp"
 #include "model/qwen4_profile.hpp"
 #include "runtime/runtime.hpp"
 #include "kernels/misc/kernels.hpp"
@@ -148,7 +150,9 @@ int usable_cpus(bool* quota_set = nullptr) {
 // starts two workers on the siblings of cores already carrying one, and a layer waits for its slowest task while
 // the other cores sit idle.  A container with a real CPU quota has no mask narrowing to read cores from, so it
 // keeps the quota's count: that is a server with no desktop to leave CPU to, and a recorded model's CPU experts
-// there take 15 ms a token with 18 threads where 12.8 with 24.  An explicit --threads wins unchanged.
+// there take 15 ms a token with 18 threads where 12.8 with 24.  The owner pins the engine himself, so every core
+// the mask holds is the pool's budget: the count is the mask's physical cores, and the engine reserves none of
+// them for the CUDA driver's threads or the serve host thread (cpu_pool::workers_for is the one rule).
 int default_threads() {
     bool quota = false;
     const int n = usable_cpus(&quota);
@@ -164,7 +168,7 @@ int default_threads() {
     }
     std::vector<std::vector<int>> groups;
     if (!hyper::hostcli::core_groups_of(available, core_of, groups) || groups.empty()) return std::max(1, n);
-    return std::max(1, (int) groups.size());
+    return cpu_pool::workers_for((int) groups.size(), (int) groups.size());
 }
 
 // On a machine with several NUMA nodes the file cache's pages are on the node whose CPU read them first, and the
@@ -629,6 +633,25 @@ void Engine::load(const Options& o) {
         meta_in(*gg_, "context_length") ? (int64_t) meta_in(*gg_, "context_length")->u : 0);
     if (!rope_scale.empty()) throw std::runtime_error(opt_.model + ": " + rope_scale);
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
+    // DFlash2 slice 2b: beside dg_, and only on the exact-1 arm.  The path is --dflash2-model
+    // (opt_.dflash2_model, mirroring --draft-model), falling back to the environment seam
+    // (HYPER_QWEN4_DFLASH2_MODEL); the flag wins, and the env is read only when armed and no flag is set.
+    // Arm off, or neither set, opens nothing and df2_ stays reset.  GGUF only: a .pack/safetensors
+    // name is refused by name before Shards can probe it as GGUF.  No weight upload in slice 2.
+    df2_.reset();
+    if (qwen4::dflash2_enabled()) {
+        std::string sidecar = opt_.dflash2_model;
+        if (sidecar.empty()) {
+            if (const char* df2_path = std::getenv("HYPER_QWEN4_DFLASH2_MODEL"); df2_path != nullptr && df2_path[0] != '\0')
+                sidecar = df2_path;
+        }
+        if (!sidecar.empty()) {
+            if (!dflash2_gguf_sidecar_name(sidecar))
+                throw std::runtime_error(sidecar + " is not a GGUF DFlash2 sidecar: slice 2 reads GGUF only (.gguf); "
+                                         "DF2P .pack and safetensors inputs are refused by name (conversion slice owed)");
+            df2_ = std::make_unique<Shards>(sidecar);
+        }
+    }
     // q4_0 is the format this fork tests and ships, and no --kv means it for Qwen4.
     if (!opt_.kv_given && opt_.kv_format == KvFmt::kQ4_0)
         std::fprintf(stderr, "hyper: --kv not given, using q4_0, the tested cache format\n");
@@ -671,10 +694,13 @@ void Engine::load(const Options& o) {
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
     freeze_experts_ = freeze_experts_asked_ = std::getenv("HYPER_FREEZE_EXPERTS") != nullptr;
-    // HYPER_QWEN4_DRAFT_SYNC=1 arms the draft guard (runtime/draft_sync.hpp): a guess skips the drain before
-    // draft_step() when that guess's cover() mapped or shrank nothing.  Unset or any other value is the path that
-    // shipped: one drain a guess, before the step, whatever cover() did.
-    if (const char* v = std::getenv("HYPER_QWEN4_DRAFT_SYNC")) draft_sync_guard_ = v[0] == '1' && v[1] == '\0';
+    // The draft guard (runtime/draft_sync.hpp) is ON by default (2026-12-10 audit): a guess's launches are
+    // on the same stream, which already orders the previous guess's KV write before this one's read, so
+    // the pre-step drain orders only cover()'s host-side cache moves — and draft_pre_drain_skippable()
+    // still drains whenever cover() moved memory or a read is in flight.  HYPER_QWEN4_DRAFT_SYNC=0 is
+    // the old one-drain-a-guess control arm.
+    draft_sync_guard_ = true;
+    if (const char* v = std::getenv("HYPER_QWEN4_DRAFT_SYNC")) draft_sync_guard_ = !(v[0] == '0' && v[1] == '\0');
     if (freeze_experts_)
         std::fprintf(stderr, "hyper: the experts' split is frozen for the engine's whole run "
                              "(HYPER_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
@@ -689,6 +715,16 @@ void Engine::load(const Options& o) {
     }
     ev_ = ev_row_[0];
     blas_ = blas_create(st_);
+    // TRIM_STACK (94c421f4cb): explicit 4 MiB workspace + :16:8 config instead of cuBLAS's default pool,
+    // which is VRAM the expert cache could hold slots in.  HYPER_QWEN4_TRIM_STACK=0 rolls back byte for byte.
+    {
+        const char* v = std::getenv("HYPER_QWEN4_TRIM_STACK");
+        trim_stack_ = !(v && v[0] == '0');
+        if (trim_stack_) {
+            blas_ws_ = blas_workspace_alloc(size_t(4) << 20);
+            blas_set_workspace(blas_, blas_ws_, size_t(4) << 20);
+        }
+    }
     std::fprintf(stderr, "hyper: load: CUDA and cuBLAS ready in %.1f s\n", since());
     // The card maps VRAM onto reserved addresses a piece at a time: the attention caches grow with the sequence,
     // and the expert cache has what a short one leaves (cover()).  With --kv-whole the attention caches are one
@@ -858,6 +894,11 @@ void Engine::load(const Options& o) {
                 if (avail > 0) {
                     const size_t margin = size_t(2) << 30;   // room for everything that is not the KV
                     const size_t free_ram = avail > margin ? avail - margin : 0;
+                    // The ladder reads this same figure.  Measuring again after alloc() would count the
+                    // tier's freshly pinned arenas and the load's expert warm (reclaimable file pages that
+                    // are active in the working set) as unavailable, and refuse a run this guard accepted.
+                    kv_host_free_ram_ = free_ram;
+                    kv_host_free_ram_measured_ = true;
                     const unsigned long long fit =
                         free_ram / ((unsigned long long) per_token * (unsigned long long) seqs);
                     if (wanted > (unsigned long long) free_ram)
@@ -964,6 +1005,69 @@ void Engine::load(const Options& o) {
             }
         }
     }
+    // Bundled expert profile, on by default (2026-12-10 speed pass): only
+    // HYPER_QWEN4_AUTO_EXPERT_PROFILE=0 keeps the cold start, and no explicit --expert-profile asked
+    // for one.  The shape gate
+    // is the file's own name (40 or 41 layers here, 256 experts): a finetune outside it, a missing
+    // file, or an unreadable one is a silent cold start, never a refusal.  The bundled path stays a
+    // local: assigning opt_.profile would make save_profile() overwrite the bundle (format 2) on
+    // unload and would derive heat_path_ from it (above), planting a .heat beside the bundle.
+    if (opt_.profile.empty()) {
+        const char* auto_arm = std::getenv("HYPER_QWEN4_AUTO_EXPERT_PROFILE");
+        const bool auto_on = !(auto_arm != nullptr && auto_arm[0] == '0' && auto_arm[1] == '\0');
+        const bool shape_ok =
+            ((int) layers_.size() == 40 || (int) layers_.size() == 41) && n_expert_ == 256;
+        if (auto_on && shape_ok) {
+            std::string exe_dir;
+#if defined(_WIN32)
+            wchar_t exe_buf[MAX_PATH];
+            const DWORD exe_n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+            if (exe_n > 0 && exe_n < MAX_PATH) {
+                exe_dir = std::filesystem::path(std::wstring(exe_buf, exe_n)).parent_path().string();
+            }
+#elif defined(__linux__)
+            char exe_buf[4096];
+            const ssize_t exe_n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+            if (exe_n > 0) {
+                exe_buf[exe_n] = '\0';
+                exe_dir = std::filesystem::path(exe_buf).parent_path().string();
+            }
+#endif
+            const char* bundled_name = "qwen4exp-40x256.prof";
+            std::string bundled_profile;
+            const auto readable = [](const std::string& p) {
+                FILE* f = std::fopen(p.c_str(), "r");
+                if (!f) return false;
+                std::fclose(f);
+                return true;
+            };
+            if (!exe_dir.empty()) {
+                const std::string cand =
+                    (std::filesystem::path(exe_dir) / "profiles" / bundled_name).string();
+                if (readable(cand)) bundled_profile = cand;
+            }
+            if (bundled_profile.empty()) {
+                std::error_code cwd_ec;
+                const std::filesystem::path cwd = std::filesystem::current_path(cwd_ec);
+                if (!cwd_ec) {
+                    const std::string cand = (cwd / "profiles" / bundled_name).string();
+                    if (readable(cand)) bundled_profile = cand;
+                }
+            }
+            if (!bundled_profile.empty()) {
+                read_profile(bundled_profile, (int) layers_.size(), n_expert_, prior_);
+                const bool any = std::any_of(prior_.begin(), prior_.end(), [](int64_t v) { return v > 0; });
+                profile_state_ = any ? 1 : 3;
+                if (!any) {
+                    prior_.clear();
+                    recent_.clear();
+                } else {
+                    std::fprintf(stderr, "hyper: load: auto-loaded built-in expert profile %s\n",
+                                 bundled_profile.c_str());
+                }
+            }
+        }
+    }
     // The heat map, read before the cache is filled so its hot rows seed the policy the fill orders by (init_policy(),
     // reached from fill_expert_cache() below).  A file for another model is one line and nothing else; a missing one
     // is silent, because the first unload writes it.  The identity is the profile's, so the two files cannot drift.
@@ -1007,7 +1111,8 @@ void Engine::load(const Options& o) {
     // A card that cannot map host memory, or a failed allocation, leaves the flag off and copy2 + ev_ runs as it
     // always did.  The flag is read once; no later path reads the environment again.
     doorbell_.armed = doorbell::parse_armed(std::getenv("HYPER_QWEN4_DOORBELL"));
-    if (doorbell_.armed && !doorbell::create(doorbell_block_, doorbell::kMaxRows, n_expert_, n_embd_))
+    if (doorbell_.armed &&
+        !doorbell::create(doorbell_block_, doorbell::kMaxRows, n_expert_, n_embd_, n_used_))
         doorbell_.armed = false;
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -1050,7 +1155,22 @@ void Engine::load(const Options& o) {
             }
         }
     }
-    const int threads = opt_.threads > 0 ? opt_.threads : default_threads();
+    // HYPER_QWEN4_PREFILL_CPU_SHARE: a ceiling on the one CPU pool this engine has, not Strata's width rule.
+    // Strata's PREFILL_CPU_SHARE_NT is a per-expert token width (prefill_share_width.hpp), and its sm_89
+    // pair's -26% 3K follow-up TTFT belongs to that rule, not to a thread count.  This engine builds one CPU
+    // pool, shared by prompts and answers, so the arm is a ceiling on that pool and never a second one: the
+    // clamp holds it at the machine's processors and at the pool's own size, and "=0" is the control arm
+    // (today's auto count).  An explicit --threads is taken as it is.  The rule itself is
+    // runtime/engine/experts/prefill_cpu_share.hpp.
+    const char* share_env = std::getenv(prefill_cpu_share::kEnv);
+    const int auto_threads = opt_.threads > 0 ? opt_.threads : default_threads();
+    const int threads =
+        opt_.threads > 0 ? auto_threads
+                         : prefill_cpu_share::workers(prefill_cpu_share::parse(share_env), auto_threads,
+                                                     (int) std::thread::hardware_concurrency());
+    if (share_env != nullptr && share_env[0] != '\0')
+        std::fprintf(stderr, "hyper: HYPER_QWEN4_PREFILL_CPU_SHARE=%s: the CPU pool runs %d workers (auto %d)\n",
+                     share_env, threads, auto_threads);
     mind_memory();
     // The card's expert set is final now (mind_memory() grows the cache): warm the RAM side, the experts it does not
     // hold, and only those.  The thread is joined below, before READY.
@@ -1119,6 +1239,9 @@ void Engine::load(const Options& o) {
         pool_ref_.assign(slots, 0);
         pool_prot_.assign(slots, 0);
         pool_pin_.assign(slots, 0);
+        // HYPER_QWEN4_LAYER_BANDS=1: partition each size class over the layers that use it.  The counts come from
+        // the slots just sized and the expert-carrying layers the loader found; nothing is hardcoded.
+        band_setup();
         prompt_use_.assign(layers_.size() * (size_t) n_expert_, 0.f);
         pool_pending_.reset(new std::atomic<int>[slots]);
         pool_failed_.reset(new std::atomic<uint8_t>[slots]);
@@ -1221,11 +1344,12 @@ void Engine::load(const Options& o) {
         pre_thread_ = std::thread([this] { prefetch_loop(); });
         pre_ready_ = true;
     }
-    // HYPER_BRAIN=1: the conductor, built only where its actions can land - a pool with slots, and the lookahead
-    // buffers that carry the prediction.  Off, or without either, brain_on_ stays false and every branch in this
-    // file is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once per routed
-    // layer, the conductor advances its clock and decays heat once per token group (layers_per_token), and it runs
-    // adapt() once every brain_every_ written tokens.
+    // HYPER_BRAIN: the conductor, built only where its actions can land - a pool with slots, and the lookahead
+    // buffers that carry the prediction.  Off by default (remediation 2026-12-10: measured on, decode fell
+    // 38.8 -> 26.2 t/s); HYPER_BRAIN=1 arms it.  Without either of those resources brain_on_ stays false and every
+    // branch in this file is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once
+    // per routed layer, the conductor advances its clock and decays heat once per token group
+    // (layers_per_token), and it runs adapt() once every brain_every_ written tokens.
     {
         const char* v = std::getenv("HYPER_BRAIN");
         const bool arm = v && v[0] == '1' && v[1] == '\0';
@@ -1238,6 +1362,13 @@ void Engine::load(const Options& o) {
             const int every = e ? std::atoi(e) : 0;
             brain_every_ = every > 0 ? every : 256;
             conductor_->set_layer_cadence(n_moe_ > 0 ? n_moe_ : 1, brain_every_);
+            // HYPER_QWEN4_BRAIN_READERS=1 prices budget() at the pool's real reader count.  The count is the
+            // pool_threads_ vector this load started a few hundred lines above (the loop that emplaces 8), never
+            // a second constant.  Unset/anything else leaves the conductor at its one-reader default, so
+            // budget() is today's arithmetic byte for byte; only the arm can move it.
+            const char* rd = std::getenv("HYPER_QWEN4_BRAIN_READERS");
+            if (rd && rd[0] == '1' && rd[1] == '\0')
+                conductor_->set_reader_threads((int) pool_threads_.size());
             brain_on_ = true;
         }
     }
@@ -1372,12 +1503,20 @@ void Engine::load(const Options& o) {
             bool host_measured = false;
             unsigned long long host_free = 0;
             if (host_per_runner > 0) {
-                const size_t avail = available_physical_memory();
-                if (avail > 0) {
+                if (kv_host_free_ram_measured_) {
+                    // The guard's own figure, taken before the pin and before the warm.  A second measurement
+                    // here is wrong: the load just pulled ~17 GiB of expert pages into the working set, and
+                    // the OS reports those reclaimable pages as unavailable until it trims them, so the
+                    // ladder refused 3 x 131,072 as "fits 2" while the guard had accepted the same pin.
+                    host_free = (unsigned long long) kv_host_free_ram_;
+                    host_measured = true;
+                } else if (const size_t avail = available_physical_memory(); avail > 0) {
                     const size_t margin = size_t(2) << 30;
                     const unsigned long long reinstated = (unsigned long long) avail + host_pinned;
                     host_free = reinstated > margin ? reinstated - margin : 0;
                     host_measured = true;
+                }
+                if (host_measured) {
                     fit_host = 0;
                     for (int n = 1; n <= 8; ++n) {
                         if ((unsigned long long) n * host_per_runner <= host_free)
@@ -1408,7 +1547,15 @@ void Engine::load(const Options& o) {
                 std::fprintf(stderr,
                              "hyper: concurrency ladder: PLE history/ring PENDING (per-sequence card buffers, "
                              "excluded from the per-runner sum)\n");
-            if (requested > fit) {
+            if (requested > fit && fit >= 1) {
+                // Auto mode (owner order 2026-12-10): the ladder prints the fit and the run proceeds on the
+                // machine's own memory - a shortfall is the user's estimate to read, never a refusal
+                // (AGENTS.md section 8). Only fit==0 below refuses: not one runner fits anywhere.
+                std::fprintf(stderr,
+                             "hyper: concurrency ladder: auto: requested %d runners, %d fit at context %d "
+                             "(%s first over); running as asked, the host/NVMe tiers spill the rest\n",
+                             requested, fit, opt_.max_context, term);
+            } else if (requested > fit) {
                 // One fit, two wordings: the owner must never see the line and the refusal disagree.
                 std::string msg = "the concurrency ladder: this run asked for " + std::to_string(requested) +
                                   " runners, but ";

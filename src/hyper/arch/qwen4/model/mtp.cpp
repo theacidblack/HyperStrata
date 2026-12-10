@@ -114,7 +114,14 @@ void Qwen4::draft_step(int32_t token, int i) {
     }
     mtp_input(&token, pos, 1, h4, false);
     block_attend(pos, 1);
-    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1, xq_);
+    // S9 in block 40: block_attend's fused write-back (when it ran) already computed this read's grouped
+    // norm and its Q8_1 image, named through hc_tail_il_ == n_layer_ (never a trunk layer: the trunk loop
+    // stops below n_layer_).  A refusal left the flag cleared, so this read runs today's norm unchanged.
+    const bool ffn_normed = hc_tail_il_ == n_layer_ && hc_tail_rows_ == 1;
+    hc_tail_il_ = -1;
+    hc_tail_rows_ = 0;
+    hc_mix(mtp_x_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_up, hc_b_ffn_, xn_, 1, xq_,
+           ffn_normed ? hc_xh_ : nullptr);
     if (!batched(L, 1)) moe_router(L, 1);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
@@ -129,9 +136,18 @@ void Qwen4::draft_step(int32_t token, int i) {
     const bool expert_added = moe(L, n_layer_, 1);
     spec_hold_ = policy_hold.was;
     if (expert_added) moe_add(1);
-    qwen4::hc_combine(mtp_x_, fo_, hc_b_ffn_, hc, e, 1, st_);
+    // S9 (HYPER_QWEN4_HC_MERGE_INJECT): the fused write-back first when this read's raw gate rows are live
+    // in hc_u_ - it forms b from them and runs the head mixer's grouped norm in the same launch, which the
+    // mixer below then reads instead of recomputing.  Every refusal (arm off, shape, a fused read that
+    // claimed no raw rows) runs today's hc_combine on the stored b, and the mixer its own norm.
+    bool head_normed = false;
+    if (hc_raw_ok_ && hc_raw_rows_ == 1)
+        head_normed = qwen4::hc_merge_inject_norm(mtp_x_, fo_, hc_u_, hc_raw_stride_, shape_.hc_lr,
+                                                  fp(B.nextn_hc_norm), hc_xh_, xq_, hc, e, 1, rms_eps_, st_);
+    if (!head_normed) qwen4::hc_combine(mtp_x_, fo_, hc_b_ffn_, hc, e, 1, st_);
     // The block's own head mixer (nextn.hc_head_*), no inject: the analogue of the trunk's final mixer.
-    hc_mix(mtp_x_, B.nextn_hc_norm, B.nextn_hc_down, B.nextn_hc_up, nullptr, xn_, 1);
+    hc_mix(mtp_x_, B.nextn_hc_norm, B.nextn_hc_down, B.nextn_hc_up, nullptr, xn_, 1, nullptr,
+           head_normed ? hc_xh_ : nullptr);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     // The draft head over a candidate row set.  output.weight is 540 MB read in full a token, and every guess pays
@@ -217,7 +233,18 @@ void Qwen4::block_attend(int64_t pos, int n) {
         mtp_dense_ = true;
         attn(B, pos, n);
         mtp_dense_ = false;
-        qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
+        // S9 (HYPER_QWEN4_HC_MERGE_INJECT): the fused write-back first when this read's raw gate rows are
+        // live in hc_u_, running the FFN read's grouped norm in the same launch; hc_tail_il_ == n_layer_
+        // names it for draft_step(), the one caller that reads it (a batched caller ignores the flag and
+        // recomputes its norm, so a stale flag is overwritten here or cleared at the trunk's first layer).
+        // Every refusal runs today's hc_combine on the stored b.
+        bool normed = false;
+        if (hc_raw_ok_ && hc_raw_rows_ == n)
+            normed = qwen4::hc_merge_inject_norm(mtp_x_, ao_, hc_u_, hc_raw_stride_, shape_.hc_lr,
+                                                 fp(B.hc_ffn_norm), hc_xh_, xq_, hc, e, n, rms_eps_, st_);
+        if (!normed) qwen4::hc_combine(mtp_x_, ao_, hc_b_attn_, hc, e, n, st_);
+        hc_tail_il_ = normed ? n_layer_ : -1;
+        hc_tail_rows_ = normed ? n : 0;
         return;
     }
     const size_t hce = (size_t) hc * (size_t) e;
@@ -232,8 +259,17 @@ void Qwen4::block_attend(int64_t pos, int n) {
         attn(B, rows_of_[r].pos, 1);
         mtp_dense_ = false;
         // Fold the row's branch output back into its own mtp_x_ row before the next row binds its sequence.
-        qwen4::hc_combine(row, ao_, hc_b_attn_, hc, e, 1, st_);
+        // S9: the fused form first on this row's raw gate rows; its norm lands in hc_xh_'s first row and the
+        // next row's read overwrites it, and no caller reads it (the batched hook recomputes its norm), so
+        // the cross-sequence path claims no precomputed norm.  Every refusal runs today's hc_combine.
+        bool normed = false;
+        if (hc_raw_ok_ && hc_raw_rows_ == 1)
+            normed = qwen4::hc_merge_inject_norm(row, ao_, hc_u_, hc_raw_stride_, shape_.hc_lr,
+                                                 fp(B.hc_ffn_norm), hc_xh_, xq_, hc, e, 1, rms_eps_, st_);
+        if (!normed) qwen4::hc_combine(row, ao_, hc_b_attn_, hc, e, 1, st_);
     }
+    hc_tail_il_ = -1;
+    hc_tail_rows_ = 0;
     // Leave the sequence the call found bound, so the caller's remaining rows (embedding, MoE, head) still
     // run against the buffers it staged them in.
     hold(home);

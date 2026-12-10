@@ -235,10 +235,12 @@ int parse_args(int argc, char** argv, Args& out) {
                 return 2;
             }
         } else if (a == "--mtp-max-depth") {
-            // The adaptive gear's ceiling.  1-3 only: depth 4 and up is never proposed (owner order 2026-12-09).
+            // The adaptive gear's ceiling, 1..8: the verify window is at most 8 rows (kWindowMax), and the gear
+            // climbs one step a 2-second period only while acceptance stays high at a steady rate, so a ceiling
+            // of 8 is earned, never jumped to.  The compiled default stays 3.
             o.mtp_max_depth = std::atoi(val());
-            if (o.mtp_max_depth < 1 || o.mtp_max_depth > 3) {
-                std::fprintf(stderr, "hyper: --mtp-max-depth is 1 to 3\n");
+            if (o.mtp_max_depth < 1 || o.mtp_max_depth > 8) {
+                std::fprintf(stderr, "hyper: --mtp-max-depth is 1 to 8\n");
                 return 2;
             }
         } else if (a == "--ngram-guesses") {
@@ -265,6 +267,7 @@ int parse_args(int argc, char** argv, Args& out) {
             draft_head_on = false;
         }
         else if (a == "--draft-model") o.draft_model = val();
+        else if (a == "--dflash2-model") o.dflash2_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--expert-policy") {
             const std::string v = val();
@@ -316,7 +319,7 @@ int parse_args(int argc, char** argv, Args& out) {
         // --concurrency N is the worker count the owner asks for; o.batch is the number of extra
         // sequences, so N workers is --batch (N-1).  --batch/--slots keep their old meaning for
         // presets written before the name existed.
-        else if (a == "--concurrency") {
+        else if (a == "--concurrency" || a == "--parallel") {
             const int workers = std::atoi(val());
             o.batch = workers > 0 ? workers - 1 : 0;
         }
@@ -339,6 +342,11 @@ int parse_args(int argc, char** argv, Args& out) {
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
+        // The conversation disk tier (HYPER_QWEN4_CONV_DISK, off by default): the directory and the
+        // byte budget the RAM-admission point reads.  Both are held in conv_disk_setting() beside the
+        // arm's compiled default; no directory or no budget is no disk write, today's path.
+        else if (a == "--conversation-cache-disk-dir") conv_disk_setting().dir = val();
+        else if (a == "--conversation-cache-disk-mib") conv_disk_setting().mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());

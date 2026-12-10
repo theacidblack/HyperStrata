@@ -3,6 +3,7 @@
 #include "runtime/cli/defaults.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
+#include "runtime/prompt_event_sync.hpp"
 #include "runtime/net_load/report.hpp"
 #include "runtime/halves_policy.hpp"
 #include "runtime/read_policy.hpp"
@@ -82,6 +83,18 @@ static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the sh
 namespace {
 
 size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
+
+// HYPER_QWEN4_PROMPT_EVENT_SYNC: one event for the waits this path takes instead of draining a whole
+// stream.  Created on first use, exactly as ev_hr_ is (decode.cpp, draft_input), never a call; the engine's
+// own destroy list drops it with the other events (engine.cpp).
+cudaEvent_t prompt_event(void** slot, const char* what) {
+    if (*slot == nullptr) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), what);
+        *slot = ev;
+    }
+    return (cudaEvent_t) *slot;
+}
 
 // The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
 // and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
@@ -177,6 +190,8 @@ void Engine::begin_prefill_phase(int n) {
     const int64_t free = (int64_t) (free_b >> 20);
     if (free >= opt_.phase_prefill_mib) return;
     try {
+        // Stays a host drain (HYPER_QWEN4_PROMPT_EVENT_SYNC leaves it): shrink_cache() below hands VRAM back
+        // to the driver, so the host itself must know nothing it queued still reads it.  No event proves that.
         ck(cudaStreamSynchronize(cs(st_)), "the prefill's shrink");
         const size_t want = size_t(opt_.phase_prefill_mib - free) << 20;
         const int had = cached_;
@@ -413,6 +428,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     begin_prefill_phase(n);   // --phase-swap: the cache gives the card back for a long prompt
     read_axes(pos_, n);   // a picture's rows: their rotary positions, once for the whole read
     read_ids(tokens, n);  // a streamed table's pages: queued once, for the span the batches will walk
+    // HYPER_QWEN4_PLE_EARLY_ISSUE=1: the call's own rows start their read here, at the top of the prompt's
+    // forward, before the embed and layer 0; the calls the read makes then find them in flight (a span past
+    // the block's scratch declines, and read_ids() above has already queued it on the pool).  This is the
+    // whole span, so `cover` is true and those calls do not hand the pool a second batch.  Unset, this is a
+    // false and the issue stays at layer 0's head, byte for byte.
+    (void) ple_early_issue(tokens, n, true);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;
@@ -497,21 +518,28 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         const size_t keep = size_t(std::max(reserve_mib_, 0)) << 20;
         const int want = stage_layers() - 1;
-        const auto take = [&](size_t freeb) {
-            while ((int) stage_more_.size() < want &&
-                   freeb > keep + slice * ((size_t) stage_more_.size() + 1)) {
-                void* p = nullptr;
-                if (cudaMalloc(&p, slice) != cudaSuccess) {
-                    cudaGetLastError();
-                    return;
-                }
-                stage_more_.push_back((uint8_t*) p);
+        // The extra slices are funded the way the group arena below is: free VRAM above the reserve
+        // first, then a lend from this runner's own expert cache under the same floor and 60% cap
+        // (qwen4::slice_fund).  Funded from free VRAM alone they almost never existed - the cache takes
+        // the card to the reserve at load - so the lookahead below never ran and each layer's copy
+        // staged serially between computes.  The lend scales with the cache this runner actually got:
+        // at high concurrency or a context that leaves no cache there is nothing to lend and the read
+        // keeps one slice and sequential staging, rather than a slice it cannot pay for.  The lend is
+        // given back by stage_restore() with the arena's.
+        const qwen4::SliceFund fund = qwen4::slice_fund(free_b, keep, slice, want, arena_.mapped);
+        if (fund.lend > 0 && arena_.mapped > 0) {
+            const size_t had = arena_.mapped;
+            shrink_cache(fund.lend);
+            stage_lent += had - arena_.mapped;
+        }
+        while ((int) stage_more_.size() < fund.slices) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, slice) != cudaSuccess) {
+                cudaGetLastError();
+                break;
             }
-        };
-        take(free_b);
-        // The lookahead is bounded by the free VRAM the card already has: the extra slice is never borrowed from
-        // the expert cache, so making room for it can evict no more of the cache than the single widened buffer
-        // already did.  A card with no free slice keeps one slice and the read's sequential staging.
+            stage_more_.push_back((uint8_t*) p);
+        }
         if (!stage_more_.empty()) {
             stage_set_il_.assign(stage_more_.size() + 1, -1);
             stage_set_ahead_.assign(stage_more_.size() + 1, {});
@@ -524,6 +552,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     }
+    // HYPER_QWEN4_PROMPT_EVENT_SYNC: read once, ON by default; only the exact word "0" disarms it
+    // (runtime/prompt_event_sync.hpp).  Each site below keeps today's call in its own else branch, so =0 is the
+    // statement-identical control.
+    const bool event_sync = qwen4::prompt_event_sync_on();
     const auto stage_restore = [&] {
         static const bool info = [] {
             const char* v = std::getenv("HYPER_STAGE_INFO");
@@ -531,19 +563,32 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }();
         // the read's copy, then its slice events, before the slices themselves go
         stage_read_join();
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+        // The staging stream's last copy has to be ordered against the card's work before the host frees the
+        // slices, not drained: the wait lands it on st_ and the free path's own drain below proves it, so the
+        // arm pays one stream drain where today pays two.  Off, today's drain of up_ stands.
+        if (up_ && event_sync) {
+            ck(cudaEventRecord(prompt_event(&ev_prompt_, "the expert staging buffer"), cs(up_)),
+               "the expert staging buffer");
+            ck(cudaStreamWaitEvent(cs(st_), prompt_event(&ev_prompt_, "the expert staging buffer"), 0),
+               "the expert staging buffer");
+        } else if (up_) {
+            ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+        }
         stage_events_free();
         read_lookahead_ = false;
         stage_set_ = -1;
         stage_at_ = nullptr;
-        if (!stage_more_.empty()) {
+        const bool slices_here = !stage_more_.empty();
+        if (slices_here) {
             ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
             for (uint8_t* p : stage_more_) cudaFree(p);
             stage_more_.clear();
             stage_bytes_ = stage_held;
         }
         if (stage_arena) {   // the group arena goes after the stream's last use of it
-            ck(cudaStreamSynchronize(cs(st_)), "the group arena");
+            // The arm: the same stream, and the free in between queues nothing, so the drain above already
+            // stands for this one.  Off, today's second drain stands.
+            if (!(event_sync && slices_here)) ck(cudaStreamSynchronize(cs(st_)), "the group arena");
             cudaFree(stage_arena);
             stage_arena = nullptr;
         }
@@ -608,6 +653,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // HYPER_PREFILL_HOST_RESIDUAL keeps the old host path for a same-binary A/B.  Families with one stream and
     // carry_rows() == 0 keep the read they had.
     if (grouped_read) {
+        // Stays (a host dependency, not a reuse guard): the host measures free VRAM and lends or mallocs the
+        // group arena just below, so the card must be done with the cache it is measuring.
         ck(cudaStreamSynchronize(cs(st_)), "read");
         if (n_swap_ > 0) follow(0);
         const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
@@ -716,25 +763,38 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 for (int c = c0; c < c1; ++c) {   // the group's rows, token rows only
                     const Call& call = calls_[(size_t) c];
                     float* dst = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
+                    // Two pinned buffers take turns: this call's fill runs while the call before's copy
+                    // is still in flight on the stream, and the stream is waited on only when a buffer
+                    // is about to be refilled (every second call, or every call if the second buffer is
+                    // somehow absent).  The copies stay in stream order, and the layer turns below queue
+                    // behind the last one on the same stream, so no sync is owed at the group's end.
+                    float* hb = ((c - c0) & 1) && h_r2_ != nullptr ? h_r2_ : h_r_;
+                    // Stays, and why the arm does not take it: h_r_ is written and copied from outside this loop
+                    // too - read()'s own draft turn through draft_input(), and every run()/step() entry - each
+                    // guarded by its own whole-stream drain, so "this buffer's last copy" is not provable from
+                    // this file.  h_r2_ is this loop's alone; one refill in two is what the double buffer buys.
+                    if (c > c0 && (h_r2_ == nullptr || c - c0 >= 2))
+                        ck(cudaStreamSynchronize(cs(st_)), "embed");   // hb's last copy has left it
                     if (pass_) {
                         for (int t = 0; t < call.m; ++t)
-                            std::memcpy(h_r_ + (size_t) t * r_row,
+                            std::memcpy(hb + (size_t) t * r_row,
                                         pass_ + (size_t) (pos0 + call.at + t) * r_row, r_bytes);
                     } else {
                         for (int t = 0; t < call.m; ++t) {
-                            float* r = h_r_ + (size_t) t * r_row;
+                            float* r = hb + (size_t) t * r_row;
                             if (!input(tokens[call.at + t], pos0 + call.at + t, r) && scale != 1.f)
                                 for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
                             for (int h = 1; h < streams(); ++h)
                                 std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
                         }
                     }
-                    ck(cudaMemcpyAsync(dst, h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-                    ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+                    ck(cudaMemcpyAsync(dst, hb, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
                 }
                 for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {
                     visit_ = k;
                     if (turn && step > 0 && !(*turn)(step, steps)) {
+                        // Stays (the abort path): the caller may ask for a read again at once and stage_restore()
+                        // below frees this read's slices.
                         ck(cudaStreamSynchronize(cs(st_)), "read");
                         shared_ahead_ = false;
                         r_ = r0;
@@ -772,6 +832,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             ++read_draft_calls_;
                         }
                         if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                            // Stays: save_layer() writes this layer's state to the host's checkpoint buffer; only
+                            // a host drain proves the layer's last launch landed before that copy.
                             ck(cudaStreamSynchronize(cs(st_)), "read");
                             const int64_t pos = pos_ + call.m;
                             if (k < runs) save_layer(il, pos, state);
@@ -794,6 +856,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                  rows_g, c1 - c0, groups, ms, rows_g > 0 ? ms / (double) rows_g : 0.0, c1 - c0, 512);
                 }
             }
+            // Stays: the read returns here and its caller reads the sequence's own state and statistics, so the
+            // last layer's launches must have landed (the arm does not take this one).
             ck(cudaStreamSynchronize(cs(st_)), "read");
         } catch (...) {
             shared_ahead_ = false;
@@ -814,6 +878,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         return true;
     }
 
+    // Stays, as the grouped path's first drain: the host sizes the read from free VRAM and fills the pinned
+    // buffers just below, and the cache it measures must not still be in use.
     ck(cudaStreamSynchronize(cs(st_)), "read");
     if (n_swap_ > 0) follow(0);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
@@ -841,7 +907,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     };
     for (int c = 0; c < n_calls; ++c) {
         const Call& call = calls_[(size_t) c];
-        float* rows = host ? home(c) : h_r_;
+        // Two pinned buffers take turns (the grouped read's law, 2026-12-10): this call's fill overlaps
+        // the call before's copy, and the stream waits only when a buffer is about to be refilled.
+        float* hb = ((c & 1) && h_r2_ != nullptr) ? h_r2_ : h_r_;
+        float* rows = host ? home(c) : hb;
+        // Stays for the grouped loop's reason: h_r_ has writers outside a read, so its last copy is not provable
+        // here; this path's own second buffer is the one that halves the refills.
+        if (!host && c > 0 && (h_r2_ == nullptr || c >= 2))
+            ck(cudaStreamSynchronize(cs(st_)), "embed");   // hb's last copy has left it
         if (pass_)
             std::memcpy(rows, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
         for (int t = 0; t < call.m && !pass_; ++t) {
@@ -851,8 +924,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
         }
         if (host) continue;
-        ck(cudaMemcpyAsync(half(c), h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-        ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+        ck(cudaMemcpyAsync(half(c), hb, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
     }
     if (host) {
         fetch(0);
@@ -868,7 +940,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
-                if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+                // The rows stream's copies into h_res_ only have to be ordered against the card before the read
+                // gives up, not drained: the arm lands them on st_ and the drain below proves them, so the host
+                // pays one stream instead of two.  Off, today's drain of rs_ stands.
+                if (host && event_sync) {
+                    ck(cudaEventRecord(prompt_event(&ev_prompt_, "read"), cs(rs_)), "read");
+                    ck(cudaStreamWaitEvent(cs(st_), prompt_event(&ev_prompt_, "read"), 0), "read");
+                } else if (host) {
+                    ck(cudaStreamSynchronize(cs(rs_)), "read");
+                }
+                // The arm's drain: it is ordered behind the rs_ wait above, so this one proves both streams.
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
                 r_ = r0;
@@ -902,6 +983,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     ++read_draft_calls_;
                 }
                 if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                    // Stays: as the grouped path's mark, the host copies this layer's state to its checkpoint.
                     ck(cudaStreamSynchronize(cs(st_)), "read");
                     const int64_t pos = pos_ + call.m;
                     if (k < runs) save_layer(il, pos, state);
@@ -924,6 +1006,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (!last || c + 2 < n_calls) fetch(c + 2 < n_calls ? c + 2 : c % 2);
             }
         }
+        // Stays: the next card reads the rows the host holds in h_res_, so the host must hold every call's copy,
+        // not merely the card's ordering of it (next_->read() runs on another card's own stream).
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
         if (next_ && !host) {   // the rows are in r_, a call's in each half
             float* h = pass_rows(n);
@@ -931,9 +1015,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 ck(cudaMemcpyAsync(h + (size_t) calls_[(size_t) c].at * r_row, half(c), calls_[(size_t) c].m * r_bytes,
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "the next card");
+            // Stays: the rows are handed to next_->read() on another card, which this card's st_ cannot order,
+            // so the host itself must have them.
             ck(cudaStreamSynchronize(cs(st_)), "the next card");
         }
     } catch (...) {
+        // Stays (the read threw): nothing may still be copying a call's rows out when stage_restore() frees the
+        // slices below, and an exception path is where an extra drain costs least.
         if (host) cudaStreamSynchronize(cs(rs_));
         shared_ahead_ = false;
         read_active_ = false;

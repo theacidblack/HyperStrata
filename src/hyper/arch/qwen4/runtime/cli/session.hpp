@@ -14,7 +14,9 @@
 #include "runtime/dev_steps.hpp"
 #include "runtime/subsystem_log.hpp"
 #include "drafter/guesses.hpp"
+#include "drafter/qwen4_mtp.hpp"
 #include "spec/draft_policy.hpp"
+#include "spec/cost_window.hpp"
 #include "spec/suffix_drafter.hpp"
 #include "runtime/logit_guard.hpp"
 #include "vision/vision.hpp"
@@ -63,6 +65,35 @@ constexpr int kBlockWindow = 4;
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.// A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
 constexpr int kCopyMatch = 8;
 
+// DMTP (TODO.md R3, slice 1): Poly's --dmtp / Basalt's --drafter dmtp, a separate-file block
+// drafter that proposes T2..T7 behind the MTP's T1 in one 8-row block forward, from taps of
+// several target layers (RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md).  The arm is the
+// exact word "1" and off; this engine holds none of the pieces yet, so the word only arms the
+// seam in generate() and today's block-40 chain drafts either way.  The rule is the same one
+// drafter/qwen4_mtp.hpp's dflash2_armed() keeps, and it lives here because the session seam is
+// the arm's first landing.
+inline bool dmtp_armed(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+inline bool dmtp_enabled() {
+    static const bool on = dmtp_armed(std::getenv("HYPER_QWEN4_DMTP"));
+    return on;
+}
+
+// Head-subset prob gate (TODO.md R8; RAW/ref/qwen4-upstream-2026-12-10/head-subset-prob-design.md
+// option (c)): a subset draft's reported prob is normalised inside <=33 rows, so it is inflated
+// against the full head.  HYPER_QWEN4_SUBSET_PROB_GATE=1 (exact word "1" only, off by default)
+// stops that prob reaching session pricing while the subset is on (head_subset_enabled(), the
+// one cached reader in drafter/qwen4_mtp.hpp): the cost chain and spec-cost prob learning are
+// skipped and takes() gets a neutral 1.0 for p > 0.  Unset, or the subset off, keeps today's
+// calls byte for byte.  The prob never reaches a sampler either way, so no token can change.
+inline bool subset_prob_gate_armed(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+inline bool subset_prob_gate_enabled() {
+    static const bool on = subset_prob_gate_armed(std::getenv("HYPER_QWEN4_SUBSET_PROB_GATE"));
+    return on;
+}
+inline bool subset_prob_gated() {
+    return subset_prob_gate_enabled() && hyper::qwen4::head_subset_enabled();
+}
+
 // With batch slots a prompt is read in pieces: between two, a BYIELD can stop the read and the slots write for half
 // the time the piece took.  A piece is a call (max_rows()) while slots write, so that they are not held up long,
 // and this many calls while none does, as Hyper's engine reads its chunks.
@@ -84,6 +115,10 @@ public:
     /// The last pick saw a NaN or an infinity in the logits it would draw from.
     bool nonfinite() const;
 
+    /// Whether pick() would penalize from history: the fused device pick (engine.window_fused) cannot
+    /// see history, so a penalizing request keeps the host sampler.
+    static bool penalizes_for(const Sampling& s) { return penalizes(s); }
+
 private:
     struct Cand {
         float logit;
@@ -96,6 +131,13 @@ private:
     void penalize(const Sampling& s, const std::vector<int32_t>& history);
 
     void softmax();
+
+    // The k best of a row, in one traversal, filling cand_ in the order the tail reads (logit down, id
+    // up).  frontier_scan is the one-pass default; frontier_heap is the heap it replaced, kept behind
+    // HYPER_QWEN4_HOST_PATH=0 as the control.  Both return true for a row of poison (a NaN or a +inf).
+    static bool by_logit(const Cand& a, const Cand& b);
+    bool frontier_scan(const float* logits, int n_vocab, std::size_t k);
+    bool frontier_heap(const float* logits, int n_vocab, std::size_t k);
 
     std::vector<Cand> cand_;
     std::vector<float> pen_;
@@ -344,6 +386,9 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
         gate.begin_request();
     }
     // A non-finite row is not a distribution taken from: end the answer, and drop the state it came from.
+    // The row is already in pinned host memory when this runs: eval(), window() and draft() drain the copy
+    // on their own stream, so pick() adds no card wait to the step; its cost is the host scan alone (about
+    // 0.4 ms for 248,320 logits, one compare each in the one-pass sampler).
     const auto pick = [&](const float* logits) -> int32_t {
         picked_from = logits;
         if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -355,7 +400,21 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
         kept.drop_all();   // every parked copy too: a retry must not resume from the state that failed
         try { engine.reset(); } catch (...) {}
     };
-    // Shows a token.  False when the answer ends with it.
+    // HYPER_SESSION_ROBUST (2026-12-10): guard against context-full crashes and non-finite recovery.
+    // The context check is here in the main generate loop to prevent crashes at max_context boundary.
+    const auto context_guard = [&] {
+        if (engine.pos() >= engine.max_context()) {
+            r.finish = "context-full";
+            return false;
+        }
+        return true;
+    };
+    // Shows a token.  False when the answer ends with it.  The sink is called on this thread and before
+    // anything else of the step: in the serve loop it is not a writer only, it binds the batch slots and
+    // takes their step (and throws when one fails), so it must stay ordered with the engine's own calls.
+    // Its bytes are one line and one flush; the detokenize and the socket write are the server's, outside
+    // this binary.  A handoff to a worker would put an engine call and a throw on another thread for a
+    // fraction of this file's host cost, so the sink stays here.
     const auto show = [&](int32_t t) {
         on_token(t);
         ++r.produced;
@@ -383,7 +442,7 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
         const int ngram_window = ngram_guesses_live > 0 ? std::min(most, std::max(1, ngram_guesses_live + 1)) : 0;
         int32_t t = pick(engine.logits());   // picked, and not shown yet
         if (std::strcmp(r.finish, "nonfinite") == 0) forgot_bad();
-        while (std::strcmp(r.finish, "nonfinite") != 0 && show(t)) {
+        while (std::strcmp(r.finish, "nonfinite") != 0 && show(t) && context_guard()) {
             // This pass's proposal depth: the fixed rule, moved by the rate the passes so far have kept their
             // guesses at (one decision a pass, never a token; the arm off hands back the fixed number).
             const int block_window = std::min(most, engine.propose_window(fixed_window));
@@ -418,6 +477,14 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             const bool blocks =
                 block_on && room && (spec_fixed || !(k == widest - 1 && policy.lookup_rate(match) >= 0.9));
             const bool ask = guesses.begin(blocks, policy, block_window);
+            // N4 (HYPER_QWEN4_SPEC_COST, on by default; only 0/off/no disarm it): the cost-aware chain.  Each
+            // draft is priced the moment its probability is known, and the chain runs on only while one or two
+            // more drafts could still beat the best width seen.  Off, `chain` is never touched and the round is
+            // the acceptance-only gear's.
+            hyper::spec::ChainState chain;
+            // (c) gated: arm && subset on (subset_prob_gated()); a subset prob prices nothing.
+            const bool gated_subset = subset_prob_gated();
+            const bool cost_chain = engine.spec_cost() && ask && !spec_fixed && !gated_subset;
             // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
             const auto count = [&](int in, int n) {
                 return guesses.end(in, n, ms_since(round), engine.took_record());
@@ -432,17 +499,66 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
                 use = policy.choose(1, k, match);
             }
             const Clock::time_point draft_t0 = dev_log ? Clock::now() : Clock::time_point{};
+            // DFlash2 seam (HYPER_QWEN4_DFLASH2=1, off by default; TODO.md R2 slice 1): asked here,
+            // where this round always takes today's block-40 MTP draft, and falls through to it
+            // unchanged until the missing pieces land: (1) a separate-file loader for the 81-tensor
+            // pack (today only the in-file blk.40 nextn tensors are read, model/loader.cpp:391);
+            // (2) the block-input tap capture - post-HC-mix xn_ at model/block.cpp:469, before the
+            // branch at model/block.cpp:478 - in place of today's mtp_h_ copy (model/block.cpp:561);
+            // (3) a parallel DFlash2 forward producing guesses+probs in one call (today's only
+            // forward is block 40's, model/mtp.cpp:100, reached per guess from
+            // runtime/engine/decode.cpp:1174); (4) its --draft-conf 0.35 product gate, whose unit
+            // is not --mtp-min-p (drafter/qwen4_mtp.hpp:120-131), feeding guesses.takes()
+            // (drafter/guesses.hpp:136); (5) the sm_75+ lane gate through platform/gpu_lane.hpp.
+            // The batch path (runtime/engine/decode.cpp:719 draft_many) is a later slice.
+            const bool dflash2_ask = hyper::qwen4::dflash2_enabled();
+            if (dflash2_ask) {
+                // No producer exists yet: armed or not, the loop below is the draft.
+            }
+            // DMTP seam (HYPER_QWEN4_DMTP=1, off by default; TODO.md R3 slice 1): asked at the same
+            // draft-choice site as DFlash2, and falls through to today's block-40 chain until the
+            // census's missing pieces land (RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md):
+            // (1) no separate-file drafter loader - model/loader.cpp:391 reads only the in-file
+            // blk.40 nextn tensors; (2) no multi-layer tap capture - today's one tap is mtp_h_ at
+            // model/block.cpp:561; (3) no 8-row bidirectional block forward - model/mtp.cpp:100
+            // drafts one row a guess, reached from the draft call below; (4) no T1
+            // conditioner, no selector walk, no mask ids; (5) no exact Leviathan acceptance --
+            // today's rule is token equality further down; (6) no tap-fed drafter rings.
+            const bool dmtp_ask = dmtp_enabled();
+            if (dmtp_ask) {
+                // No producer exists yet: armed or not, the loop below is the draft.
+            }
             if (ask) {
-                for (int32_t from = t; n_d < block_window - 1 && guesses.wants(n_d); from = d[n_d++]) {
+                for (int32_t from = t; n_d < block_window - 1; from = d[n_d++]) {
+                    // The drafter's own gate stops the chain until the cost rule takes it over (N4, below); its
+                    // measurement is kept fresh either way, so the trace and its own estimator still read it.
+                    const bool want = guesses.wants(n_d);
+                    if (!cost_chain && !want) break;
                     float p = 0.f;
                     const Clock::time_point asked_at = Clock::now();
                     d[n_d] = engine.draft(from, n_d, &p);
                     // The guess's own PLE row, hashed with the guesses before it: the pool starts that read
                     // while the later guesses run, instead of at layer 1 of the verify window.
                     engine.prefetch_guess(d[n_d], n_d == 0 ? t : d[n_d - 1], n_d <= 1 ? t : d[n_d - 2]);
-                    if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                    // (c) gated: only the confidence product is neutralised - ask_ms_ recording
+                    // inside takes() is preserved; a min-p 0 passes through and ends the chain.
+                    const bool taken = guesses.takes(n_d, (gated_subset && p > 0.f) ? 1.0f : p, ms_since(asked_at));
+                    if (cost_chain) {
+                        // N4: the cost rule decides the chain, not the drafter's own confidence alone.  A no says
+                        // this draft closes it; the draft was written and is priced, and the width clamp below
+                        // drops it from the window when the best width seen ended before it.
+                        if (!engine.keep_draft(chain, n_d, p, block_window)) {
+                            ++n_d;
+                            break;
+                        }
+                    } else if (!taken) {
+                        break;
+                    }
                 }
                 if (!spec_fixed) use = policy.choose(1 + n_d, k, match);
+                // N4: the cost-aware chain's own width, never wider than what it wrote or the gear proposed.
+                if (cost_chain && !use.lookup)
+                    use.t = std::clamp(chain.best_rows, 1, std::min(block_window, n_d + 1));
             }
             // The verify window is only what this round actually wrote: the block's guesses (n_d) or
             // the lookup's (k), and never wider than the gear that proposed them.  A slot past the
@@ -454,14 +570,9 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             if (use.t > cap) use.t = cap;
             if (use.t < 1) use.t = 1;
             if (dev_log) r.draft_ms += ms_since(draft_t0);
-            if (use.t == 1) {
-                engine.eval(&t, 1, true);
-                kept.read(&t, 1);
-                t = pick(engine.logits());
-                if (std::strcmp(r.finish, "nonfinite") == 0) { forgot_bad(); break; }
-                policy.observe(false, 1, 0, 0, count(1, 1));
-                continue;
-            }
+            // A one-row round takes the window path too: keep() is the only feed into the gear
+            // clock (note_pass_rows) and the MTP seam settle, so an eval-only branch starves
+            // both and pins the gear at 1 forever after one bad pass.
             w[0] = t;
             if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
             // Every row of the window is hashed at layer 1, each with the window's own predecessors.  The
@@ -469,16 +580,40 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             // window's rows past the guesses were queued: queue the rest now, before the pass, so layer 1
             // does not fault them serially.  Advisory, and the same arm as prefetch_token().
             engine.prefetch_window(w, use.t);
-            engine.window(w, use.t);
+            // The fused lane (2026-12-10): when the sampler would take its plain path — no penalties
+            // (history), no follow script — the card picks the window's rows itself (top-k included)
+            // and only ids cross the bus.  HYPER_QWEN4_FUSED_PICK=0 is the host control arm; a split
+            // card (next_) or an unallocated lane keeps it too.  The nonfinite arm is the row maximum:
+            // the kernel reports a NaN/+inf row exactly as the host sampler's poison check does.
+            static const bool fused_arm = [] {
+                const char* v = std::getenv("HYPER_QWEN4_FUSED_PICK");
+                return !(v != nullptr && v[0] == '0');
+            }();
+            const bool fused_pick = fused_arm && !follow && engine.fused_pick_ok() && !Sampler::penalizes_for(s);
+            float uniforms[8];   // audit 2026-12-10: a window is at most kWindowMax rows; no heap round-trip a round
+            if (fused_pick) {
+                std::uniform_real_distribution<float> draw(0.f, 1.f);
+                for (int i = 0; i < use.t; ++i) uniforms[i] = draw(rng);
+                engine.window_fused(w, use.t, s.temperature, s.top_p, s.min_p, s.top_k, uniforms);
+            } else {
+                engine.window(w, use.t);
+            }
+            const auto pick_row = [&](int i) -> int32_t {
+                if (fused_pick) {
+                    if (!std::isfinite(engine.fused_pick_max(i))) r.finish = "nonfinite";
+                    return engine.fused_pick(i);
+                }
+                return pick(engine.logits_of(i));
+            };
             if (dev_log) r.verify_rows += use.t;
             // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
             // already; the token an answer ends with is shown and never fed, as without guesses.
             int right = 0;
             bool more = true;
-            t = pick(engine.logits_of(0));
+            t = pick_row(0);
             bool nf = std::strcmp(r.finish, "nonfinite") == 0;
             while (!nf && right < use.t - 1 && t == w[right + 1] && (more = show(t))) {
-                t = pick(engine.logits_of(++right));
+                t = pick_row(++right);
                 nf = std::strcmp(r.finish, "nonfinite") == 0;
             }
             engine.keep(right + 1);   // settle the window before the state is dropped
@@ -491,6 +626,12 @@ Session::Result Session::generate(const std::vector<int32_t>& ids, const Picture
             r.guessed += use.t - 1;
             r.guessed_right += right + (more ? 0 : 1);
             const double round_ms = count(use.t, right + 1);
+            // N4: the round's own clock and the drafts' probabilities are the cost rule's evidence (off: one bool).
+            // (c) gated: spec_cost_round stays (prob-free timing); spec_cost_probs is skipped.
+            if (engine.spec_cost()) {
+                engine.spec_cost_round(use.t, round_ms, engine.pos());
+                if (!use.lookup && !gated_subset) engine.spec_cost_probs(guesses.probs(), guesses.prob_n(), right);
+            }
             const double one_ms = policy.cost_ms(1);   // a token alone, as the policy has measured it
             policy.observe(use.lookup, use.t, right, match, round_ms);
             // a lookup window's passes saved against the round's time over one pass, for LookupGate

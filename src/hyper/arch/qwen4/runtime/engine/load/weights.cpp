@@ -536,8 +536,10 @@ void Engine::load_moe(int il, bool shared) {
     }
     L.gu_step = L.gu2();
     if (L.mixed()) {   // a layer with two expert types: the step is a whole block of each, e.g. 335,872 + 270,336 bytes
+        // 16 like a slot stride (experts_fill.cpp's slot unit): Q6_K + IQ4_XS lcm to 14,280, an 8-only multiple
+        // that would leave every other staged expert off the 16-byte copies (mul_at/cp.async).
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type), ggml_type_size((ggml_type) L.u_type)),
-                                     size_t(8));
+                                     size_t(16));
         L.gu_step = (L.gu_step + unit - 1) / unit * unit;
     }
     // NVFP4 experts converted from NVIDIA's checkpoints carry each expert's global scale of gate, up and down

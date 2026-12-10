@@ -22,13 +22,30 @@
 #ifndef HYPER_QWEN4_EXPERTS_BRAIN_CONDUCTOR_HPP
 #define HYPER_QWEN4_EXPERTS_BRAIN_CONDUCTOR_HPP
 
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "activation.hpp"
+#include "brain_stats.hpp"
 #include "preload.hpp"
 #include "tiers.hpp"
 
 namespace hyper::expert_brain {
+
+/// HYPER_QWEN4_BRAIN_EVICT_ROOM's rule: only 1/on/yes arms it, so unset, empty, 0, off and no all keep today's
+/// room arithmetic.  The rule sits here, not in the .cpp, for the same reason the stats arm's does: the decision
+/// point adds no environment read, and the header is the one place a launcher row can ask.
+inline bool parse_evict_room_armed(const char* v) {
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "yes") == 0;
+}
+
+/// Read once per process, the same idiom as the other arms: a run cannot change it between two layers.
+inline bool evict_room_on() {
+    static const bool on = parse_evict_room_armed(std::getenv("HYPER_QWEN4_BRAIN_EVICT_ROOM"));
+    return on;
+}
 
 /// One action the engine will run, in the order it should run.
 enum class ActKind : unsigned char { Preload = 0, Evict = 1 };
@@ -95,8 +112,12 @@ public:
     /// How many preloads are worth issuing this layer: the copy service the lead time and the reader
     /// threads offer (one preload is 0.25 ms), capped by the predicted probability mass.  Pure arithmetic.
     int budget() const;
+    /// The tier machine's adaptive half-life: the one half-life every subordinate system reads.
+    float half_life() const { return brain_.half_life(); }
 
     /// Reader threads the copy lane runs; scales the budget.  A non-positive value is read as 1.
+    /// load.cpp sets it at construction only under HYPER_QWEN4_BRAIN_READERS=1, from pool_threads_.size();
+    /// unset leaves reader_threads_ at 1, so budget() is unchanged.
     void set_reader_threads(int threads);
 
     void set_seed(unsigned long long seed);
@@ -119,10 +140,20 @@ public:
     bool loop_cut() const { return loop_cut_; }                        // the request repeats: one guess is enough
     /// The request ended: remember its fingerprint and what it ran at, then reset the per-request state.  `hit_rate`
     /// is 0 when unknown; `depth` is the preload depth the request settled on (0 = unknown).
+    ///
+    /// It is also HYPER_QWEN4_BRAIN_STATS's one print site: with the arm set the request's counters (`stats_`,
+    /// filled in step() only while `stats_on_`) become one line here, then reset.  Before the activation early
+    /// return, so a run with HYPER_QWEN4_ACTIVATION=0 still prints them.  Off, this is one bool.
     void activation_request_end(float hit_rate, int depth);
+
+    /// The net-load executor's outcome for the tick just run: `granted` moves applied, `refused` moves the
+    /// copy path said no to.  brain_netload() calls this with its ExecResult.  Only HYPER_QWEN4_BRAIN_STATS
+    /// writes the counters (one bool test otherwise), so the arm off leaves the line and the run unchanged.
+    void note_netload(int granted, int refused);
 
 private:
     void init_buffers(int n_layer, int n_expert);
+    void stats_print();
     void update_live_depth(double layer_ms);
     void activation_observe(const Tick& t, int rows, int per_row);
     void activation_pass_end();
@@ -145,10 +176,18 @@ private:
     bool live_depth_init_ = false;       // first layer sets the depth to its lead bound
     double live_lead_ms_ = 0.25;         // per-layer time; the tick's layer_ms when it exposes one
     int reader_threads_ = 1;             // copy-lane reader threads (budget scale)
+    // HYPER_QWEN4_BRAIN_EVICT_ROOM: on, the evict block is reserved room inside the tick's own cap; off (the
+    // default) the planner is asked for the whole cap, exactly as today.  Read once, in the constructor.
+    bool evict_room_on_ = false;
     // HYPER_QWEN4_CACHE_DECAY's cadence.  On unless =0; the constructor reads the flag once.
     bool decay_on_ = false;
     int decay_cadence_ = 32;
     long long decay_tokens_ = 0;
+    // HYPER_QWEN4_BRAIN_STATS: the request's own counters and the arm, both read once (the constructor).  Off,
+    // no site writes `stats_`; on, the fills are the O(routed) scan in step() and the counts beside it.
+    // brain_stats.hpp carries what the line answers now that note_netload() feeds the executor's outcome.
+    RequestStats stats_;
+    bool stats_on_ = false;
     // Activation matrices.  hits_ is sized for one pass (n_layer * 16 rows * 8 routed), so the per-pass build
     // never grows it; the matrices reserve their own storage in their constructors.
     bool act_on_ = false;                // HYPER_QWEN4_ACTIVATION, read once

@@ -340,7 +340,18 @@ int Engine::sched_add(int id, hyper::net_load::TransferClass cls, unsigned long 
     t.size = bytes;
     t.deadline_ms = deadline;
     t.ready_ms = now;   // the address is known now: nothing here waits on a later release
-    return sched_.add(t);
+    // The lane's real rate, from the copy this engine timed at load (load/alloc.cpp's copy_ms_per_byte_):
+    // the inverse of ms a byte is bytes a ms.  schedule.hpp's built-in rate is only a fallback for a run
+    // whose sample failed, so a plan is never modelled on a guessed lane while a measured one exists.
+    if (copy_ms_per_byte_ > 0.0) sched_.set_bandwidth(1.0 / copy_ms_per_byte_);
+    // add_checked() applies the class cap and the arrival rule, so a copy the window refuses is counted
+    // instead of silently joining the list as the unconditional add() did (dropped 0, late 0).
+    const hyper::net_load::AddResult r = sched_.add_checked(t, now);
+    if (r == hyper::net_load::AddResult::Issued) return sched_.size() - 1;
+    // plan() starts a fresh Stats, so a refusal counted there would be wiped; it goes into the run total
+    // here, where sched_close() already collects the same figure from the issued copies.
+    ++sched_dropped_;
+    return -1;
 }
 
 void Engine::sched_close() {
@@ -374,8 +385,12 @@ void Engine::sched_plan_swaps() {
         return (unsigned long long) (L.gu2() + L.d_bytes);
     };
     for (int j = 0; j < n_swap_; ++j) {
-        const Swap& s = swap_[(size_t) j];
+        Swap& s = swap_[(size_t) j];
         if (s.at.load() != Swap::kAsked) continue;
+        // Cleared before the plan: add_checked() may refuse this copy (its class cap, or the lane cannot reach the
+        // deadline), and a refused copy has no Transfer to read a start from.  It must not keep an older window's
+        // start, or the follower would order it by a plan that never placed it.
+        s.sched_start = -1.0;
         const hyper::net_load::TransferClass cls = hyper::net_load::class_of(false, s.ahead);
         const double deadline = hyper::net_load::deadline_of(now, s.il - base, sched_layer_ms_);
         sched_add(j, cls, size_of(s.il), deadline, now);
@@ -528,7 +543,8 @@ void Engine::claim_swap(Swap& s) {
         const int64_t g = s.gets;
         if (g >= 0 && pool_of_[(size_t) g] < 0 && !kept_[(size_t) g] &&
             !layers_[(size_t) g / ne].slot[(size_t) g % ne] &&
-            pool_size_of_[(size_t) g / ne] == pool_size_of_[(size_t) s.il]) {
+            pool_size_of_[(size_t) g / ne] == pool_size_of_[(size_t) s.il] &&
+            (!band_gate_.armed() || band_map_.contains((int) ((size_t) g / ne), (int) v))) {
             pool_who_[v] = g;
             pool_of_[(size_t) g] = (int32_t) v;
             pool_tick_[v] = pool_now_;

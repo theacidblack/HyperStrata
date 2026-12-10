@@ -2,9 +2,14 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "kernels/misc/kernels.hpp"
 #include "kernels/misc/fwht.hpp"
+#include "platform/device.hpp"   // the SM count the split pick's grid is sized from
 #include "platform/gpu_tier.hpp"
 #include "experts/qwen4_row_table.hpp"
+#include "runtime/engine/experts/tier_abi.hpp"
 #include "kernels/misc/dp4a.hpp"
+#include "kernels/misc/gr_fast.hpp"       // HYPER_QWEN4_GR_FAST: the float4 routed sum, on by default (=0 disarms)
+#include "kernels/misc/q8_1_finite.hpp"   // the fused gate+up launch writes the Q8_1 image native_quantize_q8_1 writes
+#include "kernels/misc/pdl.hpp"           // S10: the fused act+Q8_1 launch needs the quantize kernel's PDL markers
 #ifdef HYPER_GDN_MMA_KERNELS
 #include "kernels/gdn/gdn_mma.hpp"
 #include "kernels/gdn/gdn_mma_policy.hpp"
@@ -18,6 +23,7 @@
 #include <climits>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -41,6 +47,20 @@ __device__ __forceinline__ float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, WARP);
     return x;
 }
+
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, o, WARP));
+    return x;
+}
+
+// S10 (q81-epilogue-s10-design.md section 2): Q8_1's 36-byte block, laid out exactly as native_mmvq.cu's Q81Block, so
+// the fused epilogue writes the bytes the down launch reads.  One scale/sum pair per 32 values.
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "Q8_1 is 36 bytes per 32 values");
 
 // One value per thread summed over the block.  blockDim.x is a multiple of 32, and `part` has a float a warp: 8
 // where a block is 256 threads at most, 32 where it can be 1024.
@@ -423,6 +443,18 @@ __global__ void copy2_kernel(const uint32_t* __restrict__ x0, uint32_t* __restri
     else if (i < n0 + n1) y1[i - n0] = x1[i - n0];
 }
 
+// The DMTP tap (TODO.md R3 slice 2; dmtp-tap-slice2-design.md section 3): copy2_kernel's shape without the
+// second run, plus the ring row.  The destination row is a device value when `at` is given, because a decode
+// group's copy is captured and a memcpy node cannot carry a per-round host address.  It copies floats and
+// computes nothing; src is read-only, so the tap can never perturb the trunk.
+__global__ void dmtp_tap_copy_kernel(const float* __restrict__ src, float* __restrict__ dst, int width, int rows,
+                                     const long long* __restrict__ at, long long pos, int ring) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width * rows) return;
+    const long long row = (at ? *at : pos) + i / width;
+    dst[(ring > 0 ? row % ring : row) * width + i % width] = src[i];
+}
+
 // The sums may be one and the same, so a thread adds its value of each vector in turn.
 __global__ void add_scaled_kernel(ScaledRows rows, int count, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -446,6 +478,32 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     const float g = fminf(row[i] * sc.x, limit);
     const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
+}
+
+// S10 (q81-epilogue-s10-design.md section 2): swiglu_clamp_rows_kernel's float expression, then the Q8_1 epilogue of
+// native_quantize_q8_1_kernel.  The thread map is the same (a 256-thread block starts 32-aligned, a warp covers one
+// 32-value block), and n is a multiple of 32, so the block partition and the reduction tree match the pair's bytes.
+__global__ void swiglu_clamp_rows_q8_1_kernel(const float* gate_up_, float* out_, void* q8_1_, int n, float limit,
+                                             ExpertScales s, bool write_out) {
+    const float* HYPER_PDL_RESTRICT gate_up = gate_up_;
+    Q81Block* HYPER_PDL_RESTRICT q8_1 = static_cast<Q81Block*>(q8_1_);
+    kernels::pdl_trigger();
+    kernels::pdl_wait();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;   // n is a multiple of 32: only whole warps return.
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float2 sc = row_scales(s, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
+    const float xi = g / (1.0f + expf(-g)) * u;
+    if (write_out) out_[size_t(blockIdx.y) * n + i] = xi;
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = kernels::q8_1_finite(amax / 127.0f);
+    const int8_t q = kernels::q8_1_quant(xi, d, amax);
+    const size_t blk = (size_t(blockIdx.y) * n + i) / 32;   // row-major, native_q8_1_bytes(n) a row
+    q8_1[blk].qs[i % 32] = q;
+    if (i % 32 == 0) q8_1[blk].ds = kernels::q8_1_ds(d, sum);
 }
 
 __global__ void expert_weights_kernel(float* __restrict__ w, const float* __restrict__ scale,
@@ -566,6 +624,35 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
     float s = 0.0f;
     for (int k = 0; k < n_used; ++k) s += w[first + k] * x[(first + k) * n + i];
     acc[size_t(blockIdx.y) * n + i] += s;
+}
+
+/// moe_sum_kernel's routed sum over the down rows, a float4 of output channels a thread (HYPER_QWEN4_GR_FAST; the
+/// routed-sum half of the reference's q4_moe_combine_gr_write_vec4_kernel, Strata 1103ead).  Every channel keeps the
+/// scalar kernel's expression and order - `s += w*x` over k, then one add into acc - so acc is that kernel's bytes
+/// for any input; the vector changes only how many channels one thread touches.  The host falls back to
+/// moe_sum_kernel unless n is a whole float4 and x and acc sit on a 16-byte boundary.
+__global__ void moe_sum_vec4_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                    float4* __restrict__ acc, int n4, int n_used) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int row = blockIdx.y;
+    const size_t first = size_t(row) * n_used;
+    const size_t n = (size_t) n4 * 4;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < n_used; ++k) {
+        const float wk = w[first + k];
+        const float4 xk = *reinterpret_cast<const float4*>(x + (first + k) * n + (size_t) i * 4);
+        s.x += wk * xk.x;
+        s.y += wk * xk.y;
+        s.z += wk * xk.z;
+        s.w += wk * xk.w;
+    }
+    float4 a = acc[(size_t) row * n4 + i];
+    a.x += s.x;
+    a.y += s.y;
+    a.z += s.z;
+    a.w += s.w;
+    acc[(size_t) row * n4 + i] = a;
 }
 
 __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__ acc, int n) {
@@ -1892,6 +1979,387 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     out->prob = 1.0f / sum;
 }
 
+// The fused decode pick: see kernels.hpp.  One block (1024 threads) a row; the vocabulary is split into
+// 1024 contiguous chunks so the draw's cumulative order is id order, as the host sampler's is.
+__global__ void fused_pick_kernel(const float* __restrict__ logits, int rows, int n, float temp, float top_p,
+                                  float min_p, int top_k, const float* __restrict__ uniforms,
+                                  int32_t* __restrict__ ids, float* __restrict__ row_max) {
+    __shared__ float part[32];
+    __shared__ int first[32];
+    __shared__ float shist[64];
+    __shared__ int icount[64];
+    __shared__ float chunk_sum[1024];
+    __shared__ float chunk_pref[1024];
+    __shared__ int dead;
+    __shared__ int greedy;
+    __shared__ int cutoff;
+    __shared__ float minp_at;
+    __shared__ float target;
+    __shared__ int pick_chunk;
+    const int tid = int(threadIdx.x), nt = int(blockDim.x);
+    const float* x = logits + size_t(blockIdx.x) * n;
+    if (tid < 64) shist[tid] = 0.f, icount[tid] = 0;
+    if (tid == 0) dead = 0, greedy = 0, minp_at = -INFINITY;
+    __syncthreads();   // audit 2026-12-10: the poison atomicOr below must not race thread 0's init store
+    float m = -INFINITY;
+    int bad = 0;
+    for (int i = tid; i < n; i += nt) {
+        const float l = x[i];
+        if (isnan(l) || l == INFINITY) bad = 1;
+        m = fmaxf(m, l);
+    }
+    if (bad) atomicOr(&dead, 1);
+    m = block_max(m, part);
+    int at = n;
+    for (int i = tid; i < n; i += nt)
+        if (x[i] == m) at = min(at, i);
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffff, at, o, WARP));
+    if ((threadIdx.x & 31) == 0) first[threadIdx.x >> 5] = at;
+    __syncthreads();
+    if (tid == 0) {
+        for (int k = 1; k < nt / WARP; ++k) at = min(at, first[k]);
+        first[0] = at;
+        if (!isfinite(m)) dead = 1;
+        if (temp <= 0.f) greedy = 1;
+        if (min_p > 0.f) minp_at = m + logf(min_p);
+    }
+    __syncthreads();
+    const int top = first[0];
+    if (dead) {
+        if (tid == 0) ids[blockIdx.x] = 0, row_max[blockIdx.x] = NAN;
+        return;
+    }
+    if (greedy) {
+        if (tid == 0) ids[blockIdx.x] = top < n ? top : 0, row_max[blockIdx.x] = m;
+        return;
+    }
+    const float inv_t = 1.f / temp;
+    float q_sum = 0.f;
+    for (int i = tid; i < n; i += nt) {
+        const float l = x[i];
+        if (!isfinite(l)) continue;
+        const float q = expf((l - m) * inv_t);
+        q_sum += q;
+        if (q > 0.f) {
+            int b = int(-log2f(q) / 0.5f);
+            b = min(max(b, 0), 63);
+            atomicAdd(&shist[b], q);
+            atomicAdd(&icount[b], 1);
+        }
+    }
+    const float z = block_sum(q_sum, part);
+    if (tid == 0) {
+        // One cut, host order (top-k, then top-p within it) on the shared bins: the top-k cut is the
+        // first bin whose cumulative count reaches top_k (ties in the bin ride along, as a bin cut
+        // must); the top-p need is measured against the mass inside that cut, not the full z.
+        int kcut = 63;
+        if (top_k > 0 && top_k < n) {
+            int cnt = 0;
+            for (int b = 0; b < 64; ++b) {
+                cnt += icount[b];
+                if (cnt >= top_k) { kcut = b; break; }
+            }
+        }
+        float zmass = 0.f;
+        for (int b = 0; b <= kcut; ++b) zmass += shist[b];
+        const float need = fminf(fmaxf(top_p, 0.f), 1.f) * zmass;
+        float kept = 0.f;
+        cutoff = kcut;
+        for (int b = 0; b <= kcut; ++b) {
+            kept += shist[b];
+            if (kept >= need) { cutoff = b; break; }
+        }
+        (void) z;
+    }
+    __syncthreads();
+    const auto kept_q = [&](int i, float& q) {
+        const float l = x[i];
+        if (!isfinite(l) || l < minp_at) return false;
+        q = expf((l - m) * inv_t);
+        int b = q > 0.f ? min(max(int(-log2f(q) / 0.5f), 0), 63) : 63;
+        return b <= cutoff;
+    };
+    const int c0 = int(size_t(tid) * size_t(n) / size_t(nt));
+    const int c1 = int(size_t(tid + 1) * size_t(n) / size_t(nt));
+    float cs = 0.f;
+    for (int i = c0; i < c1; ++i) {
+        float q;
+        if (kept_q(i, q)) cs += q;
+    }
+    chunk_sum[tid] = cs;
+    __syncthreads();
+    if (tid == 0) {
+        float run = 0.f;
+        for (int k = 0; k < nt; ++k) chunk_pref[k] = run, run += chunk_sum[k];
+        const float u = uniforms[blockIdx.x];
+        target = (u > 0.f && u < 1.f ? u : 0.f) * run;
+        pick_chunk = nt - 1;
+        for (int k = nt - 1; k >= 0; --k)
+            if (chunk_pref[k] <= target) { pick_chunk = k; break; }
+        row_max[blockIdx.x] = m;
+    }
+    __syncthreads();
+    if (tid == pick_chunk) {
+        float acc = chunk_pref[tid];
+        int got = -1, last = -1;
+        for (int i = c0; i < c1; ++i) {
+            float q;
+            if (kept_q(i, q)) {
+                acc += q;
+                last = i;
+                if (acc > target) { got = i; break; }
+            }
+        }
+        // Audit 2026-12-10: a uniform rounded up to the total lands past the last chunk's crossing;
+        // the draw then falls to the last kept id instead of leaving a stale id from a prior window.
+        ids[blockIdx.x] = got >= 0 ? got : (last >= 0 ? last : top);
+    }
+}
+
+// The split pick (HYPER_QWEN4_PICK_SPLIT=1): the two passes that find a row's maximum and the lowest id that
+// holds it fan out over `per_row` blocks of the row, each leaving one (value, index) partial, and the block
+// that draws the row's last ticket merges the partials in slice order and then runs the same histogram and
+// draw over the whole row.  A slice is a band of ids, so slice order is id order: the merge takes the larger
+// value and on equality the lower index, which is the serial scan's own rule, ties and NaN included.  One
+// block a row on a one-row window is one SM of 46 working through four vocabulary passes, which is the waste
+// this removes; the sampling cut stays one block's, so the binning and the cumulative order do not move.
+constexpr int kPickSplitThreads = 1024;   // the one-block kernel's width, so every reduction is that kernel's
+constexpr int kPickSplitMaxBlocks = 64;   // slices a row
+constexpr int kPickSplitMaxRows = 8;      // the engine's window and slot ceiling; more rows keep today's kernel
+constexpr int kPickSplitTile = 4096;      // values a slice aims to scan: the grid follows n and the SM count
+
+// Left at zero: a row's ticket count and its poison flag, then the partials.  A __device__ global rather than
+// an allocation because a window is launched inside a recorded graph, where cudaMalloc is illegal; the block
+// that draws the last ticket leaves every word at zero, as argmax_multi leaves its ticket.
+struct PickSplitScratch {
+    unsigned tickets[kPickSplitMaxRows];
+    unsigned dead[kPickSplitMaxRows];
+    float v[kPickSplitMaxRows][kPickSplitMaxBlocks];
+    int i[kPickSplitMaxRows][kPickSplitMaxBlocks];
+};
+__device__ PickSplitScratch g_pick_split;
+
+// The larger value, on equality the lower index: the one-block scan's rule, so a tie cannot differ.
+__device__ __forceinline__ void pick_take(float ov, int oi, float& bv, int& bi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+
+// A block's lowest value: the index side of block_max, and the same shape.
+__device__ __forceinline__ int block_min(int x, int* part) {
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) x = min(x, __shfl_xor_sync(0xffffffff, x, o, WARP));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = x;
+    __syncthreads();
+    int m = part[0];
+    for (int k = 1; k < int(blockDim.x) / WARP; ++k) m = min(m, part[k]);
+    __syncthreads();
+    return m;
+}
+
+__global__ void fused_pick_split_kernel(const float* __restrict__ logits, int n, int per_row, float temp,
+                                        float top_p, float min_p, int top_k, const float* __restrict__ uniforms,
+                                        int32_t* __restrict__ ids, float* __restrict__ row_max) {
+    __shared__ float part[32];
+    __shared__ int first[32];
+    __shared__ float shist[64];
+    __shared__ int icount[64];
+    __shared__ float chunk_sum[1024];
+    __shared__ float chunk_pref[1024];
+    __shared__ int dead;
+    __shared__ int greedy;
+    __shared__ int cutoff;
+    __shared__ float minp_at;
+    __shared__ float target;
+    __shared__ int pick_chunk;
+    __shared__ float sh_max;
+    __shared__ bool sh_last;
+    const int tid = int(threadIdx.x), nt = int(blockDim.x);
+    const int row = int(blockIdx.x) / per_row;
+    const int slice = int(blockIdx.x) - row * per_row;
+    const float* x = logits + size_t(row) * n;
+    const int lo = int((long long) slice * n / per_row);
+    const int hi = int((long long) (slice + 1) * n / per_row);
+    float v = -INFINITY;
+    int bad = 0;
+    for (int i = lo + tid; i < hi; i += nt) {
+        const float l = x[i];
+        if (isnan(l) || l == INFINITY) bad = 1;
+        v = fmaxf(v, l);
+    }
+    v = block_max(v, part);
+    int at = n;
+    for (int i = lo + tid; i < hi; i += nt)
+        if (x[i] == v) at = min(at, i);
+    at = block_min(at, first);
+    // The poison flag crosses the block on the same array the index reduction used; only thread 0 writes
+    // device memory below, so the ticket's fence covers every write this slice makes.
+    for (int o = WARP / 2; o > 0; o >>= 1) bad |= __shfl_xor_sync(0xffffffffu, bad, o, WARP);
+    if ((tid & 31) == 0) first[tid >> 5] = bad;
+    __syncthreads();
+    if (tid == 0) {
+        int poison = 0;
+        for (int k = 0; k < nt / WARP; ++k) poison |= first[k];
+        if (poison) atomicOr(&g_pick_split.dead[row], 1u);
+        g_pick_split.v[row][slice] = v;
+        g_pick_split.i[row][slice] = at;
+        __threadfence();
+        sh_last = atomicAdd(&g_pick_split.tickets[row], 1u) == unsigned(per_row - 1);
+    }
+    __syncthreads();
+    if (!sh_last) return;
+    __threadfence();   // every other slice's partial has landed, and this block now reads them
+    if (tid < 64) shist[tid] = 0.f, icount[tid] = 0;
+    if (tid == 0) {
+        float m = -INFINITY;
+        int top = n;
+        for (int k = 0; k < per_row; ++k)
+            pick_take(((volatile const float*) g_pick_split.v[row])[k],
+                      ((volatile const int*) g_pick_split.i[row])[k], m, top);
+        const bool poisoned = ((volatile const unsigned*) g_pick_split.dead)[row] != 0u;
+        g_pick_split.tickets[row] = 0;   // clean for the next window, as argmax_multi's ticket is
+        g_pick_split.dead[row] = 0;
+        sh_max = m;
+        first[0] = top;
+        dead = (poisoned || !isfinite(m)) ? 1 : 0;
+        greedy = temp <= 0.f ? 1 : 0;
+        minp_at = min_p > 0.f ? m + logf(min_p) : -INFINITY;
+    }
+    __syncthreads();
+    // From here the tail is fused_pick_kernel's, copied rather than shared so the arm being off cannot move a
+    // bit of the default path; a change to the draw has to land in both.
+    const float m = sh_max;
+    const int top = first[0];
+    if (dead) {
+        if (tid == 0) ids[row] = 0, row_max[row] = NAN;
+        return;
+    }
+    if (greedy) {
+        if (tid == 0) ids[row] = top < n ? top : 0, row_max[row] = m;
+        return;
+    }
+    const float inv_t = 1.f / temp;
+    float q_sum = 0.f;
+    for (int i = tid; i < n; i += nt) {
+        const float l = x[i];
+        if (!isfinite(l)) continue;
+        const float q = expf((l - m) * inv_t);
+        q_sum += q;
+        if (q > 0.f) {
+            int b = int(-log2f(q) / 0.5f);
+            b = min(max(b, 0), 63);
+            atomicAdd(&shist[b], q);
+            atomicAdd(&icount[b], 1);
+        }
+    }
+    const float z = block_sum(q_sum, part);
+    if (tid == 0) {
+        int kcut = 63;
+        if (top_k > 0 && top_k < n) {
+            int cnt = 0;
+            for (int b = 0; b < 64; ++b) {
+                cnt += icount[b];
+                if (cnt >= top_k) { kcut = b; break; }
+            }
+        }
+        float zmass = 0.f;
+        for (int b = 0; b <= kcut; ++b) zmass += shist[b];
+        const float need = fminf(fmaxf(top_p, 0.f), 1.f) * zmass;
+        float kept = 0.f;
+        cutoff = kcut;
+        for (int b = 0; b <= kcut; ++b) {
+            kept += shist[b];
+            if (kept >= need) { cutoff = b; break; }
+        }
+        (void) z;
+    }
+    __syncthreads();
+    const auto kept_q = [&](int i, float& q) {
+        const float l = x[i];
+        if (!isfinite(l) || l < minp_at) return false;
+        q = expf((l - m) * inv_t);
+        int b = q > 0.f ? min(max(int(-log2f(q) / 0.5f), 0), 63) : 63;
+        return b <= cutoff;
+    };
+    const int c0 = int(size_t(tid) * size_t(n) / size_t(nt));
+    const int c1 = int(size_t(tid + 1) * size_t(n) / size_t(nt));
+    float cs = 0.f;
+    for (int i = c0; i < c1; ++i) {
+        float q;
+        if (kept_q(i, q)) cs += q;
+    }
+    chunk_sum[tid] = cs;
+    __syncthreads();
+    if (tid == 0) {
+        float run = 0.f;
+        for (int k = 0; k < nt; ++k) chunk_pref[k] = run, run += chunk_sum[k];
+        const float u = uniforms[row];
+        target = (u > 0.f && u < 1.f ? u : 0.f) * run;
+        pick_chunk = nt - 1;
+        for (int k = nt - 1; k >= 0; --k)
+            if (chunk_pref[k] <= target) { pick_chunk = k; break; }
+        row_max[row] = m;
+    }
+    __syncthreads();
+    if (tid == pick_chunk) {
+        float acc = chunk_pref[tid];
+        int got = -1, last = -1;
+        for (int i = c0; i < c1; ++i) {
+            float q;
+            if (kept_q(i, q)) {
+                acc += q;
+                last = i;
+                if (acc > target) { got = i; break; }
+            }
+        }
+        ids[row] = got >= 0 ? got : (last >= 0 ? last : top);
+    }
+}
+
+// The card's SM count through the platform resolver: this file never reads the card itself.  0 when the
+// runtime cannot describe it, which keeps today's one-block kernel rather than a guessed grid.
+int pick_split_sm_count() {
+    static const int sms = [] {
+        int cc = 0, smem = 0, n = 0;
+        if (!hyper::core::device_lane_facts(hyper::core::primary_device(), cc, smem, n) || n <= 0) return 0;
+        return n;
+    }();
+    return sms;
+}
+
+// Slices a row: one a tile of the vocabulary, and never more than the card has room for, so a one-row window
+// fills the card and a full window (8 rows) still spreads.  A card the runtime cannot describe keeps today's
+// kernel, so an unknown lane never silently runs a grid this file guessed.
+int pick_split_row_blocks(int n, int rows) {
+    const int sms = pick_split_sm_count();
+    if (sms <= 0 || rows <= 0) return 1;
+    const int cap = std::min(kPickSplitMaxBlocks, std::max(1, sms * 2 / rows));
+    const int by_tile = (n + kPickSplitTile - 1) / kPickSplitTile;
+    return std::min(std::max(by_tile, 1), cap);
+}
+
+bool pick_split_enabled() {
+    static const bool on = pick_split_parse(std::getenv("HYPER_QWEN4_PICK_SPLIT"));
+    return on;
+}
+
+void fused_pick_rows(const float* logits, int rows, int n, float temperature, float top_p, float min_p, int top_k,
+                     const float* uniforms, int32_t* out_ids, float* out_max, void* stream) {
+    if (!logits || !uniforms || !out_ids || !out_max || !stream || rows <= 0 || n <= 0) return;
+    // The split arm, and every shape it does not take (a row past the window ceiling, a row with no slice to
+    // hand out), run today's kernel: the answer, ties included, must not depend on the arm.
+    if (pick_split_enabled() && rows <= kPickSplitMaxRows) {
+        const int per_row = pick_split_row_blocks(n, rows);
+        if (per_row > 1 && per_row <= n) {
+            fused_pick_split_kernel<<<unsigned(rows * per_row), kPickSplitThreads, 0, cs(stream)>>>(
+                logits, n, per_row, temperature, top_p, min_p, top_k, uniforms, out_ids, out_max);
+            return;
+        }
+    }
+    fused_pick_kernel<<<unsigned(rows), 1024, 0, cs(stream)>>>(logits, rows, n, temperature, top_p, min_p, top_k,
+                                                               uniforms, out_ids, out_max);
+}
+
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
                                    bool one_gate) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2234,6 +2702,24 @@ void blas_destroy(void* blas) {
     if (blas) cublasDestroy((cublasHandle_t) blas);
 }
 
+void* blas_workspace_alloc(size_t bytes) {
+    void* ws = nullptr;
+    if (cudaMalloc(&ws, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        throw std::runtime_error("blas_workspace_alloc: cudaMalloc failed");
+    }
+    return ws;
+}
+
+void blas_set_workspace(void* blas, void* ws, size_t bytes) {
+#ifdef _WIN32
+    _putenv_s("CUBLAS_WORKSPACE_CONFIG", ":16:8");
+#else
+    setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8", 0);
+#endif
+    blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
+}
+
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     gemv(w, x, y, n_in, n_out, rows_per_x, rows, stream);
 }
@@ -2470,6 +2956,13 @@ void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, v
         throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
 }
 
+void dmtp_tap_copy(const float* src, float* dst, int width, int rows, const long long* at, int64_t pos, int ring,
+                   void* stream) {
+    if (width <= 0 || rows <= 0) return;
+    dmtp_tap_copy_kernel<<<grid(size_t(width) * size_t(rows), 256), 256, 0, cs(stream)>>>(
+        src, dst, width, rows, at, (long long) pos, ring);
+}
+
 void add_scaled(const ScaledRows& rows, int count, int n, void* stream) {
     if (count < 1 || count > 32) throw std::invalid_argument("add_scaled: 1 to 32 vectors");
     add_scaled_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(rows, count, n);
@@ -2479,6 +2972,12 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                        const ExpertScales* scales) {
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit,
                                                                                 scales ? *scales : ExpertScales{});
+}
+
+void experts_act_q8_1(const float* gate_up, float* out, void* q8_1, int n, int rows, float limit,
+                      const ExpertScales& scales, bool write_out, void* stream) {
+    kernels::launch_pdl(swiglu_clamp_rows_q8_1_kernel, dim3(grid(n, 256), rows), dim3(256), 0, cs(stream),
+                        gate_up, out, q8_1, n, limit, scales, write_out);
 }
 
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream) {
@@ -2538,6 +3037,224 @@ void moe_rows_table(const int32_t* ids, const float* wts, int rr, int n_used, in
     moe_rows_weights_kernel<<<grid(rr, 256), 256, 0, cs(stream)>>>(ids, wts, rr, n_used, down, w);
 }
 
+// F3 S1 shadow hist (gpu-grouping-f3-design.md section 2, K1): one block a 256 picks.  With at most 256
+// experts the block counts in shared memory and adds once an expert at the end; past that the shared table
+// cannot hold the range, so each pick atomics straight into count.  An out-of-range id sets the err word.
+__global__ void moe_route_hist_kernel(const int32_t* __restrict__ ids, int rr, int n_expert, int32_t* __restrict__ count,
+                                      int32_t* __restrict__ err) {
+    __shared__ int hist[256];
+    if ((int) threadIdx.x < n_expert) hist[threadIdx.x] = 0;
+    __syncthreads();
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < rr) {
+        const int e = ids[i];
+        if (e >= 0 && e < n_expert) atomicAdd(&hist[e], 1);
+        else if (err) atomicExch(err, 1);
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < n_expert && hist[threadIdx.x] != 0) atomicAdd(&count[threadIdx.x], hist[threadIdx.x]);
+}
+
+__global__ void moe_route_hist_global_kernel(const int32_t* __restrict__ ids, int rr, int n_expert,
+                                             int32_t* __restrict__ count, int32_t* __restrict__ err) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= rr) return;
+    const int e = ids[i];
+    if (e >= 0 && e < n_expert) atomicAdd(&count[e], 1);
+    else if (err) atomicExch(err, 1);
+}
+
+void moe_route_hist(const int32_t* ids, int rr, int n_expert, int32_t* count, int32_t* err, void* stream) {
+    if (rr <= 0 || n_expert <= 0 || count == nullptr) return;
+    cudaMemsetAsync(count, 0, (size_t) n_expert * sizeof(int32_t), cs(stream));
+    if (err) cudaMemsetAsync(err, 0, sizeof(int32_t), cs(stream));
+    if (n_expert <= 256)
+        moe_route_hist_kernel<<<grid(rr, 256), 256, 0, cs(stream)>>>(ids, rr, n_expert, count, err);
+    else
+        moe_route_hist_global_kernel<<<grid(rr, 256), 256, 0, cs(stream)>>>(ids, rr, n_expert, count, err);
+}
+
+// F3 S2 shadow offsets (gpu-grouping-f3-design.md section 2, K2): one block, one thread, the sequential
+// loops build_groups and the rows.cpp plan walks make on the host, in the same order.  NE <= 1024 (the
+// wrapper refuses past the moe_rows_table cap) makes the single thread's walk trivial next to the launches
+// it shadows.  Every write is bounds-guarded shadow-side: a host plan shape the guard cuts still counts in
+// scalars, so the compare sees the counts differ instead of the kernel writing past a shadow buffer.
+__device__ inline int moe_group_class_of(int rows, const int32_t* thresh, int n_thresh) {
+    int c = 0;
+    while (c < n_thresh && rows > thresh[c]) ++c;
+    return c;
+}
+
+__device__ inline int moe_grp_of(const int32_t* group, int n_expert, int g) {
+    return (g >= 0 && g < n_expert) ? group[g] : -1;
+}
+
+__device__ inline int moe_rows_of_grp(const int32_t* group, const int32_t* count, int n_expert, int g) {
+    const int e = moe_grp_of(group, n_expert, g);
+    return (e >= 0 && e < n_expert) ? count[e] : 0;
+}
+
+__global__ void moe_route_groups_kernel(const int32_t* __restrict__ count, int n_expert,
+                                        const int32_t* __restrict__ chan, int n_chan,
+                                        const int32_t* __restrict__ ahead, int n_ahead,
+                                        const int32_t* __restrict__ sent, const int32_t* __restrict__ on_cpu,
+                                        const int32_t* __restrict__ slot_present,
+                                        const int32_t* __restrict__ seg_starts, int n_seg,
+                                        const int32_t* __restrict__ thresh, int n_thresh,
+                                        const int32_t* __restrict__ sthresh, int n_sthresh, int per_round,
+                                        int tile_row, int tb_elems, int32_t* __restrict__ group,
+                                        int32_t* __restrict__ first, int32_t* __restrict__ bounds,
+                                        int32_t* __restrict__ rel, int32_t* __restrict__ cb,
+                                        int32_t* __restrict__ tb, int32_t* __restrict__ most,
+                                        int32_t* __restrict__ scalars) {
+    const int classes = n_thresh + 1;
+    const int cb_row = n_expert + 1;
+    const int rel_elems = 2 * n_expert + 2;
+    for (int i = 0; i < n_expert; ++i) {
+        group[i] = -1;
+        first[i] = -1;
+        bounds[i] = -1;
+    }
+    bounds[n_expert] = -1;
+    for (int i = 0; i < rel_elems; ++i) rel[i] = -1;
+    for (int i = 0; i < classes * cb_row; ++i) cb[i] = -1;
+    for (int i = 0; i < tb_elems; ++i) tb[i] = -1;
+    for (int i = 0; i < n_seg * classes; ++i) most[i] = 0;
+    // build_groups (moe_group.hpp): cached by class then chan order, then ahead, then the tail in id order.
+    int ng = 0;
+    for (int c = 0; c < classes; ++c)
+        for (int j = 0; j < n_chan; ++j) {
+            const int e = chan[j];
+            if (e >= 0 && e < n_expert && count[e] > 0 && moe_group_class_of(count[e], thresh, n_thresh) == c) {
+                if (ng < n_expert) group[ng] = e;
+                ++ng;
+            }
+        }
+    const int n_cached = ng;
+    for (int j = 0; j < n_ahead; ++j) {
+        const int e = ahead[j];
+        if (e >= 0 && e < n_expert && !on_cpu[e]) {
+            if (ng < n_expert) group[ng] = e;
+            ++ng;
+        }
+    }
+    for (int e = 0; e < n_expert; ++e)
+        if (count[e] > 0 && !slot_present[e] && !sent[e] && !on_cpu[e]) {
+            if (ng < n_expert) group[ng] = e;
+            ++ng;
+        }
+    const int n_group = ng;
+    // assign_group_rows for the cached groups, then the round walk rows.cpp builds (round_ from per_round).
+    int at = 0;
+    for (int g = 0; g < n_cached && g < n_expert; ++g) {
+        const int e = moe_grp_of(group, n_expert, g);
+        bounds[g] = at;
+        if (e >= 0 && e < n_expert) first[e] = at;
+        at += moe_rows_of_grp(group, count, n_expert, g);
+    }
+    if (n_cached <= n_expert) bounds[n_cached] = at;
+    const int rc_rows = at;
+    int round_b[1030];
+    int round_row[1030];
+    int n_round_b = 0;
+    round_b[n_round_b++] = n_cached;
+    if (n_ahead > 0) round_b[n_round_b++] = n_cached + n_ahead;
+    if (per_round <= 0) per_round = 1;   // the host's walk would not advance; the shadow must finish
+    while (n_round_b < 1030 && round_b[n_round_b - 1] < n_group) {
+        int nx = round_b[n_round_b - 1] + per_round;
+        if (nx > n_group) nx = n_group;
+        round_b[n_round_b++] = nx;
+    }
+    const int n_round = n_round_b - 1;
+    const int n_tile = n_sthresh + 1;
+    if (n_tile == 1) {
+        for (int g = n_cached; g < n_group && g < n_expert; ++g) {
+            const int e = moe_grp_of(group, n_expert, g);
+            bounds[g] = at;
+            if (e >= 0 && e < n_expert) first[e] = at;
+            at += moe_rows_of_grp(group, count, n_expert, g);
+        }
+        if (n_group <= n_expert) bounds[n_group] = at;
+        for (int r = 0; r < n_round; ++r)
+            round_row[r] = (round_b[r] >= 0 && round_b[r] <= n_expert) ? bounds[round_b[r]] : 0;
+        for (int r = 0; r < n_round; ++r)
+            for (int g = round_b[r]; g <= round_b[r + 1]; ++g) {
+                const int idx = g - n_cached + r;
+                if (idx >= 0 && idx < rel_elems && g >= 0 && g <= n_expert)
+                    rel[idx] = bounds[g] - bounds[round_b[r]];
+            }
+    } else {
+        for (int r = 0; r < n_round; ++r) {
+            const int g0 = round_b[r];
+            int m = round_b[r + 1] - g0;
+            if (m < 0) m = 0;
+            round_row[r] = at;
+            const int base = g0 - n_cached + r;
+            for (int k = 0; k < n_tile; ++k) {
+                const int ta = k * tile_row + base;
+                const int tr = ta + n_tile * tile_row;
+                for (int j = 0; j < m; ++j) {
+                    if (ta + j >= 0 && ta + j < tb_elems) tb[ta + j] = at;
+                    if (tr + j >= 0 && tr + j < tb_elems) tb[tr + j] = at - round_row[r];
+                    if (moe_group_class_of(moe_rows_of_grp(group, count, n_expert, g0 + j), sthresh, n_sthresh) == k) {
+                        const int e = moe_grp_of(group, n_expert, g0 + j);
+                        if (e >= 0 && e < n_expert) first[e] = at;
+                        at += moe_rows_of_grp(group, count, n_expert, g0 + j);
+                    }
+                }
+                if (ta + m >= 0 && ta + m < tb_elems) tb[ta + m] = at;
+                if (tr + m >= 0 && tr + m < tb_elems) tb[tr + m] = at - round_row[r];
+            }
+        }
+        round_row[n_round] = at;
+        if (n_group <= n_expert) bounds[n_group] = at;
+    }
+    // rows.cpp's cb walk: `at` carries across classes, so cb[c] starts where the classes before it ended.
+    int atc = 0;
+    for (int c = 0; c < classes; ++c) {
+        int32_t* b = cb + c * cb_row;
+        for (int j = 0; j < n_chan; ++j) {
+            b[j] = atc;
+            const int e = chan[j];
+            const int rows = (e >= 0 && e < n_expert) ? count[e] : 0;
+            if (rows > 0 && moe_group_class_of(rows, thresh, n_thresh) == c) atc += rows;
+        }
+        b[n_chan] = atc;
+    }
+    // The runs' widest expert a class (rows.cpp's slot-contiguous runs): seg_starts names each segment.
+    for (int sg = 0; sg < n_seg; ++sg)
+        for (int j = seg_starts[sg]; j < seg_starts[sg + 1]; ++j) {
+            const int e = chan[j];
+            const int rows = (e >= 0 && e < n_expert) ? count[e] : 0;
+            if (rows > 0) {
+                int32_t& slot_most = most[sg * classes + moe_group_class_of(rows, thresh, n_thresh)];
+                if (rows > slot_most) slot_most = rows;
+            }
+        }
+    scalars[0] = n_cached;
+    scalars[1] = n_group;
+    scalars[2] = n_seg;
+    scalars[3] = n_round;
+    scalars[4] = at;
+    scalars[5] = rc_rows;
+}
+
+void moe_route_groups(const int32_t* count, int n_expert, const int32_t* chan, int n_chan, const int32_t* ahead,
+                      int n_ahead, const int32_t* sent, const int32_t* on_cpu, const int32_t* slot_present,
+                      const int32_t* seg_starts, int n_seg, const int32_t* thresh, int n_thresh,
+                      const int32_t* sthresh, int n_sthresh, int per_round, int tile_row, int tb_elems,
+                      int32_t* group, int32_t* first, int32_t* bounds, int32_t* rel, int32_t* cb, int32_t* tb,
+                      int32_t* most, int32_t* scalars, void* stream) {
+    if (count == nullptr || n_expert <= 0 || n_expert > 1024 || group == nullptr || first == nullptr ||
+        bounds == nullptr || rel == nullptr || cb == nullptr || tb == nullptr || most == nullptr ||
+        scalars == nullptr)
+        return;   // shadow only: past the row table's cap the S3 switch could not consume this either
+    moe_route_groups_kernel<<<1, 1, 0, cs(stream)>>>(count, n_expert, chan, n_chan, ahead, n_ahead, sent, on_cpu,
+                                                     slot_present, seg_starts, n_seg, thresh, n_thresh, sthresh,
+                                                     n_sthresh, per_round, tile_row, tb_elems, group, first, bounds,
+                                                     rel, cb, tb, most, scalars);
+}
+
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
     if (rows <= 0) return;
@@ -2554,6 +3271,13 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
+    // HYPER_QWEN4_GR_FAST=1: the same sum a float4 a thread.  Every refusal - the arm off, an empty shape, a channel
+    // count that is not a whole float4, a row pointer off a 16-byte boundary - keeps moe_sum_kernel, unchanged.
+    if (qwen4::gr_fast_on() && rows > 0 && n > 0 && n_used > 0 && (n & 3) == 0 && x != nullptr && acc != nullptr &&
+        (((std::uintptr_t) x | (std::uintptr_t) acc) & 15u) == 0) {
+        moe_sum_vec4_kernel<<<dim3(grid(n >> 2, 256), rows), 256, 0, cs(stream)>>>(x, w, (float4*) acc, n >> 2, n_used);
+        return;
+    }
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
 }
 
@@ -3265,5 +3989,792 @@ bool q8_0_head_tile_tokens(const void* weights, const void* x_q8_1, float* y, in
     }
     return false;
 }
+
+// ======================= the grouped expert path's fused pair (HYPER_QWEN4_MOE_FUSED) =======================
+//
+// WHY.  A grouped expert path pays the launch, not the product: one launch a group for gate+up, one for the
+// activation, one for its Q8_1 image and one for down is four launches for a few microseconds of arithmetic.
+// These two kernels fuse the four: (1) gate + up + SwiGLU + clamp + the Q8_1 block, (2) down into the entry's rows.
+//
+// THE SUMS.  Each row is dotted exactly as native_mmvq()'s ncols = 1 Q8_0 kernel (native_mmvq.cu, the small
+// kernel's layout: 4 warps, a thread takes blocks tid / 4 with stride 2 * 4 * 32 / 8, the kqs = 2 * (tid % 4)
+// ints of each block, three cross-warp partials added in warp order, then the warp's XOR tree).  So a row the
+// fused pair writes is the row the unfused sequence writes, bit for bit, and the test that says so is
+// tests/engines/qwen4/kernels/moe_fused_parity_test.cu.  The activation is swiglu_clamp_rows_kernel's expression
+// and the image is native_quantize_q8_1()'s, both copied here so one launch can do them.
+namespace {
+
+constexpr int kMoeWarps = 4;                 // one row's dot runs on 4 warps: native_mmvq's ncols = 1 layout
+constexpr int kMoeThreads = kMoeWarps * WARP;
+constexpr int kMoeGuTile = 32;               // gate rows (and up rows) a block computes: one Q8_1 block an entry
+constexpr int kMoeBlock = 32;                // values a Q8_1 block
+constexpr int kMoeDownTile = 64;             // down rows a block computes
+
+// The GGUF Q8_0 and CUDA Q8_1 blocks, as llama.cpp lays them out (34 and 36 bytes).
+struct MoeQ80 { __half d; int8_t qs[32]; };
+struct MoeQ81 { __half2 ds; int8_t qs[32]; };
+static_assert(sizeof(MoeQ80) == 34, "Q8_0 is 34 bytes");
+static_assert(sizeof(MoeQ81) == 36, "Q8_1 is 36 bytes");
+
+// get_int_b2: Q8_0's qs starts two bytes into the block, so its ints are read as two u16 halves.
+__device__ __forceinline__ int moe_int_b2(const void* x, int i32) {
+    const uint16_t* x16 = static_cast<const uint16_t*>(x);
+    return int(x16[2 * i32]) | (int(x16[2 * i32 + 1]) << 16);
+}
+
+__device__ __forceinline__ float moe_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, WARP);
+    return v;
+}
+
+__device__ __forceinline__ float moe_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o, WARP));
+    return v;
+}
+
+// One weight row of a Q8_0 matrix against one entry's Q8_1 column, in native_mmvq()'s ncols = 1 order; the row's
+// sum is on warp 0's lanes after the call (all four warps take part, `part` is 3 * 32 shared floats).
+__device__ __forceinline__ float moe_row_dot(const MoeQ80* __restrict__ w, const MoeQ81* __restrict__ x,
+                                             int blocks_per_row, int tid, float* part) {
+    constexpr int kStep = 2 * kMoeWarps * WARP / 8;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int kqs = 2 * (tid & 3);
+    float tmp = 0.0f;
+    for (int kbx = tid >> 2; kbx < blocks_per_row; kbx += kStep) {
+        const MoeQ80* wb = w + kbx;
+        const MoeQ81* xb = x + kbx;
+        const int* u = reinterpret_cast<const int*>(xb->qs) + kqs;
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumi = HYPER_DP4A(moe_int_b2(wb->qs, kqs + i), u[i], sumi);
+        tmp += __half2float(wb->d) * __low2float(xb->ds) * float(sumi);
+    }
+    if (warp > 0) part[(warp - 1) * WARP + lane] = tmp;
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int l = 0; l < kMoeWarps - 1; ++l) tmp += part[l * WARP + lane];
+        tmp = moe_warp_sum(tmp);
+    }
+    __syncthreads();   // the partials are the next row's
+    return tmp;
+}
+
+// Multi-entry row dot (moe_grouped restructure, 2026-12-10, after Strata s2_expert_grouped): one weight
+// row against up to 8 entries' columns.  Each weight block is loaded once and applied to every entry;
+// each entry's sum accumulates in exactly moe_row_dot's order (same kbx walk, same warp partials), so the
+// result is bit-identical to calling moe_row_dot per entry.  `part` holds (kMoeWarps-1)*WARP floats per entry.
+constexpr int kMoeGroupMax = 8;
+__device__ __forceinline__ void moe_row_dot_multi(const MoeQ80* __restrict__ w, const MoeQ81* const* xs,
+                                                  int nent, int blocks_per_row, int tid, float* part,
+                                                  float* vals) {
+    constexpr int kStep = 2 * kMoeWarps * WARP / 8;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int kqs = 2 * (tid & 3);
+    float tmp[kMoeGroupMax] = {};
+    for (int kbx = tid >> 2; kbx < blocks_per_row; kbx += kStep) {
+        const MoeQ80* wb = w + kbx;
+        const int w0 = moe_int_b2(wb->qs, kqs), w1 = moe_int_b2(wb->qs, kqs + 1);
+        const float wd = __half2float(wb->d);
+#pragma unroll
+        for (int e = 0; e < kMoeGroupMax; ++e) {
+            if (e >= nent) break;
+            const MoeQ81* xb = xs[e] + kbx;
+            const int* u = reinterpret_cast<const int*>(xb->qs) + kqs;
+            int sumi = HYPER_DP4A(w0, u[0], 0);
+            sumi = HYPER_DP4A(w1, u[1], sumi);
+            tmp[e] += wd * __low2float(xb->ds) * float(sumi);
+        }
+    }
+    if (warp > 0) {
+#pragma unroll
+        for (int e = 0; e < kMoeGroupMax; ++e)
+            if (e < nent) part[(e * (kMoeWarps - 1) + warp - 1) * WARP + lane] = tmp[e];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int e = 0; e < kMoeGroupMax; ++e) {
+            if (e >= nent) break;
+            float v = tmp[e];
+#pragma unroll
+            for (int l = 0; l < kMoeWarps - 1; ++l) v += part[(e * (kMoeWarps - 1) + l) * WARP + lane];
+            vals[e] = moe_warp_sum(v);
+        }
+    }
+    __syncthreads();   // the partials are the next row's
+}
+
+// Kernel 1: every entry of a group, gate + up + SwiGLU + clamp + its Q8_1 block, one launch.
+// grid (n_ff / 32, n_groups), 128 threads: blockIdx.x is one Q8_1 block of the intermediate row.
+__global__ void __launch_bounds__(kMoeThreads)
+moe_gu_q8_0_kernel(const void* const* table, const int32_t* grp_expert, const int32_t* grp_start,
+                   const int32_t* ent_tok, const int32_t* ent_slot, const MoeQ81* __restrict__ xq,
+                   MoeQ81* __restrict__ hq, int n_groups, int n_embd, int n_ff, std::size_t up_off,
+                   std::size_t gu_row, float limit) {
+    const int g = int(blockIdx.y);
+    if (g >= n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = static_cast<const uint8_t*>(table[grp_expert[g]]);
+    const MoeQ80* gate = reinterpret_cast<const MoeQ80*>(blob);
+    const MoeQ80* up = reinterpret_cast<const MoeQ80*>(blob + up_off);
+    const int nb = n_embd / kMoeBlock;      // blocks a gate/up row
+    const int hb = n_ff / kMoeBlock;        // blocks an entry's intermediate row
+    const int r0 = int(blockIdx.x) * kMoeGuTile;
+    __shared__ float part[(kMoeWarps - 1) * WARP * kMoeGroupMax];
+    __shared__ float sg[kMoeGroupMax][kMoeGuTile];
+    __shared__ float su[kMoeGroupMax][kMoeGuTile];
+    for (int ec = e0; ec < e1; ec += kMoeGroupMax) {
+        const int ne = min(kMoeGroupMax, e1 - ec);
+        const MoeQ81* xs[kMoeGroupMax];
+#pragma unroll
+        for (int i = 0; i < kMoeGroupMax; ++i) xs[i] = i < ne ? xq + std::size_t(ent_tok[ec + i]) * nb : xq;
+        float gv[kMoeGroupMax], uv[kMoeGroupMax];
+        for (int r = 0; r < kMoeGuTile; ++r) {
+            const int row = r0 + r;
+            moe_row_dot_multi(gate + std::size_t(row) * nb, xs, ne, nb, tid, part, gv);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) sg[i][r] = gv[i];
+            }
+            moe_row_dot_multi(up + std::size_t(row) * nb, xs, ne, nb, tid, part, uv);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) su[i][r] = uv[i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {   // the block's 32 values are one Q8_1 block of an entry's row
+#pragma unroll
+            for (int i = 0; i < kMoeGroupMax; ++i) {
+                if (i >= ne) break;
+                const float g = fminf(sg[i][lane], limit);
+                const float u = fminf(fmaxf(su[i][lane], -limit), limit);
+                const float xi = g / (1.0f + expf(-g)) * u;
+                const float amax = moe_warp_max(fabsf(xi));
+                const float sum = moe_warp_sum(xi);
+                const float d = kernels::q8_1_finite(amax / 127.0f);
+                MoeQ81* y = hq + std::size_t(ent_slot[ec + i]) * hb + blockIdx.x;
+                y->qs[lane] = kernels::q8_1_quant(xi, d, amax);
+                if (lane == 0) y->ds = kernels::q8_1_ds(d, sum);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Kernel 2: every entry's down rows into the entry's own rows of `out`, one launch.
+// grid (ceil(n_embd / 64), n_groups), 128 threads.
+__global__ void __launch_bounds__(kMoeThreads)
+moe_down_q8_0_kernel(const void* const* table, const int32_t* grp_expert, const int32_t* grp_start,
+                     const int32_t* ent_slot, const MoeQ81* __restrict__ hq, float* __restrict__ out,
+                     int n_groups, int n_ff, int n_embd, std::size_t down_off, std::size_t d_row) {
+    const int g = int(blockIdx.y);
+    if (g >= n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = static_cast<const uint8_t*>(table[grp_expert[g]]);
+    const MoeQ80* down = reinterpret_cast<const MoeQ80*>(blob + down_off);
+    const int nb = n_ff / kMoeBlock;        // blocks a down row
+    const int hb = n_ff / kMoeBlock;
+    (void) d_row;
+    const int r0 = int(blockIdx.x) * kMoeDownTile;
+    __shared__ float part[(kMoeWarps - 1) * WARP * kMoeGroupMax];
+    for (int ec = e0; ec < e1; ec += kMoeGroupMax) {
+        const int ne = min(kMoeGroupMax, e1 - ec);
+        const MoeQ81* xs[kMoeGroupMax];
+        float* ys[kMoeGroupMax];
+#pragma unroll
+        for (int i = 0; i < kMoeGroupMax; ++i) {
+            xs[i] = i < ne ? hq + std::size_t(ent_slot[ec + i]) * hb : hq;
+            ys[i] = i < ne ? out + std::size_t(ent_slot[ec + i]) * n_embd : out;
+        }
+        float vals[kMoeGroupMax];
+        for (int r = 0; r < kMoeDownTile; ++r) {
+            const int row = r0 + r;
+            if (row >= n_embd) break;
+            moe_row_dot_multi(down + std::size_t(row) * nb, xs, ne, nb, tid, part, vals);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) ys[i][row] = vals[i];
+            }
+        }
+    }
+}
+
+// ---- the same pair for the K-quant and IQ4_XS expert rows (UD-Q4_K_M and the IQ families) ----
+//
+// The Q8_0 pair above is the template: four warps a row, a thread takes superblocks kbx = tid / (QI / VDR) with the
+// oracle's stride, the partials are added in warp order and then by the warp's XOR tree.  What changes per type is
+// only the row dot, transcribed from native_mmvq.cu's ncols = 1 kernel for that type (the one native_mmvq()
+// dispatches), so each row is the unfused sequence's bits, not a tolerance.  A 256-value superblock reads the same
+// eight Q8_1 blocks the oracle reads at x + kbx * 8.
+template <int QT> struct MoeQTraits;
+template <> struct MoeQTraits<0> { static constexpr int qk = 32, bytes = 34; };    // Q8_0
+template <> struct MoeQTraits<1> { static constexpr int qk = 256, bytes = 136; };  // IQ4_XS
+template <> struct MoeQTraits<2> { static constexpr int qk = 256, bytes = 144; };  // Q4_K
+template <> struct MoeQTraits<3> { static constexpr int qk = 256, bytes = 176; };  // Q5_K
+
+struct MoeIQ4XS { __half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
+struct MoeQ4K { __half2 dm; uint8_t scales[12]; uint8_t qs[128]; };
+struct MoeQ5K { __half2 dm; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
+static_assert(sizeof(MoeIQ4XS) == 136, "IQ4_XS is 136 bytes");
+static_assert(sizeof(MoeQ4K) == 144, "Q4_K is 144 bytes");
+static_assert(sizeof(MoeQ5K) == 176, "Q5_K is 176 bytes");
+
+// IQ4_XS's codebook and the 16-entry byte lookup, as native_mmvq.cu's iq4nl_values / table16_lookup.
+__device__ __align__(4) int8_t moe_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ int2 moe_table16(const int8_t* table, int q4) {
+#if defined(HYPER_HIP_GFX906)
+    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
+    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+#else
+    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(table);
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
+}
+
+__device__ __forceinline__ float moe_iq4xs_dot(const MoeIQ4XS* __restrict__ w, const MoeQ81* __restrict__ x,
+                                               int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int aux_q4 = reinterpret_cast<const int*>(w->qs)[iqs + j];
+        const int2 v = moe_table16(moe_iq4nl, aux_q4);
+        const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
+        const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+        sumi = HYPER_DP4A(v.x, u0, sumi);
+        sumi = HYPER_DP4A(v.y, u1, sumi);
+    }
+    const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
+                   (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+    sumi *= ls - 32;
+    const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
+    return d * sumi;
+}
+
+// The 6-bit scales and mins of Q4_K/Q5_K, branchless (llama.cpp; native_mmvq.cu moe-free copy).
+__device__ __forceinline__ void moe_k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(scales8);
+    const int j = bq8_offset / 2;
+    const int jm = j & 1;
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+}
+
+__device__ __forceinline__ float moe_q4k_dot(const MoeQ4K* __restrict__ w, const MoeQ81* __restrict__ x,
+                                             int iqs) {
+    int v[2], u[4];
+    float d8[2];
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int* ql = reinterpret_cast<const int*>(w->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+    v[0] = ql[0];
+    v[1] = ql[4];
+    uint16_t aux[2];
+    moe_k_scale_min(w->scales, bq8_offset, aux);
+    const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+    const uint8_t* m = sc + 2;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const MoeQ81* bq8i = x + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+        u[2 * i] = q8[0];
+        u[2 * i + 1] = q8[4];
+    }
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int dot1 = HYPER_DP4A(v1i, u[2 * i + 1], HYPER_DP4A(v0i, u[2 * i], 0));
+        const int dot2 = HYPER_DP4A(0x01010101, u[2 * i + 1], HYPER_DP4A(0x01010101, u[2 * i], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm = __half22float2(w->dm);
+    return dm.x * sumf_d - dm.y * sumf_m;
+}
+
+__device__ __forceinline__ float moe_q5k_dot(const MoeQ5K* __restrict__ w, const MoeQ81* __restrict__ x,
+                                             int iqs) {
+    int vl[2], vh[2], u[4];
+    float d8[2];
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int* ql = reinterpret_cast<const int*>(w->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+    const int* qh = reinterpret_cast<const int*>(w->qh + 4 * ((iqs / 2) % 4));
+    vl[0] = ql[0];
+    vl[1] = ql[4];
+    vh[0] = qh[0] >> bq8_offset;
+    vh[1] = qh[4] >> bq8_offset;
+    uint16_t aux[2];
+    moe_k_scale_min(w->scales, bq8_offset, aux);
+    const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+    const uint8_t* m = sc + 2;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const MoeQ81* bq8i = x + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+        u[2 * i] = q8[0];
+        u[2 * i + 1] = q8[4];
+    }
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vl0i = (vl[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int vl1i = (vl[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+        const int dot1 = HYPER_DP4A(v0i, u[2 * i], HYPER_DP4A(v1i, u[2 * i + 1], 0));
+        const int dot2 = HYPER_DP4A(0x01010101, u[2 * i], HYPER_DP4A(0x01010101, u[2 * i + 1], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm = __half22float2(w->dm);
+    return dm.x * sumf_d - dm.y * sumf_m;
+}
+
+// One weight row of type QT against one entry's Q8_1 column, in that type's native_mmvq() ncols = 1 order; the
+// row's sum is on warp 0's lanes after the call (`part` is 3 * 32 shared floats).
+template <int QT>
+__device__ __forceinline__ float moe_row_dot_t(const uint8_t* __restrict__ wrow, const MoeQ81* __restrict__ x,
+                                               int blocks_per_row, int tid, float* part) {
+    const int lane = tid & 31, warp = tid >> 5;
+    float tmp = 0.0f;
+    if constexpr (QT == 1) {   // IQ4_XS: QK 256, 8 Q8_1 blocks, kqs = 4 * (tid % 8)
+        const int kqs = 4 * (tid % 8);
+        for (int kbx = tid / 8; kbx < blocks_per_row; kbx += 16)
+            tmp += moe_iq4xs_dot(reinterpret_cast<const MoeIQ4XS*>(wrow) + kbx, x + std::size_t(kbx) * 8, kqs);
+    } else {                    // Q4_K / Q5_K: QK 256, 8 Q8_1 blocks, kqs = 2 * (tid % 16)
+        const int kqs = 2 * (tid % 16);
+        for (int kbx = tid / 16; kbx < blocks_per_row; kbx += 8) {
+            const uint8_t* wb = wrow + std::size_t(kbx) * MoeQTraits<QT>::bytes;
+            const MoeQ81* xb = x + std::size_t(kbx) * 8;
+            if constexpr (QT == 2) tmp += moe_q4k_dot(reinterpret_cast<const MoeQ4K*>(wb), xb, kqs);
+            else tmp += moe_q5k_dot(reinterpret_cast<const MoeQ5K*>(wb), xb, kqs);
+        }
+    }
+    if (warp > 0) part[(warp - 1) * WARP + lane] = tmp;
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int l = 0; l < kMoeWarps - 1; ++l) tmp += part[l * WARP + lane];
+        tmp = moe_warp_sum(tmp);
+    }
+    __syncthreads();
+    return tmp;
+}
+
+// Multi-entry form of moe_row_dot_t (see moe_row_dot_multi): same kbx walk and warp partials per entry,
+// each weight superblock read once per block iteration and applied to every entry's column.
+template <int QT>
+__device__ __forceinline__ void moe_row_dot_t_multi(const uint8_t* wrow, const MoeQ81* const* xs, int nent,
+                                                    int blocks_per_row, int tid, float* part, float* vals) {
+    const int lane = tid & 31, warp = tid >> 5;
+    float tmp[kMoeGroupMax] = {};
+    if constexpr (QT == 1) {
+        const int kqs = 4 * (tid % 8);
+        for (int kbx = tid / 8; kbx < blocks_per_row; kbx += 16) {
+            const MoeIQ4XS* wb = reinterpret_cast<const MoeIQ4XS*>(wrow) + kbx;
+#pragma unroll
+            for (int e = 0; e < kMoeGroupMax; ++e) {
+                if (e >= nent) break;
+                tmp[e] += moe_iq4xs_dot(wb, xs[e] + std::size_t(kbx) * 8, kqs);
+            }
+        }
+    } else {
+        const int kqs = 2 * (tid % 16);
+        for (int kbx = tid / 16; kbx < blocks_per_row; kbx += 8) {
+            const uint8_t* wb = wrow + std::size_t(kbx) * MoeQTraits<QT>::bytes;
+#pragma unroll
+            for (int e = 0; e < kMoeGroupMax; ++e) {
+                if (e >= nent) break;
+                const MoeQ81* xb = xs[e] + std::size_t(kbx) * 8;
+                if constexpr (QT == 2) tmp[e] += moe_q4k_dot(reinterpret_cast<const MoeQ4K*>(wb), xb, kqs);
+                else tmp[e] += moe_q5k_dot(reinterpret_cast<const MoeQ5K*>(wb), xb, kqs);
+            }
+        }
+    }
+    if (warp > 0) {
+#pragma unroll
+        for (int e = 0; e < kMoeGroupMax; ++e)
+            if (e < nent) part[(e * (kMoeWarps - 1) + warp - 1) * WARP + lane] = tmp[e];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int e = 0; e < kMoeGroupMax; ++e) {
+            if (e >= nent) break;
+            float v = tmp[e];
+#pragma unroll
+            for (int l = 0; l < kMoeWarps - 1; ++l) v += part[(e * (kMoeWarps - 1) + l) * WARP + lane];
+            vals[e] = moe_warp_sum(v);
+        }
+    }
+    __syncthreads();
+}
+
+// Kernel 1 for QT: gate + up + SwiGLU + clamp + the Q8_1 image, one launch.  Same grid and tile as the Q8_0 pair.
+template <int QT>
+__global__ void __launch_bounds__(kMoeThreads)
+moe_gu_q_kernel(const void* const* table, const int32_t* grp_expert, const int32_t* grp_start,
+                const int32_t* ent_tok, const int32_t* ent_slot, const MoeQ81* __restrict__ xq,
+                MoeQ81* __restrict__ hq, int n_groups, int n_embd, int n_ff, std::size_t up_off,
+                std::size_t gu_row, float limit) {
+    const int g = int(blockIdx.y);
+    if (g >= n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = static_cast<const uint8_t*>(table[grp_expert[g]]);
+    const uint8_t* gate = blob;
+    const uint8_t* up = blob + up_off;
+    const int nb = n_embd / MoeQTraits<QT>::qk;   // weight superblocks a gate/up row
+    const int xb = n_embd / kMoeBlock;            // Q8_1 blocks a token
+    const int hb = n_ff / kMoeBlock;              // Q8_1 blocks an entry's intermediate row
+    const int r0 = int(blockIdx.x) * kMoeGuTile;
+    __shared__ float part[(kMoeWarps - 1) * WARP * kMoeGroupMax];
+    __shared__ float sg[kMoeGroupMax][kMoeGuTile];
+    __shared__ float su[kMoeGroupMax][kMoeGuTile];
+    for (int ec = e0; ec < e1; ec += kMoeGroupMax) {
+        const int ne = min(kMoeGroupMax, e1 - ec);
+        const MoeQ81* xs[kMoeGroupMax];
+#pragma unroll
+        for (int i = 0; i < kMoeGroupMax; ++i) xs[i] = i < ne ? xq + std::size_t(ent_tok[ec + i]) * xb : xq;
+        float gv[kMoeGroupMax], uv[kMoeGroupMax];
+        for (int r = 0; r < kMoeGuTile; ++r) {
+            const int row = r0 + r;
+            moe_row_dot_t_multi<QT>(gate + std::size_t(row) * gu_row, xs, ne, nb, tid, part, gv);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) sg[i][r] = gv[i];
+            }
+            moe_row_dot_t_multi<QT>(up + std::size_t(row) * gu_row, xs, ne, nb, tid, part, uv);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) su[i][r] = uv[i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int i = 0; i < kMoeGroupMax; ++i) {
+                if (i >= ne) break;
+                const float g = fminf(sg[i][lane], limit);
+                const float u = fminf(fmaxf(su[i][lane], -limit), limit);
+                const float xi = g / (1.0f + expf(-g)) * u;
+                const float amax = moe_warp_max(fabsf(xi));
+                const float sum = moe_warp_sum(xi);
+                const float d = kernels::q8_1_finite(amax / 127.0f);
+                MoeQ81* y = hq + std::size_t(ent_slot[ec + i]) * hb + blockIdx.x;
+                y->qs[lane] = kernels::q8_1_quant(xi, d, amax);
+                if (lane == 0) y->ds = kernels::q8_1_ds(d, sum);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Kernel 2 for QT: every entry's down rows into the entry's own rows of `out`, one launch.
+template <int QT>
+__global__ void __launch_bounds__(kMoeThreads)
+moe_down_q_kernel(const void* const* table, const int32_t* grp_expert, const int32_t* grp_start,
+                  const int32_t* ent_slot, const MoeQ81* __restrict__ hq, float* __restrict__ out,
+                  int n_groups, int n_ff, int n_embd, std::size_t down_off, std::size_t d_row) {
+    const int g = int(blockIdx.y);
+    if (g >= n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = static_cast<const uint8_t*>(table[grp_expert[g]]);
+    const uint8_t* down = blob + down_off;
+    const int nb = n_ff / MoeQTraits<QT>::qk;   // weight superblocks a down row
+    const int hb = n_ff / kMoeBlock;            // Q8_1 blocks an entry's intermediate row
+    const int r0 = int(blockIdx.x) * kMoeDownTile;
+    __shared__ float part[(kMoeWarps - 1) * WARP * kMoeGroupMax];
+    for (int ec = e0; ec < e1; ec += kMoeGroupMax) {
+        const int ne = min(kMoeGroupMax, e1 - ec);
+        const MoeQ81* xs[kMoeGroupMax];
+        float* ys[kMoeGroupMax];
+#pragma unroll
+        for (int i = 0; i < kMoeGroupMax; ++i) {
+            xs[i] = i < ne ? hq + std::size_t(ent_slot[ec + i]) * hb : hq;
+            ys[i] = i < ne ? out + std::size_t(ent_slot[ec + i]) * n_embd : out;
+        }
+        float vals[kMoeGroupMax];
+        for (int r = 0; r < kMoeDownTile; ++r) {
+            const int row = r0 + r;
+            if (row >= n_embd) break;
+            moe_row_dot_t_multi<QT>(down + std::size_t(row) * d_row, xs, ne, nb, tid, part, vals);
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kMoeGroupMax; ++i) if (i < ne) ys[i][row] = vals[i];
+            }
+        }
+    }
+}
+
+// The GGML type ids the pair takes, and their one-superblock sizes.
+int moe_qk(int t) noexcept {
+    return t == 8 ? 32 : (t == 23 || t == 12 || t == 13) ? 256 : 0;
+}
+int moe_type_bytes(int t) noexcept {
+    return t == 8 ? 34 : t == 23 ? 136 : t == 12 ? 144 : t == 13 ? 176 : 0;
+}
+
+int g_moe_fused_launches = 0;
+
+}  // namespace
+
+bool moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept {
+    const int guqk = moe_qk(gu_type), dqk = moe_qk(d_type);
+    if (guqk == 0 || dqk == 0 || n_embd <= 0 || n_ff <= 0) return false;
+    if (n_embd % guqk != 0 || n_ff % dqk != 0) return false;   // a whole superblock every row
+    return n_embd % kMoeBlock == 0 && n_ff % kMoeBlock == 0;
+}
+
+int moe_fused_last_launches() { return g_moe_fused_launches; }
+
+bool moe_fused_q8_0(const MoeFusedArgs& a, void* stream) {
+    g_moe_fused_launches = 0;
+    if (a.table == nullptr || a.grp_expert == nullptr || a.grp_start == nullptr || a.ent_tok == nullptr ||
+        a.ent_slot == nullptr || a.xq == nullptr || a.hq == nullptr || a.out == nullptr)
+        return false;
+    const int guqk = moe_qk(a.gu_type), dqk = moe_qk(a.d_type);
+    if (guqk == 0 || dqk == 0) return false;
+    if (a.n_groups < 1 || a.n_embd <= 0 || a.n_ff <= 0 || a.n_embd % kMoeBlock != 0 || a.n_ff % kMoeBlock != 0)
+        return false;
+    if (a.n_embd % guqk != 0 || a.n_ff % dqk != 0) return false;
+    if (a.gu_row != std::size_t(a.n_embd / guqk) * std::size_t(moe_type_bytes(a.gu_type)) ||
+        a.d_row != std::size_t(a.n_ff / dqk) * std::size_t(moe_type_bytes(a.d_type)))
+        return false;   // the row strides the kernels read, or nothing runs
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const dim3 gu_grid(unsigned(a.n_ff / kMoeGuTile), unsigned(a.n_groups));
+    const dim3 d_grid(unsigned((a.n_embd + kMoeDownTile - 1) / kMoeDownTile), unsigned(a.n_groups));
+    switch (a.gu_type) {
+    case 8:
+        moe_gu_q8_0_kernel<<<gu_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_tok, a.ent_slot, static_cast<const MoeQ81*>(a.xq),
+            static_cast<MoeQ81*>(a.hq), a.n_groups, a.n_embd, a.n_ff, a.up_off, a.gu_row, a.limit);
+        break;
+    case 23:
+        moe_gu_q_kernel<1><<<gu_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_tok, a.ent_slot, static_cast<const MoeQ81*>(a.xq),
+            static_cast<MoeQ81*>(a.hq), a.n_groups, a.n_embd, a.n_ff, a.up_off, a.gu_row, a.limit);
+        break;
+    case 12:
+        moe_gu_q_kernel<2><<<gu_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_tok, a.ent_slot, static_cast<const MoeQ81*>(a.xq),
+            static_cast<MoeQ81*>(a.hq), a.n_groups, a.n_embd, a.n_ff, a.up_off, a.gu_row, a.limit);
+        break;
+    case 13:
+        moe_gu_q_kernel<3><<<gu_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_tok, a.ent_slot, static_cast<const MoeQ81*>(a.xq),
+            static_cast<MoeQ81*>(a.hq), a.n_groups, a.n_embd, a.n_ff, a.up_off, a.gu_row, a.limit);
+        break;
+    default:
+        return false;   // the switch above is the whole supported set; moe_qk() agrees
+    }
+    switch (a.d_type) {
+    case 8:
+        moe_down_q8_0_kernel<<<d_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_slot, static_cast<const MoeQ81*>(a.hq), a.out, a.n_groups,
+            a.n_ff, a.n_embd, a.down_off, a.d_row);
+        break;
+    case 23:
+        moe_down_q_kernel<1><<<d_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_slot, static_cast<const MoeQ81*>(a.hq), a.out, a.n_groups,
+            a.n_ff, a.n_embd, a.down_off, a.d_row);
+        break;
+    case 12:
+        moe_down_q_kernel<2><<<d_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_slot, static_cast<const MoeQ81*>(a.hq), a.out, a.n_groups,
+            a.n_ff, a.n_embd, a.down_off, a.d_row);
+        break;
+    case 13:
+        moe_down_q_kernel<3><<<d_grid, kMoeThreads, 0, s>>>(
+            a.table, a.grp_expert, a.grp_start, a.ent_slot, static_cast<const MoeQ81*>(a.hq), a.out, a.n_groups,
+            a.n_ff, a.n_embd, a.down_off, a.d_row);
+        break;
+    default:
+        return false;
+    }
+    g_moe_fused_launches = 2;
+    return true;
+}
+
+// ================= the tier plan, the residency row and the tier-aware combine =================
+//
+// WHY.  A grouped launch's entries are (expert, token) pairs.  Where each entry's down row is READ from is a
+// property of the expert, not of the launch: the card if it is resident, a peer if the peer holds it, the
+// mapped host copy otherwise.  The plan below turns that into one array the down launch and the combine both
+// read, built from the routing ids and one device-resident word an expert, so neither the down launch nor
+// the combine round-trips to the host to ask.
+//
+// THE ORDER.  The compute launches need entries grouped by expert (a group's weight rows are read once).
+// The combine needs route order: for a token, its picks added in the order the router gave them, because
+// that is the order add_scaled() adds them and the answer must not move.  So the plan stores the grouped
+// entries and route_entry[], which maps (token, pick) back to its entry; the combine walks route_entry and
+// the entries stay grouped.  One pass, both orders, no second copy.
+//
+// THE ARITHMETIC.  An entry adds `acc = acc + v * w` to its token's column, the same expression
+// add_scaled_kernel writes, once an entry, in route order.  With every tier VRAM and the shared row null,
+// the combine is therefore add_scaled()'s bits, not a tolerance; the test (tier_plan_parity_test.cu) holds
+// the two launches to that.  A mapped or peer row is read with __ldcv (it is not this card's line to cache)
+// and brought through __fadd_rn(0.0f, x), so the value is the one the row holds, unchanged; the VRAM read
+// stays a plain load because that is the exact expression the oracle kernel writes and -fmad must fold both
+// the same way (adding 0.0f is the identity for every value but -0.0, and it would be a different tree).
+namespace {
+
+constexpr int kTierPlanThreads = 256;
+
+// One layer's plan.  `cnt` and `cur` are the caller's block of shared ints, 2 * n_expert words: each expert's
+// entry count, and the running cursor the second pass fills from.  Group starts are the prefix sums of `cnt`.
+__device__ void tier_plan_dev(const qwen4::tier::PlanArgs& a, int32_t* cnt, int32_t* cur) {
+    const int tid = int(threadIdx.x);
+    const int n = a.rows * a.n_used;
+    for (int e = tid; e < a.n_expert; e += int(blockDim.x)) cnt[e] = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += int(blockDim.x)) {
+        const int e = a.ids[i];
+        if (e >= 0 && e < a.n_expert) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int at = 0, g = 0;
+        for (int e = 0; e < a.n_expert; ++e) {
+            cur[e] = at;
+            if (cnt[e] > 0) {
+                a.group[g] = e;
+                a.group_start[g] = at;
+                ++g;
+                at += cnt[e];
+            }
+        }
+        a.group_start[g] = at;
+        *a.count = at;
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += int(blockDim.x)) {
+        const int e = a.ids[i];
+        int slot = 0;
+        if (e >= 0 && e < a.n_expert) slot = atomicAdd(&cur[e], 1);
+        a.ent_expert[slot] = e;
+        a.ent_tok[slot] = i / a.n_used;
+        a.ent_slot[slot] = slot;   // the entry's own row: the down launch writes it, the combine reads it
+        a.ent_tier[slot] = a.residency ? a.residency[e] : qwen4::tier::kVram;
+        a.ent_w[slot] = a.wts ? a.wts[i] : 1.0f;
+        a.route_entry[i] = slot;
+    }
+}
+
+__global__ void tier_plan_kernel(qwen4::tier::PlanArgs a) {
+    extern __shared__ int32_t sm[];
+    tier_plan_dev(a, sm, sm + a.n_expert);
+}
+
+// Four columns a thread.  A thread's four columns are independent, so each is add_scaled()'s sequence of adds
+// to the last bit; four of them are only fewer threads.
+__global__ void tier_combine_kernel(qwen4::tier::CombineArgs a) {
+    const int t = int(blockIdx.y);
+    const int col = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) * 4;
+    const int out = t * a.n_embd;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int i = col + c;
+        if (i >= a.n_embd) break;
+        float acc = a.acc[out + i];
+        for (int k = 0; k < a.n_used; ++k) {
+            const int e = a.route_entry[t * a.n_used + k];
+            const int at = a.ent_slot[e] * a.n_embd + i;
+            const int32_t tier = a.ent_tier[e];
+            if (tier == qwen4::tier::kVram) {
+                // the same expression add_scaled_kernel writes, so -fmad contracts it the same way: the
+                // all-resident arm is add_scaled's bits, which is the test's second law
+                acc = acc + a.vram[at] * a.ent_w[e];
+            } else if (tier == qwen4::tier::kPeer) {
+                acc = acc + __fadd_rn(0.0f, __ldcv(a.peer + at)) * a.ent_w[e];
+            } else if (tier == qwen4::tier::kCpu) {
+                acc = acc + __fadd_rn(0.0f, __ldcv(a.mapped + at)) * a.ent_w[e];
+            }
+        }
+        if (a.shared != nullptr) acc = acc + a.shared[out + i] * a.shared_w;
+        a.acc[out + i] = acc;
+    }
+}
+
+__global__ void tier_residency_apply_kernel(const int32_t* __restrict__ index, const int32_t* __restrict__ value,
+                                            int n, int32_t* __restrict__ row) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i < n) row[index[i]] = value[i];
+}
+
+}  // namespace
+
+namespace qwen4 {
+namespace tier {
+
+bool tier_plan_build(const PlanArgs& a, void* stream) {
+    if (a.ids == nullptr || a.ent_expert == nullptr || a.ent_tok == nullptr || a.ent_slot == nullptr ||
+        a.ent_tier == nullptr || a.ent_w == nullptr || a.route_entry == nullptr || a.group == nullptr ||
+        a.group_start == nullptr || a.count == nullptr)
+        return false;
+    if (a.rows <= 0 || a.n_used <= 0 || a.n_expert <= 0 || a.rows * a.n_used > 1024)
+        return false;
+    const size_t sm = 2 * (size_t) a.n_expert * sizeof(int32_t);
+    tier_plan_kernel<<<1, kTierPlanThreads, sm, cs(stream)>>>(a);
+    return true;
+}
+
+void tier_combine(const CombineArgs& a, void* stream) {
+    if (a.acc == nullptr || a.route_entry == nullptr || a.ent_slot == nullptr || a.ent_tier == nullptr ||
+        a.ent_w == nullptr || a.vram == nullptr || a.rows <= 0 || a.n_used <= 0 || a.n_embd <= 0)
+        return;
+    const int per_block = 256 * 4;
+    const dim3 g((unsigned) ((a.n_embd + per_block - 1) / per_block), (unsigned) a.rows);
+    tier_combine_kernel<<<g, 256, 0, cs(stream)>>>(a);
+}
+
+void tier_residency_apply(const int32_t* index, const int32_t* value, int n, int32_t* row, void* stream) {
+    if (index == nullptr || value == nullptr || row == nullptr || n <= 0) return;
+    tier_residency_apply_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, cs(stream)>>>(index, value, n, row);
+}
+
+}  // namespace tier
+}  // namespace qwen4
 
 }  // namespace hyper

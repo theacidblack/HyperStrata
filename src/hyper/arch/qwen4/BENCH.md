@@ -5,9 +5,23 @@
 Decode **200 t/s** eventually; the intermediate bar is the sibling engine's proven number.
 Qwen3.6-35B-A3B (same class, about 3B active) runs **100-130 t/s decode and 2150 t/s prefill**
 on this 8 GB rig today, so those numbers are demonstrated on the hardware, not aspirational.
-Qwen4-35B-A3B measures 45-55 t/s decode and 1,056-1,532 t/s prefill. The gap is Qwen4's own
+Qwen4-35B-A3B measures 41-55 t/s decode and 1,056-1,532 t/s prefill. The gap is Qwen4's own
 per-token work (PLE stream, QSA indexer, hyper-connections, GDN), not bandwidth: the ms hunt
 under `RAW/arch/qwen4/research/qwen4-ms-hunt-2026-12-09/` prices it stage by stage.
+
+## Changes 2026-12-10 (pending rebuild)
+
+| change | where | what it does | expected |
+|---|---|---|---|
+| `HYPER_SLOTS_WARP` on by default | `native_mmvq.cu:3425-3434` | ROWS=2 kernel occupancy for expert GEMV | 1-row→2 rows a block, 87→~200+ GB/s |
+| `HYPER_QWEN4_GEMV_GROUP=8` | `moe.cpp:903-910` | force per=8 entries per expert GEMV launch | decode: 1-row→8-row per group |
+| `kQsaSelCtas`/`kQsaSelectSlicesCap` 32→64 | `select.cu:22`, `qwen4_qsa.hpp:85` | QSA selector slices spread more CTA work | 32→64 slices, rows=1 was 348 us |
+| Expert complement OFF | `experts_fill.cpp:703` | remove dead weight (no caller, pins 6 Gib RAM) | file cache freed for PLE table |
+| Hit-target dead band -0.06→-0.15 | `residency.cpp:749-755` | widens negative edge so target 70 vs 83% stays in band | half-life stops walking to 128 |
+| `--ram-experts-mib 6144` + `--expert-swaps 128` | `qwen4-fast.json` | RAM pool for misses, more swaps | 12.5%→~20%+ resident |
+| Draft depth 3 + ngram auto | `qwen4-fast.json` | more tokens per pass | +20% throughput |
+
+All changes are local code edits + a new lab preset. The owner rebuilds and tests.
 
 A target is not a claim. Nothing here is measured until a same-binary A/B records it below.
 

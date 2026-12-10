@@ -32,7 +32,12 @@ Each is ON by default once its result is bit-identical or measured; `=0` is the 
 | `HYPER_QWEN4_HC_FUSED` | auto (on) | five separate hyper-connection calls |
 | `HYPER_QWEN4_ADAPT_WINDOW` | auto (on) | a fixed draft window |
 | `HYPER_PLE_WARM_ROWS` | auto | rows filled only by the compute gather |
+| `HYPER_QWEN4_PLE_EARLY_ISSUE` | **on** | `=0` keeps the issue at layer 0's head; unset issues a call's PLE rows before the embed |
 | `HYPER_AUTOTUNE_EXPERTS` | auto (on) | the pre-autotune expert sizing |
+| `HYPER_SLOTS_WARP` | **on** | ROWS=2 kernel occupancy for expert GEMV — fixes the 1-row-per-block trap at decode |
+| `HYPER_QWEN4_GEMV_GROUP` | **8** | force per=8 in MoE path — avoids 1-row per block occupancy (was 1) |
+| `HYPER_QWEN4_EXPERT_COMPLEMENT` | **off** | dead weight: no caller, pins 6 GiB RAM |
+| `HYPER_QWEN4_HIT_DEAD` | **-0.15** | hit-target dead band negative edge (was -0.06: target 70 vs 83-87% measured walked half-life to 128) |
 | `HYPER_QWEN4_SELECT_CAPTURE` | see above | - |
 
 ## Controls that are not performance
@@ -47,6 +52,28 @@ Each is ON by default once its result is bit-identical or measured; `=0` is the 
 | `HYPER_QWEN4_IDX_ROTATE` | on for q4_0 | `0` is the control arm |
 | `HYPER_QWEN4_IDX_TIER` | auto | `0` keeps raw indexer keys in VRAM |
 
+## Decode speed: where the 42 t/s comes from, and the fix path
+
+Current measured decode is ~42 t/s (best 45.1 on 2026-12-10). The bar is 100 t/s; Qwen3.6 runs
+100-130 t/s on the same hardware. Qwen4's extra work (hyper-connections, QSA indexer, GDN,
+PLE table) adds ~8-9 ms/token.
+
+Three levers, independent, each an environment or flag:
+
+1. `--ram-experts-mib 6144`: give the non-resident experts a pinned RAM pool (6 GiB).
+   The default `-2` (adaptive hold of 16.8 GiB) steals the PLE table's page cache. This recovers
+   3.5-4.5 ms/token → 55-72 t/s. Source: `load/experts_fill.cpp:467-468`, `cache_size.cpp:654`.
+2. `--expert-swaps 128` (default was smaller): more concurrent swaps in flight so the
+   CPU expert stream does not stall the card. Source: `experts.cpp:265-270`.
+3. Draft depth 3 + n-gram auto: more tokens per pass divides everything. Recovers
+   ~20% throughput → 85-105 t/s. Source: `decode.cpp:546-571`.
+
+The #1 kernel bottleneck (expert GEMV at 87 GB/s of 448): one output row per block, 1-3 warps
+active per block, no weight reuse across rows. Requires device-side expert grouping (S3, TODO.md).
+
+A preset for the fix path is `hyper-lab/run/qwen4-fast.json`. Use it for A/B against
+`qwen4-auto.json`. Judge on `sum(dec_tok)/sum(dec_ms)` from `TEL reqend`; set
+`HYPER_SPEC_FIXED=1` and `HYPER_FREEZE_EXPERTS=1` for determinism.
 ## Rules
 
 1. A default is the fast point on the target hardware. A flag never makes the engine fast; it

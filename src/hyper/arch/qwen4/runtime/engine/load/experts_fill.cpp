@@ -510,12 +510,12 @@ void Engine::fill_expert_cache() {
             continue;
         cache_experts_ += n_expert_;   // a skipped layer keeps its experts on the host and out of the denominator
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
-        // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
-        // where its type may be read.
+        // behind the other are the matrices of one launch (moe_rows()), and of 16 bytes (ebd4158aee,
+        // Strata 2026-12-06): 16B-aligned slots are what the 16-byte cp.async/mul_at/gather copies need.
         const size_t unit = std::lcm(std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type),
                                                        ggml_type_size((ggml_type) L.u_type)),
                                               ggml_type_size((ggml_type) L.d_type)),
-                                     size_t(8));
+                                     size_t(16));
         const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
@@ -695,6 +695,56 @@ void Engine::fill_expert_cache() {
                          whole, n_layers, whole ? list : "none", whole * n_expert_, spare_mib);
         }
     }
+    // HYPER_QWEN4_EXPERT_COMPLEMENT=1: pin the bytes of every expert the card does not hold, once, after the
+    // resident slots above are final.  OFF by default: this module has no caller in the product path
+    // (complement_blob() is never called) and it pins up to 6 GiB of RAM which is dead weight — it takes the PLE
+    // table's file cache the 50-61 real misses need.  =1 is the A/B arm.
+    const char* comp_arm = std::getenv("HYPER_QWEN4_EXPERT_COMPLEMENT");
+    if (!complement_built_ && comp_arm && comp_arm[0] == '1' && comp_arm[1] == '\0') {
+        complement_built_ = true;
+        // The mapped shard's bytes of one expert, laid out as a slot: gate | up | down | zeroed tail.
+        struct MappedSource final : hyper::qwen4::host::ComplementSource {
+            const std::vector<Layer>* layers = nullptr;
+            bool read(int il, int e, void* dst, std::size_t bytes, std::string& err) const override {
+                const Layer& L = (*layers)[(std::size_t) il];
+                const std::size_t used = (std::size_t) L.gu2() + L.d_bytes;
+                if (bytes < used) {
+                    err = "the slot is shorter than the expert";
+                    return false;
+                }
+                std::uint8_t* const p = static_cast<std::uint8_t*>(dst);
+                std::memcpy(p, L.exp_gate + (std::size_t) e * L.gu_stride, L.gu_bytes);
+                std::memcpy(p + L.gu_bytes, L.exp_up + (std::size_t) e * L.u_stride, L.u_bytes);
+                std::memcpy(p + L.gu2(), L.exp_down + (std::size_t) e * L.d_bytes, L.d_bytes);
+                std::memset(p + used, 0, bytes - used);
+                return true;
+            }
+        };
+        std::vector<hyper::qwen4::host::LayerSpan> spans(layers_.size());
+        std::vector<unsigned char> resident((std::size_t) layers_.size() * (std::size_t) n_expert_, 0);
+        for (std::size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe || L.slot_bytes == 0) continue;
+            spans[il].slot_bytes = (std::uint32_t) L.slot_bytes;
+            spans[il].gu_bytes = (std::uint32_t) L.gu_bytes;
+            spans[il].u_bytes = (std::uint32_t) L.u_bytes;
+            spans[il].d_bytes = (std::uint32_t) L.d_bytes;
+            for (int e = 0; e < n_expert_; ++e)
+                if (L.slot[(std::size_t) e])
+                    resident[(std::size_t) il * (std::size_t) n_expert_ + (std::size_t) e] = 1;
+        }
+        hyper::qwen4::host::ComplementParams cp;
+        cp.layers = (int) layers_.size();
+        cp.experts = n_expert_;
+        cp.span = spans.data();
+        cp.resident = resident.data();
+        cp.ram_available = ram;   // the same free-RAM figure the reserve above used; 0 leaves the cap alone
+        MappedSource src;
+        src.layers = &layers_;
+        (void) complement_.build(cp, src);   // its own line prints, pass or fallback
+    }
 }
+
+const void* Engine::complement_blob(int layer, int expert) const { return complement_.blob(layer, expert); }
 
 }  // namespace hyper

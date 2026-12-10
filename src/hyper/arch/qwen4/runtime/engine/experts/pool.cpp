@@ -227,6 +227,27 @@ bool Engine::prefetch_wanted() {
     return on;
 }
 
+// The net-load executor's copy path (runtime/net_load/executor.hpp): one move, carried by the engine's own
+// claim/evict so the lane and the brain share one loader.  A move to VRAM is pool_claim() (a queue, never a wait);
+// an eviction is brain_evict()'s pool release.  A refused claim is reported false and stays queued in order.
+struct BrainCopyPort final : hyper::net_load::CopyPort {
+    Engine* e = nullptr;
+    double copy_ms = 0.146;
+    bool apply(const hyper::net_load::Move& m, unsigned long long* bytes, double* ms) override {
+        const Layer& L = e->layers_[(std::size_t) m.layer];
+        if (m.to == hyper::expert_brain::Home::Vram) {
+            if (e->pool_claim(m.layer, (std::size_t) m.expert) == Engine::Claim::NoSlot) return false;
+            *bytes = (unsigned long long) L.slot_bytes;
+            *ms = copy_ms;
+            return true;
+        }
+        e->brain_evict(m.layer, m.expert);
+        *bytes = (unsigned long long) L.slot_bytes;
+        *ms = 0.0;
+        return true;
+    }
+};
+
 // HYPER_BRAIN=1: one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
 // (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the
 // engine's real state: this layer's routed ids, the one lookahead view this engine predicts, the engine's own
@@ -295,12 +316,15 @@ void Engine::brain_prefetch(int il, int n, size_t part) {
     int cap = prefetch_k_ * n;   // the work the stock top-k did: k experts of each row
     if (cap > kActs) cap = kActs;
     const int na = conductor_->step(t, acts, cap);
-    for (int i = 0; i < na; ++i) {
-        const hyper::expert_brain::Action& a = acts[i];
-        if (a.layer < 0 || a.layer >= n_layer_ || a.expert < 0 || a.expert >= n_expert_) continue;
-        if (a.kind == hyper::expert_brain::ActKind::Preload) (void) pool_claim(a.layer, (size_t) a.expert);
-        else brain_evict(a.layer, a.expert);
-    }
+    // The actions are the planner's move list for this call.  The net-load executor carries them out inside the
+    // call's copy budget - a queued claim or an evict release, never a wait - and the hit-rate KPI is fed the
+    // result, so one call runs the brain and the lane in the same place.  With HYPER_BRAIN off, brain_prefetch()
+    // returned on its first line and none of this runs.
+    brain_netload(il, n, ids, per_row, acts, na, t.copy_ms);
+    ++brain_ticks_;
+    brain_preloads_ += conductor_->last_preloads();
+    brain_evicts_ += conductor_->last_evicts();
+    brain_depth_ = conductor_->last_depth();
     // HYPER_BRAIN_TRACE=1: one line a decision point, never a token.  Unset (the default) the branch is one bool.
     static const bool trace = [] {
         const char* v = std::getenv("HYPER_BRAIN_TRACE");
@@ -309,6 +333,92 @@ void Engine::brain_prefetch(int il, int n, size_t part) {
     if (trace)
         std::fprintf(stderr, "brain: tick L%d rows %d views %d depth %d pre %d ev %d\n", il, n, n_views,
                      conductor_->last_depth(), conductor_->last_preloads(), conductor_->last_evicts());
+}
+
+// The brain's net-load lane: this tick's ordered actions are the planner's move list, the executor spends the
+// call's copy budget on them in that order (deferring, never waiting), and the hit-rate KPI is fed this layer's
+// routed uses.  Called only from brain_prefetch(), so the arm off never reaches it and no lane state is built.
+void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyper::expert_brain::Action* acts,
+                           int na, double copy_ms) {
+    using hyper::expert_brain::Home;
+    const std::size_t ne = (std::size_t) n_expert_;
+    const std::size_t cells = (std::size_t) n_layer_ * ne;
+    if (!netload_exec_.opened()) {
+        netload_exec_.open(n_expert_, hyper::net_load::Executor::kQueueCap);
+        netload_rec_.assign(cells, hyper::net_load::LiveRecord{});
+        for (int l = 0; l < n_layer_; ++l)
+            for (int e = 0; e < n_expert_; ++e) {
+                hyper::net_load::LiveRecord& r = netload_rec_[(std::size_t) l * ne + (std::size_t) e];
+                r.layer = l;
+                r.expert = e;
+                r.tier = Home::Nvme;
+            }
+        netload_exec_.seed(netload_rec_.data(), (int) cells);
+    }
+    // The engine's residency is the truth (the same three facts brain_fill_resident() reads).  The pair's tier is
+    // refreshed before it is priced, so a move the follower or the pool already made is not asked for twice.
+    const auto tier_now = [this](int l, int e) {
+        const Layer& L = layers_[(std::size_t) l];
+        const std::size_t x = (std::size_t) l * (std::size_t) n_expert_ + (std::size_t) e;
+        if (L.slot[(std::size_t) e]) return Home::Vram;
+        if ((!kept_.empty() && kept_[x]) || (pool_ && pool_of_[x] >= 0)) return Home::Ram;
+        return Home::Nvme;
+    };
+    netload_moves_.clear();
+    for (int i = 0; i < na; ++i) {
+        const hyper::expert_brain::Action& a = acts[i];
+        if (a.layer < 0 || a.layer >= n_layer_ || a.expert < 0 || a.expert >= n_expert_) continue;
+        netload_rec_[(std::size_t) a.layer * ne + (std::size_t) a.expert].tier = tier_now(a.layer, a.expert);
+        const Home from = netload_rec_[(std::size_t) a.layer * ne + (std::size_t) a.expert].tier;
+        const Home to = a.kind == hyper::expert_brain::ActKind::Preload ? Home::Vram : Home::Nvme;
+        if (from == to) continue;
+        // This engine has no standalone VRAM evict (the follower's trade owns a card slot), so an evict of a
+        // resident card expert is left alone rather than poked into a hole, exactly as brain_evict() does.
+        if (a.kind == hyper::expert_brain::ActKind::Evict && from == Home::Vram) continue;
+        hyper::net_load::Move m;
+        m.layer = a.layer;
+        m.expert = a.expert;
+        m.from = from;
+        m.to = to;
+        m.value = a.value;
+        netload_moves_.push_back(m);
+    }
+    // The budget's units are one expert's slot and the conductor's own preload count (what the copy service can
+    // hide under this layer).  Every tier is unbounded, so the executor never spills to make room: only a listed
+    // move runs, in the planner's order.
+    std::size_t slot_bytes = 0;
+    for (const Layer& M : layers_)
+        if (M.moe) {
+            slot_bytes = M.slot_bytes;
+            break;
+        }
+    hyper::net_load::ExecLimits lim;
+    lim.ms_budget = (double) std::max(1, conductor_->budget()) * copy_ms;
+    lim.slots.vram_slots = -1;
+    lim.slots.ram_slots = -1;
+    lim.slots.nvme_slots = -1;
+    lim.slot_bytes = (unsigned long long) slot_bytes;
+    lim.copy_ms = copy_ms;
+    BrainCopyPort port;
+    port.e = this;
+    port.copy_ms = copy_ms;
+    const hyper::net_load::ExecResult netload_res =
+        netload_exec_.execute(netload_moves_.data(), (int) netload_moves_.size(), netload_rec_.data(),
+                              (int) netload_rec_.size(), lim, port);
+    // HYPER_QWEN4_BRAIN_STATS: hand the executor's outcome back to the conductor so the one line counts what
+    // LANDED (completed) and what the copy path refused beside what was asked.  note_netload() is one bool
+    // test with the arm off, so the run and the line are unchanged then; the ExecResult is the executor's own,
+    // never re-derived here.
+    conductor_->note_netload(netload_res.completed, netload_res.refused);
+    // The KPI the planner reads back: one use a routed id, a hit when the expert sits in VRAM after this call's
+    // moves.  O(routed), no allocation, no clock; a step that routed nothing does not pull the rate down.
+    for (int r = 0; r < n; ++r)
+        for (int k = 0; k < per_row; ++k) {
+            const int e = ids[(std::size_t) r * (std::size_t) per_row + (std::size_t) k];
+            if (e < 0 || e >= n_expert_) continue;
+            netload_kpi_.note(tier_now(il, e) == Home::Vram);
+        }
+    netload_kpi_.advance(n);
 }
 
 // The engine's own residency as the brain reads it, one byte an expert.  layers_[].slot is the card, kept_ the RAM
@@ -320,8 +430,9 @@ void Engine::brain_fill_resident(int layer) {
     const size_t base = (size_t) layer * (size_t) n_expert_;
     unsigned char* const row = brain_resident_.data() + base;
     for (int e = 0; e < n_expert_; ++e) {
-        const size_t x = base + (size_t) e;
-        row[e] = (L.slot[(size_t) e] || (!kept_.empty() && kept_[x]) || (pool_ && pool_of_[x] >= 0)) ? 1u : 0u;
+        // Resident means in VRAM (conductor.hpp contract). RAM/pool experts are a tier below: counting
+        // them resident made the planner skip preloads for experts that still cost a CPU miss.
+        row[e] = L.slot[(size_t) e] ? 1u : 0u;
     }
 }
 
@@ -357,6 +468,10 @@ void Engine::brain_evict(int layer, int expert) {
 // layer's (a window's halves are a call each): held for the next call alone, it could go to the other half's misses
 // before its own half came to it.  It is on trial: one its layer does not use goes when the clock comes to it.
 void Engine::pool_ahead(int j, int n, size_t part, int k) {
+    // Brain-controlled (2026-12-10): the conductor's lookahead preloads own next-layer claims when
+    // the brain is on. Two claimants for one slot pool was the thrash: stock top-k here and the
+    // conductor's budgeted preloads evicted each other's experts. HYPER_BRAIN=0 restores this path.
+    if (brain_on_) return;
     const size_t ne = (size_t) n_expert_;
     k = std::min(k, 16);
     n = std::min(n, 16);
@@ -410,11 +525,111 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
     sched_close();
 }
 
+// HYPER_QWEN4_LAYER_BANDS=1: partition each size class's slots over the layers of that class.  The counts are the
+// slots the loader just sized and the expert-carrying layers it found; no 37 and no 41 is written anywhere.
+void Engine::band_setup() {
+    band_gate_.set_armed(core::layer_bands_armed());
+    band_map_ = hyper::core::LayerBands{};
+    if (!band_gate_.armed()) return;
+    for (size_t c = 0; c < pool_sizes_.size(); ++c) {
+        std::vector<int> ids;
+        for (size_t il = 0; il < pool_size_of_.size(); ++il)
+            if (layers_[il].moe && pool_size_of_[il] == c) ids.push_back((int) il);
+        if (ids.empty()) continue;
+        band_map_.add_class((int) pool_sizes_[c].first, (int) pool_sizes_[c].n, ids.data(), (int) ids.size());
+    }
+}
+
+void Engine::band_room(int il, int& band_slots, int& band_free) const {
+    band_slots = 0;
+    band_free = 0;
+    if (!band_gate_.armed() || !band_map_.has(il)) return;
+    const hyper::core::Band b = band_map_.band(il);
+    const int lo = std::max(0, b.begin);
+    const int hi = std::min<int>((int) pool_who_.size(), b.end);
+    for (int v = lo; v < hi; ++v) {
+        ++band_slots;
+        if (pool_who_[(size_t) v] < 0) ++band_free;   // no owner: the slot is free
+    }
+}
+
+// The step boundary this engine's run() and step() call where policy_->begin_pass() is called.  Everything the
+// step before deferred is executed here, with eviction allowed, before this step's routing starts; between two
+// calls to this function no slot's owner changes.
+std::vector<hyper::core::Key> Engine::band_begin_step() {
+    std::vector<hyper::core::Key> out = band_gate_.begin_step();
+    if (!band_gate_.armed() || !pool_) return out;
+    for (const hyper::core::Key& k : out) {
+        if (k.layer < 0 || k.layer >= (int) layers_.size() || k.expert < 0 || k.expert >= n_expert_) continue;
+        (void) pool_claim_band(k.layer, (size_t) k.expert, true);
+    }
+    return out;
+}
+
+// The next slot of layer il's band: a free one always; an owned one only when allow_evict (the boundary), and
+// then by the same hold/trial rule pool_victim() applies, restricted to the band.  Never another layer's band.
+size_t Engine::pool_victim_band(int il, bool allow_evict) {
+    if (!band_map_.has(il) || pool_who_.empty()) return SIZE_MAX;
+    const hyper::core::Band b = band_map_.band(il);
+    const size_t lo = (size_t) std::max(0, b.begin);
+    const size_t hi = (size_t) std::min<int>((int) pool_who_.size(), b.end);
+    if (hi <= lo) return SIZE_MAX;
+    for (size_t v = lo; v < hi; ++v) {
+        if (pool_who_[v] >= 0) continue;
+        if (pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) != 0) continue;
+        return v;
+    }
+    if (!allow_evict) return SIZE_MAX;   // inside a step: no owner moves
+    PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+    for (size_t k = 0; k < 3 * (hi - lo); ++k) {
+        const size_t v = lo + z.hand++ % (hi - lo);
+        if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)
+            continue;
+        if (pool_prot_[v]) {
+            if (pool_ref_[v]) {
+                pool_ref_[v] = 0;
+            } else if (z.nprot > z.prot_max) {
+                pool_prot_[v] = 0;
+                --z.nprot;
+            }
+            continue;
+        }
+        return v;
+    }
+    return SIZE_MAX;
+}
+
+// One claim inside layer j's band.  A frozen or resident expert is a no-op, a band with a free slot takes one, and a
+// full band inside a step queues the admission for the boundary instead of evicting (StepGate::decide()).
+Engine::Claim Engine::pool_claim_band(int j, size_t e, bool allow_evict) {
+    const size_t ne = (size_t) n_expert_;
+    if (j < 0 || (size_t) j >= layers_.size() || e >= ne) return Claim::NoSlot;
+    const Layer& L = layers_[(size_t) j];
+    const size_t x = (size_t) j * ne + e;
+    if (L.slot[e] || (!kept_.empty() && kept_[x]) || pool_of_[x] >= 0) return Claim::Skipped;
+    const size_t v = pool_victim_band(j, allow_evict);
+    if (v == SIZE_MAX) {
+        if (!allow_evict) {
+            int bs = 0, bf = 0;
+            band_room(j, bs, bf);
+            (void) band_gate_.decide(bs, bf, j, (int) e);   // records the deferral; changes no owner
+        }
+        return Claim::NoSlot;
+    }
+    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+    pool_who_[v] = (int64_t) x;
+    pool_of_[x] = (int32_t) v;
+    pool_tick_[v] = pool_now_ + 4;
+    pool_queue(L, e, (int32_t) v, false);
+    return Claim::Claimed;
+}
+
 // One (layer, expert) through the same claim path pool_ahead() takes, so the conductor's Preload actions and the
 // stock top-k share one loader and the swap machinery never learns of a second one.  A resident, kept or already
 // claimed expert is a no-op; a size whose slots are all held is reported.  pool_ahead() stops on it; the conductor
 // goes on to its next action, because a different layer is a different size class with slots of its own.
 Engine::Claim Engine::pool_claim(int j, size_t e) {
+    if (band_gate_.armed() && pool_) return pool_claim_band(j, e, false);
     const Layer& L = layers_[(size_t) j];
     const size_t ne = (size_t) n_expert_;
     const size_t x = (size_t) j * ne + e;
@@ -570,6 +785,10 @@ int Engine::first_moe_layer() const {
 // After the load: the slots take the experts the profile has used most of those outside kept_ and the card, read
 // on every CPU thread, so that the first answer finds them.
 void Engine::pool_fill() {
+    if (band_gate_.armed()) {
+        pool_fill_band();
+        return;
+    }
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<int64_t, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
@@ -608,11 +827,87 @@ void Engine::pool_fill() {
                                       pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
 }
 
+// pool_fill() under the arm: the same experts, placed inside their own layer's band, in the saved profile's
+// routing-frequency order (prior_) or, with no profile, by the heat map.  A layer whose band is full keeps what it
+// has and the candidate is skipped, never moved into another layer's band.
+void Engine::pool_fill_band() {
+    if (pool_who_.empty() || pool_sizes_.empty()) return;
+    const size_t ne = (size_t) n_expert_;
+    std::vector<hyper::core::Key> cands;
+    std::vector<float> heat;
+    std::vector<hyper::core::Key> profile;
+    cands.reserve((std::size_t) layers_.size() * (std::size_t) ne);
+    heat.reserve(cands.capacity());
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        if (!layers_[il].moe) continue;
+        for (size_t e = 0; e < ne; ++e) {
+            const size_t x = il * ne + e;
+            if (layers_[il].slot[e] || (!kept_.empty() && kept_[x])) continue;
+            const int64_t used = prior_.size() > x ? prior_[x] : 0;
+            const float hot = heat_prior_.size() > x ? heat_prior_[x] : 0.f;
+            cands.push_back(hyper::core::Key{(int) il, (int) e});
+            heat.push_back(prior_.empty() ? hot : (float) used);
+            if (used > 0) profile.push_back(hyper::core::Key{(int) il, (int) e});
+        }
+    }
+    if (cands.empty()) return;
+    // The profile's keys in routing-frequency order; without one this stays empty and band_fill_order() falls back
+    // to the heat map.  A tie keeps (layer, expert) ascending, so the same profile fills the same way every run.
+    std::stable_sort(profile.begin(), profile.end(), [&](const hyper::core::Key& a, const hyper::core::Key& b) {
+        const int64_t pa = prior_[(size_t) a.layer * ne + (size_t) a.expert];
+        const int64_t pb = prior_[(size_t) b.layer * ne + (size_t) b.expert];
+        if (pa != pb) return pa > pb;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+
+    std::vector<hyper::core::Key> order(cands.size());
+    const int n = hyper::core::band_fill_order(profile.empty() ? nullptr : profile.data(), (int) profile.size(),
+                                              cands.data(), (int) cands.size(), heat.data(), order.data(),
+                                              (int) order.size());
+    std::vector<unsigned char> taken(pool_who_.size(), 0);
+    for (size_t v = 0; v < pool_who_.size(); ++v)
+        if (pool_who_[v] >= 0) taken[v] = 1;
+    std::vector<hyper::core::Slotted> placed(order.size());
+    const int np = hyper::core::place_bands(band_map_, order.data(), n, taken.data(), (int) pool_who_.size(),
+                                            placed.data(), (int) placed.size());
+    struct Fill {
+        size_t x;
+        PoolRead r;
+    };
+    std::vector<Fill> fills;
+    fills.reserve((std::size_t) np);
+    for (int i = 0; i < np; ++i) {
+        const int il = placed[(std::size_t) i].layer, e = placed[(std::size_t) i].expert;
+        const int32_t v = placed[(std::size_t) i].slot;
+        const size_t x = (size_t) il * ne + (size_t) e;
+        PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+        pool_who_[(size_t) v] = (int64_t) x;
+        pool_of_[x] = v;
+        pool_prot_[(size_t) v] = (size_t) (v - (int32_t) z.first) < z.prot_max;   // the hottest start held
+        pool_tick_[(size_t) v] = 0;
+        fills.push_back({x, {(size_t) e, v, false}});
+    }
+    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    for (const Fill& f : fills)
+        if (!f.r.ok) {
+            pool_of_[f.x] = -1;
+            pool_who_[(size_t) f.r.s] = -1;
+            pool_prot_[(size_t) f.r.s] = 0;
+        }
+    for (PoolSize& z : pool_sizes_)
+        z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
+                                      pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
+}
+
 // After a prompt of 4,096 tokens or more, at the answer's first call: the held part of each size of slot (prot_max)
 // takes the experts the prompt used most, read on every CPU thread; the slots of experts it used less give way.
 // The answer to a new document routes to its experts, not to the last answer's: after a 32K prompt the slots
 // missed 4.5 experts a token, and waiting for them was the CPU's whole extra time.
 void Engine::pool_reseed() {
+    // Its placement hands slots to a layer without consulting the bands; under the arm the band fill and the
+    // step boundary's drain place instead, so no reseed may move an expert outside its own band.
+    if (band_gate_.armed()) return;
     prompt_rows_ = 0;
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<float, size_t>> cands;
@@ -812,8 +1107,17 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
             ++pool_sizes_[pool_size_of_[(size_t) il]].nprot;
         }
         if (s < 0) {
-            const size_t v = pool_victim(il);
-            if (v == SIZE_MAX) continue;   // every slot held by this call or the next: the mapping, then
+            // Under the arm, one step may only fill free slots of this layer's band; a full band queues the miss
+            // for the step boundary and this call reads the expert through the mapping.
+            const size_t v = band_gate_.armed() ? pool_victim_band(il, false) : pool_victim(il);
+            if (v == SIZE_MAX) {
+                if (band_gate_.armed()) {
+                    int bs = 0, bf = 0;
+                    band_room(il, bs, bf);
+                    (void) band_gate_.decide(bs, bf, il, (int) e);
+                }
+                continue;   // every slot held by this call or the next: the mapping, then
+            }
             if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
             pool_who_[v] = (int64_t) ((size_t) il * ne + e);
             s = (int32_t) v;

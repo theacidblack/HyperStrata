@@ -18,8 +18,12 @@ void env_engine_arms(Args& a) {
     if (const char* v = std::getenv("HYPER_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
     // The KV head's Hadamard rotation, also as a flag: =1 turns it on, =0 leaves it off.
     if (const char* v = std::getenv("HYPER_KV_ROTATE"); v && std::string(v) == "1") o.kv_rotate = true;
-    // The host KV tier, also as a flag: HYPER_KV_HOST set and not "0" turns it on, HYPER_KV_HOST_MIB > 0 sizes it.
-    if (const char* v = std::getenv("HYPER_KV_HOST"); v && std::string(v) != "0") o.kv_host_mib = 1;
+    // The host KV tier, also as a flag: the tier is off by default (remediation 2026-12-10); HYPER_KV_HOST
+    // set to any word but 0/off/no turns it on, HYPER_KV_HOST_MIB > 0 sizes it.
+    if (const char* v = std::getenv("HYPER_KV_HOST")) {
+        const std::string s = v;
+        o.kv_host_mib = (s == "0" || s == "off" || s == "no") ? 0 : 1;
+    }
     if (const char* v = std::getenv("HYPER_KV_HOST_MIB")) {
         const int n = std::atoi(v);
         if (n > 0) o.kv_host_mib = n;

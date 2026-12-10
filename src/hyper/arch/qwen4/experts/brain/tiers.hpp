@@ -26,6 +26,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "brain_tuned.hpp"
+
 namespace hyper::expert_brain {
 
 /// The four living sub-tiers plus the out-of-cache state.
@@ -51,7 +53,7 @@ struct Weights {
     float explore_share = kDefaultExploreShare;  // UCB share of preloads, 5 percent by default
     float ucb_c = 1.0f;          // UCB constant under the sqrt
     int probation = 256;         // written tokens a P prediction gets before its set is replaced
-    int adapt_every = 256;       // tokens between adaptation passes
+    int adapt_every = brain_tuned().adapt_every;  // tokens between adaptation passes (256 today; see brain_tuned.hpp)
     // HYPER_QWEN4_CACHE_DECAY: a second, faster score beside heat.  It is off by default, so every existing
     // caller keeps the pre-decay behaviour bit for bit.  The half-life is 32 tokens: at 30-50 t/s that is
     // 0.6-1.0 s, the scale at which a conversation's layer routing shifts, so the latest 32-token window holds
@@ -139,6 +141,9 @@ public:
     Sub tier_of(int layer, int expert) const;
     float score_of(int layer, int expert) const;
     long long clock() const { return clock_; }
+    /// The adaptive heat half-life in written tokens (moved once per advance() from the gap EWMA).
+    /// The brain is its sole writer when armed; residency reads it as the pool's swap half-life.
+    float half_life() const { return half_; }
     const char* name() const { return "brain"; }
 
     /// HYPER_QWEN4_CACHE_DECAY: the decayed usage score of one expert, 0 while the arm is off or the expert

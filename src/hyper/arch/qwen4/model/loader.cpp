@@ -21,6 +21,8 @@
 #include "attention/qwen4_attend_flash.hpp"
 #include "attention/qwen4_qsa.hpp"
 #include "qwen4_profile.hpp"
+#include "platform/device.hpp"
+#include "platform/gpu_lane.hpp"
 
 #include "runtime/runtime.hpp"
 #include "kernels/misc/kernels.hpp"
@@ -297,6 +299,7 @@ void Qwen4::load_geometry() {
             if (fit.refuse) throw std::runtime_error(fit.message);
         }
     }
+    load_dflash2();   // DFlash2 slice 2: plan + lane gate only when armed + a sidecar is open; arm off returns first
 }
 
 void Qwen4::load_layer(int il) {
@@ -332,8 +335,9 @@ void Qwen4::load_layer(int il) {
     // The attention's launches read the position from the card (Engine::at_): the rope, the KV store of every
     // format, the decode attention and the QSA indexer all take it, so one recording is replayed for every later
     // token.  A gated delta net's launches are the same every token.  Block 1 stays out: its PLE n-gram rows come
-    // from the token ids of the call, which a replay would not see.  qwen4_replay.hpp holds the rule and why the
-    // QSA modes 2 and 3 (host-side A/B arms) cannot be captured.  A host-only selector (no workspace, or
+    // from the token ids of the call, which a replay would not see.  qwen4_replay.hpp holds the rule and why
+    // modes 2 and 3 replay (both reach dense(), which copies from page-locked memory).  A host-only selector
+    // (no workspace, or
     // HYPER_QWEN4_QSA_SELECT=0) clears the flag again in assign_scratch().
     // HYPER_QWEN4_REPLAY=0 is the control arm: every layer runs its launches eagerly, as it did before the change.
     static const bool replay_on = [] {
@@ -411,6 +415,36 @@ void Qwen4::load_drafter() {
     std::fprintf(stderr, "hyper: qwen4exp: drafter block 40: QSA attention (HYPER_QWEN4_MTP_QSA=0 keeps it dense), "
                          "MoE top %d, nextn.hc_head mixer\n",
                  shape_.n_used);
+}
+
+/// DFlash2 slice 2b (TODO.md R2): validate the sidecar plan beside load_drafter().  Arm off returns
+/// before df2_ is touched (zero opens, zero allocs beyond today's).  Arm on with no sidecar open
+/// (--dflash2-model landed in runtime/cli/args.cpp; HYPER_QWEN4_DFLASH2 arm required, env seam in runtime/engine/load.cpp) also returns: no file is
+/// touched and today's draft path runs byte for byte.  With a sidecar open, the lane gate and the
+/// 81-tensor plan run here and the plan is stored; no tensor is uploaded in slice 2 - the file
+/// stays mapped in df2_ and upload lands with the forward slice, so plan-only validation never
+/// pays the weight cost.  The tap copy is slice 2c, not here.
+void Qwen4::load_dflash2() {
+    if (!qwen4::dflash2_enabled()) return;
+    if (!df2_) return;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    int cc = 0, smem = 0, sms = 0;
+    const bool lane_known = hyper::core::device_lane_facts(dev, cc, smem, sms);
+    const hyper::core::GpuLane* lane = lane_known ? hyper::core::gpu_lane(cc) : nullptr;
+    if (!lane || !lane->mma_f16)
+        throw std::runtime_error("qwen4exp: dflash2 needs sm_75+: gpu_lane(cc)->mma_f16 is false for this card (sm_" +
+                                 std::to_string(cc) + "); refused by name, no fallback tap");
+    std::vector<std::string> present;
+    df2_->each([&](const TensorInfo& t) { present.push_back(t.name); });
+    // Numeric targets are not read until the design section-1 check names the sidecar metadata keys
+    // (converter slice); the plan derives the tap count from fc.weight and hardcodes no layer.
+    const Dflash2Plan plan = plan_dflash2([&](const std::string& n) { return df2_->find(n); }, present);
+    if (!plan.refusal.empty()) throw std::runtime_error(plan.refusal);
+    df2_plan_ = plan;
+    std::fprintf(stderr, "hyper: qwen4exp: dflash2 sidecar planned: %d tensors in %d drafter layers, %d taps "
+                         "(slice 2: no weight upload; upload lands with the forward slice)\n",
+                 (int) df2_plan_.names.size(), df2_plan_.layers, df2_plan_.targets);
 }
 
 void Qwen4::check_draft_block() {

@@ -134,6 +134,44 @@ inline constexpr float kPolicyAdmitMarginMax = kPolicyMargin;
 inline constexpr float kPolicyHalfMin = 128.f;
 inline constexpr float kPolicyHalfMax = 4096.f;
 inline constexpr float kPolicyHalfStep = 0.25f;
+
+/// THE LOW-RESIDENCY RULES (LEVER-cache-policy.md).  Below a quarter residency the cache cannot hold the session's
+/// working set, so two rules keep it from thrashing, copied from the reference engine's low-VRAM block: the swap pace
+/// is damped, and the adaptive memory is held short so an unreachable hit target cannot lengthen it into a frozen hot
+/// set.  Both are compiled constants, and both are inert AT OR ABOVE 25% RESIDENCY: with resident*4 >= total every
+/// function below returns its input unchanged, so the shipped behaviour above the line is exactly today's, byte for
+/// byte, and no call site pays more than one integer compare for them.
+inline constexpr int kPolicyLowResidencySwapCap = 32;       ///< swaps a token while under a quarter residency
+inline constexpr int kPolicyLowResidencySwapCapTight = 16;  ///< swaps a token while under an eighth
+inline constexpr float kPolicyLowResidencyHalfMin = 128.f;  ///< the adaptive half-life's low-residency floor
+inline constexpr float kPolicyLowResidencyHalfMax = 256.f;  ///< and its low-residency ceiling
+
+/// Is the cache under a quarter residency?  Integer arithmetic: no division, so a per-token caller pays two multiplies
+/// at most.  A total of 0 (the shape has not been read yet) answers false, so the rules stay off.
+inline bool policy_low_residency(int resident, int total) {
+    return total > 0 && resident * 4 < total;
+}
+
+/// The swap pace a token may keep at this residency.  Below a quarter it is capped at 32, below an eighth at 16, and
+/// at zero slots the cache stops moving entirely, matching the reference engine's low_vram_adapt_swaps().  The cap
+/// never widens a budget that is already tighter.  At or above a quarter `cap` is returned unchanged.
+inline int policy_low_residency_swap_cap(int cap, int resident, int total) {
+    if (total <= 0) return cap;
+    if (resident <= 0) return 0;
+    if (resident * 8 < total)
+        return cap < kPolicyLowResidencySwapCapTight ? cap : kPolicyLowResidencySwapCapTight;
+    if (resident * 4 < total) return cap < kPolicyLowResidencySwapCap ? cap : kPolicyLowResidencySwapCap;
+    return cap;
+}
+
+/// The adaptive half-life at this residency.  Below a quarter it is held inside 128..256 tokens, so a hit target the
+/// cache cannot reach no longer buys a longer window; at or above a quarter the value is returned as it came in.
+inline float policy_low_residency_half_life(float half, int resident, int total) {
+    if (!policy_low_residency(resident, total)) return half;
+    return half < kPolicyLowResidencyHalfMin
+               ? kPolicyLowResidencyHalfMin
+               : (half > kPolicyLowResidencyHalfMax ? kPolicyLowResidencyHalfMax : half);
+}
 /// The half-life is this many typical reuse gaps.
 inline constexpr float kPolicyGapPerHalf = 4.f;
 /// The half-life also adapts on its own cadence inside one long answer: one bounded step per this many written
@@ -201,6 +239,48 @@ inline constexpr float kPolicyContextHalf = 8192.f;
 inline constexpr float kPolicyPredictGainStart = 0.75f;
 inline constexpr float kPolicyPredictGainMin = 0.50f;
 inline constexpr float kPolicyPredictGainStep = 0.01f;
+
+/// POLICY V3 (HYPER_QWEN4_POLICY_V3).  The residency policy that completes layers and keeps a share for each
+/// live sequence.  The compiled default is the constant below; HYPER_QWEN4_POLICY_V3=0 arms the policy exactly as
+/// it ran before this arm existed, byte for byte, because every V3 term is behind one bool test.
+inline constexpr bool kEnvPolicyV3Default = true;
+
+/// The last missing slot of a near-complete layer carries this bonus.  A complete layer removes every CPU miss of
+/// that layer and lets its grouped card lane run, so its final slot is worth more than a marginal expert of a
+/// layer that will stay partial either way.  The bonus is a constant, not a share: any partial layer's expert
+/// whose own value exceeds the final slot's value by this much still wins, so a genuinely hot partial layer is
+/// never starved, and a layer with no routing mass gets no bonus at all (the eligibility test is in value()).
+inline constexpr float kPolicyV3CompletionBonus = 0.20f;
+
+/// A sequence's own last-pass experts carry this bonus, so eight concurrent requests cannot evict each other's
+/// working set.  It is smaller than the completion bonus on purpose: keeping a layer whole still comes first, a
+/// client's own recent set second, and the global ranking third.  A sequence that has routed nothing for
+/// kPolicyV3SeqIdle tokens is idle and its experts lose the bonus, which gives its share back.
+inline constexpr float kPolicyV3SeqBonus = 0.12f;
+inline constexpr std::int64_t kPolicyV3SeqIdle = 256;
+
+/// The re-rank cost budget.  V3 re-ranks on every written token instead of eight slots every 64 tokens, but a
+/// call may still move at most this many experts, because each move costs one expert copy (~0.25 ms measured) and
+/// a token's budget cannot pay for more.  The scan that ranks them is one pass over the table (layers * experts,
+/// 10,240 for Qwen4) and is already paid by follow(); only the copies are bounded here.
+inline constexpr int kPolicyV3ReRankSlots = 4;
+
+/// Is a re-rank due?  V3: every written token, so a layer's working set settles in one pass of the answer rather
+/// than over eight 64-token windows.  The old arm: on the accumulated cadence.  Pure so the caller and its test
+/// read one rule.
+inline bool policy_rerank_due(bool v3, int written, int accumulated, int every) {
+    if (v3) return written > 0;
+    return accumulated >= every;
+}
+
+/// How many pairs one re-rank may move.  V3 ignores the old per-cadence ceiling and caps by the fixed cost
+/// budget; the old arm keeps its caller's ceiling exactly.  `old_max` is passed in so the old number still has
+/// one owner (decode.cpp) and this header does not carry a second copy of it.
+inline int policy_rerank_cap(bool v3, int free_slots, int old_max) {
+    if (free_slots <= 0) return 0;
+    const int most = v3 ? kPolicyV3ReRankSlots : old_max;
+    return free_slots < most ? free_slots : most;
+}
 
 /// The cost sample's weight for one measurement, and the penalty's clamp.  The penalty is in ms per miss;
 /// 1 ms is the neutral value before any sample exists.
@@ -297,6 +377,39 @@ public:
     /// How many written tokens between two inner adaptation steps.  The request boundary always takes one.
     void set_adapt_every(std::int64_t tokens);
     std::int64_t adapt_every() const;
+
+    // ---- policy v3: layer budget, completion, sequence share ---------------------------------------
+    //
+    // Turn the v3 terms on or off.  resize() arms kEnvPolicyV3Default unless HYPER_QWEN4_POLICY_V3=0, and a
+    // caller that sets it explicitly (a test, a lab control) overrides both, exactly as heat_gate() does.
+    void set_policy_v3(bool on);
+    bool policy_v3() const;
+
+    /// The slots the whole cache holds.  The per-layer budget is this number split in proportion to each layer's
+    /// routed picks (the medium decayed totals refresh() rebuilds); 0 leaves the budget unset and inert.
+    void set_slot_budget(std::size_t slots);
+    std::size_t slot_budget() const;
+
+    /// This layer's share of the slot budget, by largest remainder: a layer picked twice as often gets twice the
+    /// slots.  Before a budget is set, or while every layer is cold, these answer 0 / a uniform split.
+    std::size_t layer_quota(std::size_t layer) const;
+    bool quota_known() const;
+    float layer_mass(std::size_t layer) const;
+
+    /// The engine's own residency map, fed once a re-rank from the slots it is holding.  value() reads the
+    /// per-layer count to price a near-complete layer's last slot.  O(1) a call; a changed flag moves the count.
+    void set_resident(std::size_t i, bool on);
+    std::size_t layer_residents(std::size_t layer) const;
+    std::size_t layer_slots() const;
+
+    /// One expert a sequence routed in its last pass.  The most recent sequence to route an expert owns it, which
+    /// is the per-sequence working set the share protects.  An expert untouched for kPolicyV3SeqIdle tokens is
+    /// idle and gives its bonus back.
+    void note_sequence_expert(int seq, std::size_t i);
+    std::size_t active_sequences() const;
+    /// The slots one active sequence is guaranteed: half the budget split equally across the active sequences,
+    /// so the other half stays globally shared.
+    std::size_t sequence_share(int seq) const;
 
     /// Multiply the half-life by one factor, clamped to the range.  The engine's hit-rate controller steers
     /// the memory with this: a low hit rate asks for a longer memory, a high one lets it follow the workload.
@@ -416,6 +529,13 @@ public:
     /// already waiting: a saturated queue pushes the answer toward the CPU.  The card's compute time is on
     /// both paths, so beating the copy alone is enough.
     bool serve_on_cpu(std::size_t i, int upload_queue = 0) const;
+
+    /// HYPER_QWEN4_EXPERT_FETCH (Strata ADAPT_FETCH): when armed, an expert the CPU serves cheaply may
+    /// still be admitted to VRAM by the ordinary worth/margin rules - the PCIe/CPU share fills the card
+    /// tier instead of being refused for being cheap to serve. Strata defaults it on for cc86/89 cards
+    /// with <=13 GiB (measured hit 54->62% on 2x5060 Ti 16 GB, decode +4..43% by kind); here it ships
+    /// off behind the arm until a same-binary A/B on this engine says it wins. Body in value.cpp.
+    bool fetch_armed() const;
 
     /// Value per byte of VRAM.  This is the number every placement decision compares.
     float residency_score(std::size_t i, float bytes) const;
@@ -706,6 +826,16 @@ private:
     float copy_rate_ = 0.f;
     std::int64_t guess_noted_ = 0;   ///< experts a guessed row named, per request
     std::int64_t guess_hit_ = 0;     ///< of those, the ones the next pass routed
+    // v3: residency, the proportional layer budget and the per-sequence working sets.  All inert (sized, zero,
+    // unread) while policy_v3_ is false, so the old path pays one branch and changes no arithmetic.
+    std::vector<std::uint8_t> resident_;   ///< 1 when the engine holds this expert in a slot
+    std::vector<std::uint32_t> residents_; ///< per layer, the count of resident_ set in it
+    std::vector<std::uint32_t> quota_;     ///< per layer, its share of slot_budget_, by largest remainder
+    std::vector<std::int32_t> seq_owner_;  ///< the sequence that last routed this expert, -1 for none
+    std::vector<std::int64_t> seq_at_;     ///< the clock of that routing
+    std::size_t budget_ = 0;               ///< the slots split across layers; 0 = unset
+    std::size_t active_ = 0;               ///< sequences with a fresh set, rebuilt by refresh()
+    bool policy_v3_ = kEnvPolicyV3Default;
     // v2 statistical predictors: off, and empty, until enable_predictors().
     bool pred_layer_ = false;
     bool pred_context_ = false;

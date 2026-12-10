@@ -92,6 +92,19 @@ bool ring_guard_enabled() {
     return on;
 }
 
+// HYPER_QWEN4_KV_SNAPSHOT_PACK=1 (model/qwen4_layout.hpp: kv_snapshot_pack_armed, exact word "1" only):
+// saved rows carry each pooled indexer row at resident-effective density - one share (pooled_row /
+// ratio) a token, the four shares of a block concatenating to the pooled row in token order - instead
+// of a whole pooled row reserved a token.  The stride stays constant (that is what lets the
+// conversation store's piece cutting, the wrapper's card offset and the session binding carry it
+// unchanged: all three read card_row_bytes()), and a load expands the shares back into the resident
+// pooled rows.  Off - the default - is today's snapshot byte for byte: every packed branch below is
+// behind this one bool and the unpacked bodies are untouched.
+bool kv_snapshot_pack_on() {
+    static const bool on = qwen4::kv_snapshot_pack_armed(std::getenv("HYPER_QWEN4_KV_SNAPSHOT_PACK"));
+    return on;
+}
+
 }  // namespace
 
 // The full attention block: per-head RMS norm of width 256, partial RoPE on 64, GQA 16/2, scale 1/16, and the
@@ -522,6 +535,18 @@ void Qwen4::kv_place_block(int ord, int block, int slot) {
                            cs(st_)),
            "host KV slab");
     }
+    kv_place_ring_fixups(ord, block, slot);
+}
+
+// The deferred-ring half of kv_place_block, split out for the BasinKV gather seam (K1 slice 2,
+// pick A): the gather replaces only the arena copies above, and this pass then overwrites the
+// rows still in the ring, on the same stream, exactly as the tail of kv_place_block always did.
+// It recomputes quota/seq itself, so there is one derivation site, and it self-gates on the ring
+// being absent, off, or short of this layer.
+void Qwen4::kv_place_ring_fixups(int ord, int block, int slot) {
+    const int quota = kv_host_.slots_per_sequence();
+    if (quota <= 0) return;
+    const int seq = slot / quota;
     const KvAppendRing* R = kv_append_ring_find(this);
     if (R == nullptr || !R->ring.on() || (size_t) ord >= R->dev.size()) return;
     for (int r = 0; r < 4; ++r) {
@@ -538,6 +563,16 @@ void Qwen4::kv_place_block(int ord, int block, int slot) {
     }
 }
 
+// The gather seam's ring gate (K1 slice 2): if the ring is opened for this engine, its live
+// window is not another sequence's -- ring.seq(ord) < 0 || ring.seq(ord) == seq. A mismatched
+// live window would make row() answer -1 over stale arena rows, so the seam proves this instead
+// of assuming it. No ring, or a ring that is off, leaves the gather's arena rows authoritative.
+bool Qwen4::kv_gather_ring_ok(int ord, int seq) {
+    const KvAppendRing* R = kv_append_ring_find(this);
+    if (R == nullptr || !R->ring.on() || ord < 0 || ord >= R->ring.layers()) return true;
+    return R->ring.seq(ord) < 0 || R->ring.seq(ord) == seq;
+}
+
 size_t Qwen4::card_row_bytes() const {
     const qwen4::IndexerRows idx = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     size_t kv = 0;
@@ -552,11 +587,32 @@ size_t Qwen4::card_row_bytes() const {
     // Every used indexer pool is saved, block 40's included when its own QSA runs: a restored drafter that
     // scores another conversation's keys loses its acceptance.
     int idx_layers = 0;
+    int64_t packed_idx = 0;
+    bool packable = true;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         const Block& B = blocks_[(size_t) il];
         if (qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
-                                       qwen4::mtp_qsa_enabled()))
+                                       qwen4::mtp_qsa_enabled())) {
             ++idx_layers;
+            const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : qwen4::kQsaRatio;
+            const int64_t packed = qwen4::indexer_packed_row_bytes(idx, ratio);
+            if (packed < 0)
+                packable = false;
+            else
+                packed_idx += packed;
+        }
+    }
+    // HYPER_QWEN4_KV_SNAPSHOT_PACK=1: the same stride with each pooled row at resident-effective
+    // density (raw + pooled/ratio a layer; 6,336 + 11 * (72 + 18) = 7,326 B/tok at the shipped shape
+    // against 7,920 unpacked).  A layer whose pooled row does not divide by its compress ratio has no
+    // constant packed stride, so the arm is refused by name here - the one sizing every other site
+    // reads - rather than silently saving unpacked under a packed stride.
+    if (kv_snapshot_pack_on()) {
+        if (!packable)
+            throw std::runtime_error("HYPER_QWEN4_KV_SNAPSHOT_PACK=1 refused by name: a saved indexer "
+                                     "layer's pooled row is not divisible by its compress ratio, so no "
+                                     "constant packed stride exists");
+        return (size_t) ((int64_t) kv + packed_idx);
     }
     // The indexer rows are saved beside the KV rows.  Their size is part of the row stride, so an older state
     // file whose header still carries the KV-only stride fails Conversations::read_start()'s row_bytes check
@@ -564,9 +620,59 @@ size_t Qwen4::card_row_bytes() const {
     return (size_t) qwen4::indexer_state_row_bytes((int64_t) kv, idx_layers, idx);
 }
 
+// Engine::snapshot_quantum(), beside the packed row code that gives it its number.  A packed saved row carries
+// one pooled share a token, so a parked blob must start and end on a boundary of the indexer's block: the arm
+// is on, the quantum is kQsaRatio (4); otherwise one, and Conversations::park() is today's body byte for byte.
+// This reads the same single arm bool as every packed site (kv_snapshot_pack_on), never a second getenv.
+size_t Qwen4::snapshot_quantum() const { return kv_snapshot_pack_on() ? (size_t) qwen4::kQsaRatio : 1; }
+
 uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const {
     const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
     if (n <= 0) return dst;
+    if (kv_snapshot_pack_on()) {
+        // Packed pooled plane: n shares a layer, one a token in token order.  Token t's share is slice
+        // (t % ratio) of pooled block (t / ratio), read out of the resident pooled rows those tokens
+        // touch in one copy, so resident bytes -> saved shares -> loaded rows is the identity on every
+        // completed block.  A block not yet complete in the resident cache (packed_pool_block_valid
+        // against pos()) writes zeros, as the unpacked save zeroes its reservation; its pooled slot is
+        // not snapshot state in either layout.  Every packed save range is either a piece of a whole
+        // conversation already resident to its end, or a parked blob whose ends Conversations::park() rounds to
+        // snapshot-quantum boundaries (the arm's block ratio) so no block is split across blobs, so pos() is
+        // that end and a block completing later in the conversation but after this piece still has its resident
+        // row to slice.  Raw plane unchanged.
+        for (int il = 0; il < (int) blocks_.size(); ++il) {
+            const Block& B = blocks_[(size_t) il];
+            if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
+                                            qwen4::mtp_qsa_enabled()))
+                continue;
+            const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : qwen4::kQsaRatio;
+            const int64_t share = qwen4::indexer_packed_share(g.pooled_row, ratio);
+            if (share < 0)
+                throw std::runtime_error("HYPER_QWEN4_KV_SNAPSHOT_PACK=1 refused by name: a saved indexer "
+                                         "layer's pooled row is not divisible by its compress ratio, so no "
+                                         "constant packed stride exists");
+            const size_t raw_n = (size_t) n * (size_t) g.raw_row;
+            ck(cudaMemcpy(dst, B.idx_pool + (size_t) first * (size_t) g.raw_row, raw_n, cudaMemcpyDeviceToHost),
+               "save indexer rows");
+            std::vector<uint8_t> plane((size_t) n * (size_t) share, 0);
+            const int64_t b_lo = first / ratio, b_hi = (first + n - 1) / ratio;
+            std::vector<uint8_t> rows((size_t) (b_hi - b_lo + 1) * (size_t) g.pooled_row);
+            ck(cudaMemcpy(rows.data(), B.idx_pool + B.idx_raw_bytes + (size_t) b_lo * (size_t) g.pooled_row,
+                          rows.size(), cudaMemcpyDeviceToHost),
+               "save indexer pool");
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t t = first + i, b = t / ratio;
+                if (qwen4::packed_pool_block_valid(b, ratio, pos()))
+                    std::memcpy(plane.data() + (size_t) i * (size_t) share,
+                                rows.data() + (size_t) (b - b_lo) * (size_t) g.pooled_row +
+                                    (size_t) (t % ratio) * (size_t) share,
+                                (size_t) share);
+            }
+            std::memcpy(dst + raw_n, plane.data(), plane.size());
+            dst += raw_n + plane.size();
+        }
+        return dst;
+    }
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         const Block& B = blocks_[(size_t) il];
         if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
@@ -593,6 +699,58 @@ uint8_t* Qwen4::save_indexer_rows(int64_t first, int64_t n, uint8_t* dst) const 
 const uint8_t* Qwen4::load_indexer_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first,
                                         int64_t n) {
     const qwen4::IndexerRows g = qwen4::indexer_rows_bytes(qwen4::qsa_key_bytes(shape_.idx_key, qopt_.idx_fmt));
+    if (kv_snapshot_pack_on()) {
+        // Packed inverse: expand the shares back into the resident pooled rows.  The resident rows the
+        // requested tokens touch are read out first, so a slice a token does not carry keeps the resident
+        // bytes it already has; then every share whose token lies both in the saved piece
+        // [from, from + count) and in those blocks is overlaid at its slice offset.  Gathering shares for
+        // tokens before `first` (still in the piece) rebuilds a completing block whole even when the
+        // requested range starts mid-block, and shares for tokens in earlier pieces were overlaid by
+        // those pieces' loads - every caller loads a conversation's pieces/blobs in token order
+        // (cache/conversations.hpp restore/from_pinned/enter), so a completed block's four shares are
+        // all resident slices of the row that was saved.  A parked blob reaches here only when its ends are
+        // snapshot-quantum boundaries (Conversations::park() rounds them), so every block it carries is whole:
+        // no blob can hand back shares of a pooled row that did not exist when it was written.  Raw plane unchanged.
+        for (int il = 0; il < (int) blocks_.size(); ++il) {
+            Block& B = blocks_[(size_t) il];
+            if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,
+                                            qwen4::mtp_qsa_enabled()))
+                continue;
+            const int ratio = shape_.compress_at(il) > 0 ? shape_.compress_at(il) : qwen4::kQsaRatio;
+            const int64_t share = qwen4::indexer_packed_share(g.pooled_row, ratio);
+            if (share < 0)
+                throw std::runtime_error("HYPER_QWEN4_KV_SNAPSHOT_PACK=1 refused by name: a saved indexer "
+                                         "layer's pooled row is not divisible by its compress ratio, so no "
+                                         "constant packed stride exists");
+            const size_t piece_bytes = (size_t) count * ((size_t) g.raw_row + (size_t) share);
+            const size_t raw_n = (size_t) n * (size_t) g.raw_row;
+            if (raw_n > 0)
+                ck(cudaMemcpy(B.idx_pool + (size_t) first * (size_t) g.raw_row,
+                              src + (size_t) (first - from) * (size_t) g.raw_row, raw_n, cudaMemcpyHostToDevice),
+                   "load indexer rows");
+            if (n > 0) {
+                const int64_t b_lo = first / ratio, b_hi = (first + n - 1) / ratio;
+                std::vector<uint8_t> rows((size_t) (b_hi - b_lo + 1) * (size_t) g.pooled_row);
+                ck(cudaMemcpy(rows.data(), B.idx_pool + B.idx_raw_bytes + (size_t) b_lo * (size_t) g.pooled_row,
+                              rows.size(), cudaMemcpyDeviceToHost),
+                   "load indexer pool");
+                const int64_t t_lo = std::max<int64_t>(from, b_lo * ratio);
+                const int64_t t_hi = std::min<int64_t>(from + count, (b_hi + 1) * ratio);
+                for (int64_t t = t_lo; t < t_hi; ++t) {
+                    const int64_t b = t / ratio;
+                    std::memcpy(rows.data() + (size_t) (b - b_lo) * (size_t) g.pooled_row +
+                                    (size_t) (t % ratio) * (size_t) share,
+                                src + (size_t) count * (size_t) g.raw_row + (size_t) (t - from) * (size_t) share,
+                                (size_t) share);
+                }
+                ck(cudaMemcpy(B.idx_pool + B.idx_raw_bytes + (size_t) b_lo * (size_t) g.pooled_row, rows.data(),
+                              rows.size(), cudaMemcpyHostToDevice),
+                   "load indexer pool");
+            }
+            src += piece_bytes;
+        }
+        return src;
+    }
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!qwen4::indexer_layer_saved(il, n_layer_, B.idx_pool != nullptr, B.idx_raw_bytes != 0,

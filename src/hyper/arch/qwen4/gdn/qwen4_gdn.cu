@@ -67,13 +67,25 @@ __device__ __forceinline__ int snap_slot(unsigned snaps, int row) {
     return row < 32 && (snaps >> row & 1u) ? __popc(snaps & ((1u << row) - 1u)) : -1;
 }
 
+// S4c (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md section 4): when the caller hands a
+// device row table (4xuint64 a row: word2 = snap_offset, the step_snap_ slot; word3 bit 0 = the row's snap bit),
+// the row names its own slot instead of deriving it from the call-level bitmask.  Null rows keep `snaps` and its
+// cumulative slot, which is today's path to the bit.
+__device__ __forceinline__ int snap_row_slot(const uint64_t* rows, int row0, unsigned snaps, int row) {
+    if (rows != nullptr) {
+        const uint64_t* w = rows + 4 * size_t(row0 + row);
+        return (w[3] & 1ull) != 0 ? int((int64_t) w[2]) : -1;
+    }
+    return snap_slot(snaps, row);
+}
+
 __global__ void __launch_bounds__(kThreads)
 gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const float* __restrict__ conv_w,
                  const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
                  const float* __restrict__ a, float* __restrict__ s, const float* __restrict__ z,
                  const float* __restrict__ o_norm, float* __restrict__ out, int n_head, int k_heads, int rows,
                  float norm_eps, float* __restrict__ conv_snap, float* __restrict__ state_snap, size_t stride,
-                 unsigned snaps) {
+                 unsigned snaps, const uint64_t* __restrict__ snap_rows, int snap_row0) {
     // Double-buffered by row parity: a row's output phase reads its own copy while the next row's first phase
     // fills the other, so the trailing barrier between rows is not needed.  The math is untouched.
     __shared__ float shq[2][kDim], shk[2][kDim], shv[2][kDim], shg[2][kDim], sho[2][kDim];
@@ -122,7 +134,7 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
             const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
             dst[i] = y * sigmoid(y);
             // A q or k channel is the same in the two blocks that share its key head: one of them records it.
-            const int slot = conv_snap && (which == 2 || h < k_heads) ? snap_slot(snaps, row) : -1;
+            const int slot = conv_snap && (which == 2 || h < k_heads) ? snap_row_slot(snap_rows, snap_row0, snaps, row) : -1;
             if (slot >= 0) {
                 float* m = conv_snap + size_t(slot) * stride + 3 * size_t(ch);
                 m[0] = conv_in(proj, st, ch, conv_dim, row, 2);
@@ -158,7 +170,7 @@ gdn_fused_kernel(const float* __restrict__ proj, float* __restrict__ past, const
         }
 
         // The warp's four columns of the delta rule: S <- decay*S + k*(v - decay*k.S)*share, o = S.q.
-        const int slot = state_snap ? snap_slot(snaps, row) : -1;
+        const int slot = state_snap ? snap_row_slot(snap_rows, snap_row0, snaps, row) : -1;
 #pragma unroll
         for (int q = 0; q < kCols; ++q) {
             const float v = shv[pp][j0 + q];
@@ -230,7 +242,7 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
                 const float* __restrict__ a, float* __restrict__ s, const float* __restrict__ z,
                 const float* __restrict__ o_norm, float* __restrict__ out, int n_head, int k_heads,
                 float norm_eps, float* __restrict__ conv_snap, float* __restrict__ state_snap, size_t stride,
-                unsigned snaps) {
+                unsigned snaps, const uint64_t* __restrict__ snap_rows, int snap_row0) {
     __shared__ float shq[kDim], shk[kDim], shv[kDim], shg[kDim], sho[kDim];
     __shared__ float decay_s, share_s;
 
@@ -240,6 +252,8 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
     const float dth = dt[h], ah = a[h];
     const float inv_dim = 1.0f / sqrtf(float(kDim));
     const int j0 = warp * kCols;
+    // S4c: this call is one row, so its snapshot slot comes from row `snap_row0` of the table, or from bit 0.
+    const int slot0 = snap_row_slot(snap_rows, snap_row0, snaps, 0);
 
     // The warp's four columns of the head's state, four key values a lane: s[(h*dim + j)*dim + lane + 32*k].
     float c[kCols][kPer];
@@ -281,9 +295,9 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
         tap2 = s2;
         tapv = v;
         // A q or k channel is the same in the two blocks that share its key head: one of them records it.
-        // Row 0's snapshot goes to slot 0 when its bit is set (snap_slot(snaps, 0)).
-        if (conv_snap && (which == 2 || h < k_heads) && (snaps & 1u)) {
-            float* m = conv_snap + 3 * size_t(ch);
+        // Row 0's snapshot goes to its table slot when its bit is set (snap_row_slot(); slot 0 without a table).
+        if (conv_snap && (which == 2 || h < k_heads) && slot0 >= 0) {
+            float* m = conv_snap + size_t(slot0) * stride + 3 * size_t(ch);
             m[0] = s1;
             m[1] = s2;
             m[2] = v;
@@ -320,7 +334,7 @@ gdn_1row_kernel(const float* __restrict__ proj, float* __restrict__ past, const 
     // snapshot for row 0 is slot 0; when the caller hands `s` itself as that slot (the same base and a stride of
     // the whole state) the store would repeat the one below, so it is skipped.
     const bool snap_is_state = state_snap == s && stride == size_t(n_head) * kDim * kDim;
-    float* snap_base = state_snap != nullptr && (snaps & 1u) && !snap_is_state ? state_snap : nullptr;
+    float* snap_base = state_snap != nullptr && slot0 >= 0 && !snap_is_state ? state_snap + size_t(slot0) * stride : nullptr;
 #pragma unroll
     for (int q = 0; q < kCols; ++q) {
         const float v = shv[j0 + q];
@@ -489,7 +503,7 @@ void gdn_fused_generic(const float* proj, float* past, const float* conv_w, cons
     if (rows <= 0) return;
     gdn_fused_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, rows, norm_eps, conv_snap,
-        state_snap, stride, snaps);
+        state_snap, stride, snaps, nullptr, 0);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
 }
@@ -507,9 +521,37 @@ void gdn_fused(const float* proj, float* past, const float* conv_w, const float*
     }
     gdn_1row_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, norm_eps, conv_snap, state_snap,
-        stride, snaps);
+        stride, snaps, nullptr, 0);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("gdn_fused: ") + cudaGetErrorString(e));
+}
+
+// S4c: the same step, with the per-row snapshot bit and slot read from the device row table (4xuint64 a row,
+// word2 snap_offset, word3 bit 0) instead of the call-level `snaps`.  Null rows, or a call of no rows, is
+// gdn_fused() exactly.  The table pointer is stable (dmalloc'd once, graphs.cpp) so a recording may bake it.
+void gdn_fused_tab(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
+                   const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
+                   int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream, float* conv_snap,
+                   float* state_snap, size_t stride, unsigned snaps, const void* snap_rows, int snap_row0) {
+    if (snap_rows == nullptr) {
+        gdn_fused(proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                  stream, conv_snap, state_snap, stride, snaps);
+        return;
+    }
+    check_shape(dim, n_head, k_heads);
+    if (rows <= 0) return;
+    const uint64_t* r = static_cast<const uint64_t*>(snap_rows);
+    if (!gdn_use_one_row(rows)) {
+        gdn_fused_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, rows, norm_eps, conv_snap,
+            state_snap, stride, snaps, r, snap_row0);
+    } else {
+        gdn_1row_kernel<<<n_head, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            proj, past, conv_w, alpha, beta, dt, a, s, z, o_norm, out, n_head, k_heads, norm_eps, conv_snap,
+            state_snap, stride, snaps, r, snap_row0);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("gdn_fused_tab: ") + cudaGetErrorString(e));
 }
 
 bool gdn_slots_on() { return slots_config(); }

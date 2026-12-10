@@ -10,10 +10,12 @@
 #include "artifact/gguf_reader.hpp"
 #include "ple/qwen4_ple.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hyper {
@@ -161,6 +163,202 @@ NextnPlan plan_nextn(Has has, const std::string& block, bool draft_required, con
         return p;
     }
     p.draft = true;
+    return p;
+}
+
+/// DFlash2 sidecar (slice 2a/2b, TODO.md R2): the 81-tensor GGUF pack (6 globals + 15x5 drafter
+/// layers), plan only.  No tensor is read for compute and none is uploaded: the validated index is
+/// stored and the file stays open in df2_; upload lands with the forward slice.  Names are the
+/// Basalt `wanted()` set (dflash2_attach.py:57-68) as GGUF tensors: per-layer names carry the
+/// `layers.<i>.` prefix and shapes are GGUF order [in, out].  The numeric target list is not pinned
+/// here (the design section-1 owed check blocks slice 2c): targets arrive as a parameter, empty
+/// means the count is derived from fc.weight and no layer number is hardcoded.
+inline constexpr int kDflash2Globals = 6;
+inline constexpr int kDflash2PerLayer = 15;
+inline constexpr int kDflash2Layers = 5;   ///< 81 = 6 + 15x5, the quoted pack shape
+inline constexpr int kDflash2Tensors = kDflash2Globals + kDflash2PerLayer * kDflash2Layers;
+inline constexpr int kDflash2Hidden = 2048;
+inline constexpr int kDflash2Heads = 16;
+inline constexpr int kDflash2KvHeads = 2;
+inline constexpr int kDflash2HeadDim = 128;
+static_assert(kDflash2Tensors == 81, "the DFlash2 pack is 6 + 15x5 = 81 tensors");
+
+/// The sidecar's tensor names in builder order: 6 globals, then 15 a drafter layer.
+inline std::vector<std::string> dflash2_tensor_names(int layers) {
+    std::vector<std::string> names = {"fc.weight", "hidden_norm.weight", "norm.weight",
+                                      "candidate_selector.hidden_projection.weight",
+                                      "candidate_selector.predecessor_codebook",
+                                      "candidate_selector.successor_codebook"};
+    static const char* kSuffix[kDflash2PerLayer] = {
+        "input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight", "self_attn.v_proj.weight",        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight", "self_attn.k_norm.weight",        "mlp.gate_proj.weight",
+        "mlp.up_proj.weight",      "mlp.down_proj.weight",           "attention_conv.base_kernel",
+        "attention_conv.kernel_projection.weight", "mlp_conv.base_kernel",
+        "mlp_conv.kernel_projection.weight"};
+    for (int i = 0; i < layers; ++i)
+        for (const char* s : kSuffix) names.push_back("layers." + std::to_string(i) + "." + s);
+    return names;
+}
+
+/// Whether `path` names a GGUF sidecar.  Slice 2 reads GGUF only; DF2P `.pack` and raw safetensors
+/// inputs are refused by name at the open site (conversion slice owed), never probed as GGUF.
+inline bool dflash2_gguf_sidecar_name(const std::string& path) {
+    const std::string suf = ".gguf";
+    return path.size() > suf.size() && path.compare(path.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+/// What the sidecar plan validated.  `types` is a tensor a name in builder order; recorded, not read.
+struct Dflash2Plan {
+    bool ok = false;
+    int layers = 0;
+    int targets = 0;                  ///< tap count: metadata if given, else derived from fc.weight
+    std::vector<int> target_ids;      ///< as given (empty until the section-1 check names metadata keys)
+    std::vector<std::string> names;   ///< the validated 81, builder order
+    std::vector<uint32_t> types;      ///< GGUF type id a tensor, builder order
+    std::string refusal;              ///< non-empty: refuse the sidecar, by tensor name
+};
+
+/// The slice-2 plan over a sidecar.  `find(name)` returns its TensorInfo or null; `present` lists
+/// every name in the file, for the exact-set gate.  Refusals name the tensor and what was expected,
+/// in the upload_as shape: "<name> is [shape] <type>, expected [...]".
+/// Shapes pin only what the quoted geometry pins (hidden 2048, NH=16/NKV=2/HD=128): the drafter's
+/// intermediate width is cross-checked between gate/up/down, never hardcoded, and the conv kernels,
+/// codebooks and selector projection are rank-checked only until the section-1 config check records
+/// their widths.  Types accept the set future kernels are quoted for (Q4_0 pack, Q8_0 rounding,
+/// BF16/F32 host tensors); every other type is refused by name.
+template <class Find>
+Dflash2Plan plan_dflash2(Find find, const std::vector<std::string>& present, int hidden = kDflash2Hidden,
+                         const std::vector<int>& targets = {}, int n_trunk = 40) {
+    Dflash2Plan p;
+    auto fail = [&p](std::string r) {
+        p.refusal = std::move(r);
+        return p;
+    };
+    const std::vector<std::string> want = dflash2_tensor_names(kDflash2Layers);
+    for (const std::string& name : want)
+        if (find(name) == nullptr)
+            return fail("qwen4exp: dflash2 " + name + ": missing; the sidecar must carry the exact 81-tensor name set (6 + 15x5)");
+    for (const std::string& name : present)
+        if (std::find(want.begin(), want.end(), name) == want.end())
+            return fail("qwen4exp: dflash2 " + name + ": unexpected; the sidecar must carry the exact 81-tensor name set (6 + 15x5)");
+    if (present.size() != want.size())
+        return fail("qwen4exp: dflash2 sidecar carries " + std::to_string(present.size()) + " tensors, expected 81 (6 + 15x5)");
+    for (int t : targets)
+        if (t < 0 || t >= n_trunk - 1)
+            return fail("qwen4exp: dflash2 target layer " + std::to_string(t) +
+                        " is out of range; a tap reads layer t+1, so 0 <= t < " +
+                        std::to_string(n_trunk - 1) + " on this trunk");
+    p.target_ids = targets;
+
+    auto shape_str = [](const TensorInfo& t) {
+        std::string s = "[";
+        for (size_t d = 0; d < t.shape.size(); ++d) s += (d ? ", " : "") + std::to_string(t.shape[d]);
+        return s + "] " + t.type_name();
+    };
+    // F32=0, Q4_0=2, Q8_0=8, BF16=30 (artifact/gguf_reader.hpp's ggml_type_name table).
+    auto type_ok = [](uint32_t t) { return t == 0 || t == 2 || t == 8 || t == 30; };
+    for (const std::string& name : want) {
+        const TensorInfo* t = find(name);
+        p.types.push_back(t->type);
+        if (!type_ok(t->type))
+            return fail("qwen4exp: dflash2 " + t->name + ": type " + t->type_name() + " (" +
+                        std::to_string(t->type) + ") not supported in slice 2");
+    }
+    auto is2d = [](const TensorInfo* t) { return t->shape.size() == 2; };
+    auto want2d = [&](const char* name, int64_t in, int64_t out) -> bool {
+        const TensorInfo* t = find(name);
+        if (t->shape.size() != 2 || (int64_t) t->shape[0] != in || (int64_t) t->shape[1] != out) {
+            p.refusal = "qwen4exp: dflash2 " + t->name + " is " + shape_str(*t) + ", expected [" +
+                        std::to_string(in) + ", " + std::to_string(out) + "]";
+            return false;
+        }
+        return true;
+    };
+    auto want1d = [&](const char* name, int64_t n) -> bool {
+        const TensorInfo* t = find(name);
+        if (t->shape.size() != 1 || (int64_t) t->shape[0] != n) {
+            p.refusal = "qwen4exp: dflash2 " + t->name + " is " + shape_str(*t) + ", expected [" +
+                        std::to_string(n) + "]";
+            return false;
+        }
+        return true;
+    };
+    // fc first: its input width is hidden a tap, so it derives (and cross-checks) the tap count.
+    {
+        const TensorInfo* fc = find("fc.weight");
+        const uint64_t h = (uint64_t) hidden;
+        if (!is2d(fc) || fc->shape[1] != h || fc->shape[0] == 0 || fc->shape[0] % h != 0)
+            return fail("qwen4exp: dflash2 fc.weight is " + shape_str(*fc) + ", expected [" +
+                        std::to_string(hidden) + "*targets, " + std::to_string(hidden) +
+                        "] in GGUF order [in, out] (Basalt's [hidden, hidden*targets] transposed)");
+        const int derived = (int) (fc->shape[0] / h);
+        if (!targets.empty() && derived != (int) targets.size())
+            return fail("qwen4exp: dflash2 fc.weight is " + shape_str(*fc) + ", which taps " +
+                        std::to_string(derived) + " layers, but the sidecar metadata names " +
+                        std::to_string(targets.size()) + " targets");
+        p.targets = derived;
+    }
+    if (!want1d("hidden_norm.weight", hidden)) return p;
+    if (!want1d("norm.weight", hidden)) return p;
+    {   // Selector projection and codebooks: rank only; their widths are owed (design section 1).
+        const TensorInfo* t = find("candidate_selector.hidden_projection.weight");
+        if (!is2d(t))
+            return fail("qwen4exp: dflash2 " + t->name + " is " + shape_str(*t) + ", expected a 2-D projection");
+        for (const char* codebook : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"}) {
+            const TensorInfo* c = find(codebook);
+            bool empty = c->shape.empty();
+            for (uint64_t d : c->shape) empty = empty || d == 0;
+            if (empty)
+                return fail("qwen4exp: dflash2 " + c->name + " is " + shape_str(*c) +
+                            ", expected non-empty codebook dims");
+        }
+    }
+    for (int i = 0; i < kDflash2Layers; ++i) {
+        const std::string pre = "layers." + std::to_string(i) + ".";
+        if (!want1d((pre + "input_layernorm.weight").c_str(), hidden)) return p;
+        if (!want1d((pre + "post_attention_layernorm.weight").c_str(), hidden)) return p;
+        if (!want2d((pre + "self_attn.q_proj.weight").c_str(), hidden,
+                    (int64_t) kDflash2Heads * kDflash2HeadDim)) return p;
+        if (!want2d((pre + "self_attn.k_proj.weight").c_str(), hidden,
+                    (int64_t) kDflash2KvHeads * kDflash2HeadDim)) return p;
+        if (!want2d((pre + "self_attn.v_proj.weight").c_str(), hidden,
+                    (int64_t) kDflash2KvHeads * kDflash2HeadDim)) return p;
+        if (!want2d((pre + "self_attn.o_proj.weight").c_str(),
+                    (int64_t) kDflash2Heads * kDflash2HeadDim, hidden)) return p;
+        if (!want1d((pre + "self_attn.q_norm.weight").c_str(), kDflash2HeadDim)) return p;
+        if (!want1d((pre + "self_attn.k_norm.weight").c_str(), kDflash2HeadDim)) return p;
+        // MLP: gate/up agree on the intermediate width and down consumes it; the width is the file's.
+        const TensorInfo* gate = find(pre + "mlp.gate_proj.weight");
+        const TensorInfo* up = find(pre + "mlp.up_proj.weight");
+        const TensorInfo* down = find(pre + "mlp.down_proj.weight");
+        if (!is2d(gate) || (int64_t) gate->shape[0] != hidden)
+            return fail("qwen4exp: dflash2 " + gate->name + " is " + shape_str(*gate) + ", expected [" +
+                        std::to_string(hidden) + ", <ff>]");
+        if (!is2d(up) || (int64_t) up->shape[0] != hidden || up->shape[1] != gate->shape[1])
+            return fail("qwen4exp: dflash2 " + up->name + " is " + shape_str(*up) + ", expected [" +
+                        std::to_string(hidden) + ", " + std::to_string(gate->shape[1]) + "] like " + gate->name);
+        if (!is2d(down) || down->shape[0] != gate->shape[1] || (int64_t) down->shape[1] != hidden)
+            return fail("qwen4exp: dflash2 " + down->name + " is " + shape_str(*down) + ", expected [" +
+                        std::to_string(gate->shape[1]) + ", " + std::to_string(hidden) + "]");
+        for (const char* conv : {"attention_conv.base_kernel", "mlp_conv.base_kernel"}) {
+            const TensorInfo* t = find(pre + conv);
+            bool empty = t->shape.empty();
+            for (uint64_t d : t->shape) empty = empty || d == 0;
+            if (empty)
+                return fail("qwen4exp: dflash2 " + t->name + " is " + shape_str(*t) +
+                            ", expected non-empty conv kernel dims");
+        }
+        for (const char* proj : {"attention_conv.kernel_projection.weight", "mlp_conv.kernel_projection.weight"}) {
+            const TensorInfo* t = find(pre + proj);
+            if (!is2d(t))
+                return fail("qwen4exp: dflash2 " + t->name + " is " + shape_str(*t) +
+                            ", expected a 2-D projection");
+        }
+    }
+    p.ok = true;
+    p.layers = kDflash2Layers;
+    p.names = want;
     return p;
 }
 
@@ -511,6 +709,38 @@ inline int64_t indexer_state_row_bytes(int64_t kv_row, int layers, const Indexer
     return kv_row + (int64_t) (layers > 0 ? layers : 0) * g.row_bytes();
 }
 
+/// HYPER_QWEN4_KV_SNAPSHOT_PACK: only the exact word "1" arms it.  Unset, empty, "0" and every other word
+/// keep today's snapshot byte for byte (model/attend_store.cpp reads it once).  The resident KV format is
+/// unchanged either way - this arm moves only what a saved row carries.
+inline bool kv_snapshot_pack_armed(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+
+/// One token's share of its block's pooled row in a packed snapshot: pooled_row / ratio bytes, or -1 when
+/// the pooled row does not divide by the block's compress ratio (then no constant packed stride exists and
+/// the pack is refused by name in attend_store.cpp).  At the defaults (pooled 72, ratio 4) the share is 18:
+/// a token carries exactly its resident-effective pooled density instead of a whole pooled row, so the
+/// packed saved row is 7,326 B/tok at the shipped shape against 7,920 unpacked (594 B/tok of pooled
+/// padding dropped, 54 a layer).  The four shares of one block, in token order, are the pooled row itself.
+inline int64_t indexer_packed_share(int64_t pooled_row, int ratio) {
+    if (ratio <= 0 || pooled_row <= 0 || pooled_row % ratio != 0) return -1;
+    return pooled_row / ratio;
+}
+
+/// One token's packed indexer cost for one saved layer: the raw row whole, plus one pooled share.
+/// -1 when the share does not exist (see indexer_packed_share).
+inline int64_t indexer_packed_row_bytes(const IndexerRows& g, int ratio) {
+    const int64_t share = indexer_packed_share(g.pooled_row, ratio);
+    return share < 0 ? -1 : g.raw_row + share;
+}
+
+/// Whether pooled block `block` holds a completed pooled key in the resident cache at position `pos`:
+/// its last token (ratio * (block + 1) - 1) has been read.  A packed save writes that block's shares; for
+/// a block not yet complete in the resident cache it writes zeros, exactly as today's save zeroes the
+/// pooled reservation outside the blocks it fills - an incomplete block's resident pooled slot is not
+/// part of a snapshot in either layout, and the pool kernel overwrites it whole when the block completes.
+inline bool packed_pool_block_valid(int64_t block, int64_t ratio, int64_t pos) {
+    return ratio > 0 && block >= 0 && (block + 1) * ratio <= pos;
+}
+
 /// Whether a saved state carries this block's indexer cache.  Every trunk layer with a used pool is saved;
 /// block 40's pool is written and read only when the drafter's own QSA runs (mtp_qsa_enabled()), so a run
 /// with it off must not reserve or copy an empty pool.  One rule for the row stride, the save and the load.
@@ -694,8 +924,10 @@ inline uint64_t kv_bytes_per_token(const Qwen4Shape& s, int n_attn) {
 /// ssm_rank x state x state cell) and its convolution history, plus one attention score row a block.  It is
 /// arithmetic from the shape, not a measurement; a larger window scratch is the loader's reserve, not this.
 inline uint64_t scratch_bytes(const Qwen4Shape& s) {
+    // Conv history is 3 rows of the full qkv width (2 * ssm_inner), matching the kernel's recurrent layout
+    // (3 * 8192 at the reference shape), not 3 * ssm_inner. C0 fix 2026-12-10.
     const uint64_t per_gdn = ((uint64_t) s.ssm_rank * (uint64_t) s.ssm_state * (uint64_t) s.ssm_state +
-                              3ull * (uint64_t) s.ssm_inner) * sizeof(float);
+                              6ull * (uint64_t) s.ssm_inner) * sizeof(float);
     const uint64_t attn_row = (uint64_t) s.n_head * (uint64_t) s.head_dim * sizeof(float);
     const uint64_t rec = (uint64_t) (s.n_recurrent > 0 ? s.n_recurrent : 0);
     const uint64_t attn = (uint64_t) (s.n_attn > 0 ? s.n_attn : 0);

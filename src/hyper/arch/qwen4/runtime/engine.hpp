@@ -20,13 +20,19 @@
 #include "artifact/gguf_reader.hpp"
 #include "experts/expert_policy.hpp"
 #include "runtime/expert_prefetch.hpp"
+#include "experts/stage_ring.hpp"
 #include "runtime/doorbell.hpp"
 #include "kernels/mmq/mmq.hpp"
 #include "kernels/misc/kernels.hpp"
 #include "runtime/net_load/classes.hpp"
 #include "runtime/net_load/schedule.hpp"
 #include "runtime/net_load/schedule_glue.hpp"
+#include "experts/policy/layer_bands.hpp"
+#include "spec/cost_window.hpp"
 #include "cache/kv_host/kv_tier.hpp"
+#include "cache/host/expert_complement.hpp"
+#include "runtime/net_load/executor.hpp"
+#include "runtime/net_load/hit_rate.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -49,6 +56,7 @@
 namespace hyper {
 
 class Shards;
+struct BrainCopyPort;   // pool.cpp: the net-load executor's copy path into this engine's own claim/evict
 
 /// One warm's byte count, printed a tenth at a time so the lab's load screen
 /// can show the engine's own progress instead of a guessed bar.
@@ -146,7 +154,9 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     int kv_host_mib = 0;          ///< HYPER_KV_HOST / HYPER_KV_HOST_MIB: 0 is off; the q4_0 KV lives in pinned host
-                                  ///< RAM and VRAM holds only the hot slab; implies kv_grow false
+                                  ///< RAM and VRAM holds only the hot slab; implies kv_grow false.  Off by default:
+                                  ///< measured on at 262144 context, prefill decayed 511 -> 113 t/s and decode
+                                  ///< 22.0 -> 4.6 t/s as the prompt grew (2026-12-10 remediation).
     int kv_slab_mib = 0;          ///< --kv-slab-mib: the VRAM KV slab per runner when the host tier is on; 0 keeps
                                   ///< the built-in 256; it sizes the slab and never turns the tier on
     bool kv_given = false;        ///< --kv was passed: false means the family's own default, not a choice
@@ -162,9 +172,13 @@ struct Options {
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
-    int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
+    std::string dflash2_model;    ///< --dflash2-model: a separate DFlash2 GGUF sidecar file; opened only when
+                                  ///< HYPER_QWEN4_DFLASH2=1 arms it, and the flag wins over the env var (below)
+    int tail_skip = 2;
+                                  ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
-                                  ///< HYPER_ROUTE_TAIL_SKIP); 0: none is
+                                  ///< HYPER_ROUTE_TAIL_SKIP); 0: none is. Default 2 (2026-12-10 speed pass):
+                                  ///< places 0 and 1 always run (the accuracy floor); --tail-skip 0 is the control.
     bool tail_skip_auto = false;  ///< --tail-skip auto: drop only in a decode call, only place 2 and later, and only
                                   ///< under a small weight share (runtime/tail_policy.hpp); 0 does the same
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
@@ -187,7 +201,7 @@ struct Options {
                                   ///< this is dropped, because a guess that unsure is rarely accepted and costs a row
     float mtp_top_p = 0.95f;      ///< --mtp-top-p: the nucleus mass the draft's reported confidence is taken over
     float mtp_temperature = 0.7f; ///< --mtp-temperature: the draft logits' temperature, under 1 to sharpen a guess
-    int mtp_max_depth = 3;        ///< --mtp-max-depth: the ceiling of the adaptive draft gear, clamped to 1..3
+    int mtp_max_depth = 3;        ///< --mtp-max-depth: the ceiling of the adaptive draft gear, 1..8 (default 3, the proven gear)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -244,6 +258,11 @@ struct Layer {
     std::vector<void*> shared;         ///< the shared expert
     std::vector<void*> tail;           ///< after the experts
     std::vector<void*> card_moe;       ///< the routed experts, routed on the card (moe_card())
+    /// The two halves of a mixed layer's capture (HYPER_QWEN4_GRAPH_SPLIT): pre ends at moe_sum(), post is
+    /// moe_add(), and the host seam runs between their launches.  Keyed like card_moe by the recording's rows;
+    /// empty and unused for an all-resident layer, which stays one card_moe graph.
+    std::vector<void*> card_pre;
+    std::vector<void*> card_post;
     /// the head of step()'s rows in one call (Engine::batch_heads()): by the rows, their sequences and head keys
     std::map<std::vector<int>, void*> rows_heads;
 };
@@ -261,6 +280,10 @@ struct Stats {
     double moe_host_ms = 0, moe_launch_ms = 0;   ///< HYPER_MOE_TIME: a decode step's host time in moe() and in its
                                                  ///< launch lane (diagnostic; never filled unless the flag is set)
     int64_t moe_launches = 0;                    ///< and the launches that lane handed to the card
+    /// HYPER_QWEN4_VERIFY_DEVICE_HITS=1 (C-2a): the resident_plan() probes launched, the ones whose mapped error
+    /// word sent them back to the host, and the plan words that disagreed with the host reference.  Observe only:
+    /// no answer reads a plan word, so these counters and one stderr line are the arm's whole effect.
+    int64_t device_plan_launches = 0, device_plan_errors = 0, device_plan_parity_bad = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -279,11 +302,18 @@ struct Image {
 /// construction; decode.cpp defines it, so a run never re-reads the environment.
 bool qwen4_adapt_window_arm();
 
-/// HYPER_QWEN4_DRAFT_MAX=<1..3>: the widest pass the adaptive draft gear may climb to.  The default is 3 and the
+/// HYPER_QWEN4_DRAFT_MAX=<1..8>: the widest pass the adaptive draft gear may climb to.  The default is 3 and the
 /// floor is always 1; anything else, unset included, keeps the default.  Read once per engine, so a steady run
-/// never re-reads the environment.  Clamped to 3 here as well as in the option: depth 4 and up is never proposed
-/// (owner order 2026-12-09), so a value above 3 is the ceiling, not a wider gear.
+/// never re-reads the environment.  Clamped to 8 here as well as in the option: the verify window is at most
+/// 8 rows, and the gear climbs one step a 2-second period only while acceptance stays high at a steady rate.
 int qwen4_draft_max_arm();
+
+/// HYPER_QWEN4_SPEC_COST arms the cost-aware MTP verify window (spec/cost_window.hpp, TODO.md N4): a width's
+/// own measured round time and the drafts' measured acceptance choose which rows are verified, and the chain
+/// stops as soon as one or two more drafts could not beat the best width seen.  On by default (2026-12-10 speed
+/// pass); only 0/off/no disarm it, keeping today's acceptance-only gear byte for byte, while unset and empty stay
+/// on.  Read once per engine, in decode.cpp.
+bool qwen4_spec_cost_arm();
 
 /// The draft controller's one decision, pure so a host test drives it with a short history and no engine.
 /// `proposed`/`accepted` are the last n passes' rows; a pass that proposed nothing is skipped here, as the
@@ -447,6 +477,21 @@ public:
     /// from the file while the prompt computes (Qwen4's PLE) starts those reads here, once for the whole span,
     /// so the first token does not wait on them and the later batches find their pages in flight.  Never a copy.
     virtual void read_ids(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// The same ids, given to the call's own forward before the embed and layer 0 instead of at layer 0's
+    /// head: a unit whose table is streamed from the file (Qwen4's PLE) starts that read while the previous
+    /// call's card work drains and the embed uploads, under its own arm (on by default, =0 disarms).  Advisory like
+    /// read_ids(): the layer's gather reaps what landed and reads the rest, so a wrong predecessor costs
+    /// pages, never an answer.  `cover` says this call is a whole prompt read whose span the calls after it
+    /// will walk in pieces, so a unit that records a span must record this one.  False means the call could
+    /// not issue here (no ids yet, a batched call whose rows cross sequences, a span past the block's
+    /// scratch) and the head's own issue runs as it always did.  The default does nothing, so no other unit
+    /// moves.
+    virtual bool ple_early_issue(const int32_t* tokens, int n, bool cover) {
+        (void) tokens;
+        (void) n;
+        (void) cover;
+        return false;
+    }
 
     /// Guessed tokens.  window() feeds t tokens from pos(): the first is the one that is known, each of the others a
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
@@ -456,6 +501,16 @@ public:
     /// Options::tail_skip as the load settled it, for the host's developer line.
     int tail_skip() const { return opt_.tail_skip; }
     void window(const int32_t* tokens, int t);
+    /// window() with the pick fused on the card (2026-12-10): the logits never leave the device; the
+    /// kernel picks each row against (temperature, top_p, min_p) with one host uniform a row, and only
+    /// the ids and row maxima come back.  fused_pick(i)/fused_pick_max(i) are then the rows' answers;
+    /// a non-finite maximum is the host sampler's nonfinite arm.  Eligible only with no next_ (a split
+    /// card keeps the host path); the caller gates penalties/top-k/follow (session.hpp).
+    void window_fused(const int32_t* tokens, int t, float temperature, float top_p, float min_p, int top_k,
+                      const float* uniforms);
+    bool fused_pick_ok() const { return !next_ && h_picks_ != nullptr; }
+    int32_t fused_pick(int i) const { return h_picks_ != nullptr ? h_picks_[i] : -1; }
+    float fused_pick_max(int i) const { return h_pick_max_ != nullptr ? h_pick_max_[i] : -std::numeric_limits<float>::infinity(); }
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     void keep(int n);
 
@@ -481,6 +536,21 @@ public:
     /// only moves on the 2-second decision clock, so a pass never changes the depth.  Called once a pass, never a
     /// token; it allocates nothing and reads the clock once.
     void note_pass_rows(int proposed, int accepted);
+    /// HYPER_QWEN4_SPEC_COST (TODO.md N4, spec/cost_window.hpp), on by default; only 0/off/no disarm it.
+    /// keep_draft() prices the draft
+    /// just computed and says whether the chain goes on, and the window it settles on is the one verified;
+    /// spec_cost_round() prices the round just run at the width it used, in the context bucket of `pos`;
+    /// spec_cost_probs() teaches the acceptance-by-probability estimator from this round's drafts.  Off, the
+    /// first is one bool read and the other two are never called; the acceptance-only gear path is unchanged.
+    bool spec_cost() const { return spec_cost_; }
+    bool keep_draft(spec::ChainState& st, int idx, float p, int cap) const {
+        return cost_window_.keep_draft(st, idx, p, cap);
+    }
+    void spec_cost_round(int rows, double round_ms, long long pos) {
+        cost_window_.set_context(pos);
+        cost_window_.observe(rows, round_ms);
+    }
+    void spec_cost_probs(const float* p, int n, int accepted) { cost_window_.observe_probs(p, n, accepted); }
     /// The request's own line: the rows it proposed and accepted, their rate, and the window the next request
     /// starts from.  One line a request, nothing when the arm is off or no pass guessed.
     void adapt_request_end();
@@ -580,8 +650,9 @@ public:
     /// as keep() keeps a window's, and its draft block's rows for them are written.
     void keep_step(const int* kept);
     /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
-    /// guesses for step() with guesses.
-    void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    /// guesses for step() with guesses.  When probs is non-null it is caller-indexed like guesses (probs[i] for
+    /// seqs[i], sized n by the caller, 0 for a skipped row); when null the probabilities are discarded.
+    void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses, float* probs = nullptr);
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
@@ -630,6 +701,12 @@ protected:
     /// returns a constant - it exposes no state and changes no behaviour.
   public:
     virtual int indexer_basis() const { return 0; }
+    /// The quantum a parked conversation's blob may begin and end on: a packing unit (Qwen4's pooled indexer
+    /// block, ratio 4) is never split across two blobs, because the shares of a block that straddles a blob end
+    /// have no resident pooled row to read when that blob is written.  Qwen4 returns its indexer ratio while the
+    /// lossless KV snapshot pack is armed and 1 otherwise; every other architecture keeps 1, which rounds to
+    /// today's park() body.  Public like indexer_basis() - the store reads it from outside - and a constant.
+    virtual size_t snapshot_quantum() const { return 1; }
   protected:
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
@@ -732,6 +809,10 @@ public:
         int64_t pos;
         float* snap = nullptr;
     };
+    /// The pinned host complement's bytes for one non-resident (layer, expert), in a slot's layout (gate at 0,
+    /// up at gu_bytes, down at gu2(), zero tail), or null when HYPER_QWEN4_EXPERT_COMPLEMENT is off, the pair is
+    /// resident, absent or out of range.  The miss path's one door into the complement; it never reads a file.
+    const void* complement_blob(int layer, int expert) const;
 protected:
     const Row* rows_of_ = nullptr;
     int n_rows_of_ = 0;
@@ -871,8 +952,33 @@ protected:
     void layer(int il, int n);
     void save_last(uint8_t* dst);
     void moe_router(const Layer& L, int n);
+    /// HYPER_QWEN4_ROUTER_FUSED=1: whether this call's routing takes the one-launch form.  moe_router() launches it
+    /// and moe() reads its picks from the doorbell block, so both ask this one question and cannot disagree.
+    bool router_fused_for(const Layer& L, int n) const;
     bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr);
     bool card_moe(int n);
+    /// Where moe_card()'s capture can be cut (HYPER_QWEN4_GRAPH_SPLIT, graph_split.hpp).  kNone falls through to
+    /// moe(); kWhole is the all-resident card lane, whose pre is the whole body; kMixed splits the mixed lane at
+    /// the host seam, pre ending at moe_sum() and post starting at moe_add().
+    enum class CardCut { kNone, kWhole, kMixed };
+    /// Today's single-launch moe_card(), statement for statement: every refusal and the arm off call this.
+    bool moe_card_eager(Layer& L, int il, int n);
+    /// C-2a (device_hits.hpp): one resident_plan() launch after the route kernel, into this layer's group of the
+    /// mapped ring, then the mapped error word is checked and the plan is compared to the host rule.  Observe
+    /// only: nothing the answer reads changes, and an unarmed build never reaches the kernel.  Eager only: the
+    /// ring counter is a kernel argument by value, so a captured replay would bake one value (design B3).
+    void device_hits_produce(Layer& L, int il, int n);
+    /// The host half of the cut: class gate, slot row upload, pinned buffer growth, residency row.  Never
+    /// captured.  kNone means the layer keeps moe() and its fence.
+    CardCut moe_card_plan(Layer& L, int il, int n);
+    /// The captured body up to moe_sum(): route_card(), the mixed D2H copy and event, gate/up, act, q8_1, down,
+    /// sum.  Never reads recording_ (the class was decided by plan()).
+    void moe_card_pre(Layer& L, int il, int n, CardCut cut);
+    /// The host seam between the two launches: the landed event's poll, the prefetch block, miss compaction and
+    /// the tail rule, the CPU experts (h_cpu_ cleared first).  Returns the misses it ran.
+    int moe_card_seam(Layer& L, int il, int n);
+    /// The second captured body: moe_add() only, launched when the seam found a miss.
+    void moe_card_post(int n);
     bool moe_card(Layer& L, int il, int n);
     const float* biased(const Layer& L, const float* scores);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
@@ -888,6 +994,12 @@ protected:
     template <class F>
     void* record(F&& work);
     void moe_rows(Layer& L, int il, int n);
+public:
+    /// HYPER_QWEN4_MOE_FUSED's prompt counter: the cached class runs the fused pair could not take since the last
+    /// read, taken and cleared here so one request prints it once.  Zero when the arm is off.  Public because the
+    /// serve log prints it from outside the class (runtime/cli/serve.cpp).
+    long long moe_fused_take();
+protected:
     /// `dst`/`own`: the read's lookahead copies into an explicit staging slice and leaves the single-buffer
     /// bookkeeping alone (own = false); every other caller keeps the buffer stage_base() names.
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false,
@@ -907,6 +1019,14 @@ protected:
     /// The upload-done and last-read events of the read's slices; created when the slices are, freed after them.
     void stage_events_make(int slots);
     void stage_events_free();
+    /// HYPER_QWEN4_STAGE_RING=1: the prompt's expert copies through a pinned ring on a copy stream.  The seam
+    /// (defined in stage.cpp) is called once per prompt group, in order: group 0 starts the ring and issues the
+    /// prologue, every call waits the compute stream on its group's slot (never the host) and issues the copy
+    /// for group + kStageRingLookahead from `copies`.  Returns the device base holding `group`, or nullptr when
+    /// the arm is off or the ring cannot stage it (the caller keeps the old path).
+    uint8_t* stage_ring_group(int group, int groups, const StageRingCopy* copies);
+    bool stage_ring_ensure();
+    void stage_ring_free();
     void mind_memory();
     void follow(int written);
     void follow_loop();
@@ -962,6 +1082,11 @@ protected:
     kv_host::KvTier kv_host_;
     void* kv_stage_ = nullptr;
     size_t kv_stage_bytes_ = 0;
+    /// The host KV tier's fit, measured once before alloc() pins its arenas and before the load warms the
+    /// experts into the file cache.  The concurrency ladder reads this figure, so the two checks cannot
+    /// disagree (a second measurement after the warm counts reclaimable file pages as unavailable).
+    size_t kv_host_free_ram_ = 0;
+    bool kv_host_free_ram_measured_ = false;
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     void vmm_unmap(Mapped& m, size_t bytes);
@@ -1003,6 +1128,8 @@ protected:
     Options opt_;
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
+    std::unique_ptr<Shards> df2_;     ///< DFlash2 GGUF sidecar (slice 2 plan only, no upload); null unless
+                                      ///< HYPER_QWEN4_DFLASH2=1 and --dflash2-model / its env var names one
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     // kFamilies moe_pipeline: moe() posts a layer's CPU experts and moe_add() joins them.  The job outlives moe(),
@@ -1048,7 +1175,7 @@ protected:
     void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
     bool freeze_experts_ = false;            ///< HYPER_FREEZE_EXPERTS: the experts' split is frozen
                                              ///< for the engine's whole run (see Engine::load())
-    bool draft_sync_guard_ = false;          ///< HYPER_QWEN4_DRAFT_SYNC=1: a guess may skip cover()'s drain
+    bool draft_sync_guard_ = false;          ///< armed at load (default on, =0 control): a guess may skip cover()'s drain
                                              ///< when cover() moved no cache memory (runtime/draft_sync.hpp)
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
@@ -1057,6 +1184,12 @@ protected:
                                              ///< the card (fill_expert_cache() sets it; off is the per-expert fill)
     std::vector<uint8_t> layer_whole_;       ///< per layer, 1 when every one of its experts is resident (the arm)
     void* blas_ = nullptr; ///< cuBLAS on st_
+    void* blas_ws_ = nullptr;   ///< TRIM_STACK: the explicit 4 MiB cuBLAS workspace (freed before blas_destroy)
+    bool trim_stack_ = false;   ///< HYPER_QWEN4_TRIM_STACK (default on, =0 rollback): workspace + pass-graph cap
+    std::map<std::vector<int>, uint64_t> pass_used_;  ///< TRIM_STACK: last-launch clock per whole-pass graph
+    uint64_t pass_clock_ = 0;
+    size_t pass_graph_cap_ = 16;   ///< TRIM_STACK: whole-pass graphs kept (94c421f4cb); 0 = unbounded
+    void evict_pass_graphs(size_t max_keep);  ///< graphs.cpp: destroys LRU passes past the cap, on an idle stream
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
     // HYPER_QWEN4_DOORBELL=1: the router publishes its scores and the experts' input into mapped pinned memory and
@@ -1065,8 +1198,13 @@ protected:
     doorbell::State doorbell_;
     doorbell::Block doorbell_block_;
     uint32_t doorbell_pending_ = 0;  ///< the published step moe()'s fence must read; 0: none published
+    uint32_t fused_step_ = 0;        ///< the step the one-launch router published (HYPER_QWEN4_ROUTER_FUSED); it
+                                     ///< says the block's picks, not a stale earlier publication, are this call's
     std::vector<void*> dev_allocs_, host_allocs_;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
+    /// HYPER_QWEN4_GRAPH_SPLIT: a mixed-lane buffer grew after it was captured, so a recorded pre graph may hold a
+    /// pointer that moved.  Sticky: every later call takes moe_card_eager() instead of a stale graph.
+    bool card_split_poisoned_ = false;
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
@@ -1085,6 +1223,37 @@ protected:
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
     long long* h_at_ = nullptr;   ///< pinned
+    // S4a (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md section 2): the device
+    // row table step() fills from the host Row state before any capture.  Layout is the design's first
+    // form, "4xuint64 = 32B/row": word1 is pos, word0 carries seq_id in its low 32 (the high 32 is
+    // reserved for S4b's seq_ptr_delta), words 2-3 are reserved (S4c's snap_offset and packed
+    // snap_bit/seq_id/flags).  S4a fills pos+seq_id only; S4b's gated consumer in graphs.cpp reads
+    // seq/pos from it (snap stays on the host Row, words 2-3 reserved for S4c).  Allocated once, sized rows_
+    // rows, never grown or freed until unload, so the base a future capture bakes stays stable.
+    struct RowTabRow {
+        uint64_t seq = 0;     ///< word0: seq_id, low 32 bits
+        uint64_t pos = 0;     ///< word1: at[] position
+        uint64_t snap = 0;    ///< word2: S4c snap_offset (the step_snap_ slot), -1 none
+        uint64_t packed = 0;  ///< word3: S4c snap_bit (bit 0) | seq_id << 1
+    };
+    static_assert(sizeof(RowTabRow) == 32, "S4a row table is 4xuint64 = 32B/row (design section 2)");
+    RowTabRow* d_rowtab_ = nullptr;  ///< device row table: dmalloc()'d once at the first armed step()
+    RowTabRow* h_rowtab_ = nullptr;  ///< its pinned staging buffer, hmalloc()'d with it
+    int rowtab_rows_ = 0;            ///< rows the table was allocated for (rows_ at that first step)
+    // S4b (design section 2 (a)): per-sequence {state_base_ptr, kv_base_ptr, idx_base_ptr} = 24B/seq,
+    // published by seqtab_publish() (kv.cpp) at bind()/hold() when a sequence's state/bufs change,
+    // version++ a publish.  idx stays 0: no single named indexer-base field exists in Seq/bufs_ (blocker,
+    // S4c+), never guessed.  Immortal like the row table: dmalloc()'d once at the first armed publish.
+    struct SeqTabRow {
+        uint64_t state = 0;  ///< state_base_ptr
+        uint64_t kv = 0;     ///< kv_base_ptr (first Kv buffer's base)
+        uint64_t idx = 0;    ///< idx_base_ptr: reserved 0 (see above)
+    };
+    static_assert(sizeof(SeqTabRow) == 24, "S4b seq table is 3xuint64 = 24B/seq (design section 2)");
+    SeqTabRow* d_seqtab_ = nullptr;  ///< device seq table: dmalloc()'d once at the first armed publish
+    SeqTabRow* h_seqtab_ = nullptr;  ///< its pinned staging buffer, hmalloc()'d with it
+    int seqtab_seqs_ = 0;            ///< sequences the table was allocated for (seqs_.size() then)
+    uint64_t seqtab_gen_ = 0;        ///< publish generation: version++ in seqtab_publish() (design section 3)
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
     bool recorded_ = false;       ///< took_record()
 
@@ -1184,6 +1353,7 @@ protected:
     void park_bound();
     void take_bound(int s);
     void hold(int s);   ///< bind() on this card alone
+    void seqtab_publish(int s);  ///< S4b: publish seq s's state/KV bases to the seq table (kv.cpp)
     size_t other_rows() const;
     size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled
     int asked_reserve_mib_ = -1; ///< Options::vram_reserve_mib as load() got it
@@ -1226,12 +1396,12 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
-    // The adaptive draft gear (HYPER_QWEN4_ADAPT_WINDOW, on by default).  A 1-2-3 gearbox on a 2-second decision
-    // clock (spec::draft_gear_tick): 1 -> 2 when the window's kept share says guessing pays, 2 -> 3 only when that
-    // share is high and the measured decode rate did not fall, and one step down otherwise.  Depth 4 is never
-    // proposed.  The gear and its clock start neutral at every request, at the base gear of 1.
+    // The adaptive draft gear (HYPER_QWEN4_ADAPT_WINDOW, on by default).  A gearbox on a 2-second decision
+    // clock (spec::draft_gear_tick): 1 -> 2 when the window's kept share says guessing pays, every step above 2
+    // only when that share is high and the measured decode rate did not fall, and one step down otherwise.  The
+    // ceiling is 8 rows (the verify window); the gear and its clock start neutral at every request, at gear 1.
     bool adapt_window_ = qwen4_adapt_window_arm();   ///< the arm, read once
-    int adapt_max_ = qwen4_draft_max_arm();           ///< HYPER_QWEN4_DRAFT_MAX: 1..3, default 3
+    int adapt_max_ = qwen4_draft_max_arm();           ///< HYPER_QWEN4_DRAFT_MAX: 1..8, default 3
     int adapt_w_ = 0;                 ///< the gear this pass may propose, 1..ceil; 0 until the first proposal
     double adapt_t0_ = 0.0;           ///< steady-clock seconds when the window opened; 0: no window yet
     int64_t adapt_win_prop_ = 0;      ///< rows the current 2-second window proposed
@@ -1239,6 +1409,12 @@ protected:
     double adapt_prev_rate_ = 0.0;    ///< the last window's decode rate, for "did not fall"; 0: none yet
     int64_t adapt_prop_ = 0, adapt_acc_ = 0;   ///< this request's rows proposed and kept, for its own line
     int64_t adapt_passes_ = 0;        ///< this request's passes that proposed a guess
+    // The cost-aware MTP verify window (HYPER_QWEN4_SPEC_COST, on by default; only 0/off/no disarm it; TODO.md N4).  Off, nothing below
+    // is ever written and the gear above decides every pass exactly as it always has: the arm costs one bool.
+    // Kept across requests on purpose: a width's round time and a probability's acceptance are the machine's and
+    // the text's, not one answer's (Strata keeps them the same way).
+    bool spec_cost_ = qwen4_spec_cost_arm();   ///< the arm, read once
+    spec::CostWindow cost_window_;             ///< per-width round cost by context bucket, and a(p)
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
     // has, so each way's time is kept for each window size (pick_way(), took_way()).
@@ -1251,6 +1427,13 @@ protected:
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
+    int32_t *h_picks_ = nullptr, *d_picks_ = nullptr;   ///< the fused pick's ids: pinned host and VRAM
+    float *h_pick_max_ = nullptr, *d_pick_max_ = nullptr;   ///< the fused pick's row maxima (nonfinite arm)
+    float* h_uniforms_ = nullptr;   ///< pinned host uniforms the fused pick kernel reads, a row each
+    bool fused_arm_ = false;        ///< window_fused() armed this window; consumed at window() entry
+    float fused_temp_ = 1.f, fused_top_p_ = 1.f, fused_min_p_ = 0.f;
+    int fused_top_k_ = 0;
+    const float* fused_uniforms_ = nullptr;
     int cached_ = 0;
     int cache_experts_ = -1;   ///< experts that have a slot path; -1: no cache was filled (fill_expert_cache())
 
@@ -1265,7 +1448,7 @@ protected:
     void *xq_ = nullptr, *q8_ = nullptr;
 
     // pinned host buffers
-    float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
+    float *h_r_ = nullptr, *h_r2_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;  ///< h_r2_: the grouped read's second pinned embed buffer, so a call's fill overlaps the call before's copy
     /// The card's copy of h_cpu_: moe_add() copies a call's CPU-experts sum up and adds it on the card.  Reading
     /// h_cpu_ itself from a kernel is a zero-copy read over PCIe, measured at 1.9 ms a layer (33 layers a token)
     /// on the reference rig; an async copy from pinned memory costs about 10 us.
@@ -1276,6 +1459,8 @@ protected:
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
+    /// HYPER_QWEN4_MOE_FUSED's prompt image: the pair's Q8_1 (36 bytes a 32-value block), a row an entry's place.
+    void* mf_hq_ = nullptr;
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
@@ -1288,13 +1473,40 @@ protected:
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    /// HYPER_QWEN4_VERIFY_DEVICE_HITS=1 (off by default, runtime/engine/experts/device_hits.hpp): the 64-byte
+    /// skip word a device-side resident hit plan raises a group.  Allocated at load only while the arm is on.
+    /// C-2a's producer raises it; the C-2 consumer waits on it (wait_flag_ge_or, in moe_card_eager) and then
+    /// launches native_mmvq_slots_planned for gate/up only (down stays on native_mmvq_ids); the host plan in
+    /// moe() stays until C-2c; an unarmed build never allocates it.
+    uint32_t* d_skip_ = nullptr;
+    /// C-2a: the mapped plan ring the producer writes (device_hits::kPlanRingInts int32), one pinned mapped
+    /// region a load, armed only.  h_plan_ring_ is the host view the parity check reads; d_plan_ring_ is the
+    /// kernel's output.  The error word is the last int32 of the same region, mapped, so the host sees a
+    /// refused plan without a D2H copy.  0 bytes and null when the arm is off.
+    int32_t* h_plan_ring_ = nullptr;
+    int32_t* d_plan_ring_ = nullptr;
+    uint32_t* h_plan_err_ = nullptr;   ///< the mapped error word resident_plan() raises (1: no plan)
+    uint32_t* d_plan_err_ = nullptr;   ///< its device view
+    uint32_t plan_ring_ring_ = 0;      ///< the counter the producer passes; 0 is the zeroed ring, so it starts at 1
+    int32_t* d_res_idx_ = nullptr;     ///< C-2a: the layer's residency word (-1 a miss), armed only
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each
+    // HYPER_QWEN4_STAGE_RING=1: STAGE pinned slots and a copy stream of its own, so the prompt's expert
+    // copies are waited for on the card (stage_ring.hpp).  Allocated on the first seam call, freed by
+    // stage_ring_free(); the pinned and device buffers stay in host_allocs_/dev_allocs_ for the engine's end.
+    StageRing stage_ring_;
+    void* stage_ring_dev_ = nullptr;              ///< the ring's stream, events and device bases (stage.cpp)
+    std::vector<uint8_t*> stage_ring_pins_;       ///< per slot: the pinned buffer the DMA reads
+    size_t stage_ring_slot_bytes_ = 0;            ///< one slot's capacity, the stage buffer's own bytes
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
+    // HYPER_QWEN4_PROMPT_EVENT_SYNC=1 (runtime/prompt_event_sync.hpp): the prompt path's reuse guards that a
+    // card-side wait can prove.  Created on first use and only while the arm is set (never a call), dropped by
+    // engine.cpp's destroy list.
+    void* ev_prompt_ = nullptr;                   ///< the staging or rows stream's last copy, waited on st_
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
     /// A grouped read's staging slices for a looped model's repeated layers: slice 0 is the buffer itself, one more
@@ -1475,6 +1687,22 @@ protected:
     // an answer's 35 seconds, where kept_'s pages through the mapping are the file cache's own.
     std::vector<uint8_t> pool_prot_;
     size_t pool_victim(int il);
+    // Per-layer admission bands (HYPER_QWEN4_LAYER_BANDS=1, arm off by default).  Each expert-carrying layer may
+    // only place experts in its own band of the slot pool, and inside a step no slot's owner changes: an
+    // admission that needs an eviction is deferred to the step boundary.  Arm off, band_map_ is empty and
+    // band_gate_ unarmed, and every path below is the first-come pool unchanged.
+    hyper::core::LayerBands band_map_;
+    hyper::core::StepGate band_gate_{false};
+    /// Partition each size class's slots over the layers that use it, by band_of() on that class's runtime count.
+    void band_setup();
+    /// The step boundary: hands back what the step before deferred, for run()/step() to execute with eviction
+    /// allowed before this step's routing.  This is the only point an owner may change inside the arm.
+    std::vector<hyper::core::Key> band_begin_step();
+    /// Layer il's band size and its free slots, for StepGate::decide().
+    void band_room(int il, int& band_slots, int& band_free) const;
+    size_t pool_victim_band(int il, bool allow_evict);
+    /// pool_fill()'s banded form: the profile's order (prior_) else the heat map's, placed inside the bands.
+    void pool_fill_band();
     uint64_t pool_now_ = 0;
     struct PoolRead {
         size_t e;
@@ -1509,6 +1737,28 @@ protected:
     std::vector<int> brain_cand_;     ///< one view's candidate ids: 16 rows * n_used
     std::vector<float> brain_score_;  ///< the same candidates' weights
     int brain_every_ = 256;           ///< written tokens between adapt() passes (the tier machine's own window)
+    // Brain actuation counters (2026-12-10 audit: every brain->netload signal was log-invisible).
+    // Accumulated in brain_prefetch() from the conductor's last_* per tick, printed once a request
+    // on the HYPER_POLICY_STATS line. Plain ints: incremented on the moe thread only.
+    long long brain_ticks_ = 0, brain_preloads_ = 0, brain_evicts_ = 0;
+    int brain_depth_ = 0;
+    /// HYPER_QWEN4_EXPERT_COMPLEMENT=1: the pinned host complement of the VRAM expert cache (cache/host/
+    /// expert_complement.hpp), built once by fill_expert_cache() once the resident slots are final.  Off, build()
+    /// is never called, the arena is empty and complement_blob() is null: today's path, byte for byte.
+    hyper::qwen4::host::ExpertComplement complement_;
+    bool complement_built_ = false;
+    /// The net-load lane the brain drives (runtime/net_load/executor.hpp, hit_rate.hpp).  The conductor's ordered
+    /// actions are the planner's move list; the executor applies what this call's budget pays for through
+    /// BrainCopyPort (pool_claim / brain_evict) and never blocks the step; the hit-rate counter is fed the result.
+    /// Opened on the first brain tick.  With the brain arm off none of this is touched: the members are empty and
+    /// brain_prefetch() returns on its first line.
+    hyper::net_load::Executor netload_exec_;
+    hyper::net_load::HitRate netload_kpi_;
+    std::vector<hyper::net_load::LiveRecord> netload_rec_;
+    std::vector<hyper::net_load::Move> netload_moves_;
+    void brain_netload(int il, int n, const int* ids, int per_row, const hyper::expert_brain::Action* acts,
+                       int na, double copy_ms);
+    friend struct BrainCopyPort;
     std::unique_ptr<std::atomic<uint8_t>[]> pool_state_;
     struct PoolJob {   ///< a piece of an expert's read into its slot, or with s = kTouch / kDrop pages of the mapping
         uint8_t* dst;
@@ -1538,6 +1788,8 @@ protected:
     /// The conductor's Preload actions enter here, so there is one loader for the stock top-k and the brain.
     enum class Claim { Claimed, Skipped, NoSlot };
     Claim pool_claim(int j, size_t e);
+    /// One claim inside the layer's band; allow_evict is true only while the boundary drains its deferrals.
+    Claim pool_claim_band(int j, size_t e, bool allow_evict);
     // HYPER_BRAIN=1: one conductor decision point, from the lookahead moe_router() left in h_ahead_ and this
     // layer's routing already on the host in h_rl_.  Off, its first line returns.
     void brain_prefetch(int il, int n, size_t part);

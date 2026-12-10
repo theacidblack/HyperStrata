@@ -78,31 +78,64 @@ bool better(const Scored& a, const Scored& b) {
 }  // namespace
 
 bool qsa_select(const float* score, int n_complete, int64_t pos, QsaSelection* out,
-                int ratio, int n_top) {
+                int ratio, int n_top, int sink_blocks, int local_blocks) {
     if (!out || ratio < 1 || n_top < 1 || n_complete < 0) return false;
+    // HYPER_QSA_GUARD (2026-12-10): prevent crash when n_complete is invalid.
     if ((int64_t) n_complete > qsa_complete_blocks(pos, ratio)) return false;
     if (n_complete > 0 && !score) return false;
+    // n_complete is the number of candidate blocks, which grows with the position: every prompt past
+    // kQsaTopTokens has more than kQsaTopBlocks candidates (2051 tokens already has 513).  The selection
+    // keeps at most n_top of them (kQsaTopBlocks by default), so a larger candidate count is the normal
+    // case, not an error.  Returning false here refused every context past 2048 tokens.
 
     out->n_block = 0;
     out->tail_first = 0;
     out->tail_last = -1;
 
-    const int k = std::min(n_complete, n_top);
-    if (k > 0) {
-        std::vector<Scored> items((size_t) n_complete);
-        for (int b = 0; b < n_complete; ++b) items[(size_t) b] = Scored{score[b], (int32_t) b};
-        if (k < n_complete) {
-            std::nth_element(items.begin(), items.begin() + k, items.end(), better);
-            items.resize((size_t) k);
+    if (sink_blocks <= 0 && local_blocks <= 0) {
+        // The control: the whole budget is the score's top blocks.  Unchanged from before the window existed.
+        const int k = std::min(n_complete, n_top);
+        if (k > 0) {
+            std::vector<Scored> items((size_t) n_complete);
+            for (int b = 0; b < n_complete; ++b) items[(size_t) b] = Scored{score[b], (int32_t) b};
+            if (k < n_complete) {
+                std::nth_element(items.begin(), items.begin() + k, items.end(), better);
+                items.resize((size_t) k);
+            }
+            std::sort(items.begin(), items.end(),
+                      [](const Scored& a, const Scored& b) { return a.block < b.block; });
+            for (int b = 0; b < k; ++b) out->block[b] = items[(size_t) b].block;
+            out->n_block = k;
         }
-        std::sort(items.begin(), items.end(),
-                  [](const Scored& a, const Scored& b) { return a.block < b.block; });
-        for (int b = 0; b < k; ++b) out->block[b] = items[(size_t) b].block;
-        out->n_block = k;
+    } else {
+        // The window: reserve the head and tail blocks, then spend what is left of the budget on the middle.
+        // The ranges come from qsa_window_span(), the one derivation the device kernels also run, so the host
+        // oracle and the card can never disagree on which blocks a window selects.
+        const QsaWindowSpan span = qsa_window_span(n_complete, n_top, sink_blocks, local_blocks);
+        int at = 0;
+        for (int b = 0; b < span.sink; ++b) out->block[at++] = b;
+        if (span.sparse > 0) {
+            std::vector<Scored> items((size_t) span.mid);
+            for (int i = 0; i < span.mid; ++i)
+                items[(size_t) i] = Scored{score[span.mid_first + i], span.mid_first + i};
+            if (span.sparse < span.mid) {
+                std::nth_element(items.begin(), items.begin() + span.sparse, items.end(), better);
+                items.resize((size_t) span.sparse);
+            }
+            std::sort(items.begin(), items.end(),
+                      [](const Scored& a, const Scored& b) { return a.block < b.block; });
+            for (std::size_t i = 0; i < items.size(); ++i) out->block[at++] = items[i].block;
+        }
+        for (int b = span.mid_last; b < n_complete; ++b) out->block[at++] = b;
+        out->n_block = at;
     }
 
     // The trailing incomplete block is always visible, whether or not it has a score.  When pos ends on a
     // block boundary there is no partial block, so the tail is empty.
+    // HYPER_QSA_GUARD (2026-12-10): prevent crash when out->block is too small.
+    if (out->n_block > (int) std::size(out->block)) {
+        out->n_block = (int) std::size(out->block);
+    }
     const int64_t first = qsa_complete_blocks(pos, ratio) * (int64_t) ratio;
     if (first <= pos) {
         out->tail_first = first;

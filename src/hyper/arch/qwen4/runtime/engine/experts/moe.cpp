@@ -7,13 +7,19 @@
 #include "runtime/read_policy.hpp"
 #include "runtime/router_ahead.hpp"
 #include "runtime/net_load/policy.hpp"
+#include "experts/router_fused.hpp"
+#include "kernels/prefill/prefill_stats.hpp"
 #include "experts/stage_copy.hpp"
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
 #include "runtime/engine/experts/card_route.hpp"
 #include "runtime/engine/experts/cpu_post.hpp"
+#include "runtime/engine/experts/device_hits.hpp"
+#include "runtime/engine/graph_split.hpp"
+#include "runtime/engine/capture_probe.hpp"
 #include "experts/qwen4_row_table.hpp"
 #include "experts/brain/heat_map.hpp"
+#include "runtime/cli/defaults.hpp"
 
 #include "vision/vision_registry.hpp"
 #include "kernels/mmq/mmq.hpp"
@@ -26,7 +32,9 @@
 #include "runtime/hold_quota.hpp"
 #include "runtime/tail_policy.hpp"
 #include "runtime/window_budget.hpp"
+#include "kernels/verify/verify_kernels.hpp"
 #include "kernels/native/native_mmvq.hpp"
+#include "kernels/moe/moe_persistent.hpp"   // Strata k_fused persistent layer, ported in-tree (kernels/moe/)
 #include "platform/memory.hpp"
 #include "platform/utf8_path.hpp"
 
@@ -79,6 +87,26 @@ namespace hyper {
 
 static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the shape reader's kQwen4MaxUsed");
 
+namespace {
+
+// HYPER_QWEN4_MISS_PROMOTE: the compiled default, on, kept in runtime/cli/defaults.hpp.  =0 restores the old
+// behaviour, where a miss is only asked for at the next eval's follow() and the copy can never hide under the
+// layer that missed it.
+bool miss_promote_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MISS_PROMOTE");
+        return cli::kEnvMissPromoteDefault && !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
+// follow()'s admission margins, repeated because they live in decode.cpp's anonymous namespace and a promotion
+// made at the miss must reach the same decision follow() would reach one step later, or the two paths disagree.
+constexpr double kPromoteRatingMargin = 1.25;   // follow()'s kRatingMargin
+constexpr double kPromoteRatingGuard = 1.15;    // follow()'s kRatingGuard against a workhorse resident
+
+}  // namespace
+
 // HYPER_QWEN4_CPU_POST is read once here, when the engine's code loads, so no token loop ever
 // calls getenv.  Off (the default) leaves the deferred post in its old place, byte for byte.
 [[maybe_unused]] const bool kCpuPostRead = cpu_post::enabled();
@@ -98,6 +126,36 @@ struct CpuPipeSums {
     cudaEvent_t ev[2] = {nullptr, nullptr};   ///< what each slot's last copy has done: a slot is not written twice
 };
 static thread_local CpuPipeSums g_pipe_sums;
+
+// The mixed lane's own small buffers: one device row of residency scales, the pinned copy of a layer's picks, and
+// the pinned list the host dispatches from.  They are the thread's (an engine's layers run on one thread) and are
+// not engine members because the lane must not change Engine's layout; each is grown once, is a few kilobytes, and
+// lives for the process.  A raw allocation is used on purpose: hmalloc()/dmalloc() are freed when an engine unloads,
+// and a pointer this table keeps would then point at memory the next load has already given back.
+struct MixedBufs {
+    float* d_scale = nullptr;      ///< device: one scale an expert, 1 resident, 0 a miss the CPU serves
+    int n_scale = 0;               ///< the experts d_scale holds
+    float* h_scale = nullptr;      ///< pinned: the row uploaded to d_scale
+    int32_t* h_ids = nullptr;      ///< pinned: a layer's picks, as the card wrote them
+    float* h_w = nullptr;          ///< pinned: their weights, before the misses are zeroed on the card
+    int32_t* h_list = nullptr;     ///< pinned: [count][id, weight bits, row]..., the list the host dispatches
+    int cap = 0;                   ///< the picks h_ids/h_w hold; the list holds 1 + 3 * cap words
+    cudaEvent_t landed = nullptr;  ///< the small copy: the only thing this lane ever waits for
+};
+static thread_local MixedBufs g_mixed;
+
+// HYPER_QWEN4_PREFILL_DEVICE_ROUTE's pinned picks: one layer's card-routed ids and weights, grown once to
+// the largest prompt call (rows * n_used_ a side: 64 KiB at 1,024 rows, host RAM, no VRAM).  Thread-local
+// like the mixed lane's buffers, for the same reason: an engine's layers run on one thread.
+struct DeviceRouteBufs {
+    int32_t* h_ids = nullptr;   ///< pinned: the device route's picks, as route_card() wrote them
+    float* h_w = nullptr;       ///< pinned: their weights
+    int cap = 0;                ///< the picks both buffers hold
+    int rows = 0;               ///< the call the valid picks belong to
+    int il = -1;                ///< the layer they belong to
+    bool valid = false;         ///< moe_router() filled them and moe() has not consumed them yet
+};
+static thread_local DeviceRouteBufs g_dev_route;
 
 
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
@@ -138,6 +196,113 @@ std::atomic<long long> g_moe_launch_ns{0};
 
 std::atomic<long long> g_moe_launches{0};
 
+namespace {
+
+// HYPER_QWEN4_MOE_FUSED=1 (off by default): the grouped expert path's fused pair (kernels/misc/kernels.cu) in place of
+// the gate+up, activation, Q8_1 image and down launches of a batch of cached experts.  One launch for gate+up+SwiGLU+
+// Q8_1 and one for down, grouped by expert, whose every row is native_mmvq()'s bits (the arm's test, moe_fused_parity).
+// Every layer the pair does not take - a mixed gate/up layer, weights that are not Q8_0 - keeps today's sequence
+// byte for byte, so =0 is the control arm and an unset variable costs one bool a group.
+bool moe_fused_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MOE_FUSED");
+        if (!v || !*v) return false;
+        return (v[0] == '1' && !v[1]) || (v[0] == 'o' && v[1] == 'n' && !v[2]) ||
+               (v[0] == 'y' && v[1] == 'e' && v[2] == 's' && !v[3]) ||
+               (v[0] == 't' && v[1] == 'r' && v[2] == 'u' && v[3] == 'e' && !v[4]);
+    }();
+    return on;
+}
+
+// S10 (RAW/ref/qwen4-upstream-2026-12-10/q81-epilogue-s10-design.md): the routed MoE act and Q8_1 image in one launch.
+// HYPER_QWEN4_Q81_EPILOGUE=1 exactly (off by default): the fused kernel writes the Q8_1 image directly and h_ is not
+// written; a GELU layer and a width that is not a multiple of 32 keep today's act + quantize pair byte for byte, as
+// does an unset variable (one cached bool a call).
+bool q81_epilogue_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_Q81_EPILOGUE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// The pair's group table: one block of small arrays, laid out the way kernels.cu's moe_fused_q8_0() reads them and
+// copied in one transfer.  `per` is at most kSlots (32), so 64 entries a group is never reached by a decode group;
+// the block is the thread's (an engine's layers run on one thread) and lives as long as the process.
+constexpr int kMoeFusedSlots = 64;
+struct MoeFusedHost {
+    const void* ptr[kMoeFusedSlots];          ///< the entry's expert blob, its gate at +0
+    int32_t grp_expert[kMoeFusedSlots];       ///< the group's expert id: here the entry's index in `table`
+    int32_t grp_start[kMoeFusedSlots + 1];    ///< the group's first entry
+    int32_t ent_tok[kMoeFusedSlots];          ///< the entry's token row
+    int32_t ent_slot[kMoeFusedSlots];         ///< the entry's row in q8_ and in the down output
+};
+
+struct MoeFusedTable {
+    MoeFusedHost* d = nullptr;   ///< the block on the card; null when its one allocation failed
+};
+
+MoeFusedTable& moe_fused_table() {
+    static thread_local MoeFusedTable t;
+    if (t.d == nullptr) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, sizeof(MoeFusedHost)) == cudaSuccess) t.d = static_cast<MoeFusedHost*>(p);
+        else (void) cudaGetLastError();
+    }
+    return t;
+}
+
+// The persistent layer's own scratch (Strata k_fused, ported): the device queue counters (zeroed once at
+// alloc; the kernel's last block resets them to zero after every launch) and the per-entry down outputs.
+// Allocated lazily on the engine thread, grown when a wider group needs more; never per launch.
+struct MoePersistentScratch {
+    int32_t* ctr = nullptr;    ///< moe_persistent_ctr_words(kMoeFusedSlots) words, zero on entry
+    float* out = nullptr;      ///< kMoeFusedSlots entries x n_embd down rows
+    size_t out_floats = 0;     ///< floats the out buffer currently holds
+    int sm_count = 0;          ///< resolver-free SM count, read once (cudaDevAttrMultiProcessorCount)
+    int device = -1;           ///< the card ctr/out/sm_count belong to; a second card must never inherit them
+};
+
+MoePersistentScratch& moe_persistent_scratch(int device, int n_embd) {
+    static thread_local MoePersistentScratch s;
+    if (s.device != device) {
+        // The thread served another card before: free its buffers on that card, then start clean on this one.
+        if (s.device >= 0 && (s.ctr != nullptr || s.out != nullptr)) {
+            int cur = -1;
+            (void) cudaGetDevice(&cur);
+            if (cudaSetDevice(s.device) == cudaSuccess) {
+                if (s.ctr != nullptr) cudaFree(s.ctr);
+                if (s.out != nullptr) cudaFree(s.out);
+            }
+            if (cur >= 0) (void) cudaSetDevice(cur);
+        }
+        s.ctr = nullptr;
+        s.out = nullptr;
+        s.out_floats = 0;
+        s.sm_count = 0;
+        s.device = device;
+    }
+    if (s.ctr == nullptr) {
+        if (cudaMalloc(&s.ctr, sizeof(int32_t) * (size_t) qwen4::moe_persistent_ctr_words(kMoeFusedSlots)) == cudaSuccess)
+            cudaMemset(s.ctr, 0, sizeof(int32_t) * (size_t) qwen4::moe_persistent_ctr_words(kMoeFusedSlots));
+        else { (void) cudaGetLastError(); s.ctr = nullptr; }
+        int sm = 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) s.sm_count = sm;
+        else (void) cudaGetLastError();
+    }
+    const size_t need = (size_t) kMoeFusedSlots * (size_t) n_embd;
+    if (s.out_floats < need) {
+        if (s.out != nullptr) cudaFree(s.out);
+        s.out = nullptr;
+        s.out_floats = 0;
+        if (cudaMalloc(&s.out, need * sizeof(float)) == cudaSuccess) s.out_floats = need;
+        else (void) cudaGetLastError();
+    }
+    return s;
+}
+
+}  // namespace
+
 // HYPER_MOE_TIME=1: the router fence of one layer, summed for the request, so the line names the layers that wait.
 // Nothing touches it unless that flag was set at start-up.
 std::atomic<long long> g_fence_ns[128];
@@ -171,11 +336,29 @@ std::atomic<long long> g_overlap_wait_us{0};
 
 namespace {
 
-// HYPER_QWEN4_CARD_ROUTE=1: a decode layer whose every routed expert is already in VRAM keeps its routing on the
-// card (moe_card()), so the copy of its scores to the host and the fence that waits for them are not taken.  A layer
-// one expert short keeps today's host route and today's fence, unchanged.  Off, card_moe()'s gate is all_cached()
-// alone, exactly as it was.
-bool card_route_arm() {
+// HYPER_QWEN4_DEVICE_ROUTE: the compiled default of the device-side grouped lane.  A decode layer whose every
+// routed expert already has a VRAM slot keeps its routing on the card: route_card() writes the picks and weights
+// into d_ids_/d_wts_, moe_card() dispatches the layer's experts from the card's own slot table, and moe_sum() sums
+// them there.  The host reads no id inside such a pass and takes no fence on it.
+//
+// A layer one expert short keeps today's host route and today's fence.  That split is the slot table's, decided
+// on the card by card_route_layer(): a null slot means a possible pick the CPU must serve, so the ids are needed
+// on the host and the layer is demoted before a single launch.  No copy of ids comes back to decide it.
+//
+// =0 restores today's host routing byte for byte, the A/B's control arm.  The one compiled default is
+// hyper::cli::kEnvDeviceRouteDefault in runtime/cli/defaults.hpp.
+bool device_route_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_DEVICE_ROUTE");
+        if (v != nullptr) return !(v[0] == '0' && v[1] == '\0');   // =0 is the control arm
+        return cli::kEnvDeviceRouteDefault;
+    }();
+    return on;
+}
+
+// HYPER_QWEN4_CARD_ROUTE=1 is the older, explicit spelling of the same lane.  It stays so an operator's existing
+// A/B still turns the lane on, and so the route_card truth test's source half keeps the flag it pins.
+bool legacy_card_route() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_CARD_ROUTE");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -183,12 +366,47 @@ bool card_route_arm() {
     return on;
 }
 
+// Whether a layer may keep its routing on the card: the device lane's compiled default, or the old flag's ask.
+bool card_route_arm() { return device_route_arm() || legacy_card_route(); }
+
 // Whether the card has an id kernel for each of a layer's three expert formats: moe_card() routes with picks, so a
 // format without one cannot be routed there at all.  Asked once a layer at the pass's gate, so an unsupported layer
 // is not retried (and not counted) every call.
 bool card_types_ok(const Layer& L) {
     return kernels::native_mmvq_ids_supported((int) L.gu_type) && kernels::native_mmvq_ids_supported((int) L.u_type) &&
            kernels::native_mmvq_ids_supported((int) L.d_type);
+}
+
+// HYPER_QWEN4_MIXED_ROUTE: the compiled default of the mixed lane.  The device route above still asks for a layer
+// whose every expert is in VRAM, and on this 8 GB card no layer ever is - the cache holds a few dozen experts of a
+// layer's 256 - so the gate was false for every layer and the card path never ran: 41 router fences a token at
+// 11.2 ms of route wait.  The mixed lane keeps the picks and the weights on the card for every layer that has one
+// resident expert, dispatches the resident picks from the card's own slot table, and hands the host only the picks
+// that are not resident (the compaction in card_route.hpp), so the CPU serves those while the card computes the
+// rest.  =0 restores today's host route and its fence byte for byte, the A/B's control arm.  The one compiled
+// default is hyper::cli::kEnvMixedRouteDefault in runtime/cli/defaults.hpp.
+bool mixed_route_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MIXED_ROUTE");
+        if (v != nullptr) return !(v[0] == '0' && v[1] == '\0');   // =0 is the control arm
+        return cli::kEnvMixedRouteDefault;
+    }();
+    return on;
+}
+
+// The options whose answer the mixed lane would not reproduce, each of which keeps today's moe() path instead: a
+// cache bias that changes the scores the host routes on, a block of guesses (its weights are the block's own), a
+// split lane that moves host experts to the card, and a graph capture (host work under a capture is illegal).  The
+// tail options are not among them any more: mixed_tail_plan() (card_route.hpp) applies the host path's own rule,
+// from the same policy header moe() calls, to the picks the card cannot serve, so --tail-skip, --tail-skip auto and
+// --skip-weight give this lane the answer moe() gives - residents exempt exactly as they are on the host, and a
+// dropped pick left out of the host's list.  None of the refusals is on in the default decode, so the lane is the
+// default and they are the fallback.  A RAM pool is not one of them: the lane takes a miss's bytes from the pool
+// when its slot is ready and from the mapping when it is not, as the prompt path's row loop does.
+bool mixed_options_ok(const Options& o, bool block, bool recording, bool split, bool split_stage) {
+    if (block || recording || split || split_stage) return false;
+    if (o.dump || o.cache_bias > 0.f) return false;
+    return true;
 }
 }  // namespace
 
@@ -227,11 +445,42 @@ bool Engine::batched(const Layer& L, int n) const {
 
 int Engine::card_rows() const { return block_guess_ ? std::max(kSumRows, opt_.window * n_used_) : kSumRows; }
 
+// HYPER_QWEN4_ROUTER_FUSED=1: the one-launch router (experts/router_fused.hpp).  It asks for everything the
+// publication already asked for - an armed, engaged doorbell block and an eager call - and for the pieces the
+// fused rule cannot reproduce: a cache bias that changes the scores the pick is made on, and a score dump.  The
+// read-ahead (prefetch_k_ > 0) is a separate lin() for the next layer and already refuses a publication, so it
+// keeps today's sequence.
+bool Engine::router_fused_for(const Layer& L, int n) const {
+    return router_fused::ready(doorbell_, doorbell_block_, n, n_expert_, n_embd_, n_used_, L.gate_inp.type) &&
+           doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_) &&
+           opt_.cache_bias <= 0.f && !opt_.dump;
+}
+
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
+    g_dev_route.valid = false;   // a new routing: last layer's device picks are nobody's now
     // HYPER_SCHEDULE=1: the layer a preload is issued for, so pool_ahead()/prefetch_ahead() can turn "layer j,
     // d layers from here" into a deadline.  Arm off: not written, because nothing reads it.
     if (schedule_on_) sched_layer_ = (int) (&L - layers_.data());
+    // HYPER_QWEN4_ROUTER_FUSED=1: one launch does the matvec, the softmax, the top-k and the publication.  A
+    // refused launch falls through to the sequence below, which is unchanged for the off arm.
+    if (router_fused_for(L, n)) {
+        if (doorbell_pending_ != 0) {   // release a publication moe() never consumed, as the block below does
+            *doorbell_block_.h_sense = doorbell_pending_;
+            *doorbell_block_.h_giveup = 0;
+            doorbell_.consumed = doorbell_pending_;
+            doorbell_pending_ = 0;
+        }
+        doorbell_.step += 1;
+        *doorbell_block_.h_giveup = 0;
+        *doorbell_block_.h_fb = 0;
+        if (router_fused::launch(L.gate_inp.p, L.gate_inp.type, xn_, rl_, doorbell_block_, n, n_expert_, n_embd_,
+                                 n_used_, doorbell_.consumed, doorbell_.step, st_)) {
+            doorbell_pending_ = doorbell_.step;
+            fused_step_ = doorbell_.step;
+            return;
+        }
+    }
     router_scores(L, n);
     // HYPER_QWEN4_DOORBELL=1: the router's scores and the experts' input go to mapped pinned memory and moe()'s
     // fence polls one word instead of synchronising ev_.  Only a decode-sized, eager, non-read-ahead call publishes:
@@ -255,7 +504,51 @@ void Engine::moe_router(const Layer& L, int n) {
         doorbell_pending_ = doorbell_.step;
         published = true;
     }
-    if (!published) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+    // HYPER_QWEN4_PREFILL_DEVICE_ROUTE=1: a prompt-sized call (above the doorbell block's 16 rows, so no
+    // publication can take it) routes on the card and copies back only the picks and weights - at 1,024
+    // rows 64 KiB against the 9,437,184 bytes of scores plus input the copy below moves - and moe() reads
+    // them where it reads the fused router's picks.  route_card() is the prompt batch path's own device
+    // route (rows.cpp: rl_ in, d_ids_/d_wts_ out, top-k and renormalise on the card), so the picks and
+    // weights are the ones route() over the copied scores gives.  The input rows still come back whenever
+    // an expert without a VRAM slot may fall to the CPU, whose experts read h_x_; with every expert
+    // resident moe() builds no CPU entry and the copy is skipped.  A cache bias (it changes the scores
+    // the pick is made on), a dump, a block pass and a recording keep the copy below byte for byte, as
+    // does a refused allocation: the arm falls through and says so by copying exactly as today.
+    bool device_routed = false;
+    if (!published && qwen4::prefill_device_route_on() && n > doorbell::kMaxRows && n <= rows_ &&
+        d_ids_ != nullptr && d_wts_ != nullptr && opt_.cache_bias <= 0.f && !opt_.dump && !block_pass_ &&
+        !recording_) {
+        const int il = (int) (&L - layers_.data());
+        const int rr = n * n_used_;
+        if (g_dev_route.cap < rr) {
+            if (g_dev_route.h_ids) cudaFreeHost(g_dev_route.h_ids);
+            if (g_dev_route.h_w) cudaFreeHost(g_dev_route.h_w);
+            g_dev_route.h_ids = nullptr;
+            g_dev_route.h_w = nullptr;
+            g_dev_route.cap = 0;
+            void* pi = nullptr;
+            void* pw = nullptr;
+            if (cudaHostAlloc(&pi, (size_t) rr * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+                cudaHostAlloc(&pw, (size_t) rr * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                g_dev_route.h_ids = (int32_t*) pi;
+                g_dev_route.h_w = (float*) pw;
+                g_dev_route.cap = rr;
+            } else {
+                (void) cudaGetLastError();
+                if (pi) cudaFreeHost(pi);
+                if (pw) cudaFreeHost(pw);
+            }
+        }
+        if (g_dev_route.cap >= rr && route_card(il, n, d_ids_, d_wts_)) {
+            copy2(d_ids_, g_dev_route.h_ids, rr, d_wts_, g_dev_route.h_w, rr, st_);
+            if (!all_cached()) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
+            g_dev_route.rows = n;
+            g_dev_route.il = il;
+            g_dev_route.valid = true;
+            device_routed = true;
+        }
+    }
+    if (!published && !device_routed) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
     if (prefetch_k_ <= 0 || block_pass_ || n > 16) return;
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
@@ -313,6 +606,19 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // arm moves when the host blocks, never what it reads: same scores, same ids, same weights.
     static const bool router_join = hyper::flag_on_by_default(std::getenv("HYPER_ROUTER_JOIN"));
     bool fenced = false;
+    // HYPER_MOE_GUARD (2026-12-10): the bound is the array's own size, not n_layer_.  Block 40, the MTP
+    // drafter, lives at index n_layer_ (layers_ has n_layer_ + 1 entries, clamp_exp_ too) and mtp.cpp calls
+    // moe(L, n_layer_, 1) for it every draft step.  Refusing il >= n_layer_ silently dropped the drafter's
+    // experts: expert_added stayed false, moe_add(1) was skipped, and the draft acceptance fell to ~14
+    // percent, which is most of the decode slowdown.  Report an out-of-range layer once, not per step.
+    if (il < 0 || il >= (int) layers_.size()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "hyper: qwen4: moe: il=%d >= %d, refusing\n", il, (int) layers_.size());
+        }
+        return false;
+    }
     const auto fence = [&]() {
         if (fenced) return;
         fenced = true;
@@ -343,7 +649,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             doorbell_pending_ = 0;
             served = true;
         }
-        if (!served) {
+        // A read-ahead copy was queued after the publication on the same stream (moe_router): the ready
+        // word does not order it, and pool_ahead() below reads h_ahead_ right after this fence, so the
+        // fence waits ev_ as well on that path (2026-12-10: publication with read-ahead ungated).
+        if (!served || (prefetch_k_ > 0 && !block_pass_ && n <= 16)) {
             if (router_spin) {
                 for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
                     if (spins < 20000ul) {
@@ -381,6 +690,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // stock pool_ahead()/prefetch_ahead() block below is the old block unchanged - one bool test is the whole cost.
     // HYPER_EXPERT_OVERLAP=0 is the control: the block is skipped, so no layer's bytes move until the layer that
     // needs them asks, and the host read and the card compute stay serial as they were.
+    // HYPER_MOE_GUARD (2026-12-10): prevent crash when n is invalid.
+    if (n < 0 || n > rows_) {
+        std::fprintf(stderr, "hyper: qwen4: moe: n=%d, rows_=%d, refusing\n", n, rows_);
+        return false;
+    }
     if (prefetch_k_ > 0 && !block_pass_ && n <= 16 && expert_overlap_on()) {   // as moe_router() asked for it
         // brain_prefetch() and pool_ahead() read h_ahead_, which was copied after the scores on the same stream,
         // so this is the first read that needs ev_: the host work above ran while the copy was landing.
@@ -408,6 +722,51 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // route() reads h_rl_ from here on, so this is the last point the fence can wait: everything between ev_ and
     // this line is host work, and the scores landed under it, so the wait is usually already satisfied.
     fence();
+    // HYPER_QWEN4_VERIFY_DEVICE_HITS=1 (off by default; runtime/engine/experts/device_hits.hpp): the group's
+    // resident hits are about to be planned here, on the host.  Ask whether the plan could be the device's
+    // instead.  With the arm off this is skipped and the plan below is today's, byte for byte; with it on the
+    // decision still keeps today's plan and names the blocker that keeps it there.  Nothing reads the answer
+    // yet: C-2a's producer writes a plan on the card and compares it, and the launches that consume one read this
+    // file's Cached array by pointer.
+    if (qwen4::device_hits::armed()) {
+        qwen4::device_hits::Facts facts;
+        facts.rows = n;
+        facts.top_k = n_used_;
+        facts.expert_count = n_expert_;
+        for (int e = 0; e < n_expert_; ++e)
+            if (L.slot[(size_t) e] != nullptr) ++facts.resident_experts;
+        facts.slot_table = d_slots_ != nullptr;
+        facts.plan_ring = d_plan_ring_ != nullptr;   // C-2a allocates it armed-only at load (load/alloc.cpp)
+        facts.all_resident = all_cached();
+        facts.published = doorbell_pending_ != 0;
+        facts.windowed = windowed_;
+        facts.recording = recording_;
+        facts.block_pass = block_pass_;
+        const qwen4::device_hits::Decision hit_plan = qwen4::device_hits::decide(facts);
+        static bool hit_plan_noted = false;   // a diagnostic arm until its consumer lands: say it once, not a layer
+        if (!hit_plan_noted) {
+            hit_plan_noted = true;
+            std::fprintf(stderr,
+                         "hyper: qwen4: device hits: layer %d stays on the host plan (%d of %d experts resident): "
+                         "%s\n",
+                         il, facts.resident_experts, n_expert_, hit_plan.blocker);
+        }
+    }
+    // HYPER_QWEN4_ROUTER_FUSED=1: the picks and weights are already in the mapped block (router_fused_for() in
+    // moe_router() launched them and the fence above has consumed the publication), so the loop below reads them
+    // instead of running route() on the scores.  The device's fallback word takes today's route() when a probability
+    // was not finite, so the arm can never order a score the old search would not have ordered the same way.
+    const bool fused_picks = doorbell_block_.h_fb != nullptr && *doorbell_block_.h_fb == 0 &&
+                             fused_step_ != 0 && fused_step_ == doorbell_.consumed && router_fused_for(L, n);
+    // HYPER_QWEN4_PREFILL_DEVICE_ROUTE: moe_router() routed this layer on the card for a prompt-sized call
+    // and copied only the picks (and, when a CPU expert may need them, the input rows).  The fence above
+    // has ordered that copy - ev_ is recorded after moe_router() on the same stream - so the loop below
+    // reads the picks where it read the fused router's.  Consumed once, by this layer: the next
+    // moe_router() clears the mark before it refills the buffers, and no other layer reads them.
+    const bool device_picks = qwen4::prefill_device_route_on() && g_dev_route.valid && g_dev_route.rows == n &&
+                              g_dev_route.il == il && g_dev_route.h_ids != nullptr && g_dev_route.h_w != nullptr &&
+                              opt_.cache_bias <= 0.f;
+    if (device_picks) g_dev_route.valid = false;
     const float limit = clamp_exp_[(size_t) il];
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
     bool any_host = false;
@@ -418,6 +777,25 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         if (rows_of_ && row < n_rows_of_) return rows_of_[row].seq;
         return bound_;
     };
+    // HYPER_QWEN4_MISS_PROMOTE (default on): an expert this call must serve on the CPU is asked for at its own
+    // miss, so its copy travels while the rest of this layer still runs instead of waiting for the next eval.
+    // Only the miss is recorded in the row loop; the slot changes hands after it, so no row of this call moves
+    // to another path and the answer keeps the bits it would have had.  Off (=0) asks nothing here and the next
+    // eval's follow() decides, exactly as before.
+    // A read keeps its slots still (a move inside its layer loop cost 3% of the reading speed, measured), and a
+    // freeze or a speculative hold is an identity run: those three take today's next-eval ask.
+    // HYPER_MOE_GUARD (2026-12-10): prevent crash when miss_promote state is invalid.
+    const bool miss_promote = miss_promote_arm() && n_swap_ > 0 && swap_ != nullptr && !block_pass_ &&
+                              !freeze_experts_ && !spec_hold_ && !read_active_;
+    if (miss_promote && (n_swap_ < 0 || swap_ == nullptr)) {
+        std::fprintf(stderr, "hyper: qwen4: moe: miss_promote guard n_swap_=%d, swap=%p\n", n_swap_, (void*)swap_.get());
+    }
+    // This call's routed experts, so their slots are never the ones handed over: a slot no launch of this layer
+    // reads can be overwritten under it by the follower without racing the card.  Sized only with the arm on.
+    std::vector<uint8_t> promo_used;
+    int promo_e[kCpuRows * kMaxUsed];
+    int n_promo = 0;
+    if (miss_promote) promo_used.assign((size_t) n_expert_, 0);
     for (int at = 0; at < n; at += kCpuRows) {
         const int m = std::min(kCpuRows, n - at);
         struct Cached {
@@ -439,8 +817,22 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             int ids[kMaxUsed];
             float w[kMaxUsed];
             const float* scores = h_rl_ + (size_t) (at + t) * n_expert_;
-            route(il, opt_.cache_bias > 0.f ? biased(L, scores) : scores, tok_ ? tok_[at + t] : -1, ids, w,
-                  route_tmp_.data());
+            if (fused_picks) {
+                const size_t pk = (size_t) (at + t) * n_used_;
+                for (int k = 0; k < n_used_; ++k) {
+                    ids[k] = doorbell_block_.h_idx[pk + (size_t) k];
+                    w[k] = doorbell_block_.h_w[pk + (size_t) k];
+                }
+            } else if (device_picks) {
+                const size_t pk = (size_t) (at + t) * n_used_;
+                for (int k = 0; k < n_used_; ++k) {
+                    ids[k] = g_dev_route.h_ids[pk + (size_t) k];
+                    w[k] = g_dev_route.h_w[pk + (size_t) k];
+                }
+            } else {
+                route(il, opt_.cache_bias > 0.f ? biased(L, scores) : scores, tok_ ? tok_[at + t] : -1, ids, w,
+                      route_tmp_.data());
+            }
             if (opt_.cache_bias > 0.f) {
                 // --cache-bias: the biased scores chose the experts; the weights are the router's own, a softmax of
                 // the scores it gave the chosen ones
@@ -472,8 +864,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int k = 0; k < n_used_; ++k) {
                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
                 if (block_pass_ && w[k] == 0.f) continue;
+                // HYPER_MOE_GUARD (2026-12-10): prevent crash when ids are invalid.
+                if (ids[k] < 0 || ids[k] >= n_expert_) continue;
                 host_rel[n_host] = w_all > 0.f ? w[k] / w_all : 1.f;
                 const size_t e = (size_t) ids[k];
+                if (miss_promote) {
+                    promo_used[e] = 1;   // the slot, if it is resident, is read by this layer and is no victim
+                }
                 // a block's guesses are not the answer's tokens: the cache is not filled by them
                 if (!block_pass_) {
                     ++use_[(size_t) il * n_expert_ + e];
@@ -510,6 +907,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 host_k[n_host] = k;
                 host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                   we, t, L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], L.h_s_up.empty() ? 1.f : L.h_s_up[e]};
+                // The miss site: this expert is not resident and this call pays for it on the CPU either way, so
+                // asking for its copy now costs the call nothing it was not already spending.
+                if (miss_promote) {
+                    const size_t px = (size_t) il * n_expert_ + e;
+                    if (!coming_[px] && in_flight_swap(il, (int) e) == nullptr && n_promo < kCpuRows * kMaxUsed)
+                        promo_e[n_promo++] = (int) e;
+                }
             }
         }
         // Hyper's HYPER_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
@@ -518,10 +922,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
         const bool split_sel = split_moe_ && !block_pass_ && !pool_ && split_stage_ != nullptr;
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when host arrays are invalid.
+        if (n_host < 0 || n_host > kCpuRows * kMaxUsed) {
+            std::fprintf(stderr, "hyper: qwen4: moe: tail guard n_host=%d\n", n_host);
+            n_host = 0;
+        }
         if (opt_.skip_weight > 0.f) {
             int kept = 0;
             int keep_i[kCpuRows * kMaxUsed];
             for (int i = 0; i < n_host; ++i) {
+                // HYPER_MOE_GUARD: validate host_e before access.
+                if (host_e[i] < 0 || host_e[i] >= n_expert_) continue;
                 bool low = true;
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_rel[j] < opt_.skip_weight;
                 if (low) ++stats_.tail_experts;
@@ -566,6 +977,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             n_host = kept;
         }
         if (pool_) pool_take(L, il, host, n_host);
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when host/expert pointers are invalid.
+        if (n_host < 0 || n_host > kCpuRows * kMaxUsed) {
+            std::fprintf(stderr, "hyper: qwen4: moe: pool guard n_host=%d\n", n_host);
+            n_host = 0;
+        }
         // HYPER_SPLIT_MOE: the lane takes the entries the router placed highest, up to kSplitRows, and the CPU
         // computes the rest.  The share is of host[]'s entries, rounded down and at least one, and the CPU keeps
         // one, so its array is never empty.  This is why the answer can move in the last bits: h_cpu_ now holds a
@@ -594,6 +1010,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         stats_.gpu_experts += n_cached + n_split;
         stats_.cpu_experts += n_host;
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when stats are invalid.
+        if (n_cached < 0 || n_cached > kCpuRows * kMaxUsed || n_split < 0 || n_split > kSplitRows) {
+            std::fprintf(stderr, "hyper: qwen4: moe: stats guard n_cached=%d, n_split=%d\n", n_cached, n_split);
+            n_cached = 0;
+            n_split = 0;
+        }
         // The post's inputs: the read-ahead queue for every routed expert whose bytes are still in
         // flight, and the late marks that decide which products go last.  Nothing here reads a card
         // result, so the early arm may build them before the split lane and the launches.
@@ -648,6 +1070,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             // HYPER_QWEN4_CPU_PIPE: the sum goes to a slot of its own, so the copy moe_add() queued for the layer
             // before (still reading its own slot) never meets this job's writes.  One buffer would have the next
             // layer's workers overwrite a cudaMemcpyAsync's source while the DMA engine reads it.
+            // HYPER_MOE_GUARD (2026-12-10): prevent crash when h_cpu_ is invalid.
+            if (h_cpu_ == nullptr) {
+                std::fprintf(stderr, "hyper: qwen4: moe: h_cpu_ is null, refusing post\n");
+                return;
+            }
             float* out = h_cpu_ + (size_t) at * e_row;
             if (kCpuPipeRead) {
                 if (g_pipe_sums.rows < (size_t) n) {
@@ -687,6 +1114,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // go kSlots at a time, a launch a stage for all of them: gate and up, the activation, its quantization,
         // down.  Then one launch adds up to kSumRows of them into their tokens' rows, in the order they came.  A
         // format without a kernel for several matrices gets the four launches an expert.
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when launches are invalid.
+        if (xq_ == nullptr || q8_ == nullptr || g_ == nullptr || h_ == nullptr || d_ == nullptr || fo_ == nullptr) {
+            std::fprintf(stderr, "hyper: qwen4: moe: launch guard null check: xq=%p q8=%p g=%p h=%p d=%p fo=%p\n",
+                        (void*)xq_, (void*)q8_, (void*)g_, (void*)h_, (void*)d_, (void*)fo_);
+        }
         // Nothing else goes to the stream until the CPU experts are done, so one of their threads hands these to
         // the card meanwhile: on this thread they held the CPU experts up.
         const std::function<void()> launch = [&] {
@@ -696,14 +1128,49 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (first && at == 0) (*first)();
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
             // the scratch holds rows_ experts' values, and a launch's down rows stay inside one add_scaled's kSumRows
+            // HYPER_QWEN4_GEMV_GROUP: force per>=1 to avoid the 1-row-per-block occupancy trap at decode (87 GB/s
+            // of 448). The native_mmvq_slots_warp_kernel uses ROWS=2 in the kernel, and per>=1 gives 1-2 output
+            // rows a block. At decode rows_=1, per=1 is the occupancy problem: 1-row per block = 1-2 warps active
+            // = 87 GB/s. The card gets more occupancy with ROWS=2. The xq_/q8_ reads are pointer arithmetic, not
+            // buffer bounds; d_ is card_rows()*n_embd_ which is kSumRows=32. Safe at decode: per cannot exceed
+            // rows_ because gate_up.x[j] = xq_ + c.row * xq_row and xq_ is sized from rows_.
+            // HYPER_SLOTS_WARP occupancy fix (2026-12-10): the ROWS=2 kernel in native_mmvq.cu widened the
+            // wide-path condition to work<=2*WARP, so gate/up (work=64) now uses ROWS=2 instead of falling
+            // to ROWS=1. This doubles occupancy from ~150 MB to ~300 MB active.
+            // HYPER_QWEN4_GEMV_GROUP v3 (2026-12-10 audit): default 32 = kSlots when the wide kernel is
+            // present (most caps it to 8 otherwise), so a verify window's cached experts go through one
+            // slots launch a stage instead of four groups of eight.  =1 is the old per-entry control.
+            static const int gemv_group = [] {
+                const char* v = std::getenv("HYPER_QWEN4_GEMV_GROUP");
+                if (!v) return 32;
+                const int n = std::atoi(v);
+                return n >= 1 ? n : 32;
+            }();
             const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
-            const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
+            // per cannot exceed rows_ because the xq_ buffer is sized from rows_: at decode rows_=1, per stays 1.
+            // The ROWS=2 occupancy win from SLOTS_WARP still applies even at per=1 (2 output rows a block).
+            const int per = gemv_group >= most ? most : gemv_group >= 1 ? gemv_group : 1;
+            // Grouped decode (2026-12-10): per_eff is NOT clamped to rows_. The group buffers are sized by
+            // ENTRIES (rows_ x n_used_ experts) in alloc.cpp - g_/h_ above, q8_ at its alloc - while xq_ stays
+            // per token row and is indexed by c.row, which repeats across one token's experts. The old rows_
+            // clamp forced per_eff=1 at decode rows_=1, so native_mmvq_slots (m>1) never fired: 8 experts a
+            // layer took 8 lonely launches instead of one slots launch, the 87 GB/s occupancy wall. Now a
+            // token's 8 cached experts ride one launch (m = min(per, remaining)), the column-major sibling of
+            // the prompt path's grouping. HYPER_QWEN4_GEMV_GROUP=1 is the per-entry control arm.
+            const int per_eff_real = per < 1 ? 1 : per;
             ScaledRows sum{};
-            for (int i0 = 0; i0 < n_cached; i0 += per) {
-                const int m = std::min(per, n_cached - i0);
+            // HYPER_MOE_GUARD (2026-12-10): prevent crash when n_cached is invalid.
+            if (n_cached < 0 || n_cached > kCpuRows * kMaxUsed) {
+                std::fprintf(stderr, "hyper: qwen4: moe: cached guard n_cached=%d\n", n_cached);
+                n_cached = 0;
+            }
+            for (int i0 = 0; i0 < n_cached; i0 += per_eff_real) {
+                const int m = std::min(per_eff_real, n_cached - i0);
                 kernels::MmvqSlots gate_up{}, up{}, down{};
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
+                    // HYPER_MOE_GUARD: validate cached pointer before access.
+                    if (c.slot == nullptr) continue;
                     gate_up.w[j] = c.slot;
                     gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
                     gate_up.y[j] = g_ + (size_t) j * 2 * ff;
@@ -714,29 +1181,154 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
                     down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
                 }
+                // HYPER_QWEN4_MOE_FUSED=1: the group's gate+up+SwiGLU+Q8_1 and its down in two launches, grouped by
+                // expert, each row native_mmvq's bits (kernels/misc/kernels.cu).  A group is one entry an expert here:
+                // a decode call's cached experts are one token each, so deduplicating two tokens that share an expert
+                // is a device grouping pass this arm does not have yet (TODO).  Everything else - a mixed gate/up
+                // layer, a type the pair does not carry (moe_fused_supported), an NVFP4 expert's scales - keeps the
+                // sequence below unchanged.
+                bool fused = false;
+                float* pers_out = nullptr;   // the persistent layer's per-entry down rows, when it ran
+                // HYPER_QWEN4_MOE_PERSISTENT (Strata k_fused, ported in kernels/moe/moe_persistent.cu): the whole
+                // group - gate/up, SwiGLU+Q8_1, down - in ONE persistent launch over a device work queue; the grid is
+                // min(units, 4 CTAs/SM). On by default (=0/off/no; moe_persistent.hpp); a refused shape or failed scratch keeps
+                // the sequence below byte for byte. The group table reuses MoeFusedHost's arrays: entry j's
+                // expert slot is table[j], so ent_expert[j] = j exactly as the fused pair reads grp_expert.
+                if (qwen4::moe_persistent_on() && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && m >= 1 &&
+                    m <= kMoeFusedSlots &&
+                    qwen4::moe_persistent_supported(n_embd_, n_ff_exp_, (uint32_t) L.gu_type, (uint32_t) L.d_type)) {
+                    MoePersistentScratch& ps = moe_persistent_scratch(device_, n_embd_);
+                    if (ps.ctr != nullptr && ps.out != nullptr && ps.sm_count >= 1) {
+                        if (MoeFusedHost* d = moe_fused_table().d) {
+                            MoeFusedHost h{};
+                            for (int j = 0; j < m; ++j) {
+                                h.ptr[j] = cached[i0 + j].slot;
+                                h.grp_expert[j] = j;
+                                h.ent_tok[j] = cached[i0 + j].row;
+                                h.ent_slot[j] = j;
+                            }
+                            ck(cudaMemcpyAsync(d, &h, sizeof(MoeFusedHost), cudaMemcpyHostToDevice, cs(st_)),
+                               "moe persistent group table");
+                            qwen4::MoePersistentArgs pa;
+                            pa.gu_type = (int) L.gu_type;
+                            pa.d_type = (int) L.d_type;
+                            pa.table = d->ptr;
+                            pa.ent_expert = d->grp_expert;
+                            pa.ent_tok = d->ent_tok;
+                            pa.ent_slot = d->ent_slot;
+                            pa.xq = xq_;
+                            pa.hq = q8_;            // one Q8_1 image an entry (n_ff/32 blocks x 36 B), ent_slot-strided
+                            pa.out = ps.out;        // one n_embd down row an entry, ent_slot-strided
+                            pa.ctr = ps.ctr;
+                            pa.n_entries = m;
+                            pa.n_embd = n_embd_;
+                            pa.n_ff = n_ff_exp_;
+                            pa.sm_count = ps.sm_count;
+                            pa.up_off = L.gu_bytes;
+                            pa.gu_row = L.gu_bytes / (size_t) n_ff_exp_;
+                            pa.down_off = L.gu2();
+                            pa.d_row = L.d_bytes / (size_t) n_embd_;
+                            pa.limit = limit;
+                            if (qwen4::moe_persistent_launch(pa, st_)) {
+                                pers_out = ps.out;
+                                fused = true;   // the group is done; the !fused sequence below is skipped
+                            }
+                        }
+                    }
+                }
+                if (!fused && moe_fused_arm() && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && m >= 1 &&
+                    m <= kMoeFusedSlots &&
+                    moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
+                    if (MoeFusedHost* d = moe_fused_table().d) {
+                        MoeFusedHost h{};
+                        for (int j = 0; j < m; ++j) {
+                            h.ptr[j] = cached[i0 + j].slot;
+                            h.grp_expert[j] = j;
+                            h.grp_start[j] = j;
+                            h.ent_tok[j] = cached[i0 + j].row;
+                            h.ent_slot[j] = j;
+                        }
+                        h.grp_start[m] = m;
+                        ck(cudaMemcpyAsync(d, &h, sizeof(MoeFusedHost), cudaMemcpyHostToDevice, cs(st_)),
+                           "moe fused group table");
+                        MoeFusedArgs fa;
+                        fa.gu_type = (int) L.gu_type;
+                        fa.d_type = (int) L.d_type;
+                        fa.table = d->ptr;
+                        fa.grp_expert = d->grp_expert;
+                        fa.grp_start = d->grp_start;
+                        fa.ent_tok = d->ent_tok;
+                        fa.ent_slot = d->ent_slot;
+                        fa.xq = xq_;
+                        fa.hq = q8_;
+                        fa.out = d_ + (size_t) (i0 % kSumRows) * e_row;
+                        fa.n_groups = m;
+                        fa.n_embd = n_embd_;
+                        fa.n_ff = n_ff_exp_;
+                        fa.up_off = L.gu_bytes;
+                        // A ROW of each matrix, not the matrix: see the prompt site in rows.cpp (410 refusals a
+                        // request until 2026-12-10, because the matrix size was passed as the row stride).
+                        fa.gu_row = L.gu_bytes / (size_t) n_ff_exp_;
+                        fa.down_off = L.gu2();
+                        fa.d_row = L.d_bytes / (size_t) n_embd_;
+                        fa.limit = limit;
+                        fused = moe_fused_q8_0(fa, st_);
+                    }
+                }
+                if (!fused) {
                 // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
                 const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
                 const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
-                for (int j = 0; j < m && !one; ++j)
+                // HYPER_QWEN4_SPLITK=<n>: one entry is one output row's dot over a whole expert matrix, so the
+                // single-kernel GEMV leaves most of the card idle (measured 87 GB/s of 448 on sm_86).  The arm
+                // splits that dot across n blocks and joins the partials in one fixed tree; a refused shape or
+                // format enqueues nothing and the sequence below runs exactly as before.
+                const bool split_armed = !one && kernels::native_mmvq_splitk() > 1;
+                for (int j = 0; j < m && !one; ++j) {
+                    if (split_armed &&
+                        kernels::native_mmvq_splitk_run((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j],
+                                                        n_embd_, gu_rows, 1, splitk_, splitk_floats_, st_))
+                        continue;
                     kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
                                          st_);
+                }
                 if (L.mixed()) {
                     const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, n_embd_, n_ff_exp_, st_);
-                    for (int j = 0; j < m && !one_u; ++j)
+                    for (int j = 0; j < m && !one_u; ++j) {
+                        if (split_armed &&
+                            kernels::native_mmvq_splitk_run((int) L.u_type, up.w[j], up.x[j], up.y[j],
+                                                            n_embd_, n_ff_exp_, 1, splitk_, splitk_floats_, st_))
+                            continue;
                         kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
+                    }
                 }
                 ExpertScales es = expert_scales(L);
                 for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + j].e;
-                experts_act(g_, h_, n_ff_exp_, m, limit, &es);
-                kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+                // S10 (q81-epilogue-s10-design.md section 3), site 2: the same gate as site 1 - the arm set, a SwiGLU
+                // layer and a width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
+                const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
+                if (q81_epi)
+                    kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, m, limit, es, false, st_);
+                else
+                    experts_act(g_, h_, n_ff_exp_, m, limit, &es);
+                if (!q81_epi)
+                    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
                 if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
-                    for (int j = 0; j < m; ++j)
+                    for (int j = 0; j < m; ++j) {
+                        if (split_armed &&
+                            kernels::native_mmvq_splitk_run((int) L.d_type, down.w[j], down.x[j], down.y[j],
+                                                            n_ff_exp_, n_embd_, 1, splitk_, splitk_floats_, st_))
+                            continue;
                         kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1,
                                              st_);
+                    }
+                }   // !fused
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
                     const int k = (i0 + j) % kSumRows;
-                    sum.x[k] = down.y[j];
+                    // HYPER_MOE_GUARD: validate cached pointer before access.
+                    if (c.slot == nullptr) continue;
+                    sum.x[k] = pers_out != nullptr ? pers_out + (size_t) j * e_row : down.y[j];
                     sum.acc[k] = fo_ + (size_t) c.row * e_row;
                     sum.w[k] = c.w;
                     if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
@@ -757,12 +1349,20 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             continue;
         }
         any_host = true;
-        // HYPER_SPLIT_MOE: the lane's experts from the mapped file into its pinned buffer, then to VRAM, then the
-        // card's MMVQ kernels into the same fo_ the cached experts' add_scaled() and moe_add()'s axpy() write.
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when host experts are invalid.
+        if (n_host < 0 || n_host > kCpuRows * kMaxUsed) {
+            std::fprintf(stderr, "hyper: qwen4: moe: host guard n_host=%d\n", n_host);
+            n_host = 0;
+        }
         // Everything is on st_, so it is in order with the cached experts' launches and with moe_add(), which call()
         // runs after moe() returns.  The lane has its own scratch, so it never reads a row the cached lane is
         // writing on its worker thread.
         if (n_split > 0) {
+            // HYPER_MOE_GUARD (2026-12-10): prevent crash when split experts are invalid.
+            if (n_split < 0 || n_split > kSplitRows) {
+                std::fprintf(stderr, "hyper: qwen4: moe: split guard n_split=%d\n", n_split);
+                n_split = 0;
+            }
             const size_t step = L.gu_step, down_at = pad((size_t) kSplitRows * step);
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
             // The wait here is for reuse of h_split_, not for a result: the previous group's copies only have to
@@ -822,8 +1422,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 es.e[j] = (int32_t) ((split_ex[j].gate - L.exp_gate) / (std::ptrdiff_t) L.gu_stride);
             // The gate|up rows keep their 2 * n_ff_exp_ layout; the activated rows are the n_ff_exp_ block after them.
             float* act = g_split_ + (size_t) kSplitRows * 2 * ff;
-            experts_act(g_split_, act, n_ff_exp_, n_split, limit, &es);
-            kernels::native_quantize_q8_1(act, q8_split_, n_ff_exp_, n_split, st_);
+            // S10 (q81-epilogue-s10-design.md section 3), site 3: the same gate as site 1 - the arm set, a SwiGLU
+            // layer and a width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
+            const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
+            if (q81_epi)
+                kernels::experts_act_q8_1(g_split_, nullptr, q8_split_, n_ff_exp_, n_split, limit, es, false, st_);
+            else
+                experts_act(g_split_, act, n_ff_exp_, n_split, limit, &es);
+            if (!q81_epi)
+                kernels::native_quantize_q8_1(act, q8_split_, n_ff_exp_, n_split, st_);
             if (!(n_split > 1 && kernels::native_mmvq_slots((int) L.d_type, down, n_split, n_ff_exp_, n_embd_, st_)))
                 for (int j = 0; j < n_split; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1, st_);
@@ -842,6 +1449,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         if (pipe && n_cached > 0) launch();
         const std::function<void()>* meanwhile =
             pipe ? nullptr : (n_cached > 0 || (first && at == 0) ? &launch : nullptr);
+        // HYPER_MOE_GUARD (2026-12-10): prevent crash when launch is invalid.
+        if (m < 0 || m > kCpuRows || h_cpu_ == nullptr) {
+            std::fprintf(stderr, "hyper: qwen4: moe: launch guard m=%d, kCpuRows=%d\n", m, kCpuRows);
+            if (n_cached > 0) {
+                launch();
+            }
+            continue;
+        }
         if (!early_post) {
             wait = prepare();
             if (pipe) {
@@ -854,6 +1469,94 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             }
         }
         pool_reads_.clear();
+    }
+    if (n_promo > 0) {
+        // The miss was decided in the loop above; the slot changes hands here, after every row of this call has
+        // been launched, so the answer of this call is the one it would have had either way.  A copy is asked for
+        // by taking a free entry of the existing table and the victim's slot: the slot budget is n_swap_, never
+        // more, and no VRAM is allocated.  Under swap_m_ so two engine threads (a halves window) and the follower
+        // cannot hand over the same slot twice.
+        bool asked = false;
+        {
+            std::lock_guard<std::mutex> l(swap_m_);
+            const size_t ne_p = (size_t) n_expert_;
+            for (int q = 0; q < n_promo; ++q) {
+                const int e = promo_e[q];
+                const size_t x = (size_t) il * ne_p + (size_t) e;
+                if (L.slot[(size_t) e] != nullptr || coming_[x] != 0) continue;
+                // follow()'s floor: an expert used twice lately is the least that pays for a copy.
+                if (recent_[x] < kSwapMin) continue;
+                if (policy_ && !policy_->worth_swap(x)) continue;
+                // The least rated resident this call did not route, never one the pass protects and never one its
+                // own rhythm says is due again now.
+                int victim = -1;
+                double best = 0.0;
+                for (int o = 0; o < n_expert_; ++o) {
+                    const size_t xo = (size_t) il * ne_p + (size_t) o;
+                    if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0 || promo_used[(size_t) o] != 0) continue;
+                    if (policy_ && (policy_->is_protected(xo) || policy_->imminent(xo))) continue;
+                    const double r = expert_rating(il, xo);
+                    if (victim < 0 || r < best) {
+                        victim = o;
+                        best = r;
+                    }
+                }
+                if (victim < 0) continue;
+                const size_t xo = (size_t) il * ne_p + (size_t) victim;
+                if (policy_) {
+                    const float b = (float) L.slot_bytes;
+                    if (!policy_->swap_wins(x, b, xo, b, best_il_.empty() ? 0.f : best_il_[(size_t) il], n_swap_))
+                        continue;
+                } else {
+                    // the classic rule follow() runs without a policy: 1.25x the resident's rating, and 1.15x more
+                    // against a workhorse in the layer's top used slice
+                    double need = kPromoteRatingMargin;
+                    if ((size_t) il < used_thresh_.size() && used_raw(il, xo) > used_thresh_[(size_t) il])
+                        need *= kPromoteRatingGuard;
+                    if (expert_rating(il, x) < need * best) continue;
+                }
+                Swap* s = nullptr;
+                for (int j = 0; j < n_swap_ && s == nullptr; ++j)
+                    if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+                if (s == nullptr) break;   // every entry is in flight: the ask waits, as the budget says
+                s->il = il;
+                s->e = e;
+                uint8_t*& given = L.slot[(size_t) victim];
+                s->slot = given;
+                given = nullptr;
+                staged_il_ = -1;   // the staging buffer holds what was not cached
+                coming_[x] = 1;
+                s->from = -1;
+                if (!pool_of_.empty()) {
+                    const int32_t v = pool_of_[x];
+                    if (v >= 0 && pool_state_[(size_t) v].load(std::memory_order_acquire) == 0) {
+                        s->from = v;
+                        ++pool_pin_[(size_t) v];
+                    }
+                }
+                s->takes = -1;
+                s->gets = -1;
+                s->pin = -1;
+                s->ahead = false;        // a miss is not a prediction: the copy goes through the rotating buffers
+                s->sched_start = -1.0;   // ordered below when HYPER_SCHEDULE is on
+                s->mapped = !pool_ || (x < kept_.size() && kept_[x] != 0);
+                if (policy_) policy_->note_evicted(xo);
+                // The pool handover the follower completes, the same three fields follow() sets: the resident given
+                // up becomes the CPU's, and the one that comes in leaves kept_ for it.
+                if (pool_ && s->from >= 0 && xo < kept_.size() && kept_[xo] == 0) s->gets = (int64_t) xo;
+                if (pool_ && x < kept_.size() && kept_[x] != 0) {
+                    kept_[x] = 0;
+                    kept_[xo] = 1;
+                    s->takes = (int64_t) xo;
+                }
+                s->at.store(Swap::kAsked);
+                asked = true;
+            }
+            if (asked) swap_cv_.notify_one();
+        }
+        // HYPER_SCHEDULE=1: plan this window with the copies just asked for, so add_checked() counts a copy the
+        // lane cannot place.  Arm off it is one false test; nothing reads the plan.
+        if (asked) sched_plan_swaps();
     }
     if (timed) {
         stats_.moe_host_ms += ms_since(host0);
@@ -918,19 +1621,44 @@ bool Engine::card_moe(int n) {
         if (card_learn_now_ && h_card_ids_)
             std::fill(h_card_ids_, h_card_ids_ + (size_t) n_layer_ * kStageRows * n_used_, (int32_t) -1);
     }
-    // HYPER_QWEN4_CARD_ROUTE: not every layer is resident, so the card may route only the layers that are wholly
-    // resident; each of those has its slot row refreshed here, because d_slots_ was otherwise written whole, once
-    // every layer was.  A layer one expert short is demoted and keeps the host route and its fence this call.  With
-    // no layer wholly resident the call falls back to the old path before a single launch is made.
+    // HYPER_QWEN4_DEVICE_ROUTE (or the old HYPER_QWEN4_CARD_ROUTE): not every layer is resident.  A wholly resident
+    // layer takes the old whole-layer lane (L.card = 1, and the graph paths above ask for exactly that).  A layer
+    // with some of its experts in VRAM takes the mixed lane (HYPER_QWEN4_MIXED_ROUTE, L.card = 2): the card routes
+    // it, the resident picks run there and the misses are the CPU's list.  A layer with no resident expert, or one
+    // an option the lane cannot reproduce covers, keeps the host route and its fence.  With neither lane available
+    // the call falls back to the old path before a single launch is made.
     if (!all_cached()) {
         int resident = 0;
+        const bool mixed_arm = mixed_route_arm();
+        const bool mixed_ok = mixed_options_ok(opt_, block_pass_, recording_, split_moe_,
+                                              split_stage_ != nullptr);
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
             if (!L.moe) continue;
             const bool ok = qwen4::card_route_layer(arm, n_expert_, L.slot.data(), n, n_used_, card_rows(), true) &&
                             card_types_ok(L);
-            if (!ok) {
+            // The mixed lane's own gate: one resident expert is enough, and the picks that are not resident are the
+            // CPU's list.  A layer with none has nothing for the card to compute and keeps the host path.
+            int have = 0;
+            for (int e = 0; e < n_expert_; ++e)
+                if (L.slot[(size_t) e] != nullptr) ++have;
+            const bool part =
+                !ok && mixed_arm && card_types_ok(L) && mixed_ok &&
+                qwen4::mixed_route_layer(true, d_slots_ != nullptr, n_expert_, n, n_used_,
+                                         std::min(card_rows(), kMaxUsed), have);
+            if (!ok && !part) {
+                if (L.card == 1 || L.card == 2) L.card = -1;
+                continue;
+            }
+            if (part) {
+                // No slot row is uploaded here: moe_card() rebuilds it for this layer, because a miss needs a
+                // resident slot to read (its weight is zero, so the bytes do not matter) and card_moe() does not
+                // know which resident slot moe_card() will pick.  L.card = 2 is the mixed lane's mark, and it is
+                // deliberately not 1: every graph path above asks for 1, so a layer whose CPU work is host work
+                // never enters a recording.
                 if (L.card == 1) L.card = -1;
+                if (L.card != 2) L.card = 2;
+                ++resident;
                 continue;
             }
             // the card's row of the table must hold this layer's slots before any launch reads it
@@ -942,7 +1670,7 @@ bool Engine::card_moe(int n) {
                               cudaMemcpyHostToDevice),
                    "expert slots");
             }
-            if (L.card < 0) L.card = 1;
+            if (L.card != 1) L.card = 1;
             ++resident;
         }
         stats_.card_layers += resident;
@@ -967,25 +1695,264 @@ bool Engine::card_moe(int n) {
     return true;
 }
 
-// moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
-// the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
-// on the host, or its formats have no kernel for picks on the card.
-bool Engine::moe_card(Layer& L, int il, int n) {
-    if (L.card == 0) return false;
-    // HYPER_QWEN4_CARD_ROUTE: a layer with an expert outside VRAM still needs its ids on the host to choose that
-    // expert, so it keeps moe() and its fence.  Off, the caller has already proven every expert resident
-    // (card_moe()'s all_cached()).
-    if (!all_cached() && !qwen4::card_route_layer(card_route_arm(), n_expert_, L.slot.data(), n, n_used_,
-                                                  card_rows(), d_slots_ != nullptr))
-        return false;
+// The host half of the graph split (HYPER_QWEN4_GRAPH_SPLIT, runtime/engine/graph_split.hpp): the class gate, the
+// slot row upload, the mixed lane's pinned buffer growth and residency row.  Never captured; kNone means this
+// layer keeps moe() and its fence, and every branch that refuses here is today's path byte for byte.
+Engine::CardCut Engine::moe_card_plan(Layer& L, int il, int n) {
+    if (L.card == 0) return CardCut::kNone;
+    const int rr = n * n_used_;
+    const bool whole = all_cached();
+    bool mixed = false;
+    if (!whole) {
+        if (!qwen4::card_route_layer(card_route_arm(), n_expert_, L.slot.data(), n, n_used_, card_rows(),
+                                     d_slots_ != nullptr)) {
+            int have = 0;
+            for (int e = 0; e < n_expert_; ++e)
+                if (L.slot[(size_t) e] != nullptr) ++have;
+            if (!mixed_route_arm() ||
+                !qwen4::mixed_route_layer(true, d_slots_ != nullptr, n_expert_, n, n_used_,
+                                          std::min(card_rows(), kMaxUsed), have) ||
+                !mixed_options_ok(opt_, block_pass_, recording_, split_moe_, split_stage_ != nullptr))
+                return CardCut::kNone;
+            mixed = true;
+        }
+        if (mixed) {
+            // The card's row of the slot table: a resident expert's own slot, and for a miss the slot of the
+            // layer's first resident expert.  A miss's weight is zero, so its product is an exact zero whatever it
+            // read; one spare slot for every miss keeps that read inside a range the layer already touches.
+            if (h_slots_.empty()) h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+            void** row = h_slots_.data() + (size_t) il * n_expert_;
+            void* spare = nullptr;
+            for (int e = 0; e < n_expert_ && spare == nullptr; ++e) spare = L.slot[(size_t) e];
+            if (spare == nullptr) return CardCut::kNone;   // mixed_route_layer() asked for one
+            bool same = true;
+            for (int e = 0; e < n_expert_ && same; ++e)
+                same = row[e] == (L.slot[(size_t) e] != nullptr ? (void*) L.slot[(size_t) e] : spare);
+            if (!same) {
+                for (int e = 0; e < n_expert_; ++e)
+                    row[e] = L.slot[(size_t) e] != nullptr ? (void*) L.slot[(size_t) e] : spare;
+                ck(cudaMemcpy(d_slots_ + (size_t) il * n_expert_, row, (size_t) n_expert_ * sizeof(void*),
+                              cudaMemcpyHostToDevice),
+                   "expert slots");
+            }
+            // The lane's buffers, grown once to card_rows() so a recorded pre graph's pointers do not move under
+            // it.  A later growth (a wider window than this engine loaded for) would invalidate every captured pre:
+            // the sticky poison takes the eager lane for the rest of the process instead, never a stale graph.
+            const int grow = std::max(card_rows(), rr);
+            if (g_mixed.cap < grow) {
+                if (g_mixed.cap > 0) {
+                    card_split_poisoned_ = true;
+                    return CardCut::kNone;
+                }
+                ck(cudaHostAlloc((void**) &g_mixed.h_ids, (size_t) grow * sizeof(int32_t), cudaHostAllocDefault),
+                   "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_w, (size_t) grow * sizeof(float), cudaHostAllocDefault),
+                   "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_list, (size_t) qwen4::mixed_list_words(grow) * sizeof(int32_t),
+                                 cudaHostAllocDefault),
+                   "mixed route");
+                g_mixed.cap = grow;
+            }
+            if (g_mixed.n_scale < n_expert_) {
+                if (g_mixed.d_scale) cudaFree(g_mixed.d_scale);
+                if (g_mixed.h_scale) cudaFreeHost(g_mixed.h_scale);
+                ck(cudaMalloc((void**) &g_mixed.d_scale, (size_t) n_expert_ * sizeof(float)), "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_scale, (size_t) n_expert_ * sizeof(float),
+                                 cudaHostAllocDefault),
+                   "mixed route");
+                g_mixed.n_scale = n_expert_;
+            }
+            if (g_mixed.landed == nullptr)
+                ck(cudaEventCreateWithFlags(&g_mixed.landed, cudaEventDisableTiming), "mixed route");
+            for (int e = 0; e < n_expert_; ++e) g_mixed.h_scale[e] = L.slot[(size_t) e] != nullptr ? 1.f : 0.f;
+            ck(cudaMemcpyAsync(g_mixed.d_scale, g_mixed.h_scale, (size_t) n_expert_ * sizeof(float),
+                               cudaMemcpyHostToDevice, cs(st_)),
+               "mixed route");
+        }
+    }
+    if (!card_types_ok(L)) {
+        L.card = 0;
+        return CardCut::kNone;
+    }
+    return mixed ? CardCut::kMixed : CardCut::kWhole;
+}
+
+namespace {
+// C-2a (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 3): the plan resident_plan() wrote,
+// word for word against the host's own rule - the groups are the distinct experts in routing order, a group's
+// entries ascend by entry index, and a group's pointer is its expert's slot (upstream device_hits_plan.hpp:44-47).
+// Returns the number of words that differ and the index of the first, and changes nothing: OBSERVE ONLY, the host
+// plan is still the answer's plan.
+int device_hits_plan_parity(const int32_t* ids, int n, int k, const std::vector<uint8_t*>& slot, const int32_t* pl,
+                            long long capx, int* first_bad) {
+    *first_bad = -1;
+    if (n <= 0 || n > (int) qwen4::device_hits::kPlanCap) return 0;
+    const int32_t* counts = pl;
+    const int32_t* start = pl + 4;
+    const int32_t* dst = start + capx + 1;
+    const int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const unsigned long long* ptr = (const unsigned long long*) (pl + ptr_off);
+    const long long ent_off = ptr_off + 4 * capx + (capx + 1);
+    const int32_t* ent = pl + ent_off;
+    int32_t h_start[128];
+    unsigned long long h_ptr[128];
+    int32_t h_dst[128];
+    int g = 0, nb = 0;
+    for (int i = 0; i < n; ++i) {
+        bool seen = false;
+        for (int j = 0; j < i && !seen; ++j) seen = ids[j] == ids[i];
+        if (seen) continue;
+        const int32_t e = ids[i];
+        h_start[g] = i;
+        h_ptr[g] = (e >= 0 && (size_t) e < slot.size()) ? (unsigned long long) (uintptr_t) slot[(size_t) e] : 0ull;
+        ++g;
+    }
+    for (int gi = 0; gi < g; ++gi)
+        for (int i = h_start[gi]; i < n; ++i)
+            if (ids[i] == ids[h_start[gi]]) h_dst[nb++] = i;
+    int bad = 0;
+    const auto cmp = [&](long long word, bool same) {
+        if (same) return;
+        if (*first_bad < 0) *first_bad = (int) word;
+        ++bad;
+    };
+    cmp(0, counts[0] == g);
+    cmp(1, counts[1] == n);
+    for (int gi = 0; gi < g; ++gi) {
+        cmp(4 + gi, start[gi] == h_start[gi]);
+        cmp(ptr_off + gi, ptr[gi] == h_ptr[gi]);
+    }
+    cmp(4 + g, start[g] == n);
+    for (int i = 0; i < nb; ++i) {
+        cmp(4 + (capx + 1) + i, dst[i] == h_dst[i]);
+        cmp(4 + (capx + 1) + capx + i, tok[i] == h_dst[i] / k);
+        cmp(ent_off + i, ent[i] == h_dst[i]);
+    }
+    return bad;
+}
+}  // namespace
+
+// C-2a: the producer.  One resident_plan() launch after the route kernel that put this call's picks on the card,
+// into this layer's group of the mapped ring (device_hits::kPlanRingInts), then the host reads the mapped error
+// word and compares the plan to its own rule.  OBSERVE ONLY - no launch below reads a plan word, so the layer
+// computes and answers exactly what it did before - and eager only: the ring counter is a kernel argument by
+// value, so a captured replay would bake one value into the graph (design B3).  The guards are decide()'s order;
+// a refused shape launches nothing and the host plan stays the path, byte for byte.
+void Engine::device_hits_produce(Layer& L, int il, int n) {
+    if (!qwen4::device_hits::armed() || d_plan_ring_ == nullptr || d_slots_ == nullptr || h_ids_ == nullptr ||
+        d_res_idx_ == nullptr)
+        return;
+    if (recording_ || block_pass_ || doorbell_pending_ != 0 || windowed_) return;
+    // kWhole: every expert is resident, so the whole lane already plans on the card, and upstream refuses
+    // device_plan_ for exactly this shape (verify.cpp:1566).  A second plan would add a launch and save nothing.
+    if (all_cached()) return;
+    const int rr = n * n_used_;
+    if (rr <= 0 || rr > (int) qwen4::device_hits::kPlanCap) return;
+    // The residency word resident_plan() indexes: an expert's slot id is its own place in this layer's row of
+    // d_slots_, and -1 makes the kernel refuse instead of planning a group with no address.  That row holds
+    // absolute addresses, so cache_base is null and the row is the offset table itself (device_hits.hpp's note).
+    std::vector<int32_t> res((size_t) n_expert_);
+    for (int e = 0; e < n_expert_; ++e) res[(size_t) e] = L.slot[(size_t) e] != nullptr ? e : -1;
+    ck(cudaMemcpyAsync(d_res_idx_, res.data(), (size_t) n_expert_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "device hits residency");
+    const uint32_t ring = ++plan_ring_ring_;   // the ring starts zeroed, so every raised value is >= 1
+    const int grp = (int) (ring % (uint32_t) qwen4::device_hits::kPlanGroups);
+    const long long group_words = qwen4::device_hits::kPlanWordsPerGroup;
+    int32_t* plan = h_plan_ring_ + (long long) grp * group_words;
+    int32_t* plan_d = d_plan_ring_ + (long long) grp * group_words;
+    *h_plan_err_ = 0;
+    // The host reference's input lands BEFORE the plan's launch: the completion marker is written by the kernel,
+    // so with this order the marker also proves h_ids_ landed (the stream runs the copy first and the kernel's
+    // system fence publishes the plan after it).  The parity compare below would otherwise read a stale h_ids_.
+    copy2(d_ids_, h_ids_, rr, nullptr, nullptr, 0, st_);   // the host reference's input
+    kernels::resident_plan(d_ids_, rr, n_used_, d_res_idx_, n_expert_, nullptr,
+                           (const unsigned long long*) (d_slots_ + (size_t) il * n_expert_), 0, plan_d,
+                           qwen4::device_hits::kPlanCap, d_skip_ + grp, ring, st_, d_plan_err_);
+    // C-2c: the bounded completion wait, in place of a full stream drain.  The producer writes this call's ring
+    // stamp and then its disposition (kPlanMarkerOk / kPlanMarkerRefused) into the two marker words appended
+    // after the plan's ent tail, so the host has a mapped completion signal it can poll.  The wait is BOUNDED:
+    // each iteration reads the marker and asks the stream's health with cudaStreamQuery, and the loop leaves on
+    // the marker, on a drained stream, on a stream error, or at kPlanPollIters.  It never spins unbounded.
+    // A cap or a stream error falls back to today's cudaStreamSynchronize and then treats the plan as refused:
+    // *h_plan_err_ is raised (the word the gates below read), so no consumer is enqueued on an unverified plan
+    // and the ids launches stay.  Arm off never reaches this function (armed() is its first guard), so that
+    // path is today's byte for byte and reads no marker.
+    volatile uint32_t* const dh_stamp = (volatile uint32_t*) (plan + qwen4::device_hits::kPlanStampOff);
+    volatile uint32_t* const dh_marker = (volatile uint32_t*) (plan + qwen4::device_hits::kPlanMarkerOff);
+    bool dh_complete = false;   // this call's marker was read
+    bool dh_refused = false;    // and it said the producer refused
+    for (int it = 0; it < qwen4::device_hits::kPlanPollIters; ++it) {
+        if (*dh_stamp == ring) {
+            const uint32_t dh_mark = *dh_marker;
+            if (*dh_stamp == ring) {   // the stamp did not move while the disposition was read
+                dh_complete = true;
+                dh_refused = dh_mark == qwen4::device_hits::kPlanMarkerRefused;
+                break;
+            }
+        }
+        const cudaError_t q = cudaStreamQuery(cs(st_));
+        if (q == cudaSuccess) {   // drained: the marker is final, so read it now
+            dh_complete = *dh_stamp == ring;
+            dh_refused = dh_complete && *dh_marker == qwen4::device_hits::kPlanMarkerRefused;
+            break;
+        }
+        if (q != cudaErrorNotReady) break;   // a stream error: the fallback below is the only safe read
+    }
+    if (!dh_complete) {
+        // The one wait, kept as it was for the case the marker does not come: a cap or a stream error.
+        ck(cudaStreamSynchronize(cs(st_)), "device hits plan");
+        *h_plan_err_ = 1;   // the producer's fallback word, the same word a device refusal raises
+        dh_refused = true;
+    }
+    ++stats_.device_plan_launches;
+    if (dh_refused) {
+        ++stats_.device_plan_errors;   // no plan: the host list continues exactly as it would have
+        return;
+    }
+    if (*h_plan_err_ != 0) {
+        ++stats_.device_plan_errors;   // no plan: the host list continues exactly as it would have
+        return;
+    }
+    int first_bad = -1;
+    const int bad =
+        device_hits_plan_parity(h_ids_, rr, n_used_, L.slot, plan, qwen4::device_hits::kPlanCap, &first_bad);
+    if (bad == 0) return;
+    stats_.device_plan_parity_bad += bad;
+    static bool said = false;   // one line a process: a mismatch is a finding, not a per-layer log
+    if (!said) {
+        said = true;
+        std::fprintf(stderr,
+                     "hyper: qwen4: device hits: plan parity: %d word(s) differ at layer %d (first word %d); "
+                     "the host plan stays the answer's plan\n",
+                     bad, il, first_bad);
+    }
+}
+
+// The captured pre half: route_card(), the mixed D2H copy of the picks and input rows, the `landed` event record
+// (the one capture element this tree had not already proven), gate/up, activation, q8_1, down, and moe_sum().  Every
+// enqueue the card needs before the host reads the picks is here, and no host code is.
+void Engine::moe_card_pre(Layer& L, int il, int n, Engine::CardCut cut) {
+    const bool mixed = cut == CardCut::kMixed;
     if (!card_types_ok(L) || !route_card(il, n, d_ids_, d_wts_)) {
         L.card = 0;
-        return false;
+        return;
     }
-    L.card = 1;
+    L.card = mixed ? 2 : 1;
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
+    if (mixed) {
+        // The host's copy first, so it reads the weights the router gave and not the zeros below; then the input
+        // rows the CPU experts need; then the misses' weights are zeroed on the card; then one event marks the
+        // copy's landing.  All of it is enqueued before the launches, so the host's wait is for the copy and the
+        // card is already computing while it lands.  The event is recorded inside the pre graph, so it fires when
+        // the small copy lands, not after moe_sum(); the seam's cudaEventQuery stays outside the capture.
+        copy2(d_ids_, g_mixed.h_ids, rr, d_wts_, g_mixed.h_w, rr, st_);
+        copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
+        expert_weights(d_wts_, g_mixed.d_scale, d_ids_, rr, st_);
+        ck(cudaEventRecord(g_mixed.landed, cs(st_)), "mixed route");
+    }
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
@@ -994,12 +1961,422 @@ bool Engine::moe_card(Layer& L, int il, int n) {
         kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
     }
     const ExpertScales es = expert_scales(L, d_ids_);
-    experts_act(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], &es);
+    // S10 (q81-epilogue-s10-design.md section 3), site 4: the same gate as site 1 - the arm set, a SwiGLU layer and a
+    // width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
+    const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
+    if (q81_epi)
+        kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
+    else
+        experts_act(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], &es);
     if (!L.h_s_down.empty()) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
-    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+    if (!q81_epi)
+        kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+}
+
+// The host seam between the two launches: the landed event's poll (the small copy only, never the card's expert
+// work), the next layer's prefetch, the miss compaction and tail rule, and the CPU experts.  h_cpu_ is cleared
+// first, exactly as the eager mixed lane clears it; the sum's H2D and add are moe_card_post()'s.  Returns the
+// misses it ran, so a seam with none launches no post graph and adds no stale row; it returns 0 too when the C-1
+// probe rerouted this layer through moe_card_eager(), which carried the sum itself.
+int Engine::moe_card_seam(Layer& L, int il, int n) {
+    const int rr = n * n_used_;
+    // C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2):
+    // HYPER_QWEN4_CAPTURE_PROBE=1 exactly, off by default, one cached bool at this one site and nothing else off.
+    // Armed, one probe event is created per process and recorded here, after the whole pre launch and outside any
+    // capture, so it can only be set once this launch's graph has completed; the graph's own `landed` record is
+    // inside it and a replay re-fires that one shared record.  The seam's poll below is untouched; after it, a set
+    // `landed` while the probe is not set is the stale pick, and on the first armed mixed call the routing the graph
+    // copied is also compared with a direct D2H of the same device buffers.  Either finding prints one line, poisons
+    // the lane and reruns this layer through moe_card_eager() - never a launch of the captured post with state the
+    // graph did not write.  Off, the statements below this block are the seam it always was, byte for byte.
+    struct ProbeState {
+        cudaEvent_t ev = nullptr;    // one per process; no timing, never recorded inside a capture
+        bool first = true;           // the content compare runs on the first armed mixed call only
+        std::vector<int32_t> ids;    // this call's routing, read straight from the card
+        std::vector<float> wts;      // and its weights
+    };
+    static ProbeState* probe = nullptr;   // null-initialized: the off arm allocates and constructs nothing
+    const bool probe_on = qwen4::capture_probe::armed();
+    if (probe_on) {
+        if (probe == nullptr) probe = new ProbeState();
+        if (probe->ev == nullptr) ck(cudaEventCreateWithFlags(&probe->ev, cudaEventDisableTiming), "capture probe");
+        ck(cudaEventRecord(probe->ev, cs(st_)), "capture probe");
+    }
+    // The only wait the mixed lane takes: the small copy's event, polled rather than handed to the driver's
+    // blocking wait (a satisfied event answers at once and the busy one costs less than a scheduler quantum on
+    // Windows).  The card's expert launches are queued behind the copy on st_ and are not waited for here, so
+    // the host's CPU work runs beside them.  This is not the router's fence: no score is copied and no
+    // whole-layer result is waited on.
+    for (unsigned long spins = 0; cudaEventQuery(g_mixed.landed) == cudaErrorNotReady; ++spins) {
+        if (spins < 20000ul) {
+            _mm_pause();
+        } else {
+            SwitchToThread();
+        }
+    }
+    (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+    if (probe_on) {
+        // The poll above left only on a set `landed`; the probe, recorded after the whole pre launch, says whether
+        // the graph that recorded it has finished.  This is the invariant read, not a second wait.
+        const bool landed_set = true;
+        const bool probe_set = cudaEventQuery(probe->ev) != cudaErrorNotReady;
+        (void) cudaGetLastError();   // a probe miss is reported below, not through the driver's last error
+        if (!qwen4::capture_probe::fresh(landed_set, probe_set)) {
+            static bool said_stale = false;
+            if (!said_stale) {
+                said_stale = true;
+                std::fprintf(stderr,
+                             "hyper: qwen4 capture probe: stale pick at layer %d (landed set, probe not) - "
+                             "refusing the graph split\n",
+                             il);
+            }
+            card_split_poisoned_ = true;
+            moe_card_eager(L, il, n);
+            return 0;   // the eager rerun carried the layer; no post launch on state the graph did not write
+        }
+        if (probe->first && rr > 0 && rr <= kMaxUsed) {
+            // The graph's D2H must equal a direct D2H of the same device buffers, bit for bit: any difference is an
+            // illegal capture, not a rounding difference.  First armed mixed call only, so the copy and its sync
+            // cost one call a process.
+            probe->first = false;
+            probe->ids.resize((size_t) rr);
+            probe->wts.resize((size_t) rr);
+            ck(cudaMemcpyAsync(probe->ids.data(), d_ids_, (size_t) rr * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "capture probe ids");
+            ck(cudaMemcpyAsync(probe->wts.data(), d_wts_, (size_t) rr * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "capture probe weights");
+            ck(cudaStreamSynchronize(cs(st_)), "capture probe");
+            int bad = 0, first_bad = -1;
+            for (int i = 0; i < rr; ++i) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &g_mixed.h_w[i], sizeof a);
+                std::memcpy(&b, &probe->wts[(size_t) i], sizeof b);
+                if (probe->ids[(size_t) i] != g_mixed.h_ids[i] || a != b) {
+                    if (bad == 0) first_bad = i;
+                    ++bad;
+                }
+            }
+            if (bad != 0) {
+                static bool said_content = false;
+                if (!said_content) {
+                    said_content = true;
+                    std::fprintf(stderr,
+                                 "hyper: qwen4 capture probe: content mismatch at layer %d (%d word(s)); "
+                                 "pre ids word %d = %d, fresh = %d - refusing the graph split\n",
+                                 il, bad, first_bad, g_mixed.h_ids[first_bad], probe->ids[(size_t) first_bad]);
+                }
+                card_split_poisoned_ = true;
+                moe_card_eager(L, il, n);
+                return 0;   // the eager rerun carried the layer; no post launch on state the graph did not write
+            }
+        }
+    }
+    // The next MoE layer's reads are issued here, under this layer's card work and CPU work, exactly where
+    // moe() issues them: the event above orders them after moe_router()'s lookahead copy, so h_ahead_ is
+    // landed.  Without this the lane would lose the overlap that hides an expert's bytes.
+    if (prefetch_k_ > 0 && n <= 16 && expert_overlap_on()) {
+        size_t part = 0;
+        for (size_t q = 0; q < 8; ++q)
+            if (ev_ == ev_row_[q]) part = q;
+        if (brain_on_) {
+            brain_prefetch(il, n, part);
+        } else {
+            int j = il + 1;
+            while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+            if (j < n_layer_) {
+                if (pool_) pool_ahead(j, n, part, prefetch_k_);
+                else prefetch_ahead(j, n, part, prefetch_k_);
+            }
+        }
+    }
+    qwen4::MixedMiss miss[kMaxUsed];
+    int n_miss = qwen4::mixed_pick_misses(g_mixed.h_ids, g_mixed.h_w, L.slot.data(), rr, n_used_, miss, rr);
+    // The host path's tail rule, on the host's side of this lane: moe() skips only an expert it has no slot
+    // for, and this lane keeps that line - a resident pick is the card's whatever its place.  A dropped pick is
+    // not a miss (it is already an exact zero in the card's sum), so it leaves the list the CPU computes and
+    // nothing is zeroed on the card for it.  --tail-skip 0 arms nothing: every flag stays zero and the list is
+    // the unskipped one, byte for byte.
+    qwen4::MixedTailRule tail;
+    tail.tail_skip = opt_.tail_skip;
+    tail.tail_skip_auto = opt_.tail_skip_auto;
+    tail.skip_weight = opt_.skip_weight;
+    tail.rows = n;
+    uint8_t drop[kMaxUsed] = {};
+    const int n_drop = rr <= kMaxUsed
+                           ? qwen4::mixed_tail_plan(g_mixed.h_ids, g_mixed.h_w, L.slot.data(), rr, n_used_, tail,
+                                                    drop)
+                           : 0;
+    if (n_drop > 0) {
+        int kept = 0;
+        for (int i = 0; i < n_miss; ++i)
+            if (!drop[(size_t) miss[i].row * n_used_ + (size_t) miss[i].place]) miss[kept++] = miss[i];
+        n_miss = kept;
+        stats_.tail_experts += n_drop;
+    }
+    if (n_miss > 0) {
+        // The list as the host reads it: the count in the first word, then a miss's id, weight and token.
+        qwen4::mixed_write_list(g_mixed.h_list, miss, n_miss);
+        CpuExpert host[kMaxUsed];
+        int n_host = 0;
+        for (int i = 0; i < n_miss; ++i) {
+            const int32_t e = g_mixed.h_list[1 + qwen4::kMixedListPerMiss * i];
+            int32_t bits = g_mixed.h_list[2 + qwen4::kMixedListPerMiss * i];
+            float w = 0.f;
+            std::memcpy(&w, &bits, sizeof w);
+            const int row = g_mixed.h_list[3 + qwen4::kMixedListPerMiss * i];
+            // NVFP4's down scale goes on the weight, exactly as it does in moe()
+            const float we = L.h_s_down.empty() ? w : w * L.h_s_down[(size_t) e];
+            // The pool's copy of the expert when its slot is ready, the mapping otherwise: a slot still being
+            // read is not waited for here, it just falls back, the rule the prompt path's row loop uses.
+            if (const uint8_t* p = pool_has(il, (int) e))
+                host[n_host++] = {p, p + L.gu_bytes, p + L.gu2(), we, row,
+                                  L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
+                                  L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
+            else
+                host[n_host++] = {L.exp_gate + (size_t) e * L.gu_stride, L.exp_up + (size_t) e * L.u_stride,
+                                  L.exp_down + (size_t) e * L.d_bytes, we, row,
+                                  L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
+                                  L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
+        }
+        // A token with no miss contributes nothing: its row of the host sum is cleared, as moe() clears it
+        // when nothing of the layer is on the CPU.
+        std::fill(h_cpu_, h_cpu_ + (size_t) n * n_embd_, 0.f);
+        const Clock::time_point c0 = Clock::now();
+        cpu_experts(*workers_, host, n_host, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
+                    n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr,
+                    expert_situ_b_, expert_situ_lb_);
+        stats_.cpu_ms += ms_since(c0);
+        stats_.cpu_experts += n_host;
+    }
+    return n_miss;
+}
+
+// The captured post half: the CPU sum's H2D and its add, nothing else.  Launched only when the seam found a miss,
+// so a call with no miss adds no stale h_cpu_ row.
+void Engine::moe_card_post(int n) { moe_add(n); }
+
+// The cut's entry point.  The arm off, a poisoned lane, and every refusal (the layer keeps moe(), the lane's
+// options refuse, the card lane cannot take it) return moe_card_eager() - today's body, statement for statement.
+// Every other call runs plan's host work, the pre launch, the host seam and, only for a miss, the post launch.
+bool Engine::moe_card(Layer& L, int il, int n) {
+    if (!qwen4::graph_split::armed() || card_split_poisoned_) return moe_card_eager(L, il, n);
+    const CardCut cut = moe_card_plan(L, il, n);
+    if (cut == CardCut::kNone) return moe_card_eager(L, il, n);
+    moe_card_pre(L, il, n, cut);
+    if (L.card == 0) return moe_card_eager(L, il, n);
+    // The routing back for the policy: never while a graph is being recorded, or the copy would be replayed.
+    if (card_learn_now_ && h_card_ids_ && !recording_) {
+        const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+        ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_, (size_t) (n * n_used_) * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "card routing");
+        card_pending_ = n;
+    }
+    if (cut == CardCut::kMixed) {
+        const int n_miss = moe_card_seam(L, il, n);
+        if (n_miss > 0) moe_card_post(n);
+    }
+    return true;
+}
+
+// moe()'s launches for a few tokens whose experts are on the card, routed there: the picks and the weights are the
+// card's, an expert's slot is read from d_slots_ by its pick, and the sum is moe_sum()'s.  False, with nothing
+// launched: this layer is routed on the host, or its formats have no kernel for picks on the card.
+//
+// HYPER_QWEN4_MIXED_ROUTE: a layer whose experts are only partly in VRAM used to be demoted here, and the whole
+// layer went back to moe() and its fence.  Now the card takes it: the resident picks are dispatched from the slot
+// table and summed as they always are, and each pick with no slot has its weight zeroed on the card by
+// expert_weights() against a device row of residency scales (1 resident, 0 a miss), so it lands in moe_sum() as an
+// exact zero at its own place and the accumulation order is the resident layer's, unchanged.  The host receives
+// only the misses: the ids and weights of one layer's picks are copied asynchronously into pinned memory on the
+// same stream, and card_route.hpp's mixed_pick_misses() compacts them into the list moe() would have built, in the
+// order it would have built it (token, then place).  The host waits on that copy's event alone, not on the card's
+// expert work, then runs the CPU experts and adds their sum with moe_add() - the same point and the same order as
+// moe()'s: after the card's sum.  A tail rule set (--tail-skip, --skip-weight) is applied here by
+// mixed_tail_plan(), the host path's own rule over the misses, so a dropped pick is not in the CPU's list either.
+// =0 keeps today's path.
+bool Engine::moe_card_eager(Layer& L, int il, int n) {
+    if (L.card == 0) return false;
+    const int rr = n * n_used_;
+    const bool whole = all_cached();
+    bool mixed = false;
+    if (!whole) {
+        // a layer whose every slot is filled is the old, whole-layer lane.  Otherwise the mixed lane, when its arm
+        // is on and the options it cannot reproduce are off; a layer it cannot take keeps moe() and its fence,
+        // byte for byte.
+        if (!qwen4::card_route_layer(card_route_arm(), n_expert_, L.slot.data(), n, n_used_, card_rows(),
+                                     d_slots_ != nullptr)) {
+            int have = 0;
+            for (int e = 0; e < n_expert_; ++e)
+                if (L.slot[(size_t) e] != nullptr) ++have;
+            if (!mixed_route_arm() ||
+                !qwen4::mixed_route_layer(true, d_slots_ != nullptr, n_expert_, n, n_used_,
+                                          std::min(card_rows(), kMaxUsed), have) ||
+                !mixed_options_ok(opt_, block_pass_, recording_, split_moe_, split_stage_ != nullptr))
+                return false;
+            mixed = true;
+        }
+        if (mixed) {
+            // The card's row of the slot table: a resident expert's own slot, and for a miss the slot of the
+            // layer's first resident expert.  A miss's weight is zero, so its product is an exact zero whatever it
+            // read; one spare slot for every miss keeps that read inside a range the layer already touches.
+            if (h_slots_.empty()) h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+            void** row = h_slots_.data() + (size_t) il * n_expert_;
+            void* spare = nullptr;
+            for (int e = 0; e < n_expert_ && spare == nullptr; ++e) spare = L.slot[(size_t) e];
+            if (spare == nullptr) return false;   // mixed_route_layer() asked for one; a cache that emptied keeps moe()
+            bool same = true;
+            for (int e = 0; e < n_expert_ && same; ++e)
+                same = row[e] == (L.slot[(size_t) e] != nullptr ? (void*) L.slot[(size_t) e] : spare);
+            if (!same) {
+                for (int e = 0; e < n_expert_; ++e)
+                    row[e] = L.slot[(size_t) e] != nullptr ? (void*) L.slot[(size_t) e] : spare;
+                ck(cudaMemcpy(d_slots_ + (size_t) il * n_expert_, row, (size_t) n_expert_ * sizeof(void*),
+                              cudaMemcpyHostToDevice),
+                   "expert slots");
+            }
+            // The lane's buffers, grown once and kept for the thread.
+            if (g_mixed.cap < rr) {
+                if (g_mixed.h_ids) cudaFreeHost(g_mixed.h_ids);
+                if (g_mixed.h_w) cudaFreeHost(g_mixed.h_w);
+                if (g_mixed.h_list) cudaFreeHost(g_mixed.h_list);
+                ck(cudaHostAlloc((void**) &g_mixed.h_ids, (size_t) rr * sizeof(int32_t), cudaHostAllocDefault),
+                   "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_w, (size_t) rr * sizeof(float), cudaHostAllocDefault),
+                   "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_list, (size_t) qwen4::mixed_list_words(rr) * sizeof(int32_t),
+                                 cudaHostAllocDefault),
+                   "mixed route");
+                g_mixed.cap = rr;
+            }
+            if (g_mixed.n_scale < n_expert_) {
+                if (g_mixed.d_scale) cudaFree(g_mixed.d_scale);
+                if (g_mixed.h_scale) cudaFreeHost(g_mixed.h_scale);
+                ck(cudaMalloc((void**) &g_mixed.d_scale, (size_t) n_expert_ * sizeof(float)), "mixed route");
+                ck(cudaHostAlloc((void**) &g_mixed.h_scale, (size_t) n_expert_ * sizeof(float),
+                                 cudaHostAllocDefault),
+                   "mixed route");
+                g_mixed.n_scale = n_expert_;
+            }
+            if (g_mixed.landed == nullptr)
+                ck(cudaEventCreateWithFlags(&g_mixed.landed, cudaEventDisableTiming), "mixed route");
+            for (int e = 0; e < n_expert_; ++e) g_mixed.h_scale[e] = L.slot[(size_t) e] != nullptr ? 1.f : 0.f;
+            ck(cudaMemcpyAsync(g_mixed.d_scale, g_mixed.h_scale, (size_t) n_expert_ * sizeof(float),
+                               cudaMemcpyHostToDevice, cs(st_)),
+               "mixed route");
+        }
+    }
+    if (!card_types_ok(L) || !route_card(il, n, d_ids_, d_wts_)) {
+        L.card = 0;
+        return false;
+    }
+    L.card = mixed ? 2 : 1;
+    const uint32_t dh_ring_before = plan_ring_ring_;
+    device_hits_produce(L, il, n);   // C-2a: right after the route kernel, before the first expert launch
+    // C-2 consumer switch (RAW/ref/qwen4-upstream-2026-12-10/device-hits-c2-design.md section 2,
+    // consumer): wait the group's skip word (wait_flag_ge_or(d_skip_ + grp, ring)), then launch the
+    // plan-driven consumer.  wait_flag_ge_or is the device wait that text names
+    // (kernels/verify/verify_kernels.cu:1485): d_skip_ is device memory (load/alloc.cpp dmalloc), so
+    // there is no mapped host skip word to spin on -- the mapped words are the plan ring and plan_err.
+    // Enqueued on st_ here, it is stream-ordered before the first expert launch below.
+    // ONLY the gate/up routed GEMV is replaced: the planned launch reads dst/tok/ptr from this group's
+    // plan word (device ring pointer; counts from the mapped host view) with the same x/y strides the
+    // native_mmvq_ids gate_up below uses, so its answer is that launch's answer.  The up (mixed) ids
+    // launch stays; down's planned twin is below, after act+quantize, sourcing ent[e] not tok[e].
+    // Any refusal (false) keeps the ids gate_up launch below byte for byte.  Host plan construction
+    // in moe() stays (C-2c deletes it later).  Eager only (design B3): the ring counter is a kernel
+    // argument by value, and the producer's capture guards still gate production itself.
+    // C-2c: this enqueue also waits on the producer's completion marker, through the gates below and
+    // at no extra cost - a plan the marker did not confirm is a plan the producer refused, and a
+    // refusal raises *h_plan_err_, which the gate reads.  Gate order is unchanged.
+    bool dh_gu_done = false;
+    if (qwen4::device_hits::armed() && d_plan_ring_ != nullptr && h_plan_ring_ != nullptr &&
+        d_skip_ != nullptr && h_plan_err_ != nullptr && plan_ring_ring_ != dh_ring_before &&
+        *h_plan_err_ == 0 && stats_.device_plan_parity_bad == 0) {
+        const uint32_t dh_ring = plan_ring_ring_;
+        const int dh_grp = (int) (dh_ring % (uint32_t) qwen4::device_hits::kPlanGroups);
+        kernels::wait_flag_ge_or(d_skip_ + dh_grp, dh_ring, d_skip_ + dh_grp, st_);
+        const int32_t* dh_plan = h_plan_ring_ + (long long) dh_grp * qwen4::device_hits::kPlanWordsPerGroup;
+        const int32_t dh_groups = dh_plan[0];    // counts[0]: the groups in the plan this call waited for
+        const int32_t dh_entries = dh_plan[1];   // counts[1]: its entries
+        const kernels::MmvqPlanned dh_gu{d_plan_ring_ + (long long) dh_grp * qwen4::device_hits::kPlanWordsPerGroup,
+                                         (int) qwen4::device_hits::kPlanCap, (int) dh_groups, (int) dh_entries,
+                                         0, xq_, kernels::native_q8_1_bytes(n_embd_), g_,
+                                         2 * (size_t) n_ff_exp_};
+        dh_gu_done = kernels::native_mmvq_slots_planned((int) L.gu_type, dh_gu, n_embd_,
+                                                        L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+    }
+    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
+    if (mixed) {
+        // The host's copy first, so it reads the weights the router gave and not the zeros below; then the input
+        // rows the CPU experts need; then the misses' weights are zeroed on the card; then one event marks the
+        // copy's landing.  All of it is enqueued before the launches, so the host's wait is for the copy and the
+        // card is already computing while it lands.
+        copy2(d_ids_, g_mixed.h_ids, rr, d_wts_, g_mixed.h_w, rr, st_);
+        copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
+        expert_weights(d_wts_, g_mixed.d_scale, d_ids_, rr, st_);
+        ck(cudaEventRecord(g_mixed.landed, cs(st_)), "mixed route");
+    }
+    // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
+    const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff};
+    if (!dh_gu_done)
+        kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+    if (L.mixed()) {
+        const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff};
+        kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
+    }
+    const ExpertScales es = expert_scales(L, d_ids_);
+    // S10 (q81-epilogue-s10-design.md section 3): with the arm set and a multiple of 32 a row, the fused kernel writes
+    // the same Q8_1 image the act + quantize pair writes, one launch instead of two, and h_ is not written.  A GELU
+    // layer and a width that is not whole blocks keep today's pair byte for byte.
+    const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
+    if (q81_epi)
+        kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);
+    else
+        experts_act(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], &es);
+    if (!L.h_s_down.empty()) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
+    if (!q81_epi)
+        kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+    const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
+                                (size_t) n_embd_};
+    // T2-3 slice 3 (entry-major-down-design.md section 4.3): planned down over the q8_ rows just written,
+    // ent[e] sourcing.  Same C-2 gates as gate/up plus the planned gate/up done this call and !L.mixed()
+    // (a mixed layer's plan ptr is a gate-only base); the largest group is host-read from start[].
+    // Any refusal keeps the ids down launch below byte for byte.
+    bool dh_down_done = false;
+    if (qwen4::device_hits::armed() && d_plan_ring_ != nullptr && h_plan_ring_ != nullptr &&
+        d_skip_ != nullptr && h_plan_err_ != nullptr && plan_ring_ring_ != dh_ring_before &&
+        *h_plan_err_ == 0 && stats_.device_plan_parity_bad == 0 && dh_gu_done && !L.mixed()) {
+        const uint32_t dh_ring = plan_ring_ring_;
+        const int dh_grp = (int) (dh_ring % (uint32_t) qwen4::device_hits::kPlanGroups);
+        const int32_t* dh_plan = h_plan_ring_ + (long long) dh_grp * qwen4::device_hits::kPlanWordsPerGroup;
+        const int32_t dh_groups = dh_plan[0];
+        const int32_t dh_entries = dh_plan[1];
+        if (dh_groups >= 1 && dh_groups <= kernels::kMmvqPlannedGroupsMax) {
+            const int32_t* dh_start = dh_plan + 4;
+            int dh_max_group = 0;
+            for (int32_t g = 0; g < dh_groups; ++g) {
+                const int sz = dh_start[g + 1] - dh_start[g];
+                if (sz > dh_max_group) dh_max_group = sz;
+            }
+            if (dh_max_group >= 1 && dh_max_group <= kernels::kMmvqPlannedDownGroupMax) {
+                const kernels::MmvqPlanned dh_down{
+                    d_plan_ring_ + (long long) dh_grp * qwen4::device_hits::kPlanWordsPerGroup,
+                    (int) qwen4::device_hits::kPlanCap, (int) dh_groups, (int) dh_entries, L.gu2(), q8_,
+                    kernels::native_q8_1_bytes(n_ff_exp_), d_, (size_t) n_embd_, dh_max_group};
+                dh_down_done = kernels::native_mmvq_down_planned((int) L.d_type, dh_down, n_ff_exp_, n_embd_, st_);
+            }
+        }
+    }
+    if (!dh_down_done)
+        kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
     moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     // The routing back for the policy: never while a graph is being recorded, or the copy would be replayed.
     if (card_learn_now_ && h_card_ids_ && !recording_) {
@@ -1008,6 +2385,104 @@ bool Engine::moe_card(Layer& L, int il, int n) {
                            cudaMemcpyDeviceToHost, cs(st_)),
            "card routing");
         card_pending_ = n;
+    }
+    if (mixed) {
+        // The only wait the mixed lane takes: the small copy's event, polled rather than handed to the driver's
+        // blocking wait (a satisfied event answers at once and the busy one costs less than a scheduler quantum on
+        // Windows).  The card's expert launches are queued behind the copy on st_ and are not waited for here, so
+        // the host's CPU work runs beside them.  This is not the router's fence: no score is copied and no
+        // whole-layer result is waited on.
+        for (unsigned long spins = 0; cudaEventQuery(g_mixed.landed) == cudaErrorNotReady; ++spins) {
+            if (spins < 20000ul) {
+                _mm_pause();
+            } else {
+                SwitchToThread();
+            }
+        }
+        (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+        // The next MoE layer's reads are issued here, under this layer's card work and CPU work, exactly where
+        // moe() issues them: the event above orders them after moe_router()'s lookahead copy, so h_ahead_ is
+        // landed.  Without this the lane would lose the overlap that hides an expert's bytes.
+        if (prefetch_k_ > 0 && n <= 16 && expert_overlap_on()) {
+            size_t part = 0;
+            for (size_t q = 0; q < 8; ++q)
+                if (ev_ == ev_row_[q]) part = q;
+            if (brain_on_) {
+                brain_prefetch(il, n, part);
+            } else {
+                int j = il + 1;
+                while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+                if (j < n_layer_) {
+                    if (pool_) pool_ahead(j, n, part, prefetch_k_);
+                    else prefetch_ahead(j, n, part, prefetch_k_);
+                }
+            }
+        }
+        qwen4::MixedMiss miss[kMaxUsed];
+        int n_miss = qwen4::mixed_pick_misses(g_mixed.h_ids, g_mixed.h_w, L.slot.data(), rr, n_used_, miss, rr);
+        // The host path's tail rule, on the host's side of this lane: moe() skips only an expert it has no slot
+        // for, and this lane keeps that line - a resident pick is the card's whatever its place.  A dropped pick is
+        // not a miss (it is already an exact zero in the card's sum), so it leaves the list the CPU computes and
+        // nothing is zeroed on the card for it.  --tail-skip 0 arms nothing: every flag stays zero and the list is
+        // the unskipped one, byte for byte.
+        qwen4::MixedTailRule tail;
+        tail.tail_skip = opt_.tail_skip;
+        tail.tail_skip_auto = opt_.tail_skip_auto;
+        tail.skip_weight = opt_.skip_weight;
+        tail.rows = n;
+        uint8_t drop[kMaxUsed] = {};
+        const int n_drop = rr <= kMaxUsed
+                               ? qwen4::mixed_tail_plan(g_mixed.h_ids, g_mixed.h_w, L.slot.data(), rr, n_used_, tail,
+                                                        drop)
+                               : 0;
+        if (n_drop > 0) {
+            int kept = 0;
+            for (int i = 0; i < n_miss; ++i)
+                if (!drop[(size_t) miss[i].row * n_used_ + (size_t) miss[i].place]) miss[kept++] = miss[i];
+            n_miss = kept;
+            stats_.tail_experts += n_drop;
+        }
+        if (n_miss > 0) {
+            // The list as the host reads it: the count in the first word, then a miss's id, weight and token.
+            qwen4::mixed_write_list(g_mixed.h_list, miss, n_miss);
+            CpuExpert host[kMaxUsed];
+            int n_host = 0;
+            for (int i = 0; i < n_miss; ++i) {
+                const int32_t e = g_mixed.h_list[1 + qwen4::kMixedListPerMiss * i];
+                int32_t bits = g_mixed.h_list[2 + qwen4::kMixedListPerMiss * i];
+                float w = 0.f;
+                std::memcpy(&w, &bits, sizeof w);
+                const int row = g_mixed.h_list[3 + qwen4::kMixedListPerMiss * i];
+                // NVFP4's down scale goes on the weight, exactly as it does in moe()
+                const float we = L.h_s_down.empty() ? w : w * L.h_s_down[(size_t) e];
+                // The pool's copy of the expert when its slot is ready, the mapping otherwise: a slot still being
+                // read is not waited for here, it just falls back, the rule the prompt path's row loop uses.
+                if (const uint8_t* p = pool_has(il, (int) e))
+                    host[n_host++] = {p, p + L.gu_bytes, p + L.gu2(), we, row,
+                                      L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
+                                      L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
+                else
+                    host[n_host++] = {L.exp_gate + (size_t) e * L.gu_stride, L.exp_up + (size_t) e * L.u_stride,
+                                      L.exp_down + (size_t) e * L.d_bytes, we, row,
+                                      L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
+                                      L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
+            }
+            // A token with no miss contributes nothing: its row of the host sum is cleared, as moe() clears it
+            // when nothing of the layer is on the CPU.
+            std::fill(h_cpu_, h_cpu_ + (size_t) n * n_embd_, 0.f);
+            const Clock::time_point c0 = Clock::now();
+            cpu_experts(*workers_, host, n_host, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
+                        n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr,
+                        expert_situ_b_, expert_situ_lb_);
+            stats_.cpu_ms += ms_since(c0);
+            stats_.cpu_experts += n_host;
+            // The same point and the same order as moe()'s: the card's sum is queued, the CPU's joins it here.
+            moe_add(n);
+        }
+        // The routing's bookkeeping is the whole-layer card lane's, not moe()'s: the per-expert counters the cache
+        // policy learns from are fed by the existing learn window (card_learn_now_, fold_card_ids()), one call in
+        // 128, exactly as a resident layer's are.  A per-token host loop here would put the ids back on the host
+        // every step, which is the cost this lane exists to remove.
     }
     return true;
 }

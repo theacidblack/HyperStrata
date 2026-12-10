@@ -8,10 +8,11 @@
 //
 //   * a prompt read is exact.  A dropped expert there is a whole long context built on a sum that is short, and the
 //     read is fast enough (thousands of tokens a second) that the fetch hides.
-//   * a decode call may drop, but only an expert the router ranks at place 2 or later AND weighs under the share
-//     below.  The first two choices always run: they carry most of the token.
+//   * a decode call may drop a light expert.  The router's first choice always runs.  Place 1 drops only under the
+//     small share below, because the second choice still carries a real part of the token; place 2 and later drop
+//     under the larger one.
 //
-// Nothing here is timed and nothing here is learned.  The two thresholds are constants, so the same call makes the
+// Nothing here is timed and nothing here is learned.  The thresholds are constants, so the same call makes the
 // same decision on every run, and a decode that drops nothing behaves exactly like `--tail-skip 0`.
 #pragma once
 
@@ -20,10 +21,13 @@ namespace hyper::core {
 /// A call of more tokens than this is a prompt read, not a decode step.
 inline constexpr int kTailAutoDecodeRows = 8;
 
-/// The router's places below this always run.
-inline constexpr int kTailAutoMinPlace = 2;
+/// The router's first choice always runs.
+inline constexpr int kTailAutoMinPlace = 1;
 
-/// An expert whose weight share is at or above this is fetched, never dropped.
+/// The router's second choice drops only under this share: it still carries a real part of the token.
+inline constexpr float kTailAutoPlace1Share = 0.03f;
+
+/// An expert at place 2 or later whose weight share is at or above this is fetched, never dropped.
 inline constexpr float kTailAutoShare = 0.06f;
 
 /// One expert of one call, as the router left it.
@@ -39,8 +43,9 @@ struct TailDrop {
 inline bool tail_drops(const TailDrop& d) {
     if (!d.auto_mode) return d.requested > 0 && d.place >= d.requested;
     if (d.rows > kTailAutoDecodeRows) return false;   // a prompt read is exact
-    if (d.place < kTailAutoMinPlace) return false;
-    if (d.share >= kTailAutoShare) return false;
+    if (d.place < kTailAutoMinPlace) return false;    // the top choice always runs
+    const float bar = d.place == 1 ? kTailAutoPlace1Share : kTailAutoShare;
+    if (d.share >= bar) return false;
     if (d.requested > 0 && d.place < d.requested) return false;  // an explicit cap still holds
     return true;
 }

@@ -32,10 +32,12 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 // graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
-// B6 (lab, opt-in HYPER_B6_MMVQ_ROWS=1): the exact multi-column layout with the activation blocks of every column
-// loaded once per weight block and reused across the block's rows (bitwise the same sums as the default exact
-// layout). 0 = off (default), 1 = 2 rows per block, 2 / 4 / 8 = that many rows. Q4_K, Q5_K, Q6_K and IQ4_XS only.
-// Set before graph capture.
+// B6 HYPER_B6_MMVQ_ROWS (lab, code default 1 = 2 rows per block): the exact multi-column layout with the activation
+// blocks of every column loaded once per weight block and reused across the block's rows (bitwise the same sums as
+// the exact layout). 0 = off, 1 = 2 rows, 2 / 4 / 8 = that many rows. Q4_K, Q5_K, Q6_K and IQ4_XS only.
+// Armed by default (2026-12-10) to match Strata's STRATA_B6_MMVQ_ROWS=1, kept by drop-one (A4000 0, 3060 -1.7).
+// Gate: b6_launch at native_mmvq.cu:1640 (falls through at <= 0, upstream layout, or TSUM on).
+// Set before graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_b6_rows(int mode);
 int native_mmvq_b6_rows();
 
@@ -169,6 +171,82 @@ struct MmvqIds {
 };
 bool native_mmvq_ids_supported(int ggml_type);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
+
+// native_mmvq_slots with the matrices a device plan picked (C-2b, device-hits-c2-design.md section 2):
+// resident_plan wrote one group's plan word (device_hits.hpp plan_words(): counts(4) | start(cap+1) |
+// dst(cap) | tok(cap) | ptr(cap u64) | ptr2(cap u64) | start2(cap+1) | ent(cap)) and entry e takes its matrix from
+// ptr[group(e)] + w_offset bytes, its column from x + tok[e] * x_stride bytes and its output row from
+// y + dst[e] * y_stride floats, all loaded from the plan word on the card. groups/entries are counts[0]/
+// counts[1] as the host read them from the mapped ring (the refusal gate below); cap sizes the word.
+// False, with nothing launched: there is no planned kernel for the format in this file, groups is outside
+// 1..kMmvqPlannedGroupsMax, or entries exceeds cap. Wired in moe_card_eager (moe.cpp) for both
+// planned launches (gate/up and down), after wait_flag_ge_or on the skip word; native_mmvq_ids is
+// the fallback, and the host plan in moe() stays until C-2c.
+constexpr int kMmvqPlannedGroupsMax = 16;   // device_hits::kPlanGroups (kSkipWords)
+constexpr int kMmvqPlannedCapMax = 128;     // device_hits::kPlanCap
+struct MmvqPlanned {
+    const int32_t* plan;
+    int cap;
+    int groups;
+    int entries;
+    std::size_t w_offset;
+    const void* x;
+    std::size_t x_stride;
+    float* y;
+    std::size_t y_stride;
+    int max_group = 0;   // T2-2 (down only): largest start[g+1]-start[g], host-known from the mapped plan; 0 = unknown, down refuses
+};
+bool native_mmvq_slots_planned(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream);
+// T2-2 planned down (entry-major-down-design.md section 4.2): group-major over the same plan word, but the
+// Q8_1 column is x + ent[e] * x_stride (entry ordinal), never tok[e]; the matrix is ptr[group] + w_offset
+// (the down offset, L.gu2() in moe_card_eager) and the row is y + dst[e] * y_stride. Wired in moe_card_eager
+// (moe.cpp, T2-3 slice 3) after act+quantize, behind the C-2 gates (armed, ring present, produced this call,
+// plan_err==0, parity_bad==0) plus planned gate/up done this call and !L.mixed(); groups and the largest
+// group are host-checked (1..16, 1..kMmvqPlannedDownGroupMax) from the mapped start[] before the call, and
+// any refusal keeps the ids down launch. Group size is capped at kMmvqPlannedDownGroupMax; larger (or
+// unknown) groups refuse by name. False, with nothing launched, on every refusal the gate/up planned
+// wrapper names, mirrored here.
+constexpr int kMmvqPlannedDownGroupMax = 8;
+bool native_mmvq_down_planned(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream);
+bool native_mmvq_slots_planned_down(int ggml_type, const MmvqPlanned& planned, int n_in, int n_out, void* stream);
+
+// F2 rows-down (fused-down-f2-design.md section 3): the down GEMM over a prompt class's grouped rows, one expert a
+// grid.y slice, with each expert's EXACT row count instead of the class's padded tile width (r.most). Wired in
+// rows.cpp at both down sites on the F3-S4 taken leg: arm HYPER_QWEN4_ROWS_DOWN exact "1", off by default, and any
+// refusal or arm-off keeps today's two mmq_->mul statements byte for byte. The fallback is those statements, byte
+// for byte.
+//
+// The plan word is the planned-down twin's per-entry shape, not one word an expert: counts(4) | start(experts+1) |
+// src(cap) | dst(cap) | id(experts), cap = entries. Entry e sits in the expert g with start[g] <= e < start[g+1];
+// it reads the Q8_1 row src[e] and writes the destination row dst[e]. Because dst is one word an entry (the twin's
+// dst[], the same index rows.cpp's d_place holds), a gapped place table writes the right row and never a contiguous
+// column that misses it. The activation row is src[e], never a base plus an ordinal, and the expert's weight is
+// table[id[g]] + w_offset (the down offset, L.gu2() in rows.cpp). The GEMV fragment body is the planned-down twin's
+// (native_mmvq_slots_planned_down_kernel), sourced by entry, so one output column agrees bitwise with native_q5_k_mmvq.
+//
+// Refusals by name (false, nothing launched), mirroring the planned-down wrapper plus the design's list: a type other
+// than Q5_K (13) / IQ4_XS (23) - the design names only those two down instances; experts outside 1..kMmvqPlannedGroupsMax;
+// cap below 1, entries below experts or entries above cap; max_rows unknown (< 1) or a run wider than the baked cap
+// kMmvqRowsDownRowsMax (design section 3: "a run wider than the baked cap"). A mixed layer, an NVFP4 scale row and a
+// half-sum-guarded sum are the caller's refusals (rows.cpp), never this kernel's: they change which plan the caller
+// builds, not the launch.
+constexpr int kMmvqRowsDownRowsMax = 256;   // the baked cap: the widest ladder threshold a class run can name
+struct MmvqRowsDown {
+    const int32_t* plan;   // device: counts(4) | start(experts+1) | src(cap) | dst(cap) | id(experts)
+    const void* const* table;   // device: expert id -> the expert's slot base
+    int experts;           // grid.y, this class run's experts (= plan[0])
+    int cap;               // plan capacity in ENTRIES (>= entries), the stride of src[] and dst[]
+    int entries;           // plan entries, one a routed row (= plan[1]); >= experts
+    int max_rows;          // largest count, host-known from the plan; 0 = unknown, refuses
+    std::size_t w_offset;  // the down matrix offset in the slot
+    const void* x;         // the Q8_1 image (mq2_), rows addressed by src[e]
+    std::size_t x_stride;  // bytes a Q8_1 row
+    float* y;              // destination, rows addressed by dst[e]
+    std::size_t y_stride;  // floats a row
+};
+// HYPER_QWEN4_ROWS_DOWN exact "1": the arm reader, cached once (no launch path calls getenv).
+bool native_mmvq_rows_down_armed();
+bool native_mmvq_rows_down(int ggml_type, const MmvqRowsDown& rows, int n_in, int n_out, void* stream);
 
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13,

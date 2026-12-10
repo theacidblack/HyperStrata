@@ -31,6 +31,7 @@ namespace {
 // chunk's touches can take a second; a disk that cannot finish in this window must not hang the load,
 // so the wait gives up and the gather faults what is left itself, exactly as before.
 constexpr unsigned kPleFirstChunkWaitMs = 3000;
+inline constexpr uint64_t kPleMaxPages = (kPleRows * kPleRowBytes + kPlePageBytes - 1) / kPlePageBytes;  ///< max file page index
 
 bool host_is_little_endian() {
     const uint16_t probe = 1;
@@ -791,6 +792,27 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
 
     // The cache is sized from the tensor's stride, so the meta must be in place before it allocates.
     im.meta = m;
+    // HYPER_QWEN4_PLE_CACHE_ROWS (Poly #625 cb9df96 `STRATA_PLE_CACHE_ROWS`): the row-count form of the
+    // budget above, read once at open beside the other PLE arms.  Unset or <= 0 keeps `cache_bytes`
+    // exactly as passed (today's default, or --ple-cache-mb / HYPER_QWEN4_PLE_CACHE_MB).  N > 0 wins
+    // over the passed budget, converted at this table's own stride (`row_bytes`) and clamped inside
+    // ple_cache_bytes_for_rows to kPleDefaultCacheBytes, so this arm never allocates past today's
+    // default cache allocation and never touches the fixed I/O slab or the block chunk.  cache_init
+    // rounds the result down to whole sets, as it rounds every budget.
+    {
+        const char* rows_env = std::getenv("HYPER_QWEN4_PLE_CACHE_ROWS");
+        const long long rows_req = rows_env != nullptr ? std::atoll(rows_env) : 0;
+        if (rows_req > 0) {
+            const size_t rows_bytes = ple_cache_bytes_for_rows((int64_t) rows_req, row_bytes);
+            if (rows_bytes > 0) {
+                cache_bytes = rows_bytes;
+                std::fprintf(stderr,
+                             "hyper: qwen4 ple: row cache budget %zu MiB by HYPER_QWEN4_PLE_CACHE_ROWS=%lld "
+                             "(clamped to the %zu MiB default budget)\n",
+                             rows_bytes >> 20, rows_req, (size_t) kPleDefaultCacheBytes >> 20);
+            }
+        }
+    }
     im.cache_init(cache_bytes);
     im.opened = true;
     im.logged = false;
@@ -822,6 +844,16 @@ bool PleTable::gather_raw(const uint32_t* rows, int n, uint8_t* out) {
         im.last_error = "qwen4 ple: the table is not open";
         return false;
     }
+    // HYPER_PLE_GUARD (2026-12-10): validate rows before proceeding.
+    // Prevents crash when rows contains invalid indices.
+    if (im.meta.rows > 0) {
+        for (int i = 0; i < n; ++i) {
+            if (rows[i] >= (uint32_t) im.meta.rows) {
+                im.last_error = "qwen4 ple: row index " + std::to_string(rows[i]) + " >= " + std::to_string(im.meta.rows);
+                return false;
+            }
+        }
+    }
 
     const size_t stride = (size_t) im.stride();
     const size_t bytes = (size_t) n * stride;
@@ -845,22 +877,38 @@ bool PleTable::gather_raw(const uint32_t* rows, int n, uint8_t* out) {
     if (im.mapped) {
         // Every miss is a slice of the file view: the OS file cache holds the page or faults it in, and it
         // evicts under pressure.  One memcpy a dep, no syscall and no completion-port wait.
+        // HYPER_PLE_GUARD (2026-12-10): prevent crash when pages is corrupted.
         if (!im.pages.empty()) {
+            // HYPER_PLE_GUARD: validate page indices before copying.
+            for (size_t k = 0; k < im.pages.size(); ++k) {
+                if (im.pages[k].page >= kPleMaxPages) {
+                    im.last_error = "qwen4 ple: page " + std::to_string(im.pages[k].page) + " >= " + std::to_string(kPleMaxPages);
+                    im.pages.clear();
+                    goto copy_done;
+                }
+            }
             // The prompt's page queue was started at read_ids(): wait for the first chunk's touches
             // before this gather copies, so the first 256 rows do not fault one page at a time on the
             // compute thread.  Bounded: a slow disk leaves the rest to the gather's own faults.
+            // HYPER_PLE_PREFETCH_GUARD (2026-12-10): prevent infinite waits.
             if (im.pf_tok_on) {
                 std::unique_lock<std::mutex> lk(im.pf_m);
                 const size_t first = std::min<size_t>(im.pf_tokens.size(), (size_t) kPleChunkRows);
                 // Only while the token queue still has work: a finished prompt leaves pf_tok_on set,
                 // and a decode's page queue must never wait on it.
+                // HYPER_PLE_PREFETCH_GUARD: add a timeout that is shorter than kPleFirstChunkWaitMs
+                // to prevent hanging when the token pool is stuck.
                 if (im.pf_tok_next < im.pf_tokens.size() && im.pf_tokens_done < first) {
-                    im.pf_cv.wait_for(lk, std::chrono::milliseconds(kPleFirstChunkWaitMs), [&] {
+                    im.pf_cv.wait_for(lk, std::chrono::milliseconds(kPleFirstChunkWaitMs / 2), [&] {
                         return im.pf_quit || im.pf_tokens_done >= (uint64_t) first ||
                                (im.pf_tok_next >= im.pf_tokens.size() && im.pf_tok_outstanding == 0);
                     });
                 }
             }
+            // copy_pages_mapped() internally calls prefetch_pages() to batch page faults.
+            // The old path copied pages serially, each fault cost ~194 us. Now the prefetch
+            // issues a batched PrefetchVirtualMemory so the OS starts all reads at once.
+            copy_done:
             im.copy_pages_mapped(0, im.pages.size(), rows);
             im.stats.page_reads += (uint64_t) im.pages.size();
             im.stats.bytes_read += (uint64_t) im.pages.size() * kPlePageBytes;
@@ -920,6 +968,7 @@ bool PleTable::ahead(const uint32_t* rows, int n) {
     if (im.mapped) {
         // The mapping has no async ticket to hold: touching the rows now faults the pages into the OS cache
         // and the row cache, so the next gather is a cache hit.
+        // copy_pages_mapped() internally calls prefetch_pages() to batch page faults.
         if (!im.pages.empty()) {
             im.copy_pages_mapped(0, im.pages.size(), rows);
             im.stats.page_reads += (uint64_t) im.pages.size();

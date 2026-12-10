@@ -116,6 +116,45 @@ void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int 
 bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* gamma, float* xh, void* xh_q8,
                         int hc, int e, int rows, float eps, void* stream);
 
+/// S9: the fused write-back.  HYPER_QWEN4_HC_MERGE_INJECT=1 forms each stream's inject weight b from the raw gate
+/// value the read left in its down/inject product, and writes r with it in the same launch as the next grouped
+/// norm and its Q8_1 image.  Today the read's epilogue (hc_pre, hc_pre_q8, hc_read_down, hc_norm_down) forms that
+/// b and stores it in hc_b_*, and the write-back (hc_combine_norm_q8) reads it back: two steps over the same four
+/// floats a row, and a round trip the fused form does not need.  The arithmetic is today's, in its order:
+/// b = hc_inject_weight(raw, hc) on the same float the epilogue read (u[t*stride + lr + s]) and the element is
+/// hc_apply(r, y, b), so r, xh and xh's image are hc_combine_norm_q8's bit for bit.
+///
+/// This is the reference's one-launch merge plus inject (Strata q4lite/q4_glue.hpp:37-40,
+/// h[c][d] += y[d] * 2*sigmoid(raw[c]/hc)) carried on the write-back this engine actually runs.  Here the pair
+/// that form fuses with its MoE merge is already one launch (hc_combine_norm_q8 is the write-back and the next
+/// norm), so what the arm fuses is the inject weight and the write-back: the stored b and its read are gone, the
+/// launch count is the same, and whether that is faster on a card is a same-binary A/B that has not been run
+/// (PENDING).
+///
+/// The shape gate is this model's own: 4 streams, rank 256, branch width 2048 (state 8192), stride lr + hc.  Any
+/// other shape, the arm off, or a read that did not leave its raw rows (the two fused reads fold the down product
+/// into their own blocks and never write hc_u_) returns false before any launch, so the caller keeps
+/// hc_combine_norm_q8 and the stored b unchanged.
+constexpr int kHcMergeStreams = 4;
+constexpr int kHcMergeRank = 256;
+constexpr int kHcMergeWidth = 2048;
+
+/// The arm, read once: HYPER_QWEN4_HC_MERGE_INJECT, default ON (only the exact word "0" disarms it).
+bool hc_merge_inject_enabled();
+
+/// True when this write-back serves the shape: hc 4, e 2048, lr 256, stride lr + hc.
+bool hc_merge_inject_matches(int hc, int e, int lr, int stride);
+
+/// b of one stream: 2*sigmoid(raw/hc), hc_inject_weight's own expression (trap 5); host and device.
+QWEN4_HC_HD inline float hc_merge_inject_weight(float raw, int hc) { return hc_inject_weight(raw, hc); }
+
+/// The one launch: for each row t and stream s, r[t][s][d] = hc_apply(r[t][s][d], y[t][d], b) with
+/// b = hc_merge_inject_weight(raw[t*stride + lr + s], hc), then the grouped RMS of the written stream into xh and
+/// its Q8_1 image into xh_q8.  Both outputs are required (a null pointer refuses).  False, with nothing launched
+/// and every output untouched, on any refusal above, on rows <= 0, and on an e that is not a whole 32-blocks.
+bool hc_merge_inject_norm(float* r, const float* y, const float* raw, int stride, int lr, const float* gamma,
+                          float* xh, void* xh_q8, int hc, int e, int rows, float eps, void* stream);
+
 /// The Q8_1 block the engine's lin() quantizes an activation into: one fp16 scale, one fp16 sum, 32 int8 codes.
 constexpr int kHcQ8_1Bytes = 36;
 
@@ -148,7 +187,9 @@ constexpr bool hc_read_fused_q8(int rows) { return rows > 0 && rows <= kHcFastRo
 /// NOTE: the hc_read_fused arm (HYPER_QWEN4_HC_FUSED, see qwen4_hc.hpp) issues three launches a read
 /// (norm, down+epilogues, up+mean+h0 image), two fewer than this five-launch fast path.  This constant still
 /// names the fast path because that arm stays the default until the fused read wins its same-binary A/B; the
-/// host plan flips with the arm when it lands (qwen4_prefill_rules_test pins the values below).
+/// host plan flips with the arm when it lands (qwen4_prefill_rules_test pins the values below).  Inside the fused
+/// arm the two-launch arm (HYPER_QWEN4_HC_TWO_LAUNCH) is two and not three, but an environment arm never moves a
+/// compiled plan, so this stays the default arm's count.
 constexpr int hc_read_launches(int rows) { return rows <= 0 ? 0 : (hc_read_fused_q8(rows) ? 5 : 7); }
 
 /// The launches one block's hyper-connection path issues: the attention read, the MoE read, and the write-back
@@ -165,6 +206,33 @@ bool hc_fast_enabled();
 /// It is a separate flag from HYPER_HC_FUSED, which arms the older three-launch read without h0's image (and so
 /// cannot serve a call that hands its branch input to a product).
 bool hc_read_fused_enabled();
+
+/// S5, the two-launch read: HYPER_QWEN4_HC_TWO_LAUNCH=1 moves the grouped RMSNorm inside the down launch (the
+/// reduction and the normalized row live in the block's shared memory) and drops the separate norm launch, so
+/// hc_read_fused issues two launches where it issues three.  Bit-identical to the three-launch arm: the block is
+/// 256 threads, hc_norm_kernel's own reduction width, and xh, lo, b, h0 and h0's image keep that kernel's
+/// arithmetic and order.  OFF by default; the reference measured x1.145 on a 5090 and a 4.5 percent loss on a
+/// V100, so the arm is decided on the card that runs it, and a shape whose hc*e exceeds 48 KiB of shared memory
+/// keeps the three-launch path.
+bool hc_two_launch_enabled();
+
+/// S6, the RPW1 read: HYPER_QWEN4_HC_RPW1=1 makes a down block serve four rows instead of eight inside a decode
+/// window (more blocks at T=1, where 33 blocks do not fill 46 SMs; the rows-per-warp count is one either way) and
+/// issues the four up dots before folding them, so their latency overlaps.  Bit-identical: a row's dot is still
+/// one warp with the same walk, and h0's fold still walks the streams in order.  OFF by default.
+bool hc_rpw1_enabled();
+
+/// Rows a down block serves for a read of `rows`: eight, or four for the RPW1 arm inside its window.
+int hc_down_warps(int rows);
+
+/// The number of launches the last hc_read_fused call issued: 3 on the default path, 2 with the two-launch arm.
+/// An arm read-out for the parity test, not a clock: no timer, no event, one int store a launch.
+int hc_read_launch_count();
+
+/// For a test that must compare both arms in one process: -1 keeps the environment arm, 0 forces an arm off, 1
+/// forces it on.  The engine never calls this, and a hot path pays one int compare either way.
+void hc_arm_override(int two_launch, int rpw1);
+
 bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int hc, int e, int rows, float eps,
                 void* stream);
 bool hc_pre_q8(const float* u, float* lo, float* b, void* lo_q8, int hc, int lr, int stride, int rows,

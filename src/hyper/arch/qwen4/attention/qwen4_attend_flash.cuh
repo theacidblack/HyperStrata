@@ -237,7 +237,8 @@ __device__ __forceinline__ void flash_load_tile(int i, int n, int b, int64_t p, 
     }
 }
 
-// One query row and one KV head.  sel_row and the tail are the row's; `here` is pos + row, or the card's place
+// One query row and one KV head.  sel_row and the tail are the row's; `here` is the row's own place: word1 of the
+// S4a table (d_rows[row].pos, S4d slice D1) when the caller passed the table, else pos + row, or the card's place
 // (at_pos) in a recorded launch.
 template <int FMT>
 __global__ void __launch_bounds__(128, 2)
@@ -245,7 +246,8 @@ attend_flash_kernel(const float* __restrict__ q, const void* __restrict__ kq, co
                     const void* __restrict__ vq, const uint16_t* __restrict__ vs, int64_t pos, int rows,
                     int n_head, int n_kv, float scale, const int32_t* __restrict__ sel_block, int sel_stride,
                     const int32_t* __restrict__ sel_tail, float* __restrict__ out,
-                    const long long* __restrict__ at_pos, const int32_t* __restrict__ row_slot) {
+                    const long long* __restrict__ at_pos, const int32_t* __restrict__ row_slot,
+                    const RowTabWord* __restrict__ d_rows) {
     if (!flash_mma_available()) return;
     constexpr int kHeads = kFlashGroup;
     constexpr int kD = kFlashDim;
@@ -266,7 +268,11 @@ attend_flash_kernel(const float* __restrict__ q, const void* __restrict__ kq, co
     if (row >= rows) return;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;    // C row group, and the head pair / key pair column
-    const int64_t here = (at_pos ? (int64_t) at_pos[0] : pos) + row;
+    // S4d slice D1: the row table gives each row its own place, so two rows need not be consecutive; a null table
+    // is today's expression, word for word.
+    const int64_t here = d_rows != nullptr
+                             ? (int64_t) d_rows[row].pos
+                             : (at_pos != nullptr ? (int64_t) at_pos[0] : pos) + (int64_t) row;
     size_t krow, srow, kstride, sstride;
     if constexpr (FMT == kFmtQ4) {
         krow = (size_t) (n_kv * kD / 2);
@@ -445,7 +451,8 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
                           const void* __restrict__ vq, const uint16_t* __restrict__ vs, int64_t pos, int rows,
                           int n_head, int n_kv, float scale, const int32_t* __restrict__ sel_block, int sel_stride,
                           const int32_t* __restrict__ sel_tail, float* __restrict__ scratch, int chunks,
-                          const long long* __restrict__ at_pos, const int32_t* __restrict__ row_slot) {
+                          int slice_blocks, const long long* __restrict__ at_pos,
+                          const int32_t* __restrict__ row_slot, const RowTabWord* __restrict__ d_rows) {
     if (!flash_mma_available()) {
         // A neutral partial (-inf max, zero sum and value) so the merge stays defined even where the host gate let
         // this through; on a build with the MMA it never runs.
@@ -475,7 +482,11 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
     if (row >= rows || chunk >= chunks) return;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int64_t here = (at_pos ? (int64_t) at_pos[0] : pos) + row;
+    // S4d slice D1, same rule as the one-launch kernel: word1 of the row table when it is passed, else today's
+    // baked-consecutive expression byte for byte.
+    const int64_t here = d_rows != nullptr
+                             ? (int64_t) d_rows[row].pos
+                             : (at_pos != nullptr ? (int64_t) at_pos[0] : pos) + (int64_t) row;
     size_t krow, srow, kstride, sstride;
     if constexpr (FMT == kFmtQ4) {
         krow = (size_t) (n_kv * kD / 2);
@@ -521,7 +532,10 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
 
     // A slice in whole 8-block (one 32-position tile) units, so a seam never cuts a tile: the tile body then sees
     // the same positions and the same n a single-launch tile would, and the only difference is the seam merge.
-    const int chunk_blocks = ((n_sel + chunks * 8 - 1) / (chunks * 8)) * 8;
+    // `slice_blocks` is the plan's slice width (flash_split_plan); 0 keeps the old in-kernel cut, which is the
+    // control arm and the only arm the legacy chunk count agrees with tile for tile.
+    const int chunk_blocks =
+        slice_blocks > 0 ? slice_blocks : ((n_sel + chunks * 8 - 1) / (chunks * 8)) * 8;
     const int tail_chunk = fast ? (n_sel - 1) / chunk_blocks : 0;
 
     AttendFlashTiles plain;
@@ -679,9 +693,10 @@ attend_flash_split_kernel(const float* __restrict__ q, const void* __restrict__ 
     }
 }
 
-// The split arm's second launch.  grid rows * n_kv, 128 threads: one CTA per (row, KV head) folds the `chunks`
-// partials with the online-softmax merge, o = sum_c o_c * exp(m_c - m_final), l likewise, then divides once and
-// applies the same per-head store the single-launch kernel does.
+// The split arm's second launch, control arm.  grid rows * n_kv, 128 threads: one CTA per (row, KV head) folds the
+// `chunks` partials with the online-softmax merge, o = sum_c o_c * exp(m_c - m_final), l likewise, then divides
+// once and applies the same per-head store the single-launch kernel does.  Kept as the HYPER_QWEN4_ATTN_FAST=0
+// arm: at decode it is rows*n_kv = 2 CTAs for 8*256 outputs, so every output waits on two SMs.
 __global__ void __launch_bounds__(128, 4)
 attend_flash_q4_merge_kernel(const float* __restrict__ scratch, int rows, int n_head, int n_kv, int chunks,
                              float* __restrict__ out) {
@@ -725,6 +740,50 @@ attend_flash_q4_merge_kernel(const float* __restrict__ scratch, int rows, int n_
     }
 }
 
+// The split arm's second launch, fast arm: one CTA per (row, KV head, query head), grid rows*n_kv*kFlashGroup.
+// The merge above is the same expression per output element; the only thing that changes is how many CTAs own it.
+// At decode that is 16 CTAs instead of 2 for the same 2048 outputs, and each CTA reads only its own head's max,
+// sum and 256 values from each partial instead of all 8 heads'.
+//
+// It is the same arithmetic, element for element: m is the max over the chunks, a = exp(m_c - m), l the sum of
+// l_c*a, inv = 1/l (0 when l is 0), and the store is o*inv.  So the answer is bit-identical to the control arm,
+// which is what lets HYPER_QWEN4_ATTN_FAST default to ON.
+__global__ void __launch_bounds__(128, 4)
+attend_flash_q4_merge_head_kernel(const float* __restrict__ scratch, int rows, int n_head, int n_kv, int chunks,
+                                  float* __restrict__ out) {
+    const int who = blockIdx.x / kFlashGroup;      // row * n_kv + kv head
+    const int hh = blockIdx.x - who * kFlashGroup;  // this CTA's query head in the group
+    const int row = who / n_kv, kvh = who % n_kv;
+    if (row >= rows) return;
+    __shared__ float sM;
+    __shared__ float sInv;
+    const float* base = scratch + (size_t) who * (size_t) chunks * (size_t) kFlashPart;
+    if (threadIdx.x == 0) {
+        float m = -INFINITY;
+        for (int c = 0; c < chunks; ++c) m = fmaxf(m, base[(size_t) c * kFlashPart + hh]);
+        float l = 0.f;
+        for (int c = 0; c < chunks; ++c) {
+            const float mc = base[(size_t) c * kFlashPart + hh];
+            const float a = mc == -INFINITY ? 0.f : expf(mc - m);
+            l += base[(size_t) c * kFlashPart + kFlashPartL + hh] * a;
+        }
+        sM = m;
+        sInv = l > 0.f ? 1.f / l : 0.f;
+    }
+    __syncthreads();
+    float* dst = out + ((size_t) row * (size_t) n_head + (size_t) (kvh * kFlashGroup + hh)) * (size_t) kFlashDim;
+    for (int d = (int) threadIdx.x; d < kFlashDim; d += (int) blockDim.x) {
+        float o = 0.f;
+        for (int c = 0; c < chunks; ++c) {
+            const float* p = base + (size_t) c * kFlashPart;
+            const float mc = p[hh];
+            const float a = mc == -INFINITY ? 0.f : expf(mc - sM);
+            o += p[kFlashPartO + (size_t) hh * kFlashDim + d] * a;
+        }
+        dst[d] = o * sInv;
+    }
+}
+
 }  // namespace flash_detail
 
 bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
@@ -746,10 +805,11 @@ bool attend_flash_q4_supported(int dim, int n_head, int n_kv) {
 void attend_flash_q4(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq, const uint16_t* vs,
                      int64_t pos, int rows, int dim, int n_head, int n_kv, float scale, const int32_t* sel_block,
                      int sel_stride, const int32_t* sel_tail, float* out, void* stream, const long long* at,
-                     const int32_t* row_slot) {
+                     const int32_t* row_slot, const RowTabWord* d_rows) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtQ4><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot,
+        d_rows);
 }
 
 void attend_flash_q8(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc, const uint16_t* vsc,
@@ -758,7 +818,8 @@ void attend_flash_q8(const float* q, const int8_t* kc, const uint16_t* ksc, cons
                      const int32_t* row_slot) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtQ8><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
+        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot,
+        nullptr);
 }
 
 void attend_flash_f16(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
@@ -767,15 +828,17 @@ void attend_flash_f16(const float* q, const uint16_t* kh, const uint16_t* vh, in
                       const int32_t* row_slot) {
     if (rows <= 0 || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
     flash_detail::attend_flash_kernel<flash_detail::kFmtF16><<<rows * n_kv, 128, 0, (cudaStream_t) stream>>>(
-        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot);
+        q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot,
+        nullptr);
 }
 
 // The split arm stops dividing the grid by SM count at this many chunks; above it a chunk adds tiny slices, not
-// parallelism.
-static constexpr int kFlashMaxChunks = 64;
+// parallelism.  Kept as the scratch-sizing bound: the fast arm's plan may use fewer slices than this, never more,
+// so a scratch sized here always covers a launch.
+static constexpr int kFlashMaxChunks = kFlashSplitMaxChunks;
 
-int attend_flash_q4_split_chunks(int rows, int n_kv) {
-    if (rows <= 0 || n_kv <= 0) return 1;
+// The SM count the split plan sizes from, read once a process (a decode step used to ask the driver a layer).
+static int flash_sm_count() {
     static const int sm = [] {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return 46;
@@ -784,11 +847,43 @@ int attend_flash_q4_split_chunks(int rows, int n_kv) {
         cudaGetLastError();
         return v > 0 ? v : 46;
     }();
+    return sm;
+}
+
+int attend_flash_q4_split_chunks(int rows, int n_kv) {
+    if (rows <= 0 || n_kv <= 0) return 1;
     const int blocks_per_chunk = rows * n_kv;   // one (row, KV head) a CTA slice
-    int want = (sm + blocks_per_chunk - 1) / blocks_per_chunk;   // aim for one slice a SM
+    int want = (flash_sm_count() + blocks_per_chunk - 1) / blocks_per_chunk;   // aim for one slice a SM
     if (want < 1) want = 1;
     if (want > kFlashMaxChunks) want = kFlashMaxChunks;
     return want;
+}
+
+// The chunks and the slice width a launcher uses.  `sel_stride` is the selection ceiling this call was sized for
+// (kQsaTopBlocks), so the plan's arithmetic is the same for every token and no scratch is ever resized per call.
+static FlashSplitPlan flash_split_for(int rows, int n_kv, int sel_stride, bool fast) {
+    FlashSplitPlan plan = flash_split_plan(rows, n_kv, sel_stride, flash_sm_count(), fast);
+    if (!fast) {
+        // The control arm is the old shape exactly: SM-count chunks and the in-kernel slice cut.
+        plan.chunks = attend_flash_q4_split_chunks(rows, n_kv);
+        plan.slice_blocks = 0;
+        plan.merges = 1;
+        plan.split = true;
+    }
+    return plan;
+}
+
+// The merge launch.  The fast arm gives every query head its own CTA (rows*n_kv*8); the control arm keeps the
+// (row, KV head) CTA.  Same arithmetic, different occupancy.
+static void flash_launch_merge(const float* scratch, int rows, int n_head, int n_kv, int chunks, float* out,
+                               bool fast, cudaStream_t s) {
+    if (fast) {
+        flash_detail::attend_flash_q4_merge_head_kernel<<<rows * n_kv * kFlashGroup, 128, 0, s>>>(
+            scratch, rows, n_head, n_kv, chunks, out);
+    } else {
+        flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>(scratch, rows, n_head, n_kv, chunks,
+                                                                              out);
+    }
 }
 
 size_t attend_flash_q4_split_scratch(int rows, int n_head, int n_kv, int head_dim) {
@@ -800,15 +895,24 @@ size_t attend_flash_q4_split_scratch(int rows, int n_head, int n_kv, int head_di
 void attend_flash_q4_split(const float* q, const uint8_t* kq, const uint16_t* ks, const uint8_t* vq,
                            const uint16_t* vs, int64_t pos, int rows, int dim, int n_head, int n_kv, float scale,
                            const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
-                           void* scratch, void* stream, const long long* at, const int32_t* row_slot) {
+                           void* scratch, void* stream, const long long* at, const int32_t* row_slot,
+                           const RowTabWord* d_rows) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
-    const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
+    const bool fast = attn_fast_enabled();
+    const FlashSplitPlan plan = flash_split_for(rows, n_kv, sel_stride, fast);
     cudaStream_t s = (cudaStream_t) stream;
-    flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ4><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
-        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch, chunks,
-        at, row_slot);
-    flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
-                                                                          n_kv, chunks, out);
+    if (!plan.split) {
+        // One slice covers the selection: the one-launch kernel already normalises in place, so the split would
+        // only add an output-sized scratch write and a dependent second launch for the same answer.
+        flash_detail::attend_flash_kernel<flash_detail::kFmtQ4><<<rows * n_kv, 128, 0, s>>>(
+            q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot,
+            d_rows);
+        return;
+    }
+    flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ4><<<dim3(plan.chunks, rows * n_kv), 128, 0, s>>>(
+        q, kq, ks, vq, vs, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch,
+        plan.chunks, plan.slice_blocks, at, row_slot, d_rows);
+    flash_launch_merge((const float*) scratch, rows, n_head, n_kv, plan.chunks, out, fast, s);
 }
 
 void attend_flash_q8_split(const float* q, const int8_t* kc, const uint16_t* ksc, const int8_t* vc,
@@ -816,13 +920,19 @@ void attend_flash_q8_split(const float* q, const int8_t* kc, const uint16_t* ksc
                            const int32_t* sel_block, int sel_stride, const int32_t* sel_tail, float* out,
                            void* scratch, void* stream, const long long* at, const int32_t* row_slot) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
-    const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
+    const bool fast = attn_fast_enabled();
+    const FlashSplitPlan plan = flash_split_for(rows, n_kv, sel_stride, fast);
     cudaStream_t s = (cudaStream_t) stream;
-    flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ8><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
-        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch, chunks,
-        at, row_slot);
-    flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
-                                                                          n_kv, chunks, out);
+    if (!plan.split) {
+        flash_detail::attend_flash_kernel<flash_detail::kFmtQ8><<<rows * n_kv, 128, 0, s>>>(
+            q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at, row_slot,
+            nullptr);
+        return;
+    }
+    flash_detail::attend_flash_split_kernel<flash_detail::kFmtQ8><<<dim3(plan.chunks, rows * n_kv), 128, 0, s>>>(
+        q, kc, ksc, vc, vsc, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch,
+        plan.chunks, plan.slice_blocks, at, row_slot, nullptr);
+    flash_launch_merge((const float*) scratch, rows, n_head, n_kv, plan.chunks, out, fast, s);
 }
 
 void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* vh, int64_t pos, int rows, int dim,
@@ -830,13 +940,19 @@ void attend_flash_f16_split(const float* q, const uint16_t* kh, const uint16_t* 
                             const int32_t* sel_tail, float* out, void* scratch, void* stream,
                             const long long* at, const int32_t* row_slot) {
     if (rows <= 0 || scratch == nullptr || !attend_flash_q4_supported(dim, n_head, n_kv)) return;
-    const int chunks = attend_flash_q4_split_chunks(rows, n_kv);
+    const bool fast = attn_fast_enabled();
+    const FlashSplitPlan plan = flash_split_for(rows, n_kv, sel_stride, fast);
     cudaStream_t s = (cudaStream_t) stream;
-    flash_detail::attend_flash_split_kernel<flash_detail::kFmtF16><<<dim3(chunks, rows * n_kv), 128, 0, s>>>(
+    if (!plan.split) {
+        flash_detail::attend_flash_kernel<flash_detail::kFmtF16><<<rows * n_kv, 128, 0, s>>>(
+            q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, out, at,
+            row_slot, nullptr);
+        return;
+    }
+    flash_detail::attend_flash_split_kernel<flash_detail::kFmtF16><<<dim3(plan.chunks, rows * n_kv), 128, 0, s>>>(
         q, kh, nullptr, vh, nullptr, pos, rows, n_head, n_kv, scale, sel_block, sel_stride, sel_tail, (float*) scratch,
-        chunks, at, row_slot);
-    flash_detail::attend_flash_q4_merge_kernel<<<rows * n_kv, 128, 0, s>>>((const float*) scratch, rows, n_head,
-                                                                          n_kv, chunks, out);
+        plan.chunks, plan.slice_blocks, at, row_slot, nullptr);
+    flash_launch_merge((const float*) scratch, rows, n_head, n_kv, plan.chunks, out, fast, s);
 }
 
 }  // namespace hyper::qwen4

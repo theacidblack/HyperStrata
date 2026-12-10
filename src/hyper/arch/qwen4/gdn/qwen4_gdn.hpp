@@ -61,6 +61,16 @@ void gdn_fused_generic(const float* proj, float* past, const float* conv_w, cons
                        float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0,
                        unsigned snaps = 0);
 
+/// S4c: gdn_fused() with the per-row snapshot bit and slot read from `snap_rows`, the device row table
+/// (4 x uint64 a row: word2 = the step_snap_ slot, word3 bit 0 = the row's snap bit), at row `snap_row0`.
+/// `conv_snap`/`state_snap` are then the layer's base in step_snap_, not a sequence's slot: the kernel adds
+/// snap_offset * stride itself.  Null `snap_rows` is gdn_fused() byte for byte.  Same arithmetic otherwise.
+void gdn_fused_tab(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
+                   const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
+                   int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+                   float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                   const void* snap_rows = nullptr, int snap_row0 = 0);
+
 /// beta and alpha are two row ranges of one GGUF tensor (`ssm_beta_alpha`) and read the same token's Q8_1
 /// image, so one several-matrix launch computes both.  `rows` tokens are `2 * rows` matrices, each with its
 /// own column of `xq` (`rows` <= kMmvqSlotsMax / 2, 16 today).  False, with nothing launched, when the format

@@ -12,10 +12,15 @@ namespace hyper {
 namespace kv_host {
 namespace {
 
-inline constexpr std::uint32_t kStoreMagic = 0x31535051u;  // "QPS1"
-inline constexpr std::uint32_t kStoreVersion = 1;
+inline constexpr std::uint32_t kStoreMagicV1 = 0x31535051u;  // "QPS1"
+inline constexpr std::uint32_t kStoreMagicV2 = 0x32535051u;  // "QPS2"
+inline constexpr std::uint32_t kStoreVersionV1 = 1;
+inline constexpr std::uint32_t kStoreVersion = 2;
 inline constexpr std::size_t kStoreFixedBytes = 48;
+inline constexpr std::size_t kStoreFixedBytesV2 = 64;
 inline constexpr std::size_t kPlaneEntryBytes = 40;
+inline constexpr std::uint32_t kMetaFlagPresent = 1u;
+inline constexpr std::uint64_t kMetaHeadBytes = 32;  // prompt/state_bytes/row_bytes (u64) + idx_basis/marks (u32)
 
 void put32(std::uint8_t* p, std::uint32_t v) {
     for (int i = 0; i < 4; ++i) p[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
@@ -61,7 +66,8 @@ std::string wrap(const char* what, const std::string& inner) {
     return s;
 }
 
-// Build the page-file payload: fixed header, identity, arch, token ids, plane table, plane bytes.
+// Build the page-file payload: fixed header, identity, arch, token ids, plane table, plane bytes,
+// and -- when the view carries checkpoint meta -- the trailing QPS2 meta block plus its digest.
 bool build_blob(const ConversationView& view, std::vector<std::uint8_t>& blob, std::string& err) {
     if (view.tokens.empty()) {
         err = "park_store: park refused (conversation has no tokens)";
@@ -108,7 +114,39 @@ bool build_blob(const ConversationView& view, std::vector<std::uint8_t>& blob, s
         payload += static_cast<std::uint64_t>(p.bytes.size());
     }
 
-    std::uint64_t base = kStoreFixedBytes;
+    const bool has_meta = view.meta.present;
+    std::uint64_t meta_len = 0;
+    if (has_meta) {
+        const RestoreMeta& m = view.meta;
+        if (m.marks.empty() || m.marks.size() > 64) {
+            err = "park_store: park refused (checkpoint meta needs 1..64 marks)";
+            return false;
+        }
+        if (m.prompt > tokens || m.state_bytes == 0 || m.row_bytes == 0 || m.idx_basis > 1) {
+            err = "park_store: park refused (checkpoint meta fields are out of range)";
+            return false;
+        }
+        int64_t after = 0;
+        for (const CheckpointState& mark : m.marks) {
+            if (mark.pos <= after || mark.pos > static_cast<int64_t>(tokens)) {
+                err = "park_store: park refused (checkpoint meta marks are not increasing within the tokens)";
+                return false;
+            }
+            if (static_cast<std::uint64_t>(mark.bytes.size()) != m.state_bytes) {
+                err = "park_store: park refused (checkpoint state bytes do not match state_bytes)";
+                return false;
+            }
+            after = mark.pos;
+        }
+        if (mul_overflows(static_cast<std::uint64_t>(m.marks.size()), 8 + m.state_bytes) ||
+            add_overflows(kMetaHeadBytes, static_cast<std::uint64_t>(m.marks.size()) * (8 + m.state_bytes))) {
+            err = "park_store: park refused (checkpoint meta byte count overflows)";
+            return false;
+        }
+        meta_len = kMetaHeadBytes + static_cast<std::uint64_t>(m.marks.size()) * (8 + m.state_bytes);
+    }
+
+    std::uint64_t base = has_meta ? kStoreFixedBytesV2 : kStoreFixedBytes;
     if (add_overflows(base, static_cast<std::uint64_t>(view.identity.bytes.size())) ||
         add_overflows(base + view.identity.bytes.size(), static_cast<std::uint64_t>(view.identity.arch.size())) ||
         mul_overflows(tokens, 4) || mul_overflows(planes, kPlaneEntryBytes)) {
@@ -121,14 +159,19 @@ bool build_blob(const ConversationView& view, std::vector<std::uint8_t>& blob, s
         err = "park_store: park refused (file byte count overflows)";
         return false;
     }
-    const std::uint64_t total = base + payload;
+    const std::uint64_t tail = has_meta ? meta_len + 8 : 0;
+    if (add_overflows(base + payload, tail)) {
+        err = "park_store: park refused (file byte count overflows)";
+        return false;
+    }
+    const std::uint64_t total = base + payload + tail;
 
     blob.clear();
     blob.reserve(static_cast<std::size_t>(total));
 
-    std::uint8_t header[kStoreFixedBytes];
-    put32(header + 0, kStoreMagic);
-    put32(header + 4, kStoreVersion);
+    std::uint8_t header[kStoreFixedBytesV2];
+    put32(header + 0, has_meta ? kStoreMagicV2 : kStoreMagicV1);
+    put32(header + 4, has_meta ? kStoreVersion : kStoreVersionV1);
     put64(header + 8, tokens);
     put32(header + 16, static_cast<std::uint32_t>(planes));
     header[20] = view.indexer_pooled ? 1u : 0u;
@@ -139,7 +182,12 @@ bool build_blob(const ConversationView& view, std::vector<std::uint8_t>& blob, s
     put32(header + 28, static_cast<std::uint32_t>(view.identity.arch.size()));
     put64(header + 32, view.identity.sample);
     put64(header + 40, payload);
-    blob.insert(blob.end(), header, header + sizeof(header));
+    if (has_meta) {
+        put64(header + 48, meta_len);
+        put32(header + 56, kMetaFlagPresent);
+        put32(header + 60, 0);
+    }
+    blob.insert(blob.end(), header, header + (has_meta ? kStoreFixedBytesV2 : kStoreFixedBytes));
     blob.insert(blob.end(), view.identity.bytes.begin(), view.identity.bytes.end());
     blob.insert(blob.end(), view.identity.arch.begin(), view.identity.arch.end());
 
@@ -166,6 +214,26 @@ bool build_blob(const ConversationView& view, std::vector<std::uint8_t>& blob, s
     for (const PlaneSpan& p : view.planes) {
         blob.insert(blob.end(), p.bytes.begin(), p.bytes.end());
     }
+
+    if (has_meta) {
+        const RestoreMeta& m = view.meta;
+        std::uint8_t mhead[kMetaHeadBytes];
+        put64(mhead + 0, m.prompt);
+        put64(mhead + 8, m.state_bytes);
+        put64(mhead + 16, m.row_bytes);
+        put32(mhead + 24, m.idx_basis);
+        put32(mhead + 28, static_cast<std::uint32_t>(m.marks.size()));
+        blob.insert(blob.end(), mhead, mhead + sizeof(mhead));
+        for (const CheckpointState& mark : m.marks) {
+            std::uint8_t p8[8];
+            put64(p8, static_cast<std::uint64_t>(mark.pos));
+            blob.insert(blob.end(), p8, p8 + sizeof(p8));
+            blob.insert(blob.end(), mark.bytes.begin(), mark.bytes.end());
+        }
+        std::uint8_t d8[8];
+        put64(d8, hash_bytes(blob.data(), blob.size()));
+        blob.insert(blob.end(), d8, d8 + sizeof(d8));
+    }
     return true;
 }
 
@@ -176,19 +244,37 @@ bool parse_blob(const std::vector<std::uint8_t>& blob, std::vector<int32_t>& ids
                 std::vector<int32_t>& blocks, std::vector<std::uint64_t>& per_token,
                 std::vector<std::uint64_t>& plane_bytes, std::vector<std::uint64_t>& plane_offsets,
                 bool& indexer_pooled, std::uint64_t& payload, std::uint64_t& tokens,
-                std::string& err) {
+                RestoreMeta& meta_out, std::uint32_t& version, std::string& err) {
+    meta_out = RestoreMeta{};
+    version = 0;
     if (blob.size() < kStoreFixedBytes) {
         err = "park_store: header is short";
         return false;
     }
     const std::uint8_t* b = blob.data();
-    if (get32(b + 0) != kStoreMagic) {
+    const std::uint32_t magic = get32(b + 0);
+    version = get32(b + 4);
+    if (magic != kStoreMagicV1 && magic != kStoreMagicV2) {
         err = "park_store: bad header magic";
         return false;
     }
-    if (get32(b + 4) != kStoreVersion) {
+    if (!((magic == kStoreMagicV1 && version == kStoreVersionV1) ||
+          (magic == kStoreMagicV2 && version == kStoreVersion))) {
         err = "park_store: bad header version";
         return false;
+    }
+    const std::size_t fixed = version == kStoreVersion ? kStoreFixedBytesV2 : kStoreFixedBytes;
+    if (blob.size() < fixed) {
+        err = "park_store: header is short";
+        return false;
+    }
+    std::uint64_t meta_len = 0;
+    if (version == kStoreVersion) {
+        meta_len = get64(b + 48);
+        if ((get32(b + 56) & kMetaFlagPresent) == 0) {
+            err = "park_store: QPS2 header has no checkpoint meta flag";
+            return false;
+        }
     }
     tokens = get64(b + 8);
     const std::uint32_t planes = get32(b + 16);
@@ -211,7 +297,7 @@ bool parse_blob(const std::vector<std::uint8_t>& blob, std::vector<int32_t>& ids
         return false;
     }
 
-    std::uint64_t need = kStoreFixedBytes;
+    std::uint64_t need = fixed;
     if (add_overflows(need, id_len) || add_overflows(need + id_len, arch_len) ||
         mul_overflows(tokens, 4) || add_overflows(need + id_len + arch_len, tokens * 4) ||
         mul_overflows(planes, kPlaneEntryBytes) ||
@@ -220,20 +306,22 @@ bool parse_blob(const std::vector<std::uint8_t>& blob, std::vector<int32_t>& ids
         return false;
     }
     need += id_len + arch_len + tokens * 4 + static_cast<std::uint64_t>(planes) * kPlaneEntryBytes;
-    if (add_overflows(need, payload)) {
+    const std::uint64_t tail = version == kStoreVersion ? meta_len + 8 : 0;
+    if (add_overflows(need, payload) || add_overflows(meta_len, 8) || add_overflows(need + payload, tail)) {
         err = "park_store: layout byte count overflows";
         return false;
     }
-    if (need > static_cast<std::uint64_t>(blob.size())) {
+    const std::uint64_t total = need + payload + tail;
+    if (total > static_cast<std::uint64_t>(blob.size())) {
         err = "park_store: short page (file is shorter than the layout promises)";
         return false;
     }
-    if (need < static_cast<std::uint64_t>(blob.size())) {
+    if (total < static_cast<std::uint64_t>(blob.size())) {
         err = "park_store: layout is longer than the header says";
         return false;
     }
 
-    std::size_t at = kStoreFixedBytes;
+    std::size_t at = fixed;
     identity.bytes.assign(blob.begin() + static_cast<std::ptrdiff_t>(at),
                           blob.begin() + static_cast<std::ptrdiff_t>(at + id_len));
     at += id_len;
@@ -284,9 +372,57 @@ bool parse_blob(const std::vector<std::uint8_t>& blob, std::vector<int32_t>& ids
         }
         cursor += plane_bytes[i];
     }
-    if (cursor != static_cast<std::uint64_t>(blob.size())) {
-        err = "park_store: payload does not end at the file end";
+    if (cursor != need + payload) {
+        err = "park_store: payload does not end where the header says";
         return false;
+    }
+
+    if (version == kStoreVersion) {
+        const std::uint64_t meta_off = cursor;
+        if (meta_len < kMetaHeadBytes) {
+            err = "park_store: truncated checkpoint meta";
+            return false;
+        }
+        const std::uint8_t* m = blob.data() + meta_off;
+        RestoreMeta meta;
+        meta.present = true;
+        meta.prompt = get64(m + 0);
+        meta.state_bytes = get64(m + 8);
+        meta.row_bytes = get64(m + 16);
+        meta.idx_basis = get32(m + 24);
+        const std::uint32_t marks = get32(m + 28);
+        if (meta.state_bytes == 0 || meta.row_bytes == 0 || meta.idx_basis > 1 || meta.prompt > tokens ||
+            marks == 0 || marks > 64) {
+            err = "park_store: checkpoint meta fields are out of range";
+            return false;
+        }
+        if (mul_overflows(marks, 8 + meta.state_bytes) ||
+            kMetaHeadBytes + static_cast<std::uint64_t>(marks) * (8 + meta.state_bytes) != meta_len) {
+            err = "park_store: truncated checkpoint meta (length does not match the marks)";
+            return false;
+        }
+        meta.marks.resize(marks);
+        std::uint64_t at_meta = meta_off + kMetaHeadBytes;
+        int64_t after = 0;
+        for (std::uint32_t k = 0; k < marks; ++k) {
+            CheckpointState& mark = meta.marks[k];
+            mark.pos = static_cast<int64_t>(get64(blob.data() + at_meta));
+            if (mark.pos <= after || mark.pos > static_cast<int64_t>(tokens)) {
+                err = "park_store: checkpoint meta marks are not increasing within the tokens";
+                return false;
+            }
+            after = mark.pos;
+            at_meta += 8;
+            mark.bytes.assign(blob.begin() + static_cast<std::ptrdiff_t>(at_meta),
+                              blob.begin() + static_cast<std::ptrdiff_t>(at_meta + meta.state_bytes));
+            at_meta += meta.state_bytes;
+        }
+        if (hash_bytes(blob.data(), static_cast<std::size_t>(meta_off + meta_len)) !=
+            get64(blob.data() + meta_off + meta_len)) {
+            err = "park_store: checkpoint meta digest mismatch";
+            return false;
+        }
+        meta_out = std::move(meta);
     }
     return true;
 }
@@ -372,24 +508,28 @@ bool ParkStore::resume(const std::string& path, ConversationView& view, std::str
             err = wrap("resume", err);
             return false;
         }
-        if (get32(header + 0) != kStoreMagic) {
+        const std::uint32_t magic = get32(header + 0);
+        const std::uint32_t version = get32(header + 4);
+        if (magic != kStoreMagicV1 && magic != kStoreMagicV2) {
             err = "park_store: resume refused (bad header magic)";
             return false;
         }
-        if (get32(header + 4) != kStoreVersion) {
+        if (!((magic == kStoreMagicV1 && version == kStoreVersionV1) ||
+              (magic == kStoreMagicV2 && version == kStoreVersion))) {
             err = "park_store: resume refused (bad header version)";
             return false;
         }
+        const std::size_t fixed = version == kStoreVersion ? kStoreFixedBytesV2 : kStoreFixedBytes;
         const std::uint32_t id_len = get32(header + 24);
         const std::uint32_t arch_len = get32(header + 28);
         const std::uint64_t sample = get64(header + 32);
-        if (static_cast<std::uint64_t>(id_len) + arch_len + kStoreFixedBytes > probe.bytes()) {
+        if (static_cast<std::uint64_t>(id_len) + arch_len + fixed > probe.bytes()) {
             err = "park_store: resume refused (identity region is short)";
             return false;
         }
         std::vector<std::uint8_t> ident(static_cast<std::size_t>(id_len) + arch_len);
         if (!ident.empty() &&
-            !probe.read(kStoreFixedBytes, ident.data(), ident.size(), err)) {
+            !probe.read(fixed, ident.data(), ident.size(), err)) {
             err = wrap("resume", err);
             return false;
         }
@@ -424,6 +564,7 @@ bool ParkStore::resume(const std::string& path, ConversationView& view, std::str
     out.tokens = meta.ids;
     out.identity = meta.identity;
     out.indexer_pooled = meta.indexer_pooled;
+    out.meta = meta.meta;
     out.planes.resize(meta.planes.size());
     for (std::size_t i = 0; i < meta.planes.size(); ++i) {
         const PlaneMeta& pm = meta.planes[i];
@@ -445,6 +586,224 @@ bool ParkStore::resume(const std::string& path, ConversationView& view, std::str
     return true;
 }
 
+bool ParkStore::peek(const std::string& path, const ModelIdentity& expected, PeekView& out,
+                     std::string& err) const {
+    err.clear();
+    out = PeekView{};
+    disk::Park probe;
+    if (!probe.open_read(path, err)) {
+        err = wrap("peek", err);
+        return false;
+    }
+    const std::uint64_t file_bytes = probe.bytes();
+    if (file_bytes < kStoreFixedBytes) {
+        err = "park_store: peek refused (header is short)";
+        return false;
+    }
+    std::uint8_t header[kStoreFixedBytes];
+    if (!probe.read(0, header, sizeof(header), err)) {
+        err = wrap("peek", err);
+        return false;
+    }
+    const std::uint32_t magic = get32(header + 0);
+    const std::uint32_t version = get32(header + 4);
+    if (magic != kStoreMagicV1 && magic != kStoreMagicV2) {
+        err = "park_store: peek refused (bad header magic)";
+        return false;
+    }
+    if (!((magic == kStoreMagicV1 && version == kStoreVersionV1) ||
+          (magic == kStoreMagicV2 && version == kStoreVersion))) {
+        err = "park_store: peek refused (bad header version)";
+        return false;
+    }
+    const std::size_t fixed = version == kStoreVersion ? kStoreFixedBytesV2 : kStoreFixedBytes;
+    std::uint64_t meta_len = 0;
+    if (version == kStoreVersion) {
+        if (file_bytes < kStoreFixedBytesV2) {
+            err = "park_store: peek refused (header is short)";
+            return false;
+        }
+        std::uint8_t extra[16];
+        if (!probe.read(kStoreFixedBytes, extra, sizeof(extra), err)) {
+            err = wrap("peek", err);
+            return false;
+        }
+        meta_len = get64(extra + 0);
+        if ((get32(extra + 8) & kMetaFlagPresent) == 0) {
+            err = "park_store: peek refused (QPS2 header has no checkpoint meta flag)";
+            return false;
+        }
+    }
+    const std::uint64_t tokens = get64(header + 8);
+    const std::uint32_t planes = get32(header + 16);
+    const std::uint32_t id_len = get32(header + 24);
+    const std::uint32_t arch_len = get32(header + 28);
+    const std::uint64_t sample = get64(header + 32);
+    const std::uint64_t payload = get64(header + 40);
+    if (tokens == 0 || tokens > 100000000ull) {
+        err = "park_store: peek refused (token count is unreasonable)";
+        return false;
+    }
+    if (planes == 0 || planes > 4096) {
+        err = "park_store: peek refused (plane count is unreasonable)";
+        return false;
+    }
+    // Identity first: no token byte is read until the arch/bytes/sample match the expected model.
+    if (static_cast<std::uint64_t>(fixed) + id_len + arch_len > file_bytes) {
+        err = "park_store: peek refused (identity region is short)";
+        return false;
+    }
+    std::vector<std::uint8_t> ident(static_cast<std::size_t>(id_len) + arch_len);
+    if (!ident.empty() && !probe.read(fixed, ident.data(), ident.size(), err)) {
+        err = wrap("peek", err);
+        return false;
+    }
+    const std::string arch = arch_len == 0
+                                 ? std::string()
+                                 : std::string(reinterpret_cast<const char*>(ident.data() + id_len), arch_len);
+    const std::vector<std::uint8_t> bytes(ident.begin(), ident.begin() + static_cast<std::ptrdiff_t>(id_len));
+    if (arch != expected.arch) {
+        err = "park_store: peek refused (identity arch mismatch)";
+        return false;
+    }
+    if (bytes != expected.bytes) {
+        err = "park_store: peek refused (identity bytes mismatch)";
+        return false;
+    }
+    if (sample != expected.sample) {
+        err = "park_store: peek refused (identity sample mismatch)";
+        return false;
+    }
+
+    std::uint64_t base = fixed;
+    if (add_overflows(base, id_len) || add_overflows(base + id_len, arch_len) ||
+        mul_overflows(tokens, 4) || add_overflows(base + id_len + arch_len, tokens * 4) ||
+        mul_overflows(planes, kPlaneEntryBytes) ||
+        add_overflows(base + id_len + arch_len + tokens * 4, planes * kPlaneEntryBytes)) {
+        err = "park_store: peek refused (layout byte count overflows)";
+        return false;
+    }
+    base += id_len + arch_len + tokens * 4 + static_cast<std::uint64_t>(planes) * kPlaneEntryBytes;
+    const std::uint64_t tail = version == kStoreVersion ? meta_len + 8 : 0;
+    if (add_overflows(base, payload) || add_overflows(meta_len, 8) || add_overflows(base + payload, tail)) {
+        err = "park_store: peek refused (layout byte count overflows)";
+        return false;
+    }
+    if (base + payload + tail > file_bytes) {
+        err = "park_store: peek refused (short page: file is shorter than the layout promises)";
+        return false;
+    }
+    if (base + payload + tail < file_bytes) {
+        err = "park_store: peek refused (layout is longer than the header says)";
+        return false;
+    }
+
+    const std::uint64_t tokens_off = static_cast<std::uint64_t>(fixed) + id_len + arch_len;
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(tokens * 4));
+    if (!probe.read(tokens_off, raw.data(), raw.size(), err)) {
+        err = wrap("peek", err);
+        return false;
+    }
+    std::vector<int32_t> ids(static_cast<std::size_t>(tokens));
+    for (std::uint64_t i = 0; i < tokens; ++i)
+        ids[static_cast<std::size_t>(i)] = static_cast<int32_t>(get32(raw.data() + i * 4));
+
+    const std::uint64_t table_off = tokens_off + tokens * 4;
+    std::vector<std::uint8_t> rows(static_cast<std::size_t>(planes) * kPlaneEntryBytes);
+    if (!probe.read(table_off, rows.data(), rows.size(), err)) {
+        err = wrap("peek", err);
+        return false;
+    }
+    std::uint64_t cursor = base;
+    std::uint64_t first_per_token = 0;
+    for (std::uint32_t i = 0; i < planes; ++i) {
+        const std::uint8_t* row = rows.data() + static_cast<std::size_t>(i) * kPlaneEntryBytes;
+        const int32_t layer = static_cast<int32_t>(get32(row + 0));
+        const int32_t plane = static_cast<int32_t>(get32(row + 4));
+        const int32_t blocks = static_cast<int32_t>(get32(row + 12));
+        const std::uint64_t per_token = get64(row + 16);
+        const std::uint64_t plane_bytes = get64(row + 24);
+        const std::uint64_t offset = get64(row + 32);
+        if (layer < 0 || plane < 0 || plane > 3 || blocks < 0) {
+            err = "park_store: peek refused (plane table has a bad row)";
+            return false;
+        }
+        if (per_token == 0 || mul_overflows(tokens, per_token) || plane_bytes != tokens * per_token) {
+            err = "park_store: peek refused (plane bytes do not match the token count)";
+            return false;
+        }
+        if (offset != cursor) {
+            err = "park_store: peek refused (plane offset does not follow the table)";
+            return false;
+        }
+        if (i == 0) first_per_token = per_token;
+        cursor += plane_bytes;
+    }
+    if (cursor != base + payload) {
+        err = "park_store: peek refused (payload does not end where the header says)";
+        return false;
+    }
+
+    out.version = version;
+    out.has_meta = version == kStoreVersion;
+    out.tokens = std::move(ids);
+    out.identity.bytes = bytes;
+    out.identity.arch = arch;
+    out.identity.sample = sample;
+    out.indexer_pooled = header[20] != 0;
+    out.planes = planes;
+    out.bytes_per_token = first_per_token;
+    out.payload_bytes = payload;
+    out.file_bytes = file_bytes;
+
+    if (version == kStoreVersion) {
+        const std::uint64_t meta_off = base + payload;
+        if (meta_len < kMetaHeadBytes) {
+            err = "park_store: peek refused (truncated checkpoint meta)";
+            return false;
+        }
+        std::uint8_t mhead[kMetaHeadBytes];
+        if (!probe.read(meta_off, mhead, sizeof(mhead), err)) {
+            err = wrap("peek", err);
+            return false;
+        }
+        out.prompt = get64(mhead + 0);
+        out.state_bytes = get64(mhead + 8);
+        out.row_bytes = get64(mhead + 16);
+        out.idx_basis = get32(mhead + 24);
+        const std::uint32_t marks = get32(mhead + 28);
+        if (out.state_bytes == 0 || out.row_bytes == 0 || out.idx_basis > 1 || out.prompt > tokens ||
+            marks == 0 || marks > 64) {
+            err = "park_store: peek refused (checkpoint meta fields are out of range)";
+            return false;
+        }
+        if (mul_overflows(marks, 8 + out.state_bytes) ||
+            kMetaHeadBytes + static_cast<std::uint64_t>(marks) * (8 + out.state_bytes) != meta_len) {
+            err = "park_store: peek refused (truncated checkpoint meta)";
+            return false;
+        }
+        out.mark_positions.reserve(marks);
+        int64_t after = 0;
+        for (std::uint32_t k = 0; k < marks; ++k) {
+            std::uint8_t p8[8];
+            const std::uint64_t at = meta_off + kMetaHeadBytes +
+                                     static_cast<std::uint64_t>(k) * (8 + out.state_bytes);
+            if (!probe.read(at, p8, sizeof(p8), err)) {
+                err = wrap("peek", err);
+                return false;
+            }
+            const int64_t pos = static_cast<int64_t>(get64(p8));
+            if (pos <= after || pos > static_cast<int64_t>(tokens)) {
+                err = "park_store: peek refused (checkpoint meta marks are not increasing within the tokens)";
+                return false;
+            }
+            after = pos;
+            out.mark_positions.push_back(pos);
+        }
+    }
+    return true;
+}
+
 bool ParkStore::drop_after(int64_t token, std::string& err) {
     err.clear();
     if (path_.empty()) {
@@ -463,6 +822,10 @@ bool ParkStore::drop_after(int64_t token, std::string& err) {
     }
     if (static_cast<std::uint64_t>(token) > old.tokens) {
         err = "park_store: drop_after refused (bad token: beyond the parked token count)";
+        return false;
+    }
+    if (old.version == kStoreVersion) {
+        err = "park_store: drop_after refused (checkpoint meta would be lost)";
         return false;
     }
     if (static_cast<std::uint64_t>(token) == old.tokens) return true;
@@ -594,7 +957,7 @@ bool ParkStore::load_meta(const std::vector<std::uint8_t>& blob, Meta& meta,
     std::vector<std::uint64_t> offsets;
     if (!parse_blob(blob, meta.ids, meta.identity, layers, plane_ids, first_blocks, blocks,
                     per_token, plane_bytes, offsets, meta.indexer_pooled, meta.payload_bytes,
-                    meta.tokens, err)) {
+                    meta.tokens, meta.meta, meta.version, err)) {
         return false;
     }
     meta.planes.resize(layers.size());

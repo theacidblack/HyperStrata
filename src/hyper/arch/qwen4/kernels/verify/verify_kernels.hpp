@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace hyper::kernels {
 
@@ -35,6 +36,16 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        int h_v, void* stream);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// HYPER_QWEN4_GDN_AB_UNROLL: ON by default (2026-12-10 speed pass); only the exact word "0" disarms it.
+/// gdn_ab_body's inner a/b loop takes its `#pragma unroll 8` fast branch where n == 2048 (Qwen4 width),
+/// with arithmetic identical to the runtime loop it falls back to.
+inline bool gdn_ab_unroll_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_GDN_AB_UNROLL");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
@@ -98,7 +109,7 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
-/// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
+/// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2 | ent, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
 /// #871: without `skip` (the all-resident graph) an entry whose expert is not in VRAM cannot be planned: the plan is
 /// left empty and *plan_err (mapped host memory) is set to 1, so the host sees it instead of running a stale plan.

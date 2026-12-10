@@ -76,7 +76,9 @@ bool ExpertPolicy::v1_swap_wins(std::size_t in, float in_bytes, std::size_t out,
                                 float out_layer_best) const {
     if (in >= size() || out >= size()) return false;
     if (!worth_swap(in)) return false;
-    if (serve_on_cpu(in) && !staged(out)) return false;
+    // ADAPT_FETCH (HYPER_QWEN4_EXPERT_FETCH=1): the CPU share feeds the VRAM tier - a cheap-to-serve
+    // expert is admitted on the ordinary rules instead of refused for being cheap on the host.
+    if (!fetch_armed() && serve_on_cpu(in) && !staged(out)) return false;
     return policy_swap_wins(residency_score(in, in_bytes), residency_score(out, out_bytes),
                             evict_multiplier(out, out_layer_best), damper(), margin_);
 }

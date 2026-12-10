@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen4/runtime/engine/kv.cpp - the kv path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include "runtime/engine/graph_split.hpp"
 #include <cuda.h>
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
@@ -289,6 +290,34 @@ void* Engine::seq_alloc(size_t bytes, const char* what) {
     return p;
 }
 
+// S4b seq-table producer (design sections 2-3): publish sequence s's state/KV bases into the immortal
+// device seq table, one entry uploaded on st_, version++ a publish.  Called from park_bound() (the seq
+// just parked into seqs_[s]) and take_bound() (the seq just bound: its stored entry is exchanged into the
+// members, so a null stored field falls back to the bound members, exactly seq_state()/seq_buf()'s split
+// below).  Arm off (HYPER_QWEN4_GRAPH_SPLIT, the S4a gate) is zero alloc and zero fill.
+void Engine::seqtab_publish(int s) {
+    if (!qwen4::graph_split::armed()) return;
+    if (s < 0 || s >= (int) seqs_.size()) return;
+    if (d_seqtab_ == nullptr) {
+        const int n = (int) seqs_.size();
+        if (n == 0) return;
+        d_seqtab_ = (SeqTabRow*) dmalloc((size_t) n * sizeof(SeqTabRow), "step seq table");
+        h_seqtab_ = (SeqTabRow*) hmalloc((size_t) n * sizeof(SeqTabRow), "pinned memory");
+        std::memset(h_seqtab_, 0, (size_t) n * sizeof(SeqTabRow));
+        seqtab_seqs_ = n;
+    }
+    if (s >= seqtab_seqs_)
+        throw std::logic_error("seqtab_publish: sequence " + std::to_string(s) + " is outside the immortal seq table (" +
+                               std::to_string(seqtab_seqs_) + "); grow = new table (design section 3)");
+    const Seq& q = seqs_[(size_t) s];
+    SeqTabRow& t = h_seqtab_[s];
+    t.state = (uint64_t) (uintptr_t) (q.state != nullptr ? q.state : (s == bound_ ? state_ : nullptr));
+    t.kv = (uint64_t) (!q.kv.empty() ? q.kv[0].base : (s == bound_ && !kv_.empty() ? kv_[0].base : 0ULL));
+    t.idx = 0;  // no single named indexer-base field in Seq/bufs_; reserved, never guessed (S4c+ blocker)
+    ++seqtab_gen_;
+    ck(cudaMemcpyAsync(h_seqtab_ + s, d_seqtab_ + s, sizeof(SeqTabRow), cudaMemcpyHostToDevice, cs(st_)), "seq table");
+}
+
 // The bound sequence's members to its place in seqs_, and the layers' launches recorded with its buffers.
 void Engine::park_bound() {
     Seq& q = seqs_[(size_t) bound_];
@@ -309,10 +338,13 @@ void Engine::park_bound() {
     q.twin_k = std::exchange(twin_k_, {});
     q.twin_v = std::exchange(twin_v_, {});
     q.twin_mapped = std::exchange(twin_mapped_, 0);
+    seqtab_publish(bound_);  // S4b: the parked sequence's bases changed hands - republish its entry
 }
 
 // Sequence s's members in place of the ones park_bound() put away, and the architecture's pointers into its
-// buffers: alloc_caches() again, handed the buffers it was given for s in the order it asked for them.
+// buffers: alloc_caches() again.  Under HYPER_QWEN4_FAST_BIND=1 that is install_caches() alone, the pointer half of
+// a shape the first bind derived (model/qwen4.cpp); off, it re-derives the shape and prints a line a block, as it
+// always did.  Either way the buffers it is handed are s's own, in the order the unit asked for them.
 void Engine::take_bound(int s) {
     Seq& q = seqs_[(size_t) s];
     pos_ = q.pos;
@@ -337,6 +369,7 @@ void Engine::take_bound(int s) {
     again_ = 0;
     alloc_caches();
     again_ = SIZE_MAX;
+    seqtab_publish(s);  // S4b: the bound sequence's bases are its entry now
 }
 
 void Engine::hold(int s) {

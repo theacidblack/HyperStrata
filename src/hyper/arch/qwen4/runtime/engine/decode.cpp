@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen4/runtime/engine/decode.cpp - the decode path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include "runtime/engine/guesses_gate.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
 #include "runtime/net_load/report.hpp"
@@ -26,6 +27,7 @@
 #include "runtime/hold_quota.hpp"
 #include "runtime/tail_policy.hpp"
 #include "runtime/window_budget.hpp"
+#include "spec/cost_window.hpp"
 #include "kernels/native/native_mmvq.hpp"
 #include "platform/memory.hpp"
 #include "platform/utf8_path.hpp"
@@ -87,18 +89,25 @@ bool qwen4_adapt_window_arm() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
 }
 
-// HYPER_QWEN4_DRAFT_MAX=<1..3>: the ceiling on the adaptive draft gear.  Anything else, unset included, keeps the
-// default 3; a value above 3 is clamped, because depth 4 and up is never proposed (owner order 2026-12-09).  The floor
-// stays 1.  Read once per engine, so the run never re-reads it.  The older per-pass rule qwen4_next_depth() is kept
-// in engine.hpp for its own test, but the engine no longer calls it: the gear is judged on the clock, not a pass.
+// HYPER_QWEN4_DRAFT_MAX=<1..8>: the ceiling on the adaptive draft gear.  Anything else, unset included, keeps the
+// default 3 (the proven gear; deeper gears are earned on the clock, never granted by default); a value above 8 is
+// clamped to the verify window's row cap (spec::kGearCeil).  The floor stays 1.  Read once per engine, so the run
+// never re-reads it.  The older per-pass rule qwen4_next_depth() is kept in engine.hpp for its own test, but the
+// engine no longer calls it: the gear is judged on the clock, not a pass.
 int qwen4_draft_max_arm() {
     const char* v = std::getenv("HYPER_QWEN4_DRAFT_MAX");
     if (!v || !*v) return 3;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 10);
     if (end == v || *end != '\0' || n < 1) return 3;
-    return int(std::min<long>(n, 3));
+    return int(std::min<long>(n, spec::kGearCeil));
 }
+
+// HYPER_QWEN4_SPEC_COST arms the cost-aware MTP verify window (TODO.md N4).  On by default (2026-12-10 speed
+// pass): an unset, empty or unknown value stays on, and only 0/off/no disarms it, so the acceptance-only gear
+// then runs byte for byte.  Read once, when the engine is built; spec/cost_window.hpp holds the rule and the
+// policy both this function and --defaults read.
+bool qwen4_spec_cost_arm() { return spec::spec_cost_arm(); }
 
 namespace {
 
@@ -708,9 +717,14 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
                               opt_.mtp_min_p, reinterpret_cast<qwen4::MtpDraftPick*>(out + r), st_);
 }
 
-void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
-    if (!steps_guesses() || !step_h_ || n < 1 || n > opt_.batch + 1)
-        throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
+void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses, float* probs) {
+    if (!steps_guesses() || !step_h_ || n < 1 || n > opt_.batch + 1) {
+        const auto gate = qwen4::engine::guesses_gate(opt_.batch_mtp, draft_, step_h_ != nullptr,
+                                                      block_guess_, next_ != nullptr, pass_ != nullptr, rec_n_ == 0,
+                                                      rows_snaps(), step_snap_ != nullptr);
+        throw std::logic_error("draft_many: guesses need " +
+                               (gate.ok() ? "1 to " + std::to_string(opt_.batch + 1) + " rows" : gate.missing()));
+    }
     if (!step_seqs_.empty()) throw std::logic_error("draft_many: the rows of the step before are not kept yet");
     OnCard here(device_, split_);
     end_read();
@@ -725,6 +739,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     of.clear();
     for (int i = 0; i < n; ++i) {
         guesses[i] = -1;
+        if (probs) probs[i] = 0.f;
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context) continue;
         cover(pos_ + 1);
@@ -742,6 +757,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
             ahead_pos_ = rows[r].pos;
             ahead_tok_ = toks[r];
             guesses[of[r]] = h_guesses_[r].token;
+            if (probs) probs[of[r]] = h_guesses_[r].prob;
         }
     }
     hold(home);
@@ -810,10 +826,29 @@ unsigned Engine::snap_tokens(int t) const {
 
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
+void Engine::window_fused(const int32_t* tokens, int t, float temperature, float top_p, float min_p, int top_k,
+                          const float* uniforms) {
+    fused_arm_ = true;
+    fused_temp_ = temperature;
+    fused_top_p_ = top_p;
+    fused_min_p_ = min_p;
+    fused_top_k_ = top_k;
+    fused_uniforms_ = uniforms;
+    window(tokens, t);
+}
+
 void Engine::window(const int32_t* tokens, int t) {
     if (t < 1 || t > opt_.window) throw std::logic_error("a window takes 1 to max_window() tokens");
     OnCard here(device_, split_);
     end_read();
+    // The fused pick arms one window only (window_fused): consume it here whatever the path below takes,
+    // so a split-card window can never inherit it.
+    const bool fused = fused_arm_ && h_picks_ != nullptr && fused_uniforms_ != nullptr;
+    const float fused_temp = fused_temp_, fused_top_p = fused_top_p_, fused_min_p = fused_min_p_;
+    const int fused_top_k = fused_top_k_;
+    const float* fused_uniforms = fused_uniforms_;
+    fused_arm_ = false;
+    fused_uniforms_ = nullptr;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
     const bool timed = t > 1 && !all_cached();
     const bool recorded = std::exchange(recorded_, false);
@@ -869,8 +904,20 @@ void Engine::window(const int32_t* tokens, int t) {
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
-    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-       "logits");
+    if (fused) {
+        // The fused lane: the kernel picks each row on the card; t ids and t maxima cross the bus
+        // instead of t vocab rows of floats.  The uniforms ride pinned host memory the kernel reads.
+        std::memcpy(h_uniforms_, fused_uniforms, (size_t) t * sizeof(float));
+        fused_pick_rows(wlogits_, t, n_vocab_, fused_temp, fused_top_p, fused_min_p, fused_top_k, h_uniforms_,
+                        d_picks_, d_pick_max_, st_);
+        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+           "fused picks");
+        ck(cudaMemcpyAsync(h_pick_max_, d_pick_max_, (size_t) t * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "fused pick maxima");
+    } else {
+        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "logits");
+    }
     ck(cudaStreamSynchronize(cs(st_)), "window");
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;

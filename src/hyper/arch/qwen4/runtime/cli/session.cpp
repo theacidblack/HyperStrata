@@ -4,33 +4,96 @@
 // session's construction and its end-of-sequence test.  generate() is a template and lives in the
 // header with the class; every non-template body lives here, once.
 #include "runtime/cli/session.hpp"
+#include "runtime/cli/defaults.hpp"
 #include "cache/conversations.hpp"
+#include "cache/kv_host/park_store.hpp"
 #include "hyper/host/conversation_file.hpp"
 
 #include <filesystem>
 #include <fstream>
 
-int Sampler::pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
-                  std::mt19937_64& rng) {
-    nonfinite_ = false;
-    if (penalizes(s)) {
-        pen_.assign(logits, logits + n_vocab);
-        penalize(s, history);
-        logits = pen_.data();
-    }
-    if (s.temperature <= 0.f) {
-        const int id = hyper::most_likely(logits, n_vocab);
-        // A NaN or an infinity is not a probability.  The caller ends the answer and drops the state.
-        if (n_vocab <= 0 || !std::isfinite(logits[id])) nonfinite_ = true;
-        return id;
-    }
+namespace {
 
-    // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
-    // worst of the k so far, which is the heap's first; most of a vocabulary never does.  A NaN or +inf is
-    // poison: it is never placed in the heap, whose ordering would not be a strict weak order with a NaN in it
-    // (undefined behaviour), and the answer stops after the pass.  A -inf is a banned token, not a candidate.
-    auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
-    const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
+// The conversation disk tier's two ends: the session that owns the engine and the conversation
+// store, and the hook the admit lambda calls.  Both are file-local; no header carries disk state.
+struct ConvDiskCtx {
+    Engine* engine = nullptr;
+    Conversations<Engine>* kept = nullptr;
+};
+ConvDiskCtx& conv_disk_ctx() {
+    static ConvDiskCtx c;
+    return c;
+}
+
+// Session::with_floor builds the admit lambda before a Session exists, so the disk half is declared
+// here and defined below session_binds(), whose identity hash it calls.
+void conv_disk_after_admit();
+bool conv_disk_armed();
+bool conv_disk_try_restore(const std::vector<int32_t>& ids, hyper::DiskRestore& out);
+
+}  // namespace
+
+// HYPER_QWEN4_HOST_PATH=0 restores the heap of the k best, element for element.  The one-pass scan
+// below returns the same k list in the same order and under the same tie rule, so the chosen token
+// is identical and the arm is a speed change, not a behaviour change; that is why it is on.  The
+// compiled default is hyper::cli::kEnvHostPathDefault in runtime/cli/defaults.hpp.
+
+// Read once.  A decode step asks this on every token, and the environment does not change under a run.
+// The CLI keeps its own --defaults row; the orchestrator owns that row, so this file does not touch it.
+bool host_path_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_HOST_PATH");
+        if (!v || !*v) return hyper::cli::kEnvHostPathDefault;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
+    }();
+    return on;
+}
+
+bool Sampler::by_logit(const Cand& a, const Cand& b) {
+    return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
+}
+
+// The k best of a row in one traversal, without a heap and without a copy of the vocabulary: a token
+// enters only when it beats the k-th, and the k-th is a float in the loop (`bound`), not a heap root,
+// so 248,320 logits leave at one compare each.  The other two passes a step pays for are gone with
+// the heap: no push/pop per improvement and no sort_heap at the end, only the k-wide ordering the
+// tail reads.  True: the row held a NaN or a +inf, and the caller ends the answer.
+bool Sampler::frontier_scan(const float* logits, int n_vocab, std::size_t k) {
+    cand_.clear();
+    if (k == 0) return false;   // no candidate room: the tail reports the empty list
+    if (cand_.capacity() < k) cand_.reserve(k);
+    bool poison = false, full = false;
+    float bound = 0.f;
+    size_t worst = 0;   // the slot a later candidate replaces
+    for (int i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        // A NaN or a +inf is poison (it was never in the heap, whose order it would break); a -inf is a
+        // token a bias banned and is no candidate.  Neither may reach the compare below: NaN fails it.
+        if (!std::isfinite(v)) {
+            if (std::isnan(v) || v > 0.f) poison = true;
+            continue;
+        }
+        if (full && !(v > bound)) continue;   // an equal with a higher id is no better
+        if (full) cand_[worst] = {v, i};
+        else cand_.push_back({v, i});
+        if (!full && cand_.size() < k) continue;
+        full = true;
+        // The worst slot: the lowest logit, and of equals the highest id, which is the one an equal may
+        // not displace.  k is 20 in the default chain, so this costs little and runs only on an entry.
+        worst = 0;
+        for (size_t j = 1; j < cand_.size(); ++j)
+            if (cand_[j].logit < cand_[worst].logit ||
+                (cand_[j].logit == cand_[worst].logit && cand_[j].id > cand_[worst].id))
+                worst = j;
+        bound = cand_[worst].logit;
+    }
+    std::sort(cand_.begin(), cand_.end(), by_logit);   // the k, at most 20 wide; never the vocabulary
+    return poison;
+}
+
+// The heap this unit sampled from before the scan: kept as the arm's control.  A token is a candidate
+// only when it beats the heap's first; most of a vocabulary never does.
+bool Sampler::frontier_heap(const float* logits, int n_vocab, std::size_t k) {
     cand_.clear();
     bool poison = false;
     for (int i = 0; i < n_vocab; ++i) {
@@ -48,11 +111,31 @@ int Sampler::pick(const float* logits, int n_vocab, const Sampling& s, const std
         }
         std::push_heap(cand_.begin(), cand_.end(), by_logit);
     }
+    if (!poison) std::sort_heap(cand_.begin(), cand_.end(), by_logit);
+    return poison;
+}
+
+int Sampler::pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
+                  std::mt19937_64& rng) {
+    nonfinite_ = false;
+    if (penalizes(s)) {
+        pen_.assign(logits, logits + n_vocab);
+        penalize(s, history);
+        logits = pen_.data();
+    }
+    if (s.temperature <= 0.f) {
+        const int id = hyper::most_likely(logits, n_vocab);
+        // A NaN or an infinity is not a probability.  The caller ends the answer and drops the state.
+        if (n_vocab <= 0 || !std::isfinite(logits[id])) nonfinite_ = true;
+        return id;
+    }
+
+    const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
+    const bool poison = host_path_on() ? frontier_scan(logits, n_vocab, k) : frontier_heap(logits, n_vocab, k);
     if (poison) {
         nonfinite_ = true;
         return hyper::core::finite_argmax(logits, n_vocab);
     }
-    std::sort_heap(cand_.begin(), cand_.end(), by_logit);
 
     // A list that is empty here cannot be normalised (a row of banned tokens only); report it and leave a
     // finite token behind.  The caller stops the answer instead of drawing from poison.
@@ -197,11 +280,15 @@ Session::Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, c
                ? std::min<int>(e.max_window(), hyper::spec::DraftPolicy::kMaxT)
                : 1),
       look(s.ngram && s.ngram_match > 0 && s.ngram_guesses != 0 && most > 1),
-      mtp_guesses(s.mtp_guesses < 0 ? hyper::spec::kGearCeil : s.mtp_guesses),   // auto: the gearbox's ceiling, not 4
+      mtp_guesses(s.mtp_guesses < 0 ? 3 : s.mtp_guesses),   // auto: the proven gear (3); deeper gears are earned on the 2s clock, never granted at seed
       ngram_guesses(s.ngram_guesses < 0 ? 4 : s.ngram_guesses),   // -1 (auto) starts at 4, then follows the accept rate
       repeats(std::max(s.ngram_match, 3), 64, (size_t) e.max_context() + 4096),
       policy(most),
       block_on(s.block && e.drafts() && s.mtp_guesses != 0) {
+    // The disk tier's plug point: the admit lambda above is built before this object exists, so the
+    // engine and the store are handed to it here, once.  Nothing reads these two unless the arm is on.
+    conv_disk_ctx().engine = &e;
+    conv_disk_ctx().kept = &kept;
     // The startup line for the repeat lookup: on in every family, no weights loaded.  Off is quiet unless
     // HYPER_SUBSYSTEM_DEBUG=1, and HYPER_SUBSYSTEM_LOG=0 silences both.
     if (hyper::subsystem_log_enabled()) {
@@ -219,8 +306,20 @@ CacheOptions Session::with_floor(const CacheFlags& f) {
     CacheOptions o = f.o;
     o.log = stderr;
     o.admit = [floor = (uint64_t) f.min_free_mib << 20](size_t bytes) {
-        return hyper::core::conversation_memory_admit(hyper::core::available_host_bytes(), bytes, floor);
+        const bool room = hyper::core::conversation_memory_admit(hyper::core::available_host_bytes(), bytes, floor);
+        // The disk arm rides the same grant: the verdict returned below is unchanged, and this call
+        // returns on its first line unless HYPER_QWEN4_CONV_DISK=1 and a directory were given
+        // (conv_disk_after_admit, below).  Off, unset or no directory: not one ParkStore call.
+        if (room) conv_disk_after_admit();
+        return room;
     };
+    // The disk restore hook rides the same gate as the disk write's admit half: set only when the
+    // arm is on and a directory was given, so an unarmed run's options are today's statement for
+    // statement.  The lambda re-reads conv_disk_ctx() at call time, like conv_disk_after_admit.
+    if (conv_disk_armed() && !hyper::cli::conv_disk_setting().dir.empty())
+        o.disk_restore = [](const std::vector<int32_t>& ids, hyper::DiskRestore& out) {
+            return conv_disk_try_restore(ids, out);
+        };
     return o;
 }
 
@@ -251,8 +350,333 @@ uint64_t session_binds(const Engine& engine) {
     b.i64("kv", engine.kv_format());
     b.i64("kvrot", engine.kv_rotate() ? 1 : 0);
     b.u64("row", engine.row_bytes());
+    // HYPER_QWEN4_KV_SNAPSHOT_PACK=1 changes what a row's bytes mean, and the packed stride is already in
+    // "row" above; naming the arm too refuses a packed file under an unpacked run (and the reverse) even
+    // for a shape with no saved indexer row to move the stride.  The arm adds its field only when on, so
+    // an unpacked run binds exactly as before and its files stay byte-identical.
+    if (hyper::qwen4::kv_snapshot_pack_armed(std::getenv("HYPER_QWEN4_KV_SNAPSHOT_PACK")))
+        b.u64("kv-snapshot-pack", 1);
     b.u64("state", engine.state_bytes());
     return b.digest();
+}
+
+// ---- the conversation disk tier (RAW/ref/qwen4-upstream-2026-12-10/disk-tier-vs-ours.md;
+// restore design RAW/ref/qwen4-upstream-2026-12-10/conv-disk-restore-design.md) ----
+//
+// Armed (HYPER_QWEN4_CONV_DISK=1) with a directory and a budget, a conversation the RAM cache
+// admits is ALSO written to one kv_host::ParkStore file (QPS2, 1 MiB pages): the model identity
+// first, the token ids, the engine's own row stream (tokens * row_bytes), then the trailing
+// checkpoint meta block -- prompt, state_bytes/row_bytes, idx_basis and the last-two-plus-end
+// checkpoint states -- and its digest.  The store builds its blob in host RAM before it writes, so
+// this is evict-after-the-fact, not a straight-to-disk overflow, and RAM admission is unchanged.
+//
+// Rows alone cannot resume: load_state() needs the recurrent state at the resume position, and
+// re-reading the last token after loading rows does NOT rebuild it -- the state before that token
+// is exactly what is missing.  That is what the meta block carries, so the writer below refuses to
+// park without marks, and conv_disk_try_restore() (the resume() hook's body) refuses QPS1 files --
+// rows with no meta -- by name and falls back to today's re-read from token 0.
+
+bool conv_disk_armed() {
+    // Read once: the arm cannot change under a run.  Only the exact word "1" arms it; the compiled
+    // default is hyper::cli::kEnvConvDiskDefault (off) in runtime/cli/defaults.hpp.
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_CONV_DISK");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// The bytes this process has parked under the arm.  No disk-parked-bytes counter existed, so the
+// budget is kept against this one: a write that would cross --conversation-cache-disk-mib is refused
+// by name and writes nothing.  Single-threaded, as the conversation store is.
+uint64_t conv_disk_written = 0;
+
+// The file's name is the same hash the identity carries, plus the conversation's tokens, so a later
+// run computes the same path with no index on disk.
+std::string conv_disk_path(const std::string& dir, uint64_t identity, const std::vector<int32_t>& ids) {
+    uint64_t h = 0xcbf29ce484222325ull;   // FNV-1a, only to name the file
+    for (const int32_t t : ids) {
+        h ^= (uint64_t) (uint32_t) t;
+        h *= 0x100000001b3ull;
+    }
+    const std::string sep = dir.back() == '/' || dir.back() == '\\' ? std::string() : std::string("/");
+    char name[64];
+    std::snprintf(name, sizeof name, "conv-%016llx-%016llx.qps", (unsigned long long) identity,
+                  (unsigned long long) h);
+    return dir + sep + name;
+}
+
+// The resume() hook's body: scan the park directory for this identity's files, probe each one, and
+// hand back the best candidate -- the largest checkpoint mark a prompt starting with the file's
+// tokens can be taken up from (marked()'s rule), ties by the longest common prefix.  The filename
+// hashes the whole parked token list, which a later prompt extends, so the incoming hash never
+// matches and only the scan can find a file: the <identity16> prefix in the name filters models
+// for free, and peek()'s identity check binds the engine version, model head/tail, KV format and
+// rotation, row_bytes and the pack arm before a token is trusted.  Every refusal is one log line
+// and installs nothing; no candidate returns false and resume() re-reads from token 0, as today.
+// The full read re-verifies the tokens the probe saw, so a file changed under the scan is refused.
+bool conv_disk_try_restore(const std::vector<int32_t>& ids, hyper::DiskRestore& out) {
+    if (!conv_disk_armed()) return false;
+    const hyper::cli::ConvDiskSetting& set = hyper::cli::conv_disk_setting();
+    if (set.dir.empty() || set.mib < 1) return false;
+    ConvDiskCtx& ctx = conv_disk_ctx();
+    if (!ctx.engine) return false;
+    Engine& e = *ctx.engine;
+    try {
+        const uint64_t budget = (uint64_t) set.mib << 20;
+        const uint64_t identity = session_binds(e);
+        hyper::kv_host::ModelIdentity expect;
+        expect.bytes.resize(8);
+        for (int i = 0; i < 8; ++i) expect.bytes[(size_t) i] = (uint8_t) (identity >> (8 * i));
+        expect.arch = e.arch_name();
+        expect.sample = 0;
+        char prefix_buf[32];
+        std::snprintf(prefix_buf, sizeof prefix_buf, "conv-%016llx-", (unsigned long long) identity);
+        const std::string prefix(prefix_buf);
+
+        std::string best_path;
+        hyper::kv_host::PeekView best;
+        int64_t best_at = 0, best_common = -1;
+        std::error_code ec;
+        std::filesystem::directory_iterator it(set.dir, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const std::filesystem::path path = it->path();
+            const std::string name = path.filename().string();
+            if (name.rfind(prefix, 0) != 0) continue;
+            if (name.size() < 4 || name.compare(name.size() - 4, 4, ".qps") != 0) continue;
+            const std::string file = path.string();
+            const uint64_t file_bytes = it->file_size(ec);
+            if (ec || file_bytes == 0) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: file is empty "
+                                     "or cannot be sized); the prompt is read again\n",
+                             file.c_str());
+                ec.clear();
+                continue;
+            }
+            hyper::kv_host::PeekView pk;
+            hyper::kv_host::ParkStore probe(0);
+            std::string err;
+            if (!probe.peek(file, expect, pk, err)) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: %s); the prompt "
+                                     "is read again\n",
+                             file.c_str(), err.c_str());
+                continue;
+            }
+            if (pk.file_bytes > budget) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: file bytes outside "
+                                     "the %lld MiB budget); the prompt is read again\n",
+                             file.c_str(), set.mib);
+                continue;
+            }
+            if (pk.version != 2 || !pk.has_meta) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: QPS1 file carries "
+                                     "no checkpoint meta; rows alone cannot resume); the prompt is "
+                                     "read again\n",
+                             file.c_str());
+                continue;
+            }
+            if (pk.tokens.empty() || pk.tokens.size() > (size_t) e.max_context()) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: tokens outside "
+                                     "max_context); the prompt is read again\n",
+                             file.c_str());
+                continue;
+            }
+            if (pk.row_bytes != (uint64_t) e.row_bytes() ||
+                pk.state_bytes != (uint64_t) e.state_bytes()) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: row_bytes/"
+                                     "state_bytes do not match this engine); the prompt is read again\n",
+                             file.c_str());
+                continue;
+            }
+            if (pk.prompt > pk.tokens.size() || pk.mark_positions.empty() ||
+                pk.mark_positions.size() > 64) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: checkpoint meta "
+                                     "fields out of range); the prompt is read again\n",
+                             file.c_str());
+                continue;
+            }
+            if (pk.idx_basis != (uint32_t) e.indexer_basis()) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: indexer basis %u "
+                                     "in the file, %d in this run); the prompt is read again\n",
+                             file.c_str(), pk.idx_basis, e.indexer_basis());
+                continue;
+            }
+            if (pk.planes != 1 || pk.bytes_per_token != (uint64_t) e.row_bytes() ||
+                pk.payload_bytes != (uint64_t) pk.tokens.size() * e.row_bytes()) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: plane shape is "
+                                     "not the one-row-stream shape); the prompt is read again\n",
+                             file.c_str());
+                continue;
+            }
+            int64_t common = 0;
+            while ((size_t) common < pk.tokens.size() && (size_t) common < ids.size() &&
+                   pk.tokens[(size_t) common] == ids[(size_t) common])
+                ++common;
+            const int64_t limit = ids.empty() ? -1 : std::min(common, (int64_t) ids.size() - 1);
+            int64_t at = 0;
+            for (const int64_t pos : pk.mark_positions)
+                if (pos <= limit) at = pos;
+            if (at <= 0) continue;
+            if (at > best_at || (at == best_at && common > best_common)) {
+                best_at = at;
+                best_common = common;
+                best_path = file;
+                best = pk;
+            }
+        }
+        if (best_at <= 0) return false;
+
+        hyper::kv_host::ConversationView view;
+        view.identity = expect;
+        hyper::kv_host::ParkStore store(0);
+        std::string err;
+        if (!store.resume(best_path, view, err)) {
+            std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: full read: %s); the "
+                                 "prompt is read again\n",
+                         best_path.c_str(), err.c_str());
+            return false;
+        }
+        if (view.tokens != best.tokens) {
+            std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: file changed between "
+                                 "probe and resume); the prompt is read again\n",
+                         best_path.c_str());
+            return false;
+        }
+        if (!view.meta.present) {
+            std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: QPS1 file carries no "
+                                 "checkpoint meta; rows alone cannot resume); the prompt is read again\n",
+                         best_path.c_str());
+            return false;
+        }
+        if (view.planes.size() != 1 || view.planes[0].bytes_per_token != (uint64_t) e.row_bytes()) {
+            std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: plane shape is not "
+                                 "the one-row-stream shape); the prompt is read again\n",
+                         best_path.c_str());
+            return false;
+        }
+        bool has_at = false;
+        for (const hyper::kv_host::CheckpointState& mark : view.meta.marks) {
+            if (mark.bytes.size() != (size_t) view.meta.state_bytes) {
+                std::fprintf(stderr, "hyper: conversation disk: restore refused (%s: checkpoint state "
+                                     "bytes do not match state_bytes); the prompt is read again\n",
+                             best_path.c_str());
+                return false;
+            }
+            has_at = has_at || mark.pos == best_at;
+        }
+        if (!has_at) return false;
+        out.tokens = view.tokens;
+        out.prompt = (int64_t) view.meta.prompt;
+        out.row_bytes = view.meta.row_bytes;
+        out.state_bytes = view.meta.state_bytes;
+        out.marks.clear();
+        for (const hyper::kv_host::CheckpointState& mark : view.meta.marks)
+            out.marks.emplace_back(mark.pos, mark.bytes);
+        out.rows = view.planes[0].bytes;
+        out.at = best_at;
+        std::fprintf(stderr, "hyper: conversation disk: restored %lld tokens from %s at %lld "
+                             "(checkpoint meta); %lld tokens re-read\n",
+                     (long long) best_at, best_path.c_str(), (long long) best_at,
+                     (long long) ids.size() - best_at);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// The admit lambda's disk half: the conversation the RAM cache is about to admit to host memory.  A
+// park's admission and the answer-end checkpoint's admission both pass here, and both write a whole
+// conversation.  Off, unset or an empty directory returns at the first tests; an armed run with a
+// directory and a budget writes one file and logs one line.  Every failure is a line and no file:
+// the RAM park goes on either way.
+void conv_disk_after_admit() {
+    if (!conv_disk_armed()) return;
+    const hyper::cli::ConvDiskSetting& set = hyper::cli::conv_disk_setting();
+    if (set.dir.empty()) return;
+    ConvDiskCtx& ctx = conv_disk_ctx();
+    if (!ctx.engine || !ctx.kept) return;
+    Engine& e = *ctx.engine;
+    Conversations<Engine>& kept = *ctx.kept;
+    if (set.mib < 1) {
+        static bool said = false;
+        if (!said && hyper::subsystem_log_enabled()) {
+            said = true;
+            std::fprintf(stderr, "hyper: conversation disk: HYPER_QWEN4_CONV_DISK=1 and a directory, but "
+                                 "--conversation-cache-disk-mib is 0; nothing is written\n");
+        }
+        return;
+    }
+    const uint64_t budget = (uint64_t) set.mib << 20;
+    const std::vector<int32_t>& ids = kept.seq();
+    const size_t row = e.row_bytes();
+    if (ids.empty() || row == 0) return;
+    // The rows are copied out of the engine, so it must hold exactly these: the answer-end
+    // checkpoint asks only at pos == length, and a park whose last checkpoint is short of the read
+    // skips here instead of writing a row stream the conversation does not have.
+    if (e.pos() != (int64_t) ids.size()) return;
+    try {
+        hyper::kv_host::ConversationView view;
+        view.tokens = ids;
+        const uint64_t identity = session_binds(e);   // the same binding the session files use
+        view.identity.bytes.resize(8);
+        for (int i = 0; i < 8; ++i) view.identity.bytes[(size_t) i] = (uint8_t) (identity >> (8 * i));
+        view.identity.arch = e.arch_name();
+        hyper::kv_host::PlaneSpan plane;
+        plane.layer = 0;
+        plane.plane = 0;
+        plane.first_block = 0;
+        plane.blocks = 0;   // one tiled row stream: the host tier's block map is not in this file
+        plane.bytes_per_token = row;
+        plane.bytes.resize((size_t) ids.size() * row);
+        e.save_rows(0, (int64_t) ids.size(), plane.bytes.data());
+        view.planes.push_back(std::move(plane));
+        // QPS2 meta: the checkpoint states save() would keep (the last two marks before the end
+        // plus the end mark), the prompt length, and the indexer basis -- a different axis from
+        // the header's indexer_pooled flag, stored beside it and never overloading it.  No marks,
+        // no file: rows alone cannot resume (see the tier comment above).
+        std::vector<std::pair<int64_t, std::vector<uint8_t>>> saved = kept.saved_marks();
+        if (saved.empty()) {
+            std::fprintf(stderr, "hyper: conversation disk: no checkpoint marks to park with; the "
+                                 "conversation is not written\n");
+            return;
+        }
+        const uint64_t state = e.state_bytes();
+        for (const auto& mark : saved) {
+            if (mark.second.size() != (size_t) state) {
+                std::fprintf(stderr, "hyper: conversation disk: checkpoint state bytes do not match "
+                                     "state_bytes; the conversation is not written\n");
+                return;
+            }
+        }
+        view.meta.present = true;
+        view.meta.prompt = (uint64_t) kept.prompt_len();
+        view.meta.state_bytes = state;
+        view.meta.row_bytes = row;
+        view.meta.idx_basis = (uint32_t) e.indexer_basis();
+        for (auto& [pos, mark_bytes] : saved)
+            view.meta.marks.push_back({pos, std::move(mark_bytes)});
+        const uint64_t bytes = (uint64_t) view.planes[0].bytes.size() + (uint64_t) ids.size() * 4 + 128 +
+                               (uint64_t) saved.size() * (8 + state) + 72;
+        if (bytes > budget || conv_disk_written + bytes > budget) {
+            std::fprintf(stderr, "hyper: conversation disk: %llu MiB over the %lld MiB budget "
+                                 "(--conversation-cache-disk-mib); the conversation is not written\n",
+                         (unsigned long long) (bytes >> 20), set.mib);
+            return;
+        }
+        const std::string path = conv_disk_path(set.dir, identity, ids);
+        hyper::kv_host::ParkStore store(0);
+        std::string err;
+        if (!store.park(path, view, budget, err)) {
+            std::fprintf(stderr, "hyper: conversation disk: %s\n", err.c_str());
+            return;
+        }
+        conv_disk_written += store.bytes();
+        std::fprintf(stderr, "hyper: conversation disk: parked %lld tokens, %lld MiB to %s "
+                             "(QPS2 checkpoint meta; restored by identity scan)\n",
+                     (long long) ids.size(), (long long) (store.bytes() >> 20), path.c_str());
+    } catch (...) {
+        // A park that cannot be built is not an admission failure: RAM keeps the conversation.
+    }
 }
 
 // A session file's name as the server sends it and a command line gives it: UTF-8.

@@ -20,6 +20,8 @@
 
 #include <vector>
 
+#include "experts/brain/brain_tuned.hpp"
+
 namespace hyper::net_load {
 
 /// What a late copy costs.  Mandatory stalls the token, Warm turns a hit into a
@@ -71,7 +73,10 @@ struct Transfer {
 };
 
 /// What one planning window did.  late counts issued Warm and Guess copies that
-/// finished past their deadline; exposed_ms is the Mandatory overrun only.
+/// finished past their deadline; exposed_ms is the Mandatory overrun only, as wall
+/// time the engine can still act on: the share of the overrun past the later of the
+/// copy's deadline and the window's `now`, never the time already spent past the
+/// deadline (that was the queue model's 6.25e6 ms, not a stall).
 struct SchedulerStats {
     int issued = 0, dropped = 0, late = 0;
     int dropped_cap = 0;          // refused for exceeding its class's layer cap
@@ -82,8 +87,13 @@ struct SchedulerStats {
 
 class Scheduler {
 public:
-    /// Bytes a millisecond on the modelled lane; 12 GB/s effective H2D.
-    static constexpr double kDefaultBytesPerMs = 12000.0;
+    /// Bytes a millisecond on the modelled lane.  This is the engine's own copy timing, not a guess:
+    /// one routed expert of this file is 1.75 MiB and the timed host-to-device copy of one slot is
+    /// about 0.146 ms (experts/pool.cpp's measured fallback), so 1,835,008 bytes / 0.146 ms is
+    /// 12.57e6 bytes a ms.  The old 12000 was 12 MB/s, a thousand times under the lane, and it
+    /// modelled every expert copy as a thousand-token stall.  The engine overrides this with its
+    /// measured rate the moment it has one (copy_ms_per_byte_, timed in load/alloc.cpp).
+    static constexpr double kDefaultBytesPerMs = 12570000.0;
     /// Slots reserved in the constructor.  add() past this refuses rather than
     /// allocate inside a planning window.
     static constexpr int kCapacity = 4096;
@@ -174,7 +184,7 @@ private:
     std::vector<Transfer> transfers_;
     std::vector<int> order_;  // the class/deadline permutation, reserved once
     double bytes_per_ms_ = kDefaultBytesPerMs;
-    double safety_fraction_ = 0.10;
+    double safety_fraction_ = hyper::expert_brain::brain_tuned().schedule_safety_fraction;
     SchedulerStats stats_{};
 
     // Calibrated model, and the prefetch distance it drives.

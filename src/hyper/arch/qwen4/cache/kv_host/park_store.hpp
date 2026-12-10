@@ -8,6 +8,9 @@
 // Rules the type keeps:
 //   - identity is checked first: a different arch, byte set or sample is refused by name and the
 //     caller's view is left untouched;
+//   - a view carrying checkpoint meta is written as QPS2 (a trailing meta block plus its digest,
+//     after the plane payloads); a view without meta stays QPS1 and resume() still reads it back,
+//     but it carries no checkpoint state, so a conversation restore must refuse it by name;
 //   - a conversation whose bytes are not a whole number of 1 MiB pages writes a final partial page
 //     and records its true length (the page file does this: its header carries the true byte count);
 //   - a park either lands whole or leaves no file: any failure removes the partial file;
@@ -53,18 +56,61 @@ struct PlaneSpan {
     std::vector<std::uint8_t> bytes;
 };
 
+// One checkpoint state in the QPS2 trailing meta block: the recurrent state at `pos`, exactly the
+// state_bytes the meta declares.
+struct CheckpointState {
+    int64_t pos = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+// The QPS2 meta block's fields.  present=false is a QPS1 file (no meta was written): resume() reads
+// its rows back, but no state exists to resume a conversation from.  idx_basis is the indexer
+// cache's basis (0 unrotated, 1 rotated) -- a different axis from ConversationView::indexer_pooled
+// (header byte 20); both are stored, neither overloads the other.
+struct RestoreMeta {
+    bool present = false;
+    std::uint64_t prompt = 0;
+    std::uint64_t state_bytes = 0;
+    std::uint64_t row_bytes = 0;
+    std::uint32_t idx_basis = 0;
+    std::vector<CheckpointState> marks;
+};
+
 // A conversation as a park sees it: the tokens, the model it belongs to, every layer's plane bytes,
-// and whether the indexer cache is the raw or the pooled form.  resume() fills one of these back.
+// whether the indexer cache is the raw or the pooled form, and -- for a QPS2 park -- the checkpoint
+// meta.  resume() fills one of these back.
 struct ConversationView {
     std::vector<int32_t> tokens;
     ModelIdentity identity;
     std::vector<PlaneSpan> planes;
     bool indexer_pooled = false;
+    RestoreMeta meta;
 };
 
-// The page file's own layout, on top of disk::Park's page stream.  Fixed header (48 bytes), then the
-// identity bytes, the arch string, the token ids, one 40-byte row a plane, then the plane payloads
-// back to back.  A plane row is layer/plane/first_block/blocks (4 x i32) and
+// What peek() reports without loading plane payloads or checkpoint states: the header's version,
+// the tokens, the plane table's shape and, for QPS2, the meta head with the mark positions.  The
+// trailing digest is resume()'s check, not the probe's.
+struct PeekView {
+    std::uint32_t version = 0;
+    bool has_meta = false;
+    std::vector<int32_t> tokens;
+    ModelIdentity identity;
+    bool indexer_pooled = false;
+    std::uint64_t planes = 0;
+    std::uint64_t bytes_per_token = 0;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t file_bytes = 0;
+    std::uint64_t prompt = 0;
+    std::uint64_t state_bytes = 0;
+    std::uint64_t row_bytes = 0;
+    std::uint32_t idx_basis = 0;
+    std::vector<int64_t> mark_positions;
+};
+
+// The page file's own layout, on top of disk::Park's page stream.  Fixed header (48 bytes in QPS1,
+// 64 in QPS2 with meta_len/meta_flags appended), then the identity bytes, the arch string, the
+// token ids, one 40-byte row a plane, then the plane payloads back to back, then in QPS2 the
+// trailing meta block and its digest.  A plane row is layer/plane/first_block/blocks (4 x i32) and
 // bytes_per_token/bytes/offset (3 x u64).
 class ParkStore {
 public:
@@ -85,6 +131,11 @@ public:
     // is left exactly as it was.  On success view holds the parked conversation and the prefix
     // entry and LRU membership are rebuilt.
     bool resume(const std::string& path, ConversationView& view, std::string& err);
+
+    // Probe path without loading plane payloads or checkpoint states: header, identity (checked
+    // against `expected` first, before a token is read), tokens, plane table and meta head.  A QPS1
+    // file probes with has_meta=false; refusing it for restore is the caller's named gate.
+    bool peek(const std::string& path, const ModelIdentity& expected, PeekView& out, std::string& err) const;
 
     // Truncate the parked conversation to `token` tokens.  The pages that hold only later tokens are
     // removed and the last kept page is rewritten short; a token beyond the parked count or below
@@ -126,6 +177,8 @@ private:
         std::vector<PlaneMeta> planes;
         bool indexer_pooled = false;
         std::uint64_t payload_bytes = 0;
+        std::uint32_t version = 1;
+        RestoreMeta meta;
     };
 
     bool read_all(const std::string& path, Meta& meta, std::vector<std::uint8_t>& blob,

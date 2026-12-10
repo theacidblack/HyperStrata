@@ -66,13 +66,19 @@ inline size_t window_scratch_bytes(int requested, size_t rec_n, size_t n_vocab, 
 }
 
 /// The snapshots a window of t takes: all but the last token when there is a place for each, else `places` of them,
-/// the first and the others spread over the window.  A bit a token.
+/// spread over the window with both ends anchored: the first token always, and the last snapshot-able token
+/// (index most-1) always.  A bit a token.
+/// Anchoring matters (2026-12-10 latency audit): the old spread i*most/places put the last place at row 4 of
+/// an 8-window, so keep(8) — a fully accepted window, the path MTP exists for — restored the state after token
+/// 4 and replayed 3 already-correct tokens through every layer.  Anchored at both ends the worst replay is
+/// ceil((most-1)/(places-1)) instead of most - last_place, and the full-accept replay falls to 1.
 inline unsigned window_snap_bits(int t, int places) {
     const int most = t - 1;
-    if (most <= 0) return 0u;
+    if (most <= 0 || places <= 0) return 0u;
     if (most <= places) return (1u << most) - 1u;
+    if (places == 1) return 1u;   // one place must stay at token 0: keep(1) needs a snapshot at or below row 0
     unsigned bits = 0;
-    for (int i = 0; i < places; ++i) bits |= 1u << (i * most / places);
+    for (int i = 0; i < places; ++i) bits |= 1u << (i * (most - 1) / (places - 1));
     return bits;
 }
 

@@ -687,10 +687,11 @@ void Engine::adapt_half() {
         // The v1 counter generation still feeds the one measurement v2 admission needs: a fresh copy rate keeps the
         // copy term current as the machine's memory behaviour changes.
         if (copy_ms_per_byte_ > 0.0) policy_->set_copy_rate((float) copy_ms_per_byte_);
-        // The continuous rule: the policy takes one bounded step toward the session's own reuse rhythm.  The hit
-        // rate is still averaged here, for the heat map and the one line below; it no longer sets the half-life.
+        // One half-life writer (brain-controlled, owner order 2026-12-10): the conductor's gap EWMA
+        // moves it per token group; the policy only adapts it while the brain is off (the control arm).
+        // policy_->end_request() stays: sensors (costs, gaps) have one reader, the brain.
         policy_->end_request();
-        policy_->adapt_half_life();
+        if (!brain_on_) policy_->adapt_half_life();
         const Stats& now = stats();
         // HYPER_MOE_TIME=1: a diagnostic line for a decode step's host cost, once a request.  Unset, it prints
         // nothing and nothing above was measured.
@@ -742,22 +743,26 @@ void Engine::adapt_half() {
             const float hit = (float) hits / (float) (hits + misses);
             hit_avg_ = hit_avg_ < 0.f ? hit : hit_avg_ * 0.75f + hit * 0.25f;
         }
-        // The hit-rate controller, when a target is set: the reuse rhythm alone does not know whether the cache is
-        // actually landing.  A rate under the target lengthens the memory (keep the hot set longer); a rate well
-        // over it shortens the memory so a workload change is followed sooner.  A two-point dead band stops it
-        // hunting, and the step is bounded to a fifth of the current value, so it converges over a few requests.
-        if (hit_target_ > 0.f && hit_avg_ >= 0.f) {
-            const float err = hit_target_ - hit_avg_;
-            float f = 1.f;
-            if (err > 0.02f) f = 1.f + std::min(0.20f, err);
-            else if (err < -0.06f) f = 1.f - std::min(0.20f, -err);
-            if (f != 1.f) policy_->nudge_half_life(f);
-        }
+        // Lobotomy (2026-12-10): the hit-target nudge is gone. It was a third writer on the half-life
+        // (after adapt_half_life() above and the brain's own gap EWMA), and at target 70 against a
+        // measured 83-87% it walked the memory to its floor every request. One writer remains:
+        // adapt_half_life(). hit_avg_ is still averaged above for the log lines below.
         answer_written_ = 0;
         workload_changed_ = false;
-        const int want = (int) std::lround(policy_->half_life());
-        if (want != swap_half_) {
-            swap_half_ = want;
+        const int want = (int) std::lround(brain_on_ && conductor_ ? conductor_->half_life()
+                                                                  : policy_->half_life());
+        // LOW RESIDENCY (LEVER-cache-policy.md): below a quarter residency the hit target is not reachable, and the
+        // unclamped controller lengthens the window until it freezes a hot set the workload has already left.  The
+        // clamp is inert at or above a quarter, so the assignment above is exactly today's behaviour there.
+        // Residents are the slots cached_ already counts, the table is the MoE shape already loaded: no MEMORY read,
+        // no per-token division, and this runs at a request boundary, not a step.
+        int moe_experts = 0;
+        for (const Layer& L : layers_)
+            if (L.moe) moe_experts += n_expert_;
+        const int want_clamped = (int) std::lround(
+            core::policy_low_residency_half_life((float) want, (int) cached_, moe_experts));
+        if (want_clamped != swap_half_) {
+            swap_half_ = want_clamped;
             std::fprintf(stderr, "hyper: expert half-life %d tokens (adaptive, card %d, hit %d%%)\n", swap_half_, lo_,
                          (int) std::lround(hit_avg_ * 100.f));
         }
@@ -787,6 +792,11 @@ void Engine::adapt_half() {
                          (double) policy_->stage_conf(), (long long) stats_.swapped_experts, swapped / (double) tok,
                          swapped * (double) expert_bytes / (double) tok, arena_.mapped >> 20,
                          (double) policy_->thrash(), (long long) now.cpu_experts);
+            if (brain_on_) {
+                std::fprintf(stderr, "hyper: brain card %d: ticks %lld, preloads %lld, evicts %lld, depth %d\n", lo_,
+                             brain_ticks_, brain_preloads_, brain_evicts_, brain_depth_);
+                brain_ticks_ = brain_preloads_ = brain_evicts_ = 0;
+            }
         }
         // HYPER_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
         // when the flag is set and the mode is v2; the hot path paid a few integer adds and nothing else.
@@ -871,6 +881,12 @@ void Engine::adapt_half() {
     else if (hit_avg_ < 0.5f || long_answer) want = std::min(kHalfMax, swap_half_ * 2);
     else if (hit_avg_ > 0.75f) want = std::max(kHalfMin, swap_half_ / 2);
     workload_changed_ = false;
+    // LOW RESIDENCY (LEVER-cache-policy.md): the same clamp as the adaptive arm above, on this arm's value.  Inert at
+    // or above a quarter residency.  cached_ and the loaded MoE shape are the only inputs; nothing is read or timed.
+    int moe_experts = 0;
+    for (const Layer& L : layers_)
+        if (L.moe) moe_experts += n_expert_;
+    want = (int) std::lround(core::policy_low_residency_half_life((float) want, (int) cached_, moe_experts));
     if (want == swap_half_) return;
     swap_half_ = want;
     std::fprintf(stderr, "hyper: expert half-life %d tokens (hit %d%%)\n", swap_half_,

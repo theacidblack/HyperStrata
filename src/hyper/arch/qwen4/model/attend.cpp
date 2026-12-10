@@ -20,10 +20,16 @@
 #include "attention/qwen4_attend_mask.hpp"
 #include "attention/qwen4_attend_flash.hpp"
 #include "attention/qwen4_qsa.hpp"
+#include "cache/kv_host/append_ring.hpp"
+#include "cache/kv_host/gather.hpp"
+#include "cache/kv_host/prefetch.hpp"
 #include "qwen4_profile.hpp"
 
 #include "runtime/runtime.hpp"
+#include "runtime/ple_rows.hpp"
 #include "platform/cpu_relax.hpp"
+#include "platform/device.hpp"
+#include "platform/gpu_tier.hpp"
 #include "kernels/misc/kernels.hpp"
 #include "kernels/native/native_mmvq.hpp"
 
@@ -66,6 +72,18 @@ static constexpr int64_t kIdxScoreCap = 4ll << 20;
 constexpr int kSelRows = 16;                          // the widest batched head a decode step publishes rows for
 constexpr size_t kSelScoreFloats = size_t(1) << 20;   // 4 MiB of scores: a decode row's window fits, a chunk does not
 constexpr unsigned kSelSpinBound = 1u << 16;          // the router doorbell's own host budget
+
+// HYPER_QWEN4_BASINKV_GATHER (K1, engine TODO R5): one line a run naming why an armed gather kept
+// today's per-block host copies.  The reason is a literal, so the pointer is the identity and no
+// string compare runs on the attention path.
+void basin_gather_fallback(const char* why) {
+    static const char* said = nullptr;
+    if (said == why) return;
+    said = why;
+    std::fprintf(stderr, "hyper: qwen4exp: BasinKV gather: %s; today's per-block host copies this run\n",
+                 why);
+}
+
 
 struct SelDoorbell {
     bool ok = false;
@@ -265,6 +283,12 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     // causal prefix, so the rule keeps the dense path and the indexer is not run (mode 2 forces it for the
     // short-context equivalence A/B).
     const int64_t end = pos + n;
+    // HYPER_ATTEND_GUARD (2026-12-10): prevent crash when n is invalid.
+    if (n < 0) {
+        std::fprintf(stderr, "hyper: qwen4: attention: n=%d < 0, refusing\n", n);
+        return;
+    }
+    if (n == 0) return;
     // Block 40 is a QSA layer like the trunk's: above kQsaSparseAbove it selects the indexer's top blocks, which
     // is the layer it was trained as.  HYPER_QWEN4_MTP_QSA=0 keeps the drafter dense over the whole prefix, the
     // arm it ran before 2026-12-05.  Every other layer sees mtp_dense_ false and is unaffected.
@@ -405,6 +429,19 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             const char* v = std::getenv("HYPER_QWEN4_FLASH_SPLIT");
             return !(v != nullptr && std::atoi(v) == 0);
         }();
+        // HYPER_QWEN4_ATTN_FAST: the split's launch shape.  ON gives every query head its own merge CTA (16 CTAs
+        // at decode instead of 2) and lets a one-slice call skip the merge and its scratch round trip entirely;
+        // the merge's arithmetic is element for element the control arm's, so the answer is unchanged.  OFF is the
+        // same-binary control: today's two-CTA merge and today's second launch, byte for byte.  Read once, here,
+        // so the run says which arm it used; the kernels ask the same static through the header.
+        static const bool attn_fast_note = [] {
+            const bool on = qwen4::attn_fast_enabled();
+            std::fprintf(stderr, "hyper: qwen4exp: split attention merge: %s\n",
+                         on ? "a head a CTA (HYPER_QWEN4_ATTN_FAST=0 for the old pair)"
+                            : "one CTA a (row, KV head) (HYPER_QWEN4_ATTN_FAST=0)");
+            return on;
+        }();
+        (void) attn_fast_note;
         const bool mma = flash_on && qwen4::attend_flash_q4_supported(head_dim_, n_head_, n_kv_);
         const size_t need = mma ? qwen4::attend_flash_q4_split_scratch(n, n_head_, n_kv_, head_dim_) : 0;
         const bool split = mma && split_on && need > 0 && need <= flash_scratch_bytes_ && flash_scratch_ != nullptr;
@@ -415,6 +452,9 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             const int ord = B.attn_ord;
             std::vector<kv_host::Claim> resolved((size_t) qwen4::kQsaTopBlocks + 1);
             std::vector<int32_t> ext((size_t) qwen4::kQsaTopBlocks + 1);
+            // K1 (HYPER_QWEN4_BASINKV_GATHER=1, off): the chunk's claim lists, staged for one gather.
+            std::vector<int32_t> gblocks((size_t) qwen4::kQsaTopBlocks + 1);
+            std::vector<int32_t> gslots((size_t) qwen4::kQsaTopBlocks + 1);
             // The tier reads the selection here, so idx_run must have filled it on the host.  A card
             // selection writes idx_sel_ only; reading it as a host vector was the 2026-12-09 crash.
             if (idx_hsel_.size() < (size_t) n * (size_t) qwen4::kQsaTopBlocks ||
@@ -465,6 +505,16 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                                 throw std::runtime_error("the host KV tier cannot hold a dense selection");
                             for (int b = 0; b <= last; ++b) ext[(size_t) m++] = b;
                         }
+                        // HYPER_QWEN4_KV_PREFETCH (off by default; the scheduler exists only when armed).  The
+                        // blocks this row's QSA selection names that are not already in the staging window are
+                        // exactly the blocks resolve() is about to fetch from the host arena.  The scheduler
+                        // records them in selection order and names the resident block each new fetch evicts;
+                        // a block already resident or in flight is not queued again.  This is the wiring point:
+                        // the correct copy still runs through kv_place_block() below, and each placed block is
+                        // landed in the scheduler, so the next row's forecast is exact.  The async copy that
+                        // would turn this into a real prefetch is the TODO at the fetch below.
+                        kv_host::PrefetchScheduler* pf = kv_host_.prefetch_scheduler(ord, seq);
+                        if (pf != nullptr) pf->prefetch(reinterpret_cast<const int*>(ext.data()), m);
                         const int got = kv_host_.resolve(ord, ext.data(), m, 0, (int32_t) rp, ++kv_epoch_, rs,
                                                          resolved.data(), (int) resolved.size(),
                                                          kv_host::CallKind::Unknown, 0, seq);
@@ -475,10 +525,90 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                                                      std::to_string(rp) + "; the slab cannot hold this selection");
                         if (got > (int) resolved.size())
                             throw std::runtime_error("the host KV tier claimed more blocks than its scratch holds");
-                        for (int c = 0; c < got; ++c)
-                            // kv_place_block() reads the sequence back from the claim's absolute slab slot, so
-                            // it places a block in the arena that owns it.
-                            kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
+                        // K1 slice 2 (engine TODO R5, HYPER_QWEN4_BASINKV_GATHER=1, off by default):
+                        // one fused gather over the whole chunk in place of the per-block, per-plane
+                        // arena copies below, then the ring fixups after it (pick A: the gather
+                        // replaces only the plane copies; rows still in the deferred append ring
+                        // stay a D2D pass after the gather, on this stream). The kernel moves what
+                        // the host arena already holds, so the seam must prove the arena
+                        // page-locked (Arena::pinned) and the ring gate: if the ring is opened for
+                        // this engine, its live window is not another sequence's --
+                        // ring.seq(ord) < 0 || ring.seq(ord) == seq (kv_gather_ring_ok()) -- so
+                        // row() cannot answer -1 over stale arena rows. An armed call that cannot
+                        // prove both, or whose gather refuses, keeps today's loop for the chunk,
+                        // byte for byte; the slab slot is the same one resolve() named, so the
+                        // answer cannot move and the KV format is untouched.
+                        bool gathered = false;
+                        if (basinkv_gather_armed() && !recording_ && got > 0) {
+                            const int quota = kv_host_.slots_per_sequence();
+                            if (quota <= 0 || kv_planes_ < 1 || kv_planes_ > 4) {
+                                basin_gather_fallback("the host KV tier is not shaped for a gather");
+                            } else {
+                                bool fits = true;
+                                for (int pl = 0; pl < kv_planes_; ++pl)
+                                    if (!kv_host_.arena(ord, pl, seq).pinned()) fits = false;
+                                if (!fits) {
+                                    basin_gather_fallback("the host arena is pageable, not page-locked");
+                                } else {
+                                    const int arena_blocks = kv_host_.arena(ord, 0, seq).blocks();
+                                    for (int c = 0; c < got && fits; ++c) {
+                                        const kv_host::Claim& cl = resolved[(size_t) c];
+                                        fits = cl.block >= 0 && cl.block < arena_blocks && cl.slot >= 0 &&
+                                               cl.slot < kv_host_.slots_per_layer() && cl.slot / quota == seq;
+                                    }
+                                    if (!fits) {
+                                        basin_gather_fallback(
+                                            "a claim sits outside this sequence's arena or slab");
+                                    } else if (!kv_gather_ring_ok(ord, seq)) {
+                                        basin_gather_fallback(
+                                            "the append ring's live window is another sequence's");
+                                    } else {
+                                        kv_host::GatherPlan plan{};
+                                        plan.n_planes = kv_planes_;
+                                        plan.rows_per_block = 4;  // a Qwen4 KV block is four rows
+                                        plan.row_slot_d = nullptr;  // resolve() filled the host row table
+                                        for (int pl = 0; pl < kv_planes_; ++pl) {
+                                            plan.host_planes[pl] =
+                                                kv_host_.arena(ord, pl, seq).aligned_base();
+                                            plan.slab_planes[pl] = kv_slab_[(size_t) pl][(size_t) ord];
+                                            plan.plane_row_bytes[pl] = kv_plane_row_[pl];
+                                        }
+                                        for (int c = 0; c < got; ++c) {
+                                            gblocks[(size_t) c] = resolved[(size_t) c].block;
+                                            gslots[(size_t) c] = resolved[(size_t) c].slot;
+                                        }
+                                        gathered = kv_host::kv_host_gather_claims(
+                                            plan, gblocks.data(), gslots.data(), got, cs(st_));
+                                        if (!gathered)
+                                            basin_gather_fallback("the gather refused the chunk's plan");
+                                    }
+                                }
+                            }
+                        }
+                        // Pick A: the gather wrote the arena rows; rows still in the deferred ring
+                        // are overwritten from the card now, per claim in claim order, on this
+                        // stream (the helper no-ops with the ring off, so with
+                        // HYPER_QWEN4_KV_ASYNC=0 this is exactly slice 1's path). A refused gather
+                        // launched nothing, so the fallback below never double-writes.
+                        if (gathered)
+                            for (int c = 0; c < got; ++c)
+                                kv_place_ring_fixups(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
+                        if (!gathered)
+                            for (int c = 0; c < got; ++c)
+                                // kv_place_block() reads the sequence back from the claim's absolute slab slot, so
+                                // it places a block in the arena that owns it.
+                                kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
+                        // TODO(prefetch-gather): K1 above replaces the copy, not its place in the call: the
+                        // fetch still lands stream-ordered right before this chunk's attention reads it.  To
+                        // make it a prefetch: (1) launch the gather on a second, non-blocking stream before the
+                        // next row's QSA selection; (2) give the staging area its own block->slot allocator so
+                        // resolve() and the gather agree on a slot claimed ahead of the read (PageTable::claim
+                        // owns slab slots today, which is why K1 reuses the slot resolve() already named); (3)
+                        // record an event and have attention wait on it.  Until then the arm replaces the
+                        // copies and nothing else; the default path is untouched and the answer is exact.
+                        if (pf != nullptr) {
+                            for (int c = 0; c < got; ++c) pf->land(resolved[(size_t) c].block);
+                        }
                     }
                     const int64_t cpos = row_pos(c0);
                     const size_t rowoff = (size_t) c0 * (size_t) n_head_ * (size_t) head_dim_;
@@ -533,16 +663,18 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             // call's own cache at pos; a batched head's row hands it that row's sequence cache at that row's
             // position, so the row runs the launches and the bytes the bound call's own row would have run.
             const auto sparse_read = [&](const Block& Bx, int64_t p, int rows, const float* qp, float* outp,
-                                         const int32_t* sel, const int32_t* tail, const long long* atp) {
+                                         const int32_t* sel, const int32_t* tail, const long long* atp,
+                                         const qwen4::RowTabWord* drows) {
                 if (opt_.kv_format == KvFmt::kQ4_0) {
                     if (mma && split)
                         qwen4::attend_flash_q4_split(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p,
                                                      rows, head_dim_, n_head_, n_kv_, attn_scale_, sel,
-                                                     qwen4::kQsaTopBlocks, tail, outp, flash_scratch_, st_, atp);
+                                                     qwen4::kQsaTopBlocks, tail, outp, flash_scratch_, st_, atp,
+                                                     nullptr, drows);
                     else if (mma)
                         qwen4::attend_flash_q4(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p, rows,
                                                head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
-                                               tail, outp, st_, atp);
+                                               tail, outp, st_, atp, nullptr, drows);
                     else
                         qwen4::attend_mask_q4(qp, Bx.k_quants, Bx.k_qscales, Bx.v_quants, Bx.v_qscales, p, rows,
                                               head_dim_, n_head_, n_kv_, attn_scale_, sel, qwen4::kQsaTopBlocks,
@@ -574,7 +706,21 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 }
             };
             if (!per_row) {
-                sparse_read(B, pos, n, q_, att_, idx_sel_, idx_tail_, at);
+                // S4d slice D1 (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md section 4):
+                // the q4_0 flash pair reads each row's place from word1 of the S4a row table on the card, instead
+                // of the baked-consecutive `at[0] + row`.  The gate mirrors S4c's (model/block.cpp: the table live,
+                // its rows the published Row list) plus the design's two: no recording, and the arm - implied by
+                // d_rowtab_, which graphs.cpp allocates only under qwen4::graph_split::armed().  Any gate fail
+                // passes nullptr and the kernels keep today's expression byte for byte, and the per-row loop below
+                // stays null: one row a launch gains nothing from the table.  The one-sequence law is kept.
+                static_assert(sizeof(qwen4::RowTabWord) == sizeof(RowTabRow),
+                              "S4d kernel word and Engine::RowTabRow must agree");
+                static_assert(offsetof(qwen4::RowTabWord, pos) == offsetof(RowTabRow, pos),
+                              "S4d pos is word1 of both layouts");
+                const bool rowtab_pos =
+                    !recording_ && d_rowtab_ != nullptr && rows_of_ != nullptr && n_rows_of_ == n;
+                sparse_read(B, pos, n, q_, att_, idx_sel_, idx_tail_, at,
+                            rowtab_pos ? (const qwen4::RowTabWord*) (const void*) d_rowtab_ : nullptr);
             } else {
                 // Each row takes its own sequence's indexer cache and KV (seq_buf) and its own position, and
                 // writes only its own output row; the selection lands in row 0 of the shared buffer and is
@@ -615,7 +761,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                     at_ = save_at;
                     const size_t rowoff = (size_t) r * (size_t) n_head_ * (size_t) head_dim_;
                     sparse_read(Bb, rp, 1, q_ + rowoff, att_ + rowoff, idx_sel_, idx_tail_,
-                                at ? at + 2 * (size_t) r : nullptr);
+                                at ? at + 2 * (size_t) r : nullptr, nullptr);
                 }
             }
         }
@@ -740,8 +886,11 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
             if (p % (int64_t) qwen4::kQsaRatio != (int64_t) qwen4::kQsaRatio - 1) continue;
             const int64_t b = p / (int64_t) qwen4::kQsaRatio;
             const void* cache = seq_buf(rows_of_[r].seq, B.idx_pool);
+            // One block, this row's completed block b: first_block b, n_blocks 1.  Passing b+1 here pooled
+            // blocks b..2b, O(position) a token and writing pooled keys past the block it owns; the bound
+            // path above passes a count, and this is the same count.  (Audit 2026-12-10.)
             qwen4::qsa_pool_fmt(cache, B.idx_raw_bytes, qwen4::kQsaRatio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
-                                b, (int) (b + 1), rms_eps_, st_, recording_ ? at_ + 2 * (size_t) r : nullptr, 1,
+                                b, 1, rms_eps_, st_, recording_ ? at_ + 2 * (size_t) r : nullptr, 1,
                                 qopt_.idx_fmt);
         }
         return;
@@ -774,7 +923,7 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
             const uint8_t* cache = idx_tier_stage_ - (size_t) b * (size_t) ratio * (size_t) kb;
             const size_t pooled_off = raw_bytes + (size_t) b * (size_t) (ratio - 1) * (size_t) kb;
             qwen4::qsa_pool_fmt(cache, pooled_off, ratio, qwen4::kQsaRotary, fp(B.idx_kn), theta,
-                                b, (int) (b + 1), rms_eps_, st_, nullptr, 0, qopt_.idx_fmt);
+                                b, 1, rms_eps_, st_, nullptr, 0, qopt_.idx_fmt);
             auto* pooled = (uint8_t*) seq_buf(s, B.idx_pool);
             ck(cudaMemcpyAsync(pooled + (size_t) b * (size_t) kb, idx_tier_stage_ + raw_bytes, (size_t) kb,
                                cudaMemcpyDeviceToDevice, cs(st_)),
@@ -819,15 +968,21 @@ void Qwen4::idx_pool(Block& B, int64_t pos, int n) {
 void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
     if (qsa_mode_ == 0 || n <= 0 || B.idx_pool == nullptr) return;
     // The dense selection: every row empty and tail 0..-1.  The mask path may already be chosen (mode 2 at any
-    // length, mode 3's A/B), so every early return that leaves no sparse selection writes it.
+    // length, mode 3's A/B), so every early return that leaves no sparse selection writes it.  Both buffers are
+    // the page-locked IdxSelSpan (bound in assign_scratch), so the two copies below are legal inside a graph
+    // capture: there is no pageable source and no allocation here, only a fill of fixed storage.
     const auto dense = [&] {
-        idx_hsel_.assign((size_t) n * (size_t) qwen4::kQsaTopBlocks, -1);
-        idx_htail_.assign((size_t) n * 2, -1);
+        const size_t sel = (size_t) n * (size_t) qwen4::kQsaTopBlocks;
+        const size_t tail = (size_t) n * 2;
+        idx_hsel_.resize(sel);
+        idx_htail_.resize(tail);
+        std::fill_n(idx_hsel_.data(), sel, -1);
+        std::fill_n(idx_htail_.data(), tail, -1);
         qwen4::dense_selection(n, idx_hsel_.data(), qwen4::kQsaTopBlocks, idx_htail_.data());
-        ck(cudaMemcpyAsync(idx_sel_, idx_hsel_.data(), (size_t) n * qwen4::kQsaTopBlocks * sizeof(int32_t),
+        ck(cudaMemcpyAsync(idx_sel_, idx_hsel_.data(), sel * sizeof(int32_t),
                            cudaMemcpyHostToDevice, cs(st_)),
            "qwen4 indexer selection");
-        ck(cudaMemcpyAsync(idx_tail_, idx_htail_.data(), (size_t) n * 2 * sizeof(int32_t),
+        ck(cudaMemcpyAsync(idx_tail_, idx_htail_.data(), tail * sizeof(int32_t),
                            cudaMemcpyHostToDevice, cs(st_)),
            "qwen4 indexer tail");
     };
@@ -852,7 +1007,14 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
     // An eager call has no baked grid, so it sizes to the blocks its own positions finish: room()'s band is up to
     // 1.33x the blocks a call ending just past a power of two can complete (a 16k read's last chunks), and the
     // score kernel would do that extra work for nothing.  qsa_score_stride() returns both rules from one call.
-    const long long* pos_at = recording_ ? at_ : nullptr;
+    // Slice C-3C: an eager call may hand the card its positions as well, so the long decode pair can take it.  The
+    // gate is all host-known (the C-3 design, section 5): the arm on, the pair carried by this build, a published
+    // row table of exactly this call's rows, a window of 1..8 rows, and rows consecutive in one sequence - the
+    // pair reads p[0] + row, so consecutive is part of its contract, not an optimisation.  The arm off, or any
+    // gate refusal, keeps today's nullptr and every launch below byte for byte.
+    const bool pair_pos = qwen4::qsa_multi_arm() && qwen4::kQsaMultiKernels && rows_of_ != nullptr &&
+                          n_rows_of_ == n && n >= 1 && n <= 8 && !qwen4::rows_cross(rows_of_, n);
+    const long long* pos_at = (recording_ || pair_pos) ? at_ : nullptr;
     // One stride for the whole call: the score kernel's stride and its block bound are both blocks_room, and the
     // selector reads every row at blocks_room.  An earlier fix passed the call's own narrow count to the score
     // kernel while the selector kept the room() stride, so every row but the first was read from the wrong place -
@@ -871,6 +1033,15 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
 
     const bool device_select = qwen4::qsa_device_select(host_selection, idx_host_select_, idx_ws_.ready(),
                                                         idx_dsel_ != nullptr);
+    // The KV selection window, read once per call from the one constant (qsa_window_active).  With the arm off
+    // this is 0/0 and both the host and the card select the control's blocks, byte for byte.  The window runs on
+    // every lane the resolver names; a lane it cannot name is refused by name here, before any launch, instead
+    // of the card silently selecting a different set.
+    const qwen4::QsaWindow win = qwen4::qsa_window_active(qopt_.qsa_top_blocks);
+    if (device_select && (win.sink > 0 || win.local > 0)) {
+        const char* why = hyper::core::qsa_window_refusal(hyper::core::device_cc(hyper::core::primary_device()));
+        if (why != nullptr) throw std::runtime_error(why);
+    }
     // The score group for this call: the whole 16 MiB score buffer over this call's block stride (blocks_room), so
     // a short prompt scores many rows a launch instead of the 128 that the 131k worst case allows.  Every use below
     // (the host mirror's resize, the loop's group) reads this member, so it is set here and not at allocation.
@@ -904,7 +1075,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
                 qwen4::qsa_select_device_rows_packed(
                     idx_score_, (int) blocks_room, gm, pos + r, idx_sel_ + (size_t) r * (size_t) qwen4::kQsaTopBlocks,
                     qwen4::kQsaTopBlocks, idx_tail_ + (size_t) r * 2, &idx_ws_, qwen4::kQsaRatio,
-                    qopt_.qsa_top_blocks, st_, pos_at)) {
+                    qopt_.qsa_top_blocks, st_, pos_at, win.sink, win.local)) {
                 continue;
             }
             // P1: the card selects.  The row buffers are pre-filled with -1, because qsa_select_device writes
@@ -923,7 +1094,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
             if (rows_select) {
                 rows_done = qwen4::qsa_select_device_rows(idx_score_, (int) blocks_room, gm, pos + r, dsel + r,
                                                           &idx_ws_, qwen4::kQsaRatio, qopt_.qsa_top_blocks, st_,
-                                                          pos_at);
+                                                          pos_at, win.sink, win.local);
             }
             for (int g = 0; !rows_done && g < gm; ++g) {
                 const int64_t row_pos = pos + r + g;
@@ -932,7 +1103,7 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
                 const int64_t nc = pos_at ? blocks_room : (int64_t) qwen4::qsa_complete_blocks(row_pos);
                 qwen4::qsa_select_device(idx_score_ + (size_t) g * (size_t) blocks_room, (int) nc, row_pos,
                                          dsel + (r + g), &idx_ws_, qwen4::kQsaRatio, qopt_.qsa_top_blocks, st_,
-                                         pos_at);
+                                         pos_at, win.sink, win.local);
             }
             ck(cudaMemcpy2DAsync(idx_sel_ + (size_t) r * (size_t) qwen4::kQsaTopBlocks, sel_row,
                                  (const char*) (dsel + r) + offsetof(qwen4::QsaSelection, block),
@@ -978,12 +1149,14 @@ void Qwen4::idx_run(Block& B, int64_t pos, int n, bool host_selection) {
                "qwen4 indexer scores");
             ck(cudaStreamSynchronize(cs(st_)), "qwen4 indexer scores");
         }
+        // The KV selection window is the one read above (qsa_window_active): with the arm off it is 0/0 and the
+        // host selection is the control's, byte for byte.
         for (int g = 0; g < gm; ++g) {
             const int64_t row_pos = pos + r + g;
             const int nc = (int) qwen4::qsa_complete_blocks(row_pos);
             qwen4::QsaSelection sel;
             if (!qwen4::qsa_select(hscore + (size_t) g * (size_t) blocks_room, nc, row_pos, &sel,
-                                   qwen4::kQsaRatio, qopt_.qsa_top_blocks))
+                                   qwen4::kQsaRatio, qopt_.qsa_top_blocks, win.sink, win.local))
                 throw std::runtime_error("qwen4exp: the indexer refused to select for position " +
                                          std::to_string(row_pos));
             int32_t* row = idx_hsel_.data() + (size_t) (r + g) * (size_t) qwen4::kQsaTopBlocks;

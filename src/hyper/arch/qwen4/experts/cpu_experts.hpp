@@ -46,6 +46,94 @@ inline float* pick(int slot, float* first, float* second) noexcept { return slot
 
 }  // namespace cpu_pipe
 
+/// The owner pins the engine himself, so every core the mask holds is the pool's budget: the pool runs one
+/// worker a core in the mask and the engine reserves none of them for the CUDA driver's threads or the serve
+/// host thread.  A six-core pin runs six workers; a one-core pin runs one.  The caller's own count is the only
+/// other limit, and a mask that cannot be read leaves the count as asked.
+namespace cpu_pool {
+
+/// The pool a mask of `mask_cores` physical cores may fill, from the caller's `wanted` count.  Nothing is
+/// given back: the mask is the ceiling, not a budget to spend on someone else.
+inline int workers_for(int mask_cores, int wanted) noexcept {
+    if (wanted <= 0) return 1;
+    if (mask_cores > 0 && wanted > mask_cores) return mask_cores;
+    return wanted;
+}
+
+}  // namespace cpu_pool
+
+/// The gate/up tile counters a call owns, one a run, and the barrier it takes when it cannot own them.
+///
+/// A run's last gate/up tile quantizes that run's hq itself, so no barrier follows hq.  The counters must belong to
+/// the call.  A thread_local counter is one per thread: the posting thread sized it and each worker indexed its own
+/// empty vector, so the first fetch_add landed on null - the 0xC0000005 of 2026-12-09.  The tile count of a stage is
+/// one at least, so a stage of no rows is one empty tile and never a `t / 0`.
+namespace cpu_run_tile {
+
+/// The counters a call with `n_run` runs owns.  An empty use list has no run and no counter.
+inline std::vector<int> make(int n_run) {
+    return n_run > 0 ? std::vector<int>((std::size_t) n_run, 0) : std::vector<int>();
+}
+
+/// The tiles a run's gate/up stage has.  Never zero: the shape is a count, and a count of zero is a division by it.
+inline int tasks(int n_ff, int rows_per_task) noexcept {
+    if (rows_per_task <= 0) return 1;
+    return n_ff > 0 ? (n_ff + rows_per_task - 1) / rows_per_task : 1;
+}
+
+/// True when there is one counter a run, so a tile can be the run's last.  Any other shape takes the barrier after
+/// the region: a counter that cannot be indexed is a crash, never a stage.
+inline bool counted(std::size_t counters, int n_run) noexcept {
+    return n_run > 0 && counters == (std::size_t) n_run;
+}
+
+/// One tile of `run` finished; true for the tile that finished last, the one that may quantize the run's hq.  The
+/// index is this call's, checked anyway so a mismatched shape is a plain false and not a fault.
+inline bool finishes_last(std::vector<int>& counters, int run, int gu_tasks) noexcept {
+    if (run < 0 || (std::size_t) run >= counters.size() || gu_tasks <= 0) return false;
+    return std::atomic_ref<int>(counters[(std::size_t) run]).fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tasks;
+}
+
+}  // namespace cpu_run_tile
+
+/// HYPER_QWEN4_CPU_SPIN: on is the compiled default.  An idle worker spins on pause instructions for
+/// kSpinsBeforeSleep, then yields its core, and only then blocks on the batch counter; the caller's pinned
+/// thread adds its own arm, and the calling thread is pinned to a core of the mask.  =0/off/no restores the
+/// spin and the placement of 2026-12-09 byte for byte.
+namespace cpu_spin {
+
+/// The compiled default, in one place: the pool reads it and --defaults prints it.
+inline constexpr bool kEnvCpuSpinDefault = true;
+
+
+inline bool parse_armed(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') return true;   // unset or empty keeps the compiled default, on
+    return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
+}
+
+/// The compiled default is the caller's, so the one constant above (kEnvCpuSpinDefault) decides it.
+inline bool armed_with(const char* value, bool compiled_default) noexcept {
+    if (value == nullptr || value[0] == '\0') return compiled_default;
+    return parse_armed(value);
+}
+
+/// Read once for the process: the pool reads this bool, never the environment.
+inline bool enabled(bool compiled_default) noexcept {
+    static const bool on = armed_with(std::getenv("HYPER_QWEN4_CPU_SPIN"), compiled_default);
+    return on;
+}
+
+/// What an idle worker does on its `idle`-th turn with nothing to do: relax its core, then yield it, then block.
+enum class Idle { relax, yield, block };
+
+inline Idle idle_step(int idle, int spins, int yields) noexcept {
+    if (idle <= spins) return Idle::relax;
+    if (idle <= spins + yields) return Idle::yield;
+    return Idle::block;
+}
+
+}  // namespace cpu_spin
+
 
 /// Runs fn(0..n-1) on the workers and the calling thread, and returns when all of them are done.  A call from
 /// inside fn does its work on the thread it is on.
@@ -53,7 +141,7 @@ inline float* pick(int slot, float* first, float* second) noexcept { return slot
 /// post()/join() are the non-blocking form: post_chain() publishes the first stage of a batch and returns while
 /// the workers take the rest, join() waits for the whole sequence.  The one batch at a time rule holds across the
 /// two: a posted job is not joined, no run() and no other post() may start.  Both calls belong to the thread that
-/// posted; join() is where the busy-wait is kept.
+/// posted; join() is where the caller waits, a short spin then a block (HYPER_QWEN4_CPU_SPIN off keeps the spin).
 class Workers {
 public:
     using Job = uint64_t;
@@ -94,6 +182,7 @@ private:
     void advance(Work& w, size_t stage);
 
     std::vector<std::thread> th_;
+    bool spin_ = true;                           ///< HYPER_QWEN4_CPU_SPIN: the idle rule and the placement
     // every idle worker reads cur_ in a loop; users_ is written, so it has a cache line of its own
     alignas(64) std::atomic<Batch*> cur_{nullptr};
     alignas(64) std::atomic<int> users_{0};      ///< workers that may hold a Batch pointer
@@ -126,6 +215,36 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
 /// CPU it may meet.  False keeps ggml's vec_dot: a CPU without AVX2 (iq256_rows is an AVX2 translation unit)
 /// or HYPER_NO_IQ256 set - no machine loses correctness.
 bool cpu_expert_iq4xs_dot(int gu_type, int u_type, int n_embd) noexcept;
+
+/// HYPER_QWEN4_CPU_DOWN: the down projection on the same iq256_rows, with the down row's geometry (n_ff the
+/// reduction width, one Q8_K activation a use).  Off by default: IQ4_XS's float addition order differs from
+/// ggml-cpu's vec_dot in the last bits (it is not one of iq256_gu_rows_exact_one's formats), so the compiled
+/// default keeps today's bytes; a word other than the off words arms it.  False keeps ggml's vec_dot: a CPU
+/// without AVX2, HYPER_NO_IQ256 set, a type that is not IQ4_XS, or a reduction that is not whole 256 blocks.
+/// This one constant is the compiled default; runtime/cli/defaults.hpp prints it.
+namespace cpu_down {
+
+/// Off: the arm keeps ggml-cpu's vec_dot, byte for byte, until a shell asks for it.
+inline constexpr bool kEnvCpuDownDefault = false;
+
+inline bool parse_armed(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') return false;
+    return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
+}
+
+/// Read once for the process: the down stage reads this bool, never the environment.
+inline bool enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_CPU_DOWN");
+        if (v == nullptr || v[0] == '\0') return kEnvCpuDownDefault;
+        return parse_armed(v);
+    }();
+    return on;
+}
+
+}  // namespace cpu_down
+
+bool cpu_expert_iq4xs_down(int d_type, int n_ff) noexcept;
 
 // The C-linkage door to hyper_kernels_cpu.  An engine header included inside hyper_<arch> would otherwise
 // declare an engine-local copy of the kernel (the wrapper's namespace alias), and the link would look for a
@@ -164,6 +283,12 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
 
 /// Waits for every stage cpu_experts_post() posted, then frees its job.  A no-op for 0.
 void cpu_experts_join(Workers& workers, Workers::Job job);
+
+/// HYPER_QWEN4_CPU_BENCH=<threads>: runs the CPU expert path alone over one synthetic Qwen4 expert layer at
+/// that pool size (2048 wide, 512 intermediate, eight uses a call) and prints its GFLOP/s, then returns.  One
+/// binary, one shape, so 2/4/6/8/12 threads are compared on the same code.  The command line arms it before
+/// the engine opens and never while serving: a bench is not a second pool beside a live one.
+void cpu_expert_bench(const char* threads);
 
 /// How many posted-job objects cpu_experts_post() has allocated on this thread's behalf since the process started.
 /// A joined job hands its buffers back, so this stays flat across a decode pass's layers; it grows only when a job

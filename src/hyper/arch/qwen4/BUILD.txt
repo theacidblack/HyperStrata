@@ -2,7 +2,7 @@
 # wrappers are generated. One path per line, relative to this folder.
 # Comments and blank lines are ignored. tools/make_unity.py reads this file.
 #
-# 102 compiled sources: 78 C++ and 24 CUDA. This is the authoritative list;
+# 127 compiled sources: 91 C++ and 36 CUDA (recounted 2026-12-10). This is the authoritative list;
 # the parent builds through the generated wrappers in src/hyper/shell/gen/qwen4/.
 
 # cpp
@@ -24,6 +24,7 @@ runtime/engine/experts/moe.cpp
 runtime/engine/experts/rows.cpp
 runtime/engine/experts/pool.cpp
 runtime/engine/experts/cache_size.cpp
+runtime/engine/experts/mapped_tier.cpp
 runtime/engine/experts/residency.cpp
 runtime/engine/stage.cpp
 runtime/engine/kv.cpp
@@ -37,6 +38,7 @@ model/mtp.cpp
 ple/qwen4_ple.cpp
 ple/reader/qwen4_ple_reader.cpp
 ple/prefetch/qwen4_ple_prefetch.cpp
+ple/prefetch/ple_ahead.cpp
 ple/block/qwen4_ple_block.cpp
 model/qwen4_profile.cpp
 attention/qwen4_qsa.cpp
@@ -57,16 +59,25 @@ runtime/net_load/solver.cpp
 runtime/net_load/probe.cpp
 runtime/net_load/fit.cpp
 runtime/net_load/autotune.cpp
+runtime/multi/seq_state.cpp
+runtime/net_load/executor.cpp
+runtime/net_load/hit_rate.cpp
 experts/cpu_experts.cpp
+experts/cpu_iq8.cpp
+experts/cpu_q5k.cpp
 experts/brain/heat_map.cpp
 experts/brain/tiers.cpp
 experts/brain/preload.cpp
 experts/brain/conductor.cpp
 experts/brain/activation.cpp
+experts/brain/tier_plan.cpp
+experts/brain/expert_predictor.cpp
 experts/policy/value.cpp
 experts/policy/admit.cpp
 experts/policy/evict.cpp
 experts/policy/predictors.cpp
+experts/policy/layer_bands.cpp
+cache/host/expert_complement.cpp
 cache/spill.cpp
 cache/kv_host/page_table.cpp
 cache/kv_host/arena.cpp
@@ -81,6 +92,7 @@ cache/disk/page_io.cpp
 cache/disk/queue.cpp
 cache/disk/bounce.cpp
 vision/vision.cpp
+vision/qwen4_video.cpp
 platform/gpu_lane.cpp
 platform/memory.cpp
 drafter/draft_policy.cpp
@@ -92,9 +104,15 @@ kernels/misc/fwht.cu
 kernels/gdn/gdn_mma.cu
 hyper_connections/qwen4_hc.cu
 hyper_connections/qwen4_hc2.cu
+hyper_connections/qwen4_hc_merge.cu
+hyper_connections/qwen4_hc_gr.cu
+hyper_connections/qwen4_hc_plan72.cu
 drafter/qwen4_mtp.cu
+drafter/argmax_multi.cu
 runtime/doorbell.cu
 experts/qwen4_shexp.cu
+experts/shexp_fold.cu
+experts/router_fused.cu
 ple/qwen4_ple_block.cu
 attention/qsa/pool.cu
 attention/qsa/score.cu
@@ -102,12 +120,18 @@ attention/qsa/select.cu
 attention/qsa/cache.cu
 attention/qwen4_attend_mask.cu
 attention/qwen4_attend_flash.cu
+attention/qwen4_attend_two.cu
+attention/qwen4_qsa_select_radix.cu
 gdn/qwen4_gdn.cu
+gdn/qwen4_gdn_wide64.cu
 kernels/mmq/mmq.cu
 kernels/mmq/mmq_nvfp4.cu
 kernels/mmq/mmq_nvfp4_halves.cu
 kernels/native/native_mmvq.cu
 kernels/iq/iq_kernels.cu
+kernels/moe/moe_fused_iq.cu
+kernels/moe/moe_persistent.cu
+kernels/prefill/prefill_mmq_down.cu
 kernels/verify/verify_kernels.cu
 platform/device.cu
 cache/kv_host/gather.cu

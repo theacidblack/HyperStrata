@@ -1,6 +1,6 @@
 // src/hyper/arch/qwen4/cache/kv_host/gather.hpp - one fused host-to-slab gather for a layer's KV.
 //
-// Today the engine copies each claimed block, plane by plane, with one cudaMemcpy2DAsync apiece: at
+// Today the engine copies each claimed block, plane by plane, with one cudaMemcpyAsync apiece: at
 // 512 selected blocks that is up to 2,048 small copies a layer.  This is the replacement: one launch
 // a layer moves every claimed block of every plane and maps its rows in the same pass.
 //
@@ -50,6 +50,35 @@ struct GatherPlan {
 // rows_per_block, both sides pitched by plane_row_bytes; the first rows_per_block threads write the
 // block's row_slot entries.  An inconsistent plan is refused by name and nothing is launched.
 void kv_host_gather(const GatherPlan& plan, cudaStream_t stream);
+
+// --- K1, the BasinKV gather launch (engine TODO R5) -----------------------------------------------
+// HYPER_QWEN4_BASINKV_GATHER=1 arms one fused gather a chunk in place of the per-block, per-plane
+// cudaMemcpyAsync loop model/attend_store.cpp's kv_place_block() runs.  Only the word "1" arms it;
+// unset, empty or anything else keeps today's copies byte for byte.  The arm replaces the arena->slab
+// half only, and runs with the ring on (HYPER_QWEN4_KV_ASYNC, on by default) behind the seq-match
+// gate (kv_gather_ring_ok in attend.cpp): the gather lands first, then the D2D ring fixups run after
+// it (kv_place_ring_fixups), so a row still in the deferred append ring is not in the arena yet but
+// is copied over afterwards.  A refused gate (or an unpinned arena) keeps today's loop.  With
+// HYPER_QWEN4_KV_ASYNC=0 the fixup helper no-ops (the ring is off), so the gather is exactly the
+// ring-off path.  The rule is inline here, like every other arm's, so a header-only
+// consumer (runtime/cli/defaults.hpp, which the launcher-defaults test compiles alone) prints the
+// default without linking the kernel's object.
+inline bool basinkv_gather_parse(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+// Read once a run, and say which arm it took; defined beside the launch in gather.cu.
+bool basinkv_gather_armed();
+
+// Launch the gather from host-ordered claim lists (block id, absolute slab slot), the shape
+// KvTier::resolve() reports, so the caller needs no device array of its own: the two lists are
+// staged into this module's thread-local device scratch (allocated on that thread's first chunk,
+// grown only, never a per-call malloc) and the launch is on the caller's stream, in its order.
+// Returns false when it refuses or cannot stage - an empty or null list, an allocation or copy
+// failure, or a plan the plain call would refuse - and the caller must then run today's per-block
+// copies.  It launches nothing on a false return, so a false return is never a stale slab.
+bool kv_host_gather_claims(const GatherPlan& proto, const int32_t* blocks_h, const int32_t* slots_h,
+                           int n_blocks, cudaStream_t stream);
 
 }  // namespace kv_host
 }  // namespace hyper

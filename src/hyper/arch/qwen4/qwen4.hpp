@@ -55,11 +55,46 @@
 #include "attention/qsa/tier.hpp"
 #include "model/qwen4_replay.hpp"
 #include "model/qwen4_profile.hpp"
+#include "runtime/cache_plan.hpp"
+#include "runtime/ple_rows.hpp"
 #include "vision/qwen4_mrope.hpp"
 
 #include <cstdlib>
+#include <stdexcept>
 
 namespace hyper {
+
+/// The QSA selection's host span.  dense() fills it and copies it to the card on the launch stream, and that
+/// call runs inside a graph capture in the replay path: a capture may only copy from page-locked memory, so
+/// the span is bound once at load to hmalloc()'d storage (Qwen4::assign_scratch) and a resize never allocates.
+/// It keeps the std::vector surface the eager selector and the host KV tier already use (data/size/resize/
+/// operator[]), so there is one copy of the selection for every reader, captured or eager.  A call wider than
+/// the load-sized capacity is a sizing defect and is refused by name rather than reallocating under a capture.
+class IdxSelSpan {
+public:
+    void bind(int32_t* p, size_t cap) {
+        p_ = p;
+        cap_ = cap;
+        n_ = 0;
+    }
+    int32_t* data() { return p_; }
+    const int32_t* data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    int32_t& operator[](size_t i) { return p_[i]; }
+    const int32_t& operator[](size_t i) const { return p_[i]; }
+    void resize(size_t n) {
+        if (n > cap_)
+            throw std::runtime_error("hyper: qwen4exp: the indexer selection span is smaller than this call's "
+                                     "rows (load sizing bug)");
+        n_ = n;
+    }
+
+private:
+    int32_t* p_ = nullptr;
+    size_t cap_ = 0;
+    size_t n_ = 0;
+};
 
 /// Qwen4's own knobs.  The host parser has no per-arch flag group, so load_geometry() seeds these from
 /// HYPER_QWEN4_PLE_CACHE_MB and HYPER_QWEN4_QSA_TOP; wiring a CLI flag means calling set_options() from
@@ -86,6 +121,10 @@ public:
     /// The indexer basis a session's saved cache is written in and must be read back in: the rotation arm's
     /// decision for this run's indexer format.  cache/conversations.hpp compares it with the file's field.
     int indexer_basis() const override { return qwen4::qsa_idx_basis(qopt_.idx_fmt); }
+    /// The snapshot quantum (Engine::snapshot_quantum): 4 (the indexer's block ratio) when the lossless KV
+    /// snapshot pack is armed, so a parked blob never splits a pooled block, and 1 otherwise.  Defined beside
+    /// the packed row code in model/attend_store.cpp, which reads the arm once.
+    size_t snapshot_quantum() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     /// This architecture reads pictures: --mmproj loads the qwen3vl_merger encoder that vision_registry.hpp
@@ -101,6 +140,7 @@ protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void load_drafter() override;
+    void load_dflash2();   ///< slice 2: DFlash2 sidecar plan + lane gate, no weight upload
     void check_draft_block() override;
     void begin_pass() override;
     size_t recurrent_floats() const override;
@@ -187,6 +227,18 @@ private:
     struct Block;
     /// The shared tail of prefetch_token() and prefetch_guess(): the arm, the head count, the row hash, the queue.
     void ple_prefetch(int32_t tok, int32_t prev1, int32_t prev2);
+    /// The one row list both issue points hand the pool: `n` ids from `base_pos`, each hashed with the two
+    /// predecessors ple_apply_span() will use at that position (the ring's pair, then the span's own tokens).
+    /// Advisory only; false when the table refused the batch.  One builder, so the early issue and the head's
+    /// issue cannot drift into different pages.
+    bool ple_issue_rows(const int32_t* tokens, int64_t base_pos, int n);
+    /// HYPER_QWEN4_PLE_EARLY_ISSUE=1: the same advisory issue at the top of the call, before the embed and
+    /// layer 0 (Engine::ple_early_issue).  Declines and answers false when the arm is off, the ids are not a
+    /// single sequence's span, or the span is wider than the block's scratch; the head's issue then runs as
+    /// it always did.  `cover` is the prompt read's whole span: it is recorded, so the calls that read makes
+    /// afterwards (each inside it) do not hand the pool a second batch.  A call's own decode issue never
+    /// records a span: its position is its own.  Marks ple_early_issued_ so layer 0's head does not issue.
+    bool ple_early_issue(const int32_t* tokens, int n, bool cover) override;
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n);
@@ -201,6 +253,12 @@ private:
     void kv_store_host(Block& B, int64_t pos, int n, int vrot);
     /// Copy one whole block from the host arena into its slab slot, plane by plane.
     void kv_place_block(int ord, int block, int slot);
+    /// The deferred-ring half of kv_place_block, split out so the BasinKV gather seam can run it
+    /// after the gather. Self-gates on the ring being absent, off, or short of this layer.
+    void kv_place_ring_fixups(int ord, int block, int slot);
+    /// The gather seam's ring gate: true unless the opened append ring's live window belongs to
+    /// another sequence (ring.seq(ord) < 0 || ring.seq(ord) == seq).
+    bool kv_gather_ring_ok(int ord, int seq);
     /// Queues the PLE pages of a whole prompt read before its first batch: the pool faults them while the
     /// earlier batches compute, so the first token does not wait on the table.  No copy, advisory only.
     void read_ids(const int32_t* tokens, int n) override;
@@ -210,9 +268,10 @@ private:
     /// its image already in xq_ (hc_combine_norm_q8 wrote both), so the norm launch is skipped.
     void hc_mix(const float* resid, const Dev& norm, const Dev& down_inject, const Dev& up, float* b, float* h0,
                 int n, void* h0_q8 = nullptr, const float* xh_in = nullptr);
-    /// Set by layer_tail when its fused write-back also ran the next layer's norm into hc_xh_ and its Q8_1
-    /// image into xq_: layer_head skips that norm launch when the flag names its layer and row count.
-    /// HYPER_QWEN4_TAIL_FUSE=0 restores the two launches (write-back, then the norm).
+    /// Names a norm that a write-back already ran into hc_xh_ and xq_, with its rows, so the read that needs
+    /// it skips that launch.  Two writers: layer_tail names il + 1 for the trunk head (HYPER_QWEN4_TAIL_FUSE=0
+    /// restores the pair), and block_attend's HC merge-inject write-back names n_layer_ for block 40's FFN
+    /// read, which only draft_step() consumes; a batched MTP caller clears it.  Any other reader clears it.
     int hc_tail_il_ = -1, hc_tail_rows_ = 0;
     /// Q8_1 forms of xn_ for the branch and the router.
     void quant_xn(int n);
@@ -221,6 +280,23 @@ private:
     /// The per-layer embedding for `n` rows from pos_: gather rows (head-slowest), key/value, the grouped
     /// norm, the gate, the conv and the add into r_ (block 1 only).
     void ple_apply(int n);
+    /// The same block for n rows of ONE sequence: `seq`'s own history and position ring (seq_buf), `p0` its first
+    /// position, `tok` its rows' tokens and `row0` the call's first row in r_.  ple_apply() runs this once for a
+    /// call of one sequence, and once a row when a batched call's rows cross sequences, so every row hashes
+    /// against its own predecessors and keeps its own conv history.
+    void ple_apply_span(int n, int seq, int64_t p0, const int32_t* tok, int row0);
+    /// Advisory early issue of this call's single-chunk PLE rows (decode/window sizes): issued at the
+    /// call's first layer so the pages fault while layer 0 runs, instead of blocking ple_apply() at
+    /// layer 1.  ahead() is advisory — gather() reaps what landed in the row cache and reads the rest
+    /// itself — so a wrong predecessor here costs pages, never an answer.
+    void ple_issue_ahead(int n);
+    /// The cache's shape: every size a layer asks for, the recurrent state's layout and the per-block reports.
+    /// Derived once (HYPER_QWEN4_FAST_BIND=1); on every bind before that arm, exactly as alloc_caches() did.
+    void derive_caches();
+    /// The bind: point every Block field and the PLE pair at the bound sequence's buffers, from the plan.
+    void install_caches();
+    /// One plan request's granted buffer into the field it names.
+    void set_cache(const qwen4::CacheRequest& q, void* p);
     /// A row's rotary position on the three axes, from llama.cpp's mtmd rule (qwen4::mrope_axes).
     void turn_of(int64_t row, int32_t* thw) const;
     /// The sequence's pictures as the host rule's spans; rebuilt when images() changes the list.
@@ -250,6 +326,19 @@ private:
     /// keys and values in the block's cache (the prefix a later guess attends); otherwise the caller gets the
     /// block's four-stream residual in mtp_x_.
     void mtp_input(const int32_t* tokens, int64_t base_row, int n, const float* h4, bool store_only);
+    /// The DMTP tap (TODO.md R3 slice 2): one read-only device copy of this layer's post-HC-mix xn_ into the
+    /// ring's target slot, queued on st_ after hc_mix wrote it and before the branch split reads it.  Called
+    /// only while qwen4::dmtp_tap_enabled().  The gate is also a target list read at load, and no
+    /// target_layer_ids source exists in this tree, so the list is empty: the call refuses by name once and
+    /// captures nothing, and the trunk's bytes stay what they were.  The FFN twin at the second hc_mix is
+    /// never tapped - the design takes the block input and refuses the other reading by name.
+    void dmtp_tap(int il, int n);
+    /// The DFlash2 tap (TODO.md R2 slice 2c): one read-only device copy of this layer's post-HC-mix xn_
+    /// into its slot block of df2_tap_, queued on st_ after the attn hc_mix wrote it and before the
+    /// branch split reads it (the DMTP tap's site, a different buffer/stride). Called only while
+    /// qwen4::dflash2_enabled(). No plan is silent; an fc tap count other than kDflash2Count (or no
+    /// buffer) refuses by name once and captures nothing. The slot is derived there (il == target+1).
+    void dflash2_tap(int il, int n);
     /// One sequence's n-gram predecessors, kept so a decode step hashes against the real two tokens.
     struct PleSeq {
         int64_t pos = -1;      ///< the position after the last token hashed
@@ -296,6 +385,9 @@ private:
     };
 
     std::vector<Block> blocks_;
+    /// The cache's shape: the request list a bind replays, the recurrent state's layout, and how often the shape
+    /// was derived.  See runtime/cache_plan.hpp and alloc_caches().
+    qwen4::CachePlan plan_;
     Qwen4Shape shape_;
     Dev output_hc_up_, output_hc_down_;   ///< the final mix's projections (output_hc_norm is out_norm_)
     int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rot_ = 0;
@@ -329,6 +421,14 @@ private:
     // and the two injects (one per module).  Held for all rows.
     float *hc_xh_ = nullptr, *hc_u_ = nullptr, *hc_lo_ = nullptr, *hc_gate_ = nullptr;
     float *hc_b_attn_ = nullptr, *hc_b_ffn_ = nullptr;
+    /// S9 (HYPER_QWEN4_HC_MERGE_INJECT): the read hc_mix() ran last left its raw inject gate rows in hc_u_
+    /// (u[t*hc_raw_stride_ + hc_lr + s]), so the write-back may form b from them instead of reading hc_b_*.
+    /// Only the reads whose down product lands in hc_u_ leave it; the two fused reads fold that product into
+    /// their own blocks, clear this, and the write-back keeps the stored b.  hc_mix() resets it every call, so a
+    /// stale flag can only cost the fusion, never a wrong row: the sites also require the same row count.
+    bool hc_raw_ok_ = false;
+    int hc_raw_rows_ = 0;
+    int hc_raw_stride_ = 0;
 
     // The PLE block (block 1).  The table itself is never here: ple_ streams 16 rows a token from the shard.
     /// The most rows the fused hyper-connection read takes.  Above it the two products are GEMMs over a prompt
@@ -339,6 +439,16 @@ private:
     qwen4::PleTable ple_;
     bool ple_on_ = false;
     bool ple_batch_ = true;   ///< the block runs a chunk a launch; HYPER_QWEN4_PLE_BATCH=0 is the per-token A/B arm
+    /// True while this call's rows are already in the one ahead() batch: the early issue set it, layer 0's
+    /// head consumes it instead of issuing a second batch (a second ahead() reaps the first, which waits).
+    bool ple_early_issued_ = false;
+    /// The sequence and positions the prompt read's batch covers, [pos, end); a call of that sequence inside
+    /// it is already issued.  Only Engine::read() records one: it issues the whole span and then makes its
+    /// calls one by one, so a call must not re-issue the batch it is part of.  A decode call records nothing
+    /// (a window that keeps fewer rows than it fed would otherwise leave a span that no longer fits).  The
+    /// sequence is compared because two requests' prompts both start near 0.  Advisory only.
+    int ple_early_seq_ = -1;
+    int64_t ple_early_pos_ = -1, ple_early_end_ = -1;
     int ple_dim_ = 0;      ///< values in one n-gram row (the tensor's ne0)
     int ple_in_ = 0;       ///< the projection's input width: n_head * ple_dim_
     float* ple_emb_ = nullptr;    ///< 2 * kPleChunk * ple_in_: the gathered rows, one slot a chunk so the next
@@ -402,9 +512,14 @@ private:
     void* flash_scratch_ = nullptr;
     size_t flash_scratch_bytes_ = 0;
     int64_t idx_score_rows_ = 0;    ///< rows the score buffer holds at once
-    std::vector<float> idx_hscore_;     ///< pinned: one group's scores
-    std::vector<int32_t> idx_hsel_;     ///< rows x kQsaTopBlocks, -1 unused
-    std::vector<int32_t> idx_htail_;    ///< rows x 2
+    std::vector<float> idx_hscore_;     ///< one group's scores, on the host selector path
+    /// The selection the mask reads: page-locked, bound once at load (IdxSelSpan).  dense()'s fill and its
+    /// two copies are capture-legal because of the lock; the eager selector and the host KV tier read the
+    /// same span.
+    int32_t* idx_hsel_pin_ = nullptr;   ///< the pinned backing of idx_hsel_: rows_ x kQsaTopBlocks
+    int32_t* idx_htail_pin_ = nullptr;  ///< the pinned backing of idx_htail_: rows_ x 2
+    IdxSelSpan idx_hsel_;               ///< rows x kQsaTopBlocks, -1 unused
+    IdxSelSpan idx_htail_;              ///< rows x 2
     // P1: the selection stays on the card.  qsa_select_device writes a QsaSelection a row into idx_dsel_, then
     // two strided copies pack its block ids and its tail into the same idx_sel_/idx_tail_ the mask reads.
     // HYPER_QWEN4_QSA_SELECT=0 keeps the host selector as the control arm.
@@ -438,30 +553,64 @@ private:
     int mtp_rows_ = 0;            ///< the rows mtp_h_ holds for the last output_rows() call
     bool mtp_dense_ = false;      ///< true while block 40 runs: its attention is QSA above 2048 (mtp_qsa.hpp's
                                   ///< control keeps it dense), and no other layer sees this flag
+    // DMTP (TODO.md R3, slice 2): the tap ring, upstream's kTapRows x N targets x n_embd fp32 a lane
+    // (RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md section 2).  N = len(target_layer_ids)
+    // is read from the drafter's own config.json, and this tree carries no such source, so nothing is
+    // allocated here: dmtp_tap_ stays null, dmtp_targets_ 0 and the slot map empty, and the arm refuses by
+    // name at its first tap.  The ring lands with that config source, from fbuf() beside mtp_h_, sized
+    // exactly kDmtpRows * dmtp_targets_ * n_embd_ * sizeof(float) (2048 x N x 2048 x 4 = 128 MiB at N=8,
+    // 80 MiB at N=5) and freed with the rest when the arm is off.  Never a hardcoded layer list: N and the
+    // slot map are the config's, not this file's.
+    static constexpr int kDmtpRows = 2048;   ///< upstream's kTapRows: the rolling tap window, never the context
+    float* dmtp_tap_ = nullptr;   ///< kDmtpRows * N * n_embd, one slot block a target; null until a list is read
+    int dmtp_targets_ = 0;        ///< N, len(target_layer_ids); 0 = no list, so the arm is inert
+    int dmtp_rows_ = 0;           ///< rows the ring holds; 0 = none captured
+    std::vector<int> dmtp_slot_;  ///< dmtp_slot_[il] = the fc column k of target layer il, -1 for every other layer
+    Dflash2Plan df2_plan_;        ///< slice 2: validated sidecar plan (81 tensors); empty until armed + a
+                                  ///< sidecar path, and no DFlash2 weight is uploaded in slice 2
+    float* df2_tap_ = nullptr;    ///< slice 2c: rows_ x 5 x n_embd_ slot-major tap buffer ([slot][row][2048]);
+                                  ///< null unless armed + a validated plan whose fc tap count is 5
+    int df2_rows_ = 0;            ///< rows df2_tap_ was sized for (rows_ at assign_scratch time); 0 = none
 };
 
+// The DMTP tap's arm (TODO.md R3 slice 2).  session.hpp reads the same exact word "1" for its own seam,
+// and this unit reads it here because the tap site lives in model/, which cannot see the cli: one rule, two
+// readers, both exact-1 so they cannot drift.  Unset, empty and every other word leave the tap off, and the
+// site then pays one cached bool a layer and nothing else.
+namespace qwen4 {
+inline bool dmtp_tap_armed(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+inline bool dmtp_tap_enabled() {
+    static const bool on = dmtp_tap_armed(std::getenv("HYPER_QWEN4_DMTP"));
+    return on;
+}
+}  // namespace qwen4
+
 // The one-call head's arm.  Read once, so an unset environment costs one bool test and changes nothing.
+// HYPER_QWEN4_BATCH_HEADS=1 is the arm; anything else, unset included, is the per-row path.
+inline bool batch_heads_armed(const char* v) {
+    // Owner order 2026-12-10: the one-call head is the default; HYPER_QWEN4_BATCH_HEADS=0 keeps the per-row path.
+    if (v == nullptr || v[0] == '\0') return true;
+    return !(v[0] == '0' && v[1] == '\0');
+}
 // Each refused condition would let the one call read or write a place that belongs to one sequence:
 // - HYPER_QWEN4_QSA=2: mode 1 leaves the dense attention path below 2048, and that path reads the bound
 //   sequence's cache for every row; the per-row sparse route (mode 2 forces it at any length) is exact.
 // - an indexer pool: attn() refuses a pool-less attention layer for the host tier for the same reason.
-// - no PLE table: ple_apply() hashes a call's rows against one sequence's ring at consecutive positions.
-//   batch_heads() takes no arguments, so it cannot see whether a call's rows cross sequences; every step of
-//   a concurrent decode does.  The arm therefore stays off while the table is on (HYPER_QWEN4_PLE=0 is the
-//   control run for the A/B) rather than answer from another sequence's n-gram history.
+// - a PLE table is allowed (2026-12-10): ple_apply() hashes each row from that row's own sequence's position ring
+//   and that row's own previous tokens, addressed through seq_buf(), so a call's rows may cross sequences.  The
+//   conv and the ring stay one launch a row at layer 1 (ple_apply_span), the same single-row call the per-row
+//   path makes; every layer above it takes all the rows in one call.
 // - no active decode profile window: its stages describe one call, so the arm keeps that report's per-row path.
 // --batch-mtp is allowed: block_attend() binds each draft row's own sequence, and step() leaves every row's own
-//   recurrent snapshot (Row::snap), so a batched guess writes and reads only its own sequence.
+//   recurrent snapshot (Row::snap), so a batched guess writes and reads only its own sequence.  step()'s guess
+//   gate no longer asks about this arm (2026-12-09, runtime/engine/guesses_gate.hpp): with the arm off it takes
+//   the per-row head, one call a row, which is slower but exact.  This arm is now only the fast path.
 // The host KV tier is allowed: attn() selects each row on its own sequence, resolves its claims on that
 // sequence's row table at that row's position, and reads the row's slab through it, so a row never touches
 // the bound sequence's table.  m = 1 is exact: one row, its own sequence, no crossing.
 inline bool Qwen4::batch_heads() const {
-    static const bool arm = [] {
-        const char* v = std::getenv("HYPER_QWEN4_BATCH_HEADS");
-        return v != nullptr && std::atoi(v) == 1;
-    }();
+    static const bool arm = batch_heads_armed(std::getenv("HYPER_QWEN4_BATCH_HEADS"));
     if (!arm || qsa_mode_ != 2) return false;
-    if (ple_on_) return false;
     if (qwen4::Profile::get().decode_armed()) return false;
     for (const Block& b : blocks_)
         if (!b.gdn && b.idx_pool != nullptr) return true;

@@ -82,6 +82,12 @@ Conductor::Conductor(int n_layer, int n_expert, const Weights& w) : brain_(n_lay
     // branch below is one bool test.  Unset or empty is on, the default.
     const char* v = std::getenv("HYPER_QWEN4_ACTIVATION");
     act_on_ = !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0));
+    // HYPER_QWEN4_BRAIN_STATS, read once here like every other arm: unset is off, and every fill site below is
+    // then one predictable bool test.  The arm measures the conductor's own decisions; it changes none of them.
+    stats_on_ = stats_on();
+    // HYPER_QWEN4_BRAIN_EVICT_ROOM, read once here too: unset is off, and the room block below is then today's
+    // arithmetic.  On, the planner is asked for the tick's cap minus the evict block's allowance.
+    evict_room_on_ = evict_room_on();
     // The decayed use score is the default: read once, here, so a run's arm cannot change between tokens.  An
     // explicit HYPER_QWEN4_CACHE_DECAY=0 (or off/no) is the control arm and leaves the decay score at zero, the
     // conductor's output exactly as it was before this arm existed.
@@ -171,12 +177,32 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
     // through one adapt() pass so its cadence never depends on the caller's ceiling.
     if (!out || room <= 0) room = 0;
 
+    // HYPER_QWEN4_BRAIN_EVICT_ROOM: the share of `room` the evict block may append in.  Off (the default) it is
+    // zero, plan_room == room, and every line below is today's arithmetic byte for byte.  On, the planner is asked
+    // for `room` minus this allowance, so a tick whose view fills what it asked for still leaves the evict block a
+    // slot to land in.  Why it is needed at all: `room` is the cap the caller passes, the stock top-k's own figure
+    // (runtime/engine/experts/pool.cpp: prefetch_k_ * n, 8 at one row = that layer's 8 routed ids), the planner is
+    // asked for all of it, and once plan_preloads() returns that many non-resident picks the append test
+    // `n_pre_ + n_evi_ < room` can never pass - the brain's eviction intent is computed and dropped on every
+    // layer.  With pool_ahead() yielding to the brain under HYPER_BRAIN, the brain is then the pool's sole
+    // claimant and the pool can only grow.  The allowance is the tick's own preload depth (preload_depth(), 1..4,
+    // already clamped above to the views the caller gave): one evict a planned layer, the same one-swap-a-layer
+    // rate decay_round() writes.  It is never the whole room: a tick with room for one action keeps today's one,
+    // and a depth that would take every slot is trimmed to room - 1, so the planner keeps the rest of the cap and
+    // the evicts stay the minority kind.
+    int evict_room = 0;
+    if (evict_room_on_ && room > 1) {
+        evict_room = depth > 0 ? depth : 1;
+        if (evict_room > room - 1) evict_room = room - 1;
+    }
+    const int plan_room = room - evict_room;
+
     // 3. Preloads.  plan_preloads already returns value-descending, nearer-first-at-equal-value, so scratch_
     //    keeps that order untouched.  A resident expert is skipped again here because the tick's resident map
     //    is the engine's own truth and may be newer than a view's.
     if (depth > 0 && t.views) {
-        const int n_pick = plan_preloads(t.views, depth, room, picks_.data());
-        for (int i = 0; i < n_pick && n_pre_ < room; ++i) {
+        const int n_pick = plan_preloads(t.views, depth, plan_room, picks_.data());
+        for (int i = 0; i < n_pick && n_pre_ < plan_room; ++i) {
             const Pick& p = picks_[(std::size_t) i];
             if (is_resident(t, p.layer, p.expert)) continue;
             Action& a = scratch_[(std::size_t) n_pre_];
@@ -194,7 +220,8 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
     //    that the pass cadence allows, not on every layer of the group, and it runs even when the preloads
     //    already fill the cap, so the tier machine keeps its cadence regardless of the caller's room.
     int n_dec = 0;
-    if (group_done && (adapt_every_tokens_ <= 1 || tokens_since_pass_ >= (long long) adapt_every_tokens_)) {
+    const bool adapt_due = group_done && (adapt_every_tokens_ <= 1 || tokens_since_pass_ >= (long long) adapt_every_tokens_);
+    if (adapt_due) {
         n_dec = brain_.adapt(decs_.data(), room);
         tokens_since_pass_ = 0;
     }
@@ -213,7 +240,9 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
     }
     std::sort(evicts_.begin(), evicts_.begin() + n_evi_buf, evict_outranks);
 
-    // 5. Append the evicts the room allows, dropping any key a preload already claimed this tick.
+    // 5. Append the evicts the room allows, dropping any key a preload already claimed this tick.  `room` is the
+    //    caller's cap, not the planner's: with HYPER_QWEN4_BRAIN_EVICT_ROOM armed the preloads stopped at
+    //    plan_room, so at least evict_room slots are free here; off, plan_room == room and this is today's test.
     for (int i = 0; i < n_evi_buf && n_pre_ + n_evi_ < room; ++i) {
         const Action& e = evicts_[(std::size_t) i];
         bool conflict = false;
@@ -232,9 +261,20 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
     for (int i = 0; i < total; ++i) out[i] = scratch_[(std::size_t) i];
     // HYPER_QWEN4_CACHE_DECAY: at the cadence, one re-rank of the near layers on the decayed usage score, after
     // the normal block and never on a key it already named.  Off, this is one bool test and the same output.
+    int decayed = 0;
     if (decay_due && out && room > total)
-        return total + decay_round(t, out + total, room - total, out, total);
-    return total;
+        decayed = decay_round(t, out + total, room - total, out, total);
+    // HYPER_QWEN4_BRAIN_STATS: this decision point, counted after both blocks so the line adds up to the array
+    // the caller runs.  Off, one bool; on, the hit scan is O(routed) and reads the engine's map only.
+    if (stats_on_) {
+        ++stats_.ticks;
+        stats_.add_routing(t.layer, t.n_expert, t.resident, t.ids, rows * per_row);
+        stats_.preloads += n_pre_;
+        stats_.evicts += n_evi_;
+        stats_.decay_acts += decayed;
+        if (adapt_due) ++stats_.adapt_passes;
+    }
+    return total + decayed;
 }
 
 int Conductor::decay_round(const Tick& t, Action* out, int cap, const Action* existing, int n_existing) const {
@@ -328,7 +368,7 @@ void Conductor::update_live_depth(double layer_ms) {
     const float prec = brain_.precision();
     if (prec < 0.5f) {
         if (live_depth_ > 1) --live_depth_;
-    } else if (prec > 0.8f && live_depth_ < bound) {
+    } else if (prec > brain_tuned().prec_hi && live_depth_ < bound) {
         ++live_depth_;
     }
 }
@@ -352,7 +392,36 @@ int Conductor::last_preloads() const { return n_pre_; }
 
 int Conductor::last_evicts() const { return n_evi_; }
 
+void Conductor::note_netload(int granted, int refused) {
+    // Same guard as every fill site in step(): one bool test with the arm off, no counter written, so the
+    // conductor's order, values and return are unchanged.  The executor's own counts pass through untouched.
+    if (!stats_on_) return;
+    stats_.add_netload(granted > 0 ? granted : 0, refused > 0 ? refused : 0);
+}
+
 void Conductor::set_seed(unsigned long long seed) { brain_.set_seed(seed); }
+
+// HYPER_QWEN4_BRAIN_STATS: one line a request, never a token.  The budget and the reader count sit beside the
+// asked counts on purpose: budget() prices the copy service at reader_threads_, which starts at 1 and is set
+// by load.cpp from pool_threads_.size() only under HYPER_QWEN4_BRAIN_READERS=1 (the pool starts eight reader
+// threads).  Unset, a run whose asked preloads sit far under its budget, or whose reader count reads 1, is
+// showing that one-reader pricing and not a planner decision - the A/B that condemns or keeps HYPER_BRAIN
+// needs to see it.  granted/refused are the net-load executor's ExecResult, fed here by note_netload() from
+// brain_netload(): they close the gap between what the conductor asked and what the copy path carried out.
+void Conductor::stats_print() {
+    const long long uses = stats_.routed;
+    const double percent = uses > 0 ? 100.0 * (double) stats_.hits / (double) uses : 0.0;
+    std::fprintf(stderr,
+                 "hyper: brain stats: ticks %lld, routed %lld, hit %lld (%.1f%%), preloads asked %lld, "
+                 "evicts asked %lld, granted %lld, refused %lld, decay acts %lld, adapt %lld, depth %d, "
+                 "live %d, budget %d moves, lead %.3f ms, readers %d, precision %.2f, mass %.2f, "
+                 "half-life %.0f\n",
+                 stats_.ticks, stats_.routed, stats_.hits, percent, stats_.preloads, stats_.evicts,
+                 stats_.granted, stats_.refused, stats_.decay_acts, stats_.adapt_passes, depth_,
+                 live_depth_, budget(), live_lead_ms_, reader_threads_, (double) brain_.precision(),
+                 (double) brain_.predicted_sum(), (double) brain_.half_life());
+    stats_.reset();
+}
 
 // This layer's routed hits into the pass buffer.  One write a hit; the fingerprint itself is built once, when the
 // pass ends.  The weight is the router weight the caller could not supply (Tick carries ids only), so every hit
@@ -394,6 +463,10 @@ void Conductor::activation_pass_end() {
 }
 
 void Conductor::activation_request_end(float hit_rate, int depth) {
+    // HYPER_QWEN4_BRAIN_STATS's one print site (before the activation early return, so it prints for a run with
+    // the matrices off too).  It resets the counters, so a request that throws and never reaches here is
+    // counted into the next one rather than lost silently: it is a prefix, not a promise.  Off, one bool.
+    if (stats_on_) stats_print();
     if (!act_on_) return;
     if (last_sig_.norm() > 0.f) {
         Outcome o;

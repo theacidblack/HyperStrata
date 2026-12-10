@@ -37,7 +37,9 @@ constexpr int kStageRows = 32;
 // of more than two calls keeps those rows in pinned host memory, 64 KiB a token for one shape and 8 for another:
 // this much is 8,192 tokens of the first and 65,536 of the second.
 constexpr size_t kReadBytes = size_t(512) << 20;
-constexpr size_t kChunkBytes = size_t(64) << 20;   // one upload, and each of the two pinned buffers
+constexpr size_t kChunkBytes = size_t(128) << 20;  // one upload, and each of the two pinned buffers:
+                                                  // 128 MiB (2026-12-10, PENDING A/B) halves a wide
+                                                  // layer's staging rounds (7 -> 4) and their event waits
 // Zero bytes behind every matrix the batched kernels may multiply (Mmq::fits): they read up to a step of 256
 // columns past a row that ends inside one, which is at most 7 blocks of 34 bytes.
 constexpr size_t kTail = 256;

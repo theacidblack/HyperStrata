@@ -30,10 +30,10 @@ include a lower module's header, never the reverse.
 | `cache/kv_host/` | the host KV tier: page table, arena, tier conductor, prefix index, LRU, draft ring, park store | `cache/disk/`, `platform/`, `runtime/` |
 | `cache/disk/` | the cold stores: the expert file, the parked KV pages, the shared NVMe queue, the bounce buffer | `platform/` |
 | `kernels/` | the device primitives and their host facades | `platform/` |
-| `cache/`, `platform/`, `vision/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family tag, the draft policy | each other; no model code |
+| `cache/`, `platform/`, `vision/`, `artifact/`, `spec/` | the conversation store, device and memory facts, the image encoder, the host policies and shapes, the GGUF reader and the family tag, the draft policy and the cost-aware verify window | each other; no model code |
 | `runtime/` | the engine host, the copy-channel schedule and the developer metrics | every module above |
 | `runtime/cli/` | the entry point, argv and the environment twins | `runtime/`, `qwen4.hpp` |
-| `runtime/engine/` | the split of the engine host: load, prompt, decode, experts, stage, kv, graphs | every module above |
+| `runtime/engine/` | the split of the engine host: load, prompt, decode, experts, stage, kv, graphs, and the capture-boundary decision `graph_split.hpp` (the `HYPER_QWEN4_GRAPH_SPLIT` arm) | every module above |
 | `runtime/net_load/` | the AUTO memory policy, the class table, the balancer, the batch sizes, the transfer scheduler and its report | `runtime/`, `platform/` |
 | `shell/` | the shared prelude the generated wrappers include | nothing in this folder |
 
@@ -88,10 +88,25 @@ From GGUF open to READY:
 8. `load_drafter()` runs after each pass; `check_draft_block()` refuses a block 40
    that cannot draft.
 9. `alloc_caches()` (`model/qwen4.cpp`) sizes the KV cache, the GDN state and the
-   indexer cache. The KV format refusal lives here.
+   indexer cache. The KV format refusal lives here. It is two halves since
+   2026-12-10: `derive_caches()` writes the shape once (the sizes, the tier, the
+   state layout, one report line a block) and `install_caches()` points every
+   `Block` field and the two PLE buffers at the bound sequence's own buffers, in
+   the plan's request order (`runtime/cache_plan.hpp`). `HYPER_QWEN4_FAST_BIND=1`
+   makes a bind the pointer half only; before that arm every bind re-derives, as
+   it always did. A bind runs inside the per-layer, per-row loop of a batched call,
+   so the derivation used to be paid rows x layers times a step.
 10. `assign_scratch()` (`model/qwen4.cpp`) lays the GDN and attention scratch over
-    one arena, then the PLE block scratch and the indexer scratch.
-11. `runtime/cli/main.cpp` prints `READY <context> stop` after the engine reports its profile
+    one arena, then the PLE block scratch and the indexer scratch. The PLE conv
+    history and position ring are not scratch: they are `seq_alloc()` buffers
+    requested by `derive_caches()`, one pair a sequence.
+11. `ple_apply()` (`model/qwen4.cpp`) hashes and convolves `n` rows of one
+    sequence (`ple_apply_span`). A call whose rows come from more than one
+    sequence - a batched step with `HYPER_QWEN4_BATCH_HEADS=1` - runs that span a
+    row at a time, at that row's own sequence, position and token, so every row
+    hashes against its own predecessors and keeps its own conv history.
+    `HYPER_QWEN4_BATCH_HEADS` no longer refuses when the PLE table is on.
+12. `runtime/cli/main.cpp` prints `READY <context> stop` after the engine reports its profile
     line.
 
 ## 2. Buffers and workspace

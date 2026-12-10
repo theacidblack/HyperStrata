@@ -1,5 +1,7 @@
 // src/hyper/arch/qwen4/runtime/engine/graphs.cpp - the graphs path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
+#include "runtime/engine/graph_split.hpp"
+#include "runtime/engine/guesses_gate.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
 #include "runtime/net_load/report.hpp"
@@ -136,6 +138,14 @@ int pass_band(const std::vector<int>& key) {
     return band;
 }
 
+// S3's whole-window step graphs are kept in the bound sequence's passes_ map, as run()'s whole pass is, so a
+// recorded graph can never be replayed for another sequence: it bakes that sequence's KV and state bases (the
+// design's B1).  Element 0 is a marker no run() pass can hold - run() puts the call's token count there, +n or
+// -n with n <= rows_, and these stay far below every count - and pass_band() reads from element 1, so the band
+// is still the largest head_key the graph carries.
+constexpr int kStepWindowPre = -(1 << 24);
+constexpr int kStepWindowPost = -(1 << 25);
+
 // rows_heads' key is {rows, sequence, head_key, snap} a row, so the layers' bands are every third element.
 int rows_band(const std::vector<int>& key) {
     int band = 0;
@@ -151,6 +161,13 @@ constexpr int kKeepBandsBelow = 1;
 // A whole pass and a step build the same key and row lists every call.  Reusing one buffer a thread keeps the
 // heap out of the token path; each is cleared before it is filled and a throwing call leaves it sized for the next.
 std::vector<int>& pass_key_scratch() {
+    static thread_local std::vector<int> v;
+    return v;
+}
+
+// step()'s batched head is keyed by {rows, sequence, head_key, snap id} a row (rows_band() reads every third
+// element of exactly that), rebuilt once a layer.  Reused by the thread like the pass key, not allocated a layer.
+std::vector<int>& rows_key_scratch() {
     static thread_local std::vector<int> v;
     return v;
 }
@@ -305,6 +322,35 @@ int Engine::prune_graphs(int live) {
     return (int) gone.size();
 }
 
+// TRIM_STACK (94c421f4cb): whole-pass graphs past the cap are a VRAM floor.  Evict least-recently-launched
+// passes_ entries down to max_keep.  Called only from note_graphs(), on an idle stream (run()/step() synced
+// first), so no exec being destroyed is in flight; bookkeeping follows prune_graphs' graphs_ pattern above.
+void Engine::evict_pass_graphs(size_t max_keep) {
+    if (max_keep == 0 || passes_.size() <= max_keep) return;
+    std::vector<std::vector<int>> order;
+    order.reserve(passes_.size());
+    for (const auto& kv : passes_) order.push_back(kv.first);
+    std::sort(order.begin(), order.end(), [&](const std::vector<int>& a, const std::vector<int>& b) {
+        const auto ua = pass_used_.find(a), ub = pass_used_.find(b);
+        return (ua == pass_used_.end() ? 0 : ua->second) < (ub == pass_used_.end() ? 0 : ub->second);
+    });
+    std::vector<void*> dead;
+    for (size_t i = 0; i + max_keep < order.size(); ++i) {
+        auto it = passes_.find(order[i]);
+        if (it == passes_.end() || !it->second) continue;
+        dead.push_back(it->second);
+        passes_.erase(it);
+        pass_used_.erase(order[i]);
+    }
+    if (dead.empty()) return;
+    const std::unordered_set<void*> gone(dead.begin(), dead.end());
+    graphs_.erase(std::remove_if(graphs_.begin(), graphs_.end(),
+                                 [&](void* p) { return gone.count(p) != 0; }),
+                  graphs_.end());
+    for (void* p : gone) cudaGraphExecDestroy((cudaGraphExec_t) p);
+    graph_freed_ += (int) gone.size();
+}
+
 // The line HYPER_QWEN4_GRAPH_LOG=1 prints: the execs alive, by kind, and the classed ones by the room() band they
 // were sized for (heads and passes carry a band; a shared expert's graph and the logits tail do not).
 std::string Engine::graph_summary(int freed) const {
@@ -327,6 +373,10 @@ std::string Engine::graph_summary(int freed) const {
         for (void* p : L.shared)
             if (p) ++shared;
         for (void* p : L.card_moe)
+            if (p) ++shared;
+        for (void* p : L.card_pre)
+            if (p) ++shared;
+        for (void* p : L.card_post)
             if (p) ++shared;
     }
     for (const Seq& q : seqs_) {
@@ -367,6 +417,7 @@ std::string Engine::graph_summary(int freed) const {
 // graphs then show up as a number instead of as VRAM nobody accounts for.
 void Engine::note_graphs(int live, bool report) {
     const bool log = graph_log_on(), prune = graph_prune_on();
+    if (trim_stack_) evict_pass_graphs(pass_graph_cap_);   // the cap runs even with log/prune off
     if (!log && !prune) return;
     const int freed = prune ? prune_graphs(live) : 0;
     if (!log || !report) return;
@@ -378,9 +429,18 @@ void Engine::note_graphs(int live, bool report) {
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
+    // HYPER_ENGINE_GUARD (2026-12-10): context-full check before launching, to prevent crashes.
+    // The old throw was too late: the card had already started the work.  Now it returns false
+    // so the serve loop can handle the context-full gracefully without a crash dump.
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     cover(pos_ + n);
+    // HYPER_QWEN4_PLE_EARLY_ISSUE=1: this call's PLE rows start their read here, before the embed and layer 0,
+    // so the pool works while the previous call's card work drains (the sync below) and the embed uploads.
+    // One call, one span: `cover` is false, because a window may keep fewer rows than it fed and the next
+    // call's positions are then its own.  Unset, the unit answers false and the issue stays at layer 0's
+    // head, byte for byte.
+    (void) ple_early_issue(tokens, n, false);
 
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     ck(cudaStreamSynchronize(cs(st_)), "eval");
@@ -414,6 +474,9 @@ void Engine::run(const int32_t* tokens, int n) {
     // One pass per call: the experts this call routes are never a swap victim while it is in flight (Least-Stale).
     // follow() above used the pass before this one; begin_pass() starts the pass whose routing follows.
     if (policy_) policy_->begin_pass();
+    // HYPER_QWEN4_LAYER_BANDS=1: the step boundary.  Admissions the previous step deferred are executed here,
+    // with eviction allowed, before this step routes; inside the step no slot's owner changes.
+    (void) band_begin_step();
     // HYPER_EXPERT_FLOOR: the bound sequence's last routed experts are re-marked now, in this pass's generation,
     // so the other sequences' eviction cannot take a set this one is about to route again.  With one sequence the
     // arm is off and this is one bool read.
@@ -574,6 +637,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // The routed experts on the card alone, when every one of them is in VRAM: recorded too, once a layer has
     // shown it routes there (Layer::card).
     const bool card = n < kStageRows && card_moe(n);
+    // HYPER_QWEN4_GRAPH_SPLIT: whether this pass's mixed layers take the two-graph cut.  kSingle leaves every
+    // path below exactly as it was; the decision is made once, after the facts are read, and used both here and
+    // by the pass-plan gate further down.
+    qwen4::graph_split::Cut split_cut = qwen4::graph_split::Cut::kSingle;
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         if (!card) return false;
@@ -588,6 +655,34 @@ void Engine::run(const int32_t* tokens, int n) {
                    "card routing");
                 card_pending_ = m;
             }
+        } else if (replay && L.card == 2 && split_cut == qwen4::graph_split::Cut::kTwo && !card_split_poisoned_) {
+            // The two-graph cut's capture site (HYPER_QWEN4_GRAPH_SPLIT, runtime/engine/graph_split.hpp): plan's
+            // host work runs first, the pre body is one graph (route_card through moe_sum, the landed event
+            // inside it), the host seam runs between the launches, and the post body is a second graph (moe_add)
+            // launched only when the seam found a miss.  A plan that refuses falls back to today's body.
+            const CardCut pc = moe_card_plan(L, il, m);
+            if (pc != CardCut::kMixed) {
+                if (!moe_card_eager(L, il, m)) return false;
+            } else {
+                if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
+                if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, m, CardCut::kMixed); });
+                ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
+                // The routing's copy-back cannot live in a capture (recording_ is true when the graph is made,
+                // and a replay never re-runs the host branch), so it is issued here, after the pre launch.
+                if (card_learn_now_ && h_card_ids_) {
+                    const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                    ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
+                                       (size_t) (m * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+                       "card routing");
+                    card_pending_ = m;
+                }
+                const int n_miss = moe_card_seam(L, il, m);
+                if (n_miss > 0) {
+                    if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
+                    if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(m); });
+                    ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
+                }
+            }
         } else if (!moe_card(L, il, m)) {
             return false;
         }
@@ -601,6 +696,44 @@ void Engine::run(const int32_t* tokens, int n) {
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || L.card == 1);
+    }
+    // HYPER_QWEN4_GRAPH_SPLIT=1 (off by default): ask where this pass's capture could be cut at the router,
+    // so the host's CPU experts run between a pre graph and a post graph instead of costing the pass the
+    // capture it cannot have while any expert is served on the CPU.  The facts are the lanes card_moe() just
+    // chose; the decision returns today's single capture and names the blocker that keeps it single
+    // (graph_split.hpp: the mixed lane's host seam is inside moe_card()).  With the arm off this is skipped
+    // and nothing below moves; with it on the pass still records exactly today's graph, because a plan that
+    // reported a two-graph cut could only withhold the single recording, never bake host work into one.
+    if (qwen4::graph_split::armed()) {
+        qwen4::graph_split::PassFacts facts;
+        facts.rows = n;
+        facts.block = block_pass_;
+        facts.split = split_moe_;
+        facts.split_stage = split_stage_ != nullptr;
+        facts.dump = opt_.dump;
+        facts.cache_bias = opt_.cache_bias > 0.f;
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            ++facts.moe_layers;
+            if (L.card == 2) ++facts.mixed_layers;
+            else if (L.card != 1) ++facts.host_layers;
+        }
+        const qwen4::graph_split::Plan split = qwen4::graph_split::plan(facts);
+        split_cut = split.cut;
+        whole = whole && split.cut == qwen4::graph_split::Cut::kSingle;
+        // The arm reports the boundary once a thread, so an A/B run says which side it took in its own log instead
+        // of looking like a silent no-op (the CAPTURE_MISS precedent).  Nothing prints with the arm off.
+        static thread_local bool told = false;
+        if (!told) {
+            told = true;
+            if (split.cut == qwen4::graph_split::Cut::kTwo) {
+                std::fprintf(stderr, "hyper: qwen4 graph split: two graphs, pre end %s; post start %s\n",
+                             split.pre_end, split.post_start);
+            } else if (split.blocker[0] != '\0') {
+                std::fprintf(stderr, "hyper: qwen4 graph split: single, blocker: %s\n", split.blocker);
+            }
+        }
     }
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
@@ -621,6 +754,7 @@ void Engine::run(const int32_t* tokens, int n) {
                     layer_tail(L, il, n);
                 }
             });
+        if (trim_stack_) pass_used_[key] = ++pass_clock_;
         ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
         for (int il = lo_; il < hi_; ++il) stats_.gpu_experts += layers_[(size_t) il].moe ? n * n_used_ : 0;
         return;
@@ -646,14 +780,26 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return opt_.batch_mtp && draft_ && step_h_ && !block_guess_ && !next_ && !pass_ && batch_heads() &&
-           (rec_n_ == 0 || (rows_snaps() && step_snap_));
+    // The rule lives in runtime/engine/guesses_gate.hpp so the host test can read it.  The batched-head
+    // arm is not a term: it refuses PLE and every lane but the sparse-QSA arm, and with it false step()
+    // takes the per-row head for every row, which is exact.  Only the batched head is given up.
+    return qwen4::engine::guesses_gate(opt_.batch_mtp, draft_, step_h_ != nullptr, block_guess_,
+                                       next_ != nullptr, pass_ != nullptr, rec_n_ == 0, rows_snaps(),
+                                       step_snap_ != nullptr)
+        .ok();
 }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
-    if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
+    if (guesses) {
+        const auto gate = qwen4::engine::guesses_gate(opt_.batch_mtp, draft_, step_h_ != nullptr,
+                                                      block_guess_, next_ != nullptr, pass_ != nullptr, rec_n_ == 0,
+                                                      rows_snaps(), step_snap_ != nullptr);
+        if (!gate.ok()) throw std::logic_error("step: guesses need " + gate.missing());
+    }
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
+    // HYPER_ENGINE_GUARD (2026-12-10): context check before launching step.
+    // Prevents crash when context is full: return early instead of launching empty steps.
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
@@ -725,6 +871,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // own layer loop and never calls run(), and a later card's engine has its own policy, so this is once per
     // token of a sequence.
     if (policy_) policy_->begin_pass();
+    // HYPER_QWEN4_LAYER_BANDS=1: the step boundary, as run() has one.  Deferrals from the token before are
+    // executed here with eviction allowed; nothing changes an owner inside this step.
+    (void) band_begin_step();
     // HYPER_EXPERT_FLOOR: re-mark every sequence in this step before its rows route.  begin_pass() has opened a
     // fresh generation, so one call a sequence (not a row) puts that worker's own last working set under the
     // existing in-use rule for the whole step; other sequences' eviction then cannot take it.
@@ -760,6 +909,27 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
     };
     const bool card = R < kStageRows && card_moe(R);
+    // HYPER_QWEN4_GRAPH_SPLIT: the pass-level cut, read once here before the layer loop, exactly as run() asks it
+    // (graph_split.hpp, plan()).  The facts are the lanes card_moe() just chose; with the arm off this block is
+    // skipped and split_cut stays kSingle, so every path below is today's, byte for byte.
+    qwen4::graph_split::Cut split_cut = qwen4::graph_split::Cut::kSingle;
+    if (qwen4::graph_split::armed()) {
+        qwen4::graph_split::PassFacts facts;
+        facts.rows = R;
+        facts.block = block_pass_;
+        facts.split = split_moe_;
+        facts.split_stage = split_stage_ != nullptr;
+        facts.dump = opt_.dump;
+        facts.cache_bias = opt_.cache_bias > 0.f;
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            ++facts.moe_layers;
+            if (L.card == 2) ++facts.mixed_layers;
+            else if (L.card != 1) ++facts.host_layers;
+        }
+        split_cut = qwen4::graph_split::plan(facts).cut;
+    }
     // each row's sequence, position and snapshot, for the architecture and the MoE floor: the MoE path needs the
     // row's sequence even when the head is not batched, so rows_of_ is published for the whole step.
     std::vector<Row>& rows = step_rows_scratch();
@@ -771,40 +941,221 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } clear{rows_of_};
     rows_of_ = rows.data();
     n_rows_of_ = R;
+    // S4a (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md sections 2-3): fill the
+    // device row table from the host Row state just published, before any record below (S3's whole-window
+    // graphs, S2's one-call head, S1's two-graph cut are the capture sites S4b will read it from).
+    // Design producer: "step() after rseq/at/rsnap built ... and before any record: pack host row_table
+    // from rseq/at/rsnap, one H2D copy2 on st_ (like h_at_ above)".  Layout is "4xuint64 = 32B/row"
+    // (engine.hpp RowTabRow); S4a filled pos+seq_id, S4c words 2-3 (snap_offset and snap_bit).  Sizing is the
+    // design's: "table alloc must bound by rows_ (4096) not verify width: 4096 rows *32B=128KiB
+    // row_table ... allocate rows_-sized once, upload R rows/step", with rows_ itself
+    // min(prompt_batch, max_context) at load (load/alloc.cpp).  The allocation is immortal - dmalloc()'d
+    // once at the first armed step, sized by the load-final rows_, never realloc'd ("allocation must be
+    // immortal (load-time dmalloc, never realloc; grow = new graph key)") - so its base is the stable
+    // base a capture may bake from S4b on.  S4b reads seq/pos from it in graphs.cpp; S4c's gdn_fused_tab()
+    // reads words 2-3 (snap_offset, snap_bit) on the card.  The arm is the existing
+    // HYPER_QWEN4_GRAPH_SPLIT (graph_split.hpp): off, this block does not run - zero alloc, zero fill.
+    if (qwen4::graph_split::armed()) {
+        if (d_rowtab_ == nullptr) {
+            d_rowtab_ = (RowTabRow*) dmalloc((size_t) rows_ * sizeof(RowTabRow), "step row table");
+            h_rowtab_ = (RowTabRow*) hmalloc((size_t) rows_ * sizeof(RowTabRow), "pinned memory");
+            rowtab_rows_ = rows_;
+        }
+        if (rowtab_rows_ < R)
+            throw std::logic_error("step: S4a row table holds " + std::to_string(rowtab_rows_) +
+                                   " rows, this step has " + std::to_string(R) +
+                                   "; the table is never grown (design section 3), a bigger one is a new table");
+        for (int i = 0; i < R; ++i) {
+            RowTabRow& t = h_rowtab_[i];
+            const Row& row = rows[(size_t) i];
+            t.seq = (uint64_t) (uint32_t) row.seq;
+            t.pos = (uint64_t) row.pos;
+            // S4c (design section 4): "snap_offset+bit in row_table, gdn reads per-row; removes B3".  A row's
+            // snapshot slot is its sequence's place in step_snap_ (rsnap[i] = step_snap_ + seq*rec_n_), so
+            // word2 is the sequence id and -1 says the row leaves none; word3 bit 0 is the row's snap bit,
+            // with the sequence id beside it (word0 keeps the full id).
+            t.snap = row.snap != nullptr ? (uint64_t) (uint32_t) row.seq : ~0ull;
+            t.packed = (row.snap != nullptr ? 1ull : 0ull) | ((uint64_t) (uint32_t) row.seq << 1);
+        }
+        copy2(h_rowtab_, d_rowtab_, R * (int) (sizeof(RowTabRow) / sizeof(uint32_t)), nullptr, nullptr, 0, st_);
+    }
+    // S4b (design section 4): "seq_table (state/KV base per seq) for GDN+attention; removes B1. Fallback if
+    // seq_buf offset not buffer-uniform: refuse rows_cross / multi-seq steps to per-row head." Producer:
+    // seqtab_publish() in kv.cpp (bind()/hold() via park_bound()/take_bound(), version++ there). Consumer
+    // here: under the S4a gate (HYPER_QWEN4_GRAPH_SPLIT on, both tables live) the captured-head decisions
+    // below read seq/pos from the row table's pinned staging (filled from the published rows above, uploaded
+    // to the device table) instead of host rseq/at; any gate fail keeps today's rseq/at path byte for byte,
+    // and a rows_cross step keeps today's per-row head (the !s4b_cross terms on S3 and S2 below). Snap
+    // stays host: design S4b carries no snap words (words 2-3 reserved, S4c owns snap_offset+bit), so
+    // rsnap/snap_at_/snap_bits_ below are untouched. Kernels reading the device tables is S4c+.
+    const bool s4b = qwen4::graph_split::armed() && d_rowtab_ != nullptr && d_seqtab_ != nullptr && h_rowtab_ != nullptr;
+    bool s4b_cross = false;  // rows_cross over the table's seq words: any row naming another sequence
+    if (s4b)
+        for (int i = 1; i < R; ++i)
+            if (h_rowtab_[(size_t) i].seq != h_rowtab_[0].seq) s4b_cross = true;
+    // S3 (RAW/ref/qwen4-upstream-2026-12-10/verify-window-graph-design.md): one whole-window graph, the
+    // all-resident lane only.  This is run()'s whole-pass gate extended to step()'s rows: when every layer can
+    // be recorded (Layer::fixed) and every MoE layer's routed experts are all in VRAM (L.card == 1), a step is
+    // two graphs - every layer below layer 1 - with layer 1's PLE gather, which reads the call's own token ids
+    // on the host and so cannot live in a capture, run eager between their launches on the same stream.  It is
+    // the only shape a step can take as one launch a segment; today's path launches a head, a shared expert, the
+    // card's experts and a tail a layer.
+    //
+    // Every other case is today's per-group path byte for byte: the arm off (HYPER_QWEN4_GRAPH_SPLIT, off by
+    // default), no replay, a capture already open, a block pass, a step whose rows are not one sequence (a
+    // recording bakes that sequence's KV and state bases, B1), a row without the one sequence's snapshot place
+    // (B3, and a two-row one-sequence step is the guess window), a host or mixed MoE layer (L.card != 1), a layer
+    // that is not fixed other than layer 1 under the PLE gather (B4), a graph with no split to cut at (no PLE
+    // gather, or layer 1 outside this pass), the routing learn copy (B8), and R < 2 (one row is not a window, and
+    // run()'s per-layer replay already covers it).  Layer 1 is named, not tested for the PLE: the layer is the
+    // one qwen4::layer_replays() holds back for the gather (loader.cpp), so with the PLE off layer 1 is fixed and
+    // this gate simply keeps today's path.
+    int window_split = -1;   // the one layer whose head a recording cannot hold: layer 1 with its PLE gather
+    bool window_whole = qwen4::graph_split::armed() && replay && !recording_ && !block_pass_ && card &&
+                        !card_learn_now_ && R > 1 && rsnap[0] != nullptr && !s4b_cross;
+    for (int i = 1; i < R && window_whole; ++i)
+        if (rseq[(size_t) i] != rseq[0]) window_whole = false;
+    for (int il = lo_; il < hi_ && window_whole; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.fixed) {
+            if (il == 1 && window_split < 0) window_split = il;
+            else window_whole = false;
+        }
+        if (L.moe && L.card != 1) window_whole = false;
+    }
+    window_whole = window_whole && window_split > lo_;   // a pre graph must have a layer in it
+    if (window_whole) {
+        // The one sequence's snapshot place and bit, as the batched head sets them: gdn() takes one base for a
+        // whole call and sets a bit a row, so both graphs bake the place and set only the first row's bit, and the
+        // eager layer-1 head below sees the same.  They are set before the records: a recording bakes the bit it
+        // is made with.  A two-row one-sequence step is always the guess window, so every replay of this key has
+        // the same place and the same bit.
+        snap_at_ = rsnap[0];
+        snap_bits_ = 1u;
+        std::vector<int>& key = pass_key_scratch();   // reused: both graphs' keys are rebuilt every call
+        // The pre graph: every layer below the split, head through tail.
+        key.clear();
+        key.push_back(kStepWindowPre - R);
+        for (int il = lo_; il < window_split; ++il) key.push_back(head_key(il, R));
+        void*& pre = passes_[key];
+        if (!pre)
+            pre = record([&] {
+                for (int il = lo_; il < window_split; ++il) {
+                    Layer& L = layers_[(size_t) il];
+                    layer_head(L, il, R);
+                    if (L.moe) {
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R);
+                    }
+                    layer_tail(L, il, R);
+                }
+            });
+        if (trim_stack_) pass_used_[key] = ++pass_clock_;
+        // The post graph: the split layer's experts and tail, then every layer after it, head through tail.
+        key.clear();
+        key.push_back(kStepWindowPost - R);
+        for (int il = window_split; il < hi_; ++il) key.push_back(head_key(il, R));
+        void*& post = passes_[key];
+        if (!post)
+            post = record([&] {
+                for (int il = window_split; il < hi_; ++il) {
+                    Layer& L = layers_[(size_t) il];
+                    if (il != window_split) layer_head(L, il, R);   // the split layer's head ran eager between
+                    if (L.moe) {
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R);
+                    }
+                    layer_tail(L, il, R);
+                }
+            });
+        if (trim_stack_) pass_used_[key] = ++pass_clock_;
+        ck(cudaGraphLaunch((cudaGraphExec_t) pre, cs(st_)), "step window graph");
+        // Layer 1's PLE gather reads this call's token ids on the host, so its head runs here, between the two
+        // launches, on the same stream: today's eager head for that one layer, one call over the step's rows,
+        // which are one sequence's and contiguous from the first row's position (run() feeds a window the same
+        // way).  It is not captured, so recording_ is left as it is and the head reads the host position.
+        pos_ = at[0];
+        layer_head(layers_[(size_t) window_split], window_split, R);
+        // Today's per-row loop leaves the last row's position behind; keep that, so nothing after the loop reads a
+        // different pos_ than the path it replaces.
+        pos_ = at[(size_t) R - 1];
+        ck(cudaGraphLaunch((cudaGraphExec_t) post, cs(st_)), "step window graph");
+        snap_bits_ = 0;
+        snap_at_ = nullptr;
+        for (int il = lo_; il < hi_; ++il) stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
+    }
+    // Today's per-group path: unchanged, and the only path unless the arm above took the whole window.
+    if (!window_whole)
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
-        if (batch_heads() && R > 1) {
+        // S2 (RAW/ref/qwen4-upstream-2026-12-10/verify-window-graph-design.md): the one-call head of
+        // HYPER_QWEN4_BATCH_HEADS is recorded into its own slot, Layer::rows_heads, when the design's capture
+        // conditions hold - "QSA=2 only" (batch_heads() is exactly the arm on, qsa_mode_ == 2, no decode profile
+        // and an indexer pool: the one lane where the one call is exact), R > 1, the per-row head's own
+        // replay && L.fixed law, no "row.snap" ("First cut accepts rows with no snapshot and falls back ... for
+        // any row.snap"), and no capture already open.  The key is {R, then {sequence, head_key(il,R), snap id} a
+        // row} (rows_band()'s shape), so a step re-records once per row list and band and replays with one launch.
+        // Anything else is today's eager one-call head.
+        if (batch_heads() && R > 1 && !s4b_cross) {  // S4b fallback: rows_cross/multi-seq -> per-row head below
             // HYPER_QWEN4_BATCH_HEADS=1: one head call for the whole step (R > 1; a single row keeps the
             // recorded per-row head, which bakes that one row's sequence correctly).  recording_ makes the head
             // read each row's position and rotary turn from at_ (the step's own rows) instead of counting up from
-            // one sequence's pos.  Nothing is captured: layer_head() runs the indexer (idx_run) and maps each
-            // row's buffers by sequence (seq_buf/seq_state) on the host, so a graph would bake the pointer,
-            // position and bit it was made with.  For the same reason no L.rows_heads recording is keyed here;
-            // L.heads, the per-row path's recordings, is untouched.
-            struct Eager {
-                bool& r;
-                bool was;
-                ~Eager() { r = was; }
-            } eager{recording_, recording_};
-            recording_ = true;
-            // One sequence's rows are its token and its guess: gdn() takes one snapshot base for a whole call, so
-            // point it at the first row's slot (keep_step() restores it when the guess is wrong).  Rows of several
-            // sequences carry their own snap through Row and gdn() writes each of them itself.
+            // one sequence's pos, so a capture bakes the positions as a pointer, never as a value.  One sequence's
+            // rows are its token and its guess: gdn() takes one snapshot base for a whole call, so point it at the
+            // first row's slot (keep_step() restores it when the guess is wrong); rows of several sequences carry
+            // their own snap through Row and gdn() writes each of them itself.
             bool one_seq = true;
             for (int i = 1; i < R; ++i)
                 if (rseq[(size_t) i] != rseq[0]) one_seq = false;
-            snap_at_ = one_seq ? rsnap[0] : nullptr;
-            snap_bits_ = snap_at_ ? 1u : 0u;
-            layer_head(L, il, R);
-            snap_bits_ = 0;
+            const auto eager_head = [&] {
+                struct Eager {
+                    bool& r;
+                    bool was;
+                    ~Eager() { r = was; }
+                } eager{recording_, recording_};   // a head run outside a capture still reads at_, not pos_
+                recording_ = true;
+                snap_at_ = one_seq ? rsnap[0] : nullptr;
+                snap_bits_ = snap_at_ ? 1u : 0u;
+                layer_head(L, il, R);
+                snap_bits_ = 0;
+            };
+            bool rows_capture = replay && L.fixed && !recording_;
+            // S2/S4: with the S4 gate on (HYPER_QWEN4_GRAPH_SPLIT armed and the device row table live, the same
+            // read S4a makes), the key also carries each row's published snap words (word2 offset, word3
+            // bit|seq).  The captured head's GDN reads the device row table per row (S4c), so a snap that moves
+            // must recapture rather than replay a head baked against the old snap.  Any gate fail keeps today's
+            // key exactly: seq, head_key and the single 0 snap id below.
+            const bool snap_key = qwen4::graph_split::armed() && d_rowtab_ != nullptr && h_rowtab_ != nullptr;
+            std::vector<int>& key = rows_key_scratch();
+            key.clear();
+            key.push_back(R);
+            for (int i = 0; i < R && rows_capture; ++i) {
+                rows_capture = rsnap[(size_t) i] == nullptr;   // any row with a snapshot keeps the eager head
+                key.push_back(s4b ? (int) (uint32_t) h_rowtab_[(size_t) i].seq : rseq[(size_t) i]);  // S4b: seq from row table
+                key.push_back(head_key(il, R));
+                key.push_back(0);   // the snap id: a row carrying one never reaches the slot
+                if (snap_key) {     // S2/S4: the snap words too, so a snap change recaptures this head
+                    key.push_back((int) (uint32_t) h_rowtab_[(size_t) i].snap);
+                    key.push_back((int) (uint32_t) h_rowtab_[(size_t) i].packed);
+                }
+            }
+            if (rows_capture) {
+                snap_at_ = nullptr;
+                snap_bits_ = 0;
+                void*& made = L.rows_heads[key];
+                if (!made) made = record([&] { layer_head(L, il, R); });
+                ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+            } else {
+                eager_head();
+            }
         } else {
             // One row at a time, each with its own sequence bound: the head's attention rows, recurrent state and
             // recorded launch belong to that sequence (heads is parked and taken with it), so a step's rows from
             // different sequences each read and write their own buffers at their own position.
             for (int i = 0; i < R; ++i) {
-                use(rseq[(size_t) i]);
+                use(s4b ? (int) (uint32_t) h_rowtab_[(size_t) i].seq : rseq[(size_t) i]);  // S4b: seq/pos from row table
                 shift_rows(i);
-                pos_ = at[(size_t) i];
+                pos_ = s4b ? (int64_t) h_rowtab_[(size_t) i].pos : at[(size_t) i];
                 // A row bound to a sequence that carries a guess leaves that sequence's recurrent snapshot through
                 // the same place/bit the window path uses (Qwen4::gdn() reads snap_at_/snap_bits_); the row's place
                 // is the sequence's slot (rsnap[i]), so keep_step() can undo a rejected guess. It runs straight
@@ -818,7 +1169,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 else layer_head(L, il, 1);
                 snap_bits_ = 0;   // the step's rows leave nothing else; matches the value set before the loop
                 shift_rows(-i);
-                pos_ = at[(size_t) i];
+                pos_ = s4b ? (int64_t) h_rowtab_[(size_t) i].pos : at[(size_t) i];
             }
         }
         if (!L.moe) continue;
@@ -838,6 +1189,39 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                     card_pending_ = R;
                 }
                 stats_.gpu_experts += R * n_used_;
+            } else if (card && L.card == 2 && replay && split_cut == qwen4::graph_split::Cut::kTwo &&
+                       !card_split_poisoned_ && !recording_) {
+                // The two-graph cut's step capture site (HYPER_QWEN4_GRAPH_SPLIT, runtime/engine/graph_split.hpp),
+                // the same plan -> pre -> seam -> post run()'s on_card takes, keyed by the step region's row count.
+                // The pre body is one graph (route_card through moe_sum, the landed event inside it), the host
+                // seam runs between the launches, and the post body is a second graph (moe_add) launched only
+                // when the seam found a miss.  A plan that refuses falls back to today's body.
+                const CardCut pc = moe_card_plan(L, il, R);
+                if (pc != CardCut::kMixed) {
+                    if (moe_card_eager(L, il, R)) stats_.gpu_experts += R * n_used_;
+                    else if (moe(L, il, R)) moe_add(R);
+                } else {
+                    if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
+                    if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, R, CardCut::kMixed); });
+                    ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
+                    // The routing's copy-back cannot live in a capture (recording_ is true when the graph is made,
+                    // and a replay never re-runs the host branch), so it is issued here, after the pre launch.
+                    if (card_learn_now_ && h_card_ids_) {
+                        const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                        ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
+                                           (size_t) (R * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           cs(st_)),
+                           "card routing");
+                        card_pending_ = R;
+                    }
+                    const int n_miss = moe_card_seam(L, il, R);
+                    if (n_miss > 0) {
+                        if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
+                        if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(R); });
+                        ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
+                    }
+                    stats_.gpu_experts += R * n_used_;
+                }
             } else if (card && moe_card(L, il, R)) {
                 stats_.gpu_experts += R * n_used_;
             } else if (moe(L, il, R)) {

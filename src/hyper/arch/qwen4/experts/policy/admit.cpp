@@ -96,7 +96,7 @@ bool ExpertPolicy::first_touch_wins(std::size_t in, float in_bytes, std::size_t 
     // The v1 vetoes stay: a copy the host serves more cheaply buys nothing, and an expert with no measured
     // rhythm is refused exactly as v1 refuses it.
     if (!worth_swap(in)) return false;
-    if (serve_on_cpu(in) && !staged(out)) return false;
+    if (!fetch_armed() && serve_on_cpu(in) && !staged(out)) return false;   // ADAPT_FETCH: see evict.cpp
     // The victim's OWN value per byte, with the grace it may carry for evidence floored at 1: a cold or
     // staged resident's 0.70..0.85x discount is what a first touch must not get, and a hot resident's
     // guard stands as it always did. One touch is not evidence; the margin and the thrash damper still

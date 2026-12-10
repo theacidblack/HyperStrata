@@ -283,7 +283,7 @@ Arithmetic over the tensor table, not a measurement. It is what the engine has t
 | routed experts, 8 of 256, 40 trunk blocks, all miss | 600.50 MiB |
 | MTP block, one expert | 2.06 MiB |
 | **total, every expert missing** | **3,377.75 MiB** |
-| same, KV q4_0 at 131,072 | + 396.0 MiB resident, +3,168 B a token |
+| same, KV q4_0 at 131,072 | + 792.0 MiB resident, +6,336 B a token (576 B x 11 QSA layers) |
 | indexer cache at 131,072, q4_0 (11 layers: 72 raw + 18 pooled) | 123.75 MiB resident, +990 B a token (q8_0 233.75 MiB / 1,870; f16 440 MiB / 3,520) |
 
 Compute is not the constraint: about 2.92 GMAC = 5.83 GFLOP a token at 8 experts, which is a few

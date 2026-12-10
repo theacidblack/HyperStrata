@@ -119,9 +119,27 @@ recorded as debt, not as engine ownership.
 Targets in `dev/CMakeLists.txt` build the test, bench and tool files from this
 folder; the file list is in `FILES.md`, and the target list is in that file.
 `cache/conversations.hpp` and `drafter/guesses.hpp` are not part of the container; only their
-tests build them. Two tests are known failing at the audit date and stay tracked,
-not silenced: `qwen4_attend_mask_test` and `qwen4_attend_flash_test` (0.03-0.06
-over the 2e-2 room).
+tests build them. The two attention tests that were recorded as failing at the audit date
+(`qwen4_attend_mask_test`, `qwen4_attend_flash_test`, 0.03-0.06 over the 2e-2 room) were
+re-run on 2026-12-10 and both pass with the tolerance untouched. The defect they recorded
+was the value blend reading the key block scales, fixed in `2b80db474`; the note here
+predated that fix.
 
 Wave 2 removed the 14 unused copies of the root test sources that used to sit
 here; the root copies, which the targets build, were never touched.
+
+## Mechanisms learned from reference engines
+
+Code names the mechanism, never its origin. The origins removed from code
+comments and identifiers in 2026-12-10 are recorded here, one line a mechanism:
+
+- `hyper_connections/qwen4_hc_plan72.*` (fused hyper-connection read, hc_fused form): learned from Basalt `RAW/ref/basalt-src/src/models/qwen4exp/kernels/hc_fused.cu`, built at shape by `hc_fused_a3b.cu`.
+- `attention/qwen4_qsa_select_radix.*` (warp score plus register radix top-k select): learned from Basalt `RAW/ref/basalt-src/src/models/qwen4exp/kernels/qsa_select.cu` (`block_scores_kernel`, `block_topk_reg_kernel`, `choose_topk_digit`, `block_excl_scan`, `order_key`).
+- `kernels/moe/moe_fused_iq.*` (grouped fused IQ gate/up/down pair): learned from Strata's grouped shape (one launch a group for gate+up+SwiGLU+Q8_1, one for down); its tensor-core staging was not copied.
+- `kernels/moe/moe_persistent.*` (persistent one-launch MoE layer, k_fused ticket/spin/reset): learned from Strata `q4lite/q4_moe.cu` `k_fused` (lines 296-416; ticket 326-330, arrival 353-357, spin 364-372, activation 373-387, reset 406-415); the bundle measurement x1.137 (RTX 5090) / x1.045 (RTX 4090) is that bundle's, not this engine's.
+- `kernels/prefill/prefill_mmq_down.*` (staged-tile prefill down projection): learned from Strata `engine/src/prefill/moe_fused_iq.cu` `native_kernel` staged instances (512-thread 128-row staging at line 213, measured on an RTX A4000; the %256 down rule at lines 136 and 1118).
+- `hyper_connections/qwen4_hc_merge.*` (one-launch merge+inject): learned from Strata `q4lite/q4_glue.hpp:37-40` (`moe_merge_inject`).
+- `attention/qwen4_attend_two.*` (two-cell decode attention, reduce12 scatter): learned from Strata `engine/src/kernels/cuda/qsa_decode_attn.cu` (`attn_chunk_pre75_body`, NC = 2); that kernel's reference measurement was 83 -> 55 us a layer at 4K (commit 9d2c4871de) on another card, PENDING here.
+- `runtime/engine/experts/mapped_tier.*` (mapped CPU-tier result buffer, publish/poll/fence): learned from Basalt `src/models/qwen4exp/kernels/dec_moe_host.cuh:109-117` (publish rows to mapped memory, one fence, doorbell word) and `dec_moe.cuh:192-201` (poll with `__nanosleep(32)`, then one `__threadfence_system`).
+- `ple/prefetch/ple_ahead.*` (PLE issue/collect split): learned from Strata `q4lite/q4_engine.cu:1604-1615` (issues rows at the top of forward) and `:1931-1934` (collects just before the PLE layer).
+- `hyper_connections/qwen4_hc_gr.*` (fused GR read with the norm folded in): learned from the reference fused GR form (`fused_gr.cu` `gr_down_kernel` / `gr_up_kernel`); the v3 rs-on-partials form was not taken.

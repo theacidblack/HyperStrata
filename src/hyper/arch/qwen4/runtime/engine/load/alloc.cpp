@@ -790,7 +790,7 @@ void Engine::alloc() {
         // HYPER_CARD_ROUTING: every layer's routed experts, one copy back per card-routed call.  n_layer_ is every
         // MoE layer card_moe()/moe_card() ever reports (il < hi_ <= n_layer_); the draft block's layer is never one.
         h_card_ids_ = (int32_t*) hmalloc((size_t) n_layer_ * kStageRows * n_used_ * sizeof(int32_t), "pinned memory");
-        d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+        d_slots_ = (void**) dmalloc((size_t) (n_layer_ + 1) * n_expert_ * sizeof(void*), "scratch");  // +1: block 40 indexes il == n_layer_
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
         iota_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");

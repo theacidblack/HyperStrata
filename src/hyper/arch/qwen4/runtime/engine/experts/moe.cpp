@@ -1170,13 +1170,27 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 std::fprintf(stderr, "hyper: qwen4: moe: cached guard n_cached=%d\n", n_cached);
                 n_cached = 0;
             }
+            // An eviction (the phase swap's shrink_cache) nulls slots after this call's cached list was
+            // built.  Compact the list first: a null slot skipped mid-group (the old continue) left that
+            // group member's pointers zero while m still counted it, and the slots launch dereferenced
+            // null on device (0xC0000005 after a phase swap, 2026-12-10).  Evicted entries drop out of
+            // the cached lane; their rows contribute nothing this step rather than crashing the process.
+            {
+                int kept = 0;
+                for (int i = 0; i < n_cached; ++i)
+                    if (cached[i].slot != nullptr) cached[kept++] = cached[i];
+                if (kept < n_cached) {
+                    std::fprintf(stderr, "hyper: qwen4: moe: dropped %d evicted cached experts\n",
+                                 n_cached - kept);
+                    n_cached = kept;
+                }
+            }
             for (int i0 = 0; i0 < n_cached; i0 += per_eff_real) {
                 const int m = std::min(per_eff_real, n_cached - i0);
                 kernels::MmvqSlots gate_up{}, up{}, down{};
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
-                    // HYPER_MOE_GUARD: validate cached pointer before access.
-                    if (c.slot == nullptr) continue;
+                    if (c.slot == nullptr) continue;  // unreachable after the compaction above
                     gate_up.w[j] = c.slot;
                     gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
                     gate_up.y[j] = g_ + (size_t) j * 2 * ff;
@@ -1668,7 +1682,7 @@ bool Engine::card_moe(int n) {
                 continue;
             }
             // the card's row of the table must hold this layer's slots before any launch reads it
-            if (h_slots_.empty()) h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+            if (h_slots_.empty()) h_slots_.assign((size_t) (n_layer_ + 1) * n_expert_, nullptr);
             void** row = h_slots_.data() + (size_t) il * n_expert_;
             if (!std::equal(L.slot.begin(), L.slot.end(), row)) {
                 std::copy(L.slot.begin(), L.slot.end(), row);
@@ -1689,7 +1703,7 @@ bool Engine::card_moe(int n) {
             same = h_slots_[(size_t) il * n_expert_ + e] == L.slot[(size_t) e];
     }
     if (!same) {
-        h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+        h_slots_.assign((size_t) (n_layer_ + 1) * n_expert_, nullptr);
         for (int il = lo_; il < hi_; ++il)
             if (layers_[(size_t) il].moe)
                 std::copy(layers_[(size_t) il].slot.begin(), layers_[(size_t) il].slot.end(),
@@ -1726,7 +1740,7 @@ Engine::CardCut Engine::moe_card_plan(Layer& L, int il, int n) {
             // The card's row of the slot table: a resident expert's own slot, and for a miss the slot of the
             // layer's first resident expert.  A miss's weight is zero, so its product is an exact zero whatever it
             // read; one spare slot for every miss keeps that read inside a range the layer already touches.
-            if (h_slots_.empty()) h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+            if (h_slots_.empty()) h_slots_.assign((size_t) (n_layer_ + 1) * n_expert_, nullptr);
             void** row = h_slots_.data() + (size_t) il * n_expert_;
             void* spare = nullptr;
             for (int e = 0; e < n_expert_ && spare == nullptr; ++e) spare = L.slot[(size_t) e];
@@ -2151,7 +2165,7 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
             // The card's row of the slot table: a resident expert's own slot, and for a miss the slot of the
             // layer's first resident expert.  A miss's weight is zero, so its product is an exact zero whatever it
             // read; one spare slot for every miss keeps that read inside a range the layer already touches.
-            if (h_slots_.empty()) h_slots_.assign((size_t) n_layer_ * n_expert_, nullptr);
+            if (h_slots_.empty()) h_slots_.assign((size_t) (n_layer_ + 1) * n_expert_, nullptr);
             void** row = h_slots_.data() + (size_t) il * n_expert_;
             void* spare = nullptr;
             for (int e = 0; e < n_expert_ && spare == nullptr; ++e) spare = L.slot[(size_t) e];

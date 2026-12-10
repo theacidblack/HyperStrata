@@ -223,6 +223,15 @@ int main() {
           "a batched decode call's rows are admitted at 4 by the exact multi-seq predicate");
     check(has(gate, "return mmq_ && L.mmq && (n >= kStageRows || multi_seq || mmq_small_rows(n));"),
           "the OR-term sits between the prompt term and the control arm, every other condition unchanged");
+    // engine.hpp's doc for batched() states the same two admission terms: the n >= 32 prompt path, or a
+    // multi-seq decode step of 4 or more rows that cross sequences via rows_cross().  The old wording named
+    // only a prompt batch, which stopped being the whole gate when the multi-seq term landed.
+    check(has(enginehpp, "grouped MMQ path (moe_rows())") && has(enginehpp, "n >= kStageRows"),
+          "engine.hpp's batched() doc names the n >= 32 prompt admission term");
+    check(has(enginehpp, "n >= 4 rows that cross sequences") && has(enginehpp, "multi-seq term via rows_cross()"),
+          "and the multi-seq term: n >= 4 rows crossing sequences, via rows_cross()");
+    check(!has(enginehpp, "as a prompt batch, through MMQ (moe_rows())"),
+          "the old prompt-batch-only phrasing is gone from that comment");
     check(!has(gate, "n >= 1") && !has(gate, "n > 1"), "no lower threshold is lowered: a single row is not admitted");
     check(has(rows, "void Engine::moe_rows(Layer& L, int il, int n) {") && has(rows, "router_scores(L, n);") &&
               has(rows, "moe_shared(L, il, n);") && ordered(rows, "void Engine::moe_rows(Layer& L, int il, int n) {", "router_scores(L, n);"),

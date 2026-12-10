@@ -987,8 +987,10 @@ protected:
     void moe_card_post(int n);
     bool moe_card(Layer& L, int il, int n);
     const float* biased(const Layer& L, const float* scores);
-    /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
-    /// a time (moe()).
+    /// Whether an n-row call takes layer L's routed experts through the grouped MMQ path (moe_rows()) rather
+    /// than a few rows at a time (moe()).  Two admission terms: n >= kStageRows (32, the prompt path), or a
+    /// batched decode step of n >= 4 rows that cross sequences (the multi-seq term via rows_cross()).  A single
+    /// row crosses nothing and is never admitted, and a prompt or window call stays on the n >= kStageRows term.
     bool batched(const Layer& L, int n) const;
     /// The routed experts' rows a call routed on the card has room for (d_): a window of a model that guesses its
     /// own block, or kSumRows.  The others keep kSumRows, whose windows past it are routed on the host as before.

@@ -103,17 +103,17 @@ int main() {
     check(moe_persistent_ctas(46, 10) == 10, "never more blocks than work units");
     check(moe_persistent_ctas(0, 384) == 0 && moe_persistent_ctas(46, 0) == 0, "no SMs or no units: no grid");
 
-    // ---- the arm: on by default, =0 (or 0/off/no/false) is the control ------------------------------------
-    check(kMoePersistentDefault == true, "the compiled default is on");
-    check(moe_persistent_armed(nullptr) == true, "unset is on (the compiled default)");
-    check(moe_persistent_armed("") == true, "empty is on (the compiled default)");
+    // ---- the arm: OFF by default (2026-12-11 output corruption), explicit opt-in only -------------------
+    check(kMoePersistentDefault == false, "the compiled default is off");
+    check(moe_persistent_armed(nullptr) == false, "unset is off (the compiled default)");
+    check(moe_persistent_armed("") == false, "empty is off (the compiled default)");
     check(moe_persistent_armed("0") == false && moe_persistent_armed("off") == false &&
               moe_persistent_armed("no") == false && moe_persistent_armed("false") == false,
           "0, off, no and false are the control arm");
     check(moe_persistent_armed("1") == true && moe_persistent_armed("on") == true &&
               moe_persistent_armed("yes") == true && moe_persistent_armed("true") == true,
           "1, on, yes and true are on");
-    check(moe_persistent_armed("anything") == true, "any other word is on, as the reader's own note says");
+    check(moe_persistent_armed("anything") == false, "any other word is off: opt-in needs an explicit on-word");
 
     // ---- the source this test protects ----------------------------------------------------------------------
     const std::string here = __FILE__;
@@ -132,7 +132,7 @@ int main() {
 
     // The arm name, its on default and its one read.
     check(has(hpp, "HYPER_QWEN4_MOE_PERSISTENT"), "source: the arm is named HYPER_QWEN4_MOE_PERSISTENT");
-    check(has(hpp, "kMoePersistentDefault = true"), "source: the compiled default is on");
+    check(has(hpp, "kMoePersistentDefault = false"), "source: the compiled default is off");
     check(has(hpp, "std::getenv(\"HYPER_QWEN4_MOE_PERSISTENT\")"), "source: the arm is read once, in moe_persistent_on()");
     check(!has(hpp, "#include <cuda"), "source: the header stays host-safe (no CUDA include)");
 

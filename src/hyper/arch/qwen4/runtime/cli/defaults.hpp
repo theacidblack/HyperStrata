@@ -279,10 +279,11 @@ inline std::string default_expert_complement(const Args&) {
 }
 
 inline std::string default_slots_warp(const Args&) {
-    // native_mmvq.cu: native_mmvq_slots_wide() returns true unless =0; on by default for occupancy fix.
+    // native_mmvq.cu: native_mmvq_slots_wide() is OFF by default since 2026-12-11 (output
+    // corruption in a same-binary A/B); =1 is the explicit opt-in.
     static const bool on = [] {
         const char* v = std::getenv("HYPER_SLOTS_WARP");
-        return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return default_on_off(on);
 }
@@ -297,7 +298,7 @@ inline std::string default_expert_fetch(const Args&) {
 }
 
 inline std::string default_moe_persistent(const Args&) {
-    // kernels/moe/moe_persistent.hpp: moe_persistent_armed() over HYPER_QWEN4_MOE_PERSISTENT; on by default (2026-12-10 speed pass), =0/off/no/false is the control.
+    // kernels/moe/moe_persistent.hpp: moe_persistent_armed() over HYPER_QWEN4_MOE_PERSISTENT; OFF by default since 2026-12-11 (output corruption A/B), =1/on/yes/true opts in.
     return default_on_off(hyper::qwen4::moe_persistent_on());
 }
 
@@ -695,8 +696,8 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"gr-fast", default_gr_fast, "environment arm: HYPER_QWEN4_GR_FAST runs the MoE routed sum and the hyper-connection tail write a float4 a channel (GR_FAST); =0 keeps today's scalar kernels (default on)"},
         {"multi-block-argmax", default_multi_block_argmax, "environment arm: HYPER_MULTI_BLOCK_ARGMAX=0 keeps the one-block greedy pick on the argmax_rows lanes (default on)"},
         {"gdn-ab-unroll", default_gdn_ab_unroll, "environment arm: HYPER_QWEN4_GDN_AB_UNROLL runs the adapted SMALL_UNR bit1 jj<8 @2048 unroll in the GDN a/b loop, arithmetic unchanged; =0 keeps today's runtime loop (default on)"},
-        {"slots-warp", default_slots_warp, "environment arm: HYPER_SLOTS_WARP=0 restores ROWS=1 single kernel; =1 ROWS=2 wide occupancy (default on, fixes 1-row-per-block 87 GB/s)"},
-        {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT runs a decode expert group in one persistent launch; =0 keeps the slots sequence (default on)"},
+        {"slots-warp", default_slots_warp, "environment arm: HYPER_SLOTS_WARP=1 runs the ROWS=2 wide occupancy slots kernel; unset keeps ROWS=1 (default off since 2026-12-11: wide path degraded output in a same-binary A/B)"},
+        {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT=1 runs a decode expert group in one persistent launch; unset keeps the slots sequence (default off since 2026-12-11: persistent launch degraded output in a same-binary A/B)"},
         {"expert-fetch", default_expert_fetch, "environment arm: HYPER_QWEN4_EXPERT_FETCH admits CPU-served experts to VRAM on the ordinary rules; =0 refuses cheap-to-serve experts (default on)"},
         {"auto-expert-profile", default_auto_expert_profile, "environment arm: HYPER_QWEN4_AUTO_EXPERT_PROFILE=0 keeps the cold start; unset or any other word auto-loads the bundled profiles/qwen4exp-40x256.prof (executable directory first, then the working directory) into the expert cache order when no --expert-profile is given and the shape is 40 or 41 layers with 256 experts (default on)"},
         {"autotune-experts", default_autotune_experts, "environment arm: HYPER_AUTOTUNE_EXPERTS=0 keeps the fixed expert sizing; unset lets the load move the whole context's KV to the host when the live sizing policy says the context cannot fit beside the dense floor (default on)"},

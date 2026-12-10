@@ -75,11 +75,12 @@ inline constexpr int kMoePersistentActOffsetBytes =
 // after). The persistent launch replaces the per-entry slots launches for the IQ4_XS/Q5_K
 // shape only (moe_persistent_supported); every refusal keeps the slots sequence byte for
 // byte. HYPER_QWEN4_MOE_PERSISTENT=0 is the control arm.
-inline constexpr bool kMoePersistentDefault = true;
+inline constexpr bool kMoePersistentDefault = false;
 
-// A switch whose compiled default is on (the same word set as kernels/moe/moe_fused_iq.hpp,
-// whose own default is off): unset is the compiled default (on); 1, on, yes, true is on; 0, off,
-// no, false is off; any other word is on. `v` may be null.
+// A switch whose compiled default is OFF (2026-12-11: the persistent launch degraded
+// output to gibberish in a same-binary A/B, owner live run; opt-in only until the
+// kernel is proven): unset is the compiled default (off); 1, on, yes, true is on;
+// 0, off, no, false and any other word is off. `v` may be null.
 inline bool moe_persistent_armed(const char* v) {
     if (v == nullptr || v[0] == '\0') return kMoePersistentDefault;
     if (v[0] == '0' && v[1] == '\0') return false;
@@ -94,7 +95,8 @@ inline bool moe_persistent_armed(const char* v) {
         return *a == '\0' && *b == '\0';
     };
     if (eq(v, "off") || eq(v, "no") || eq(v, "false")) return false;
-    return true;
+    if (eq(v, "on") || eq(v, "yes") || eq(v, "true")) return true;
+    return false;  // any other word is off: an unproven kernel needs an explicit opt-in
 }
 
 // HYPER_QWEN4_MOE_PERSISTENT, read once when this header's inline is first called, so no launch

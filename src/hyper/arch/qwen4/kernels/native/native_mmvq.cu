@@ -4037,13 +4037,10 @@ void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_o
 bool native_mmvq_slots_wide() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_SLOTS_WARP");
-#if defined(__HIPCC__)
-        return v == nullptr || v[0] != '0';
-#else
-        // CUDA: wide is ON by default — ROWS=2 kernel occupancy fixes the 1-row-per-block trap.
-        // =0 is the control arm.
-        return v == nullptr || v[0] != '0';
-#endif
+        // OFF by default since 2026-12-11: a same-binary A/B on the owner rig showed the
+        // wide ROWS=2 slots path degrading output (word salad at length) while the
+        // ROWS=1 sequence stayed coherent. Opt-in only (=1) until the kernel is proven.
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }

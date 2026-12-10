@@ -2152,14 +2152,25 @@ if(HYPER_NATIVE_EXPERTS)
     set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
-    # ggml names the CPU backends ggml-cpu-<variant> once they are dynamic, so the engine's direct
-    # `ggml-cpu` link and its `ggml_get_type_traits_cpu` calls (src/kernels/cpu/native_expert.cpp and the
-    # hyper/hyper_kernels_cpu targets) must be ported to that API before a fat build links.  Named here so
-    # the gap is not discovered as a bare "target ggml-cpu not found".
-    message(WARNING
-      "HYPER_FAT_BUILD=ON: ggml-cpu is now runtime-loaded variants (ggml-cpu-<isa>), not one static library.  "
-      "The engine's direct ggml-cpu link is not ported to that API yet, so this configuration does not link "
-      "until that port lands (src/kernels/cpu/native_expert.cpp plus the ggml-cpu link lines).")
+    # GGML_BACKEND_DL makes every CPU variant a MODULE library (ggml-cpu-<isa>) that ggml's registry
+    # loads and scores at run time; the plain `ggml-cpu` target does not exist.  Point the engine's
+    # existing `ggml-cpu` link at the ggml registry so those link lines resolve, and define
+    # HYPER_FAT_BUILD for the sites that must not reference the module's symbols directly.
+    if(NOT TARGET ggml-cpu)
+      add_library(ggml-cpu INTERFACE)
+      target_link_libraries(ggml-cpu INTERFACE ggml-base ggml)
+    endif()
+    set(_hyper_fat_define HYPER_FAT_BUILD=1)
+    # The backend-DL CPU interface (ggml_backend_reg_get_proc_address) exposes set_n_threads,
+    # get_features, abort, numa, use_ref and the threadpool calls only.  It has no type-traits
+    # accessor, so ggml_get_type_traits_cpu is not reachable through the loaded module.  The ported
+    # sites (src/kernels/cpu/native_expert.cpp and the four arch cpu_experts.cpp) load the CPU
+    # backend with ggml_backend_load_all() and refuse the native CPU expert path by name instead of
+    # linking the module symbol.  tests/isa/isa_floor_test.py pins both halves.
+    message(STATUS
+      "Hyper: HYPER_FAT_BUILD=ON: ggml-cpu is runtime-loaded variants; the engine resolves the CPU "
+      "backend through ggml_backend_load_all() and refuses the direct ggml_get_type_traits_cpu path "
+      "by name.")
   elseif(HYPER_ISA_FLOOR)
     # A build for a named floor instead of this host: one ggml-cpu for that floor, never the build host's newer set.
     # From the Hyper_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,
@@ -2287,7 +2298,7 @@ if(HYPER_NATIVE_EXPERTS)
   # PRIVATE: the engine's sources see ggml-cpu through this library's PUBLIC link, but the code that asks
   # "is this pack native" lives in expert_layout.cpp inside the library; the macro does not leak into hyper's
   # own compile line or into hyper_qwen4.
-  target_compile_definitions(hyper_kernels_cpu PRIVATE HYPER_NATIVE_EXPERTS=1)
+  target_compile_definitions(hyper_kernels_cpu PRIVATE HYPER_NATIVE_EXPERTS=1 ${_hyper_fat_define})
   if(HYPER_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
@@ -2833,7 +2844,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
       ${CMAKE_CURRENT_BINARY_DIR}/generated
       ${_hyper_gpu_include_directories})
     target_compile_definitions(hyper_${_arch} PRIVATE
-      HYPER_DEV_ENV_CUDA=1 HYPER_Q6K_EXPERTS=1 HYPER_GDN_MMA=1 HYPER_NVFP4=1)
+      HYPER_DEV_ENV_CUDA=1 HYPER_Q6K_EXPERTS=1 HYPER_GDN_MMA=1 HYPER_NVFP4=1 ${_hyper_fat_define})
     # The Qwen4 unit's chunked GDN prefill (kernels/gdn_mma.cu) sits behind this
     # compile guard, and ARCHITECTURE.md documents the prefill as using it by
     # default with HYPER_GDN_MMA=0 as the control arm.  Without the guard the call

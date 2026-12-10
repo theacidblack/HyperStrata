@@ -23,12 +23,25 @@
 namespace hyper::kernels::cpu {
 namespace {
 
+#ifdef HYPER_FAT_BUILD
+// Fat build: ggml-cpu is a run-time loaded module (ggml-cpu-<isa>), so the engine cannot reach its
+// symbols directly.  llama.cpp loads the CPU backend with ggml_backend_load_all(); ggml's backend-DL
+// interface (ggml_backend_reg_get_proc_address) has no type-traits accessor, so the direct table is
+// not available and the native CPU expert path refuses by name instead of linking the module symbol.
+const ggml_type_traits_cpu* traits(int /*type*/) { return nullptr; }
+
+void init_once() {
+    static std::once_flag once;
+    std::call_once(once, [] { ggml_backend_load_all(); });
+}
+#else
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
 void init_once() {
     static std::once_flag once;
     std::call_once(once, [] { ggml_cpu_init(); });
 }
+#endif
 
 }  // namespace
 

@@ -78,6 +78,33 @@ def main() -> int:
     s.has(fat_block, 'set(GGML_NATIVE OFF CACHE BOOL "" FORCE)',
           "fat forces GGML_NATIVE off before the native ON branch")
 
+    # The CPU side of a fat build.  GGML_CPU_ALL_VARIANTS requires backend-DL, which turns every
+    # ggml-cpu variant into a runtime-loaded module.  The fat block sets GGML_BACKEND_DL ON and
+    # points the engine's existing `ggml-cpu` link at ggml's registry; the source sites load that
+    # backend the way llama.cpp does, and keep the native direct link for the OFF path.
+    s.has(fat_block, 'set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)',
+          "the fat build turns GGML_BACKEND_DL on for the CPU variant modules")
+    s.has(fat_block, "add_library(ggml-cpu INTERFACE)",
+          "the fat build points ggml-cpu at ggml's backend registry")
+    s.has(fat_block, "set(_hyper_fat_define HYPER_FAT_BUILD=1)",
+          "the fat build defines HYPER_FAT_BUILD for the ported sites")
+    s.has(cmake, "target_link_libraries(hyper_kernels_cpu PUBLIC ggml-cpu ggml-base)",
+          "the native path still links the static ggml-cpu target")
+
+    ported = (
+        "src/kernels/cpu/native_expert.cpp",
+        "src/hyper/arch/qwen35/experts/cpu_experts.cpp",
+        "src/hyper/arch/inkling2/experts/cpu_experts.cpp",
+        "src/hyper/arch/flint/experts/cpu_experts.cpp",
+        "src/hyper/arch/qwen4/experts/cpu_experts.cpp",
+    )
+    for rel in ported:
+        text = (DEV / rel).read_text(encoding="utf-8")
+        s.has(text, "#ifdef HYPER_FAT_BUILD", f"{rel} branches on the fat build")
+        s.has(text, "ggml_backend_load_all()", f"{rel} loads the CPU backend through backend-DL")
+        s.has(text, "ggml_get_type_traits_cpu((ggml_type) type)",
+              f"{rel} keeps the native direct link for the OFF path")
+
     return s.report()
 
 

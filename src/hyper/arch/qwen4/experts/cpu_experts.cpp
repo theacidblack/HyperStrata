@@ -48,12 +48,23 @@ constexpr int kRowsPerDownTask = 16;
 constexpr int kSpinsBeforeSleep = 20000;   // about a millisecond of pause instructions
 constexpr int kYieldsBeforeSleep = 64;     // then a yield a turn: the core goes to whoever is waiting on it
 
+#ifdef HYPER_FAT_BUILD
+// Fat build: ggml-cpu is a run-time loaded module (ggml-cpu-<isa>).  Load it the way llama.cpp does
+// and refuse the direct type-traits path, which backend-DL does not expose.
+const ggml_type_traits_cpu* traits(int /*type*/) { return nullptr; }
+
+void init_once() {
+    static std::once_flag once;
+    std::call_once(once, [] { ggml_backend_load_all(); });
+}
+#else
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
 void init_once() {
     static std::once_flag once;
     std::call_once(once, [] { ggml_cpu_init(); });
 }
+#endif
 
 thread_local bool in_task = false;   // this thread is running a task of a batch
 

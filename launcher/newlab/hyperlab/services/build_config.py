@@ -34,6 +34,7 @@ class BuildSettings:
     generator: str = "auto"
     sm60: str = "auto"
     bundle: str = "0"
+    fat: str = "0"
     gpu: str = "auto"
     target: str = "auto"
 
@@ -96,6 +97,7 @@ def load(lab: Any, cores: int = 0) -> BuildSettings:
         generator=_pick(raw, "generator", "auto"),
         sm60=_pick(raw, "sm60", "auto"),
         bundle=_pick(raw, "bundle", "0"),
+        fat=_pick(raw, "fat", "0"),
         gpu=gpu,
         target=_target(raw.get("target")),
     )
@@ -137,6 +139,7 @@ def save(
         "generator": settings.generator,
         "sm60": settings.sm60,
         "bundle": settings.bundle,
+        "fat": settings.fat,
         "extra": settings.extra,
         "isa": settings.floor,
         "lane": lane,
@@ -166,6 +169,7 @@ def record_success(
         "generator": settings.generator or "auto",
         "sm60": "on" if result.sm60 else "auto",
         "bundle": settings.bundle,
+        "fat": settings.fat,
         "extra": settings.extra,
         "isa": result.floor or settings.floor,
         "lane": lane,
@@ -214,6 +218,7 @@ def to_request(settings: BuildSettings) -> plan.BuildRequest:
         vision=settings.vision,
         sm60=settings.sm60,
         bundle=str(settings.bundle).strip() == "1",
+        fat=str(settings.fat).strip() == "1",
         target=settings.target,
     )
 
@@ -362,6 +367,11 @@ def toggle_bundle(settings: BuildSettings) -> BuildSettings:
     return replace(settings, bundle="0" if settings.bundle == "1" else "1")
 
 
+def toggle_fat(settings: BuildSettings) -> BuildSettings:
+    """The explicit fat mode: every CUDA lane of the toolkit, every CPU variant."""
+    return replace(settings, fat="0" if settings.fat == "1" else "1")
+
+
 _FOLDER_RE = re.compile(r"^build-[A-Za-z0-9._-]+$")
 
 
@@ -382,7 +392,7 @@ def validate(settings: BuildSettings, host: plan.Host | None = None) -> list[str
             "GB10 (sm_121) is an aarch64 device and must be ticked alone."
         )
     split = plan.split_sentence(lanes)
-    if split and str(settings.bundle).strip() != "1":
+    if split and str(settings.bundle).strip() != "1" and str(settings.fat).strip() != "1":
         messages.append(split)
     toolkit = str(settings.toolkit).strip()
     if toolkit and toolkit.lower() != "auto":
@@ -410,6 +420,8 @@ def validate(settings: BuildSettings, host: plan.Host | None = None) -> list[str
             )
     if str(settings.vision).strip() not in ("0", "1"):
         messages.append("Pictures must be on or off.")
+    if str(settings.fat).strip() not in ("0", "1"):
+        messages.append("The fat build must be on or off.")
     return messages
 
 
@@ -435,6 +447,7 @@ __all__ = [
     "target_value",
     "to_request",
     "toggle_bundle",
+    "toggle_fat",
     "toggle_vision",
     "validate",
     "with_lane",

@@ -263,6 +263,29 @@ def test_configure_vs_windows_86() -> None:
     assert result.blockers == []
 
 
+def test_fat_build_drops_the_lane_and_native_pins() -> None:
+    """HYPER_FAT_BUILD=ON: CMake owns the lane list; no single-lane -real form."""
+    result = plan.plan(
+        plan.BuildRequest(arch="86", toolkit="13.3", floor="auto", fat=True),
+        host(
+            os_name="windows",
+            arch="AMD64",
+            isa="avx2",
+            cc="8.6",
+            toolkits=(TK133, TK129),
+            vs=("13.3",),
+        ),
+    )
+    assert "-DHYPER_FAT_BUILD=ON" in result.command
+    assert not any(
+        token.startswith("-DCMAKE_CUDA_ARCHITECTURES=") for token in result.command
+    )
+    assert "-DGGML_NATIVE=ON" not in result.command
+    assert "-DGGML_NATIVE=OFF" not in result.command
+    assert any("fat build" in note for note in result.notes)
+    assert result.blockers == []
+
+
 def test_unset_jobs_build_at_the_host_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unset jobs means max(2, cores - 1), the same PC rule as pc_jobs.
 

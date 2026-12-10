@@ -121,6 +121,21 @@ def windows_plan(settings: build_config.BuildSettings) -> plan.Plan:
     return plan.plan(build_config.to_request(settings), fake_host())
 
 
+def test_fat_setting_toggles_and_has_no_lane_restriction() -> None:
+    settings = build_config.BuildSettings(lanes=(86,), toolkit="13.3")
+    assert settings.fat == "0"
+    fat = build_config.toggle_fat(settings)
+    assert fat.fat == "1"
+    assert build_config.toggle_fat(fat).fat == "0"
+    current = windows_plan(build_config.BuildSettings(lanes=(86,), toolkit="13.3", fat="1"))
+    assert "-DHYPER_FAT_BUILD=ON" in current.command
+    assert not any(
+        part.startswith("-DCMAKE_CUDA_ARCHITECTURES=") for part in current.command
+    )
+    assert "-DGGML_NATIVE=ON" not in current.command
+    assert any("fat build" in note for note in current.notes)
+
+
 # --------------------------------------------------------------------------
 # B03: defaults, save, validation
 # --------------------------------------------------------------------------
@@ -134,6 +149,7 @@ def test_defaults_when_the_file_is_missing(tmp_path: Path) -> None:
     assert loaded.generator == "auto"
     assert loaded.sm60 == "auto"
     assert loaded.vision == "1"
+    assert loaded.fat == "0"
 
 
 def test_every_absent_field_takes_its_default(tmp_path: Path) -> None:
@@ -166,7 +182,7 @@ def test_save_round_trip_and_bak(tmp_path: Path) -> None:
     assert bak.read_text(encoding="utf-8") == before
     assert not paths.build_file.with_name(paths.build_file.name + ".tmp").exists()
     raw = json.loads(paths.build_file.read_text(encoding="utf-8"))
-    for key in ("arch", "jobs", "dir", "vision", "cuda", "generator", "sm60", "extra", "isa"):
+    for key in ("arch", "jobs", "dir", "vision", "cuda", "generator", "sm60", "extra", "isa", "fat"):
         assert key in raw
 
 

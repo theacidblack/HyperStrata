@@ -160,6 +160,7 @@ class BuildRequest:
     vision: bool | str | None = None  # the pictures stage; Windows only
     sm60: str | None = None  # "auto", "on", "off"
     bundle: bool = False  # one binary per CUDA family from a mixed tick
+    fat: bool = False  # every CUDA lane of the toolkit, every CPU variant
     target: str | None = None  # "auto", "windows" or "linux"
 
 
@@ -1155,6 +1156,7 @@ def _build_command(
     extra_tokens: Sequence[str],
     src_cache: str | None,
     cache: str = "",
+    fat: bool = False,
 ) -> list[str]:
     command = ["cmake", "-S", root, "-B", build_dir]
     if generator == "vs":
@@ -1162,13 +1164,17 @@ def _build_command(
     else:
         command += ["-G", "Ninja"]
     command += ["-DCMAKE_BUILD_TYPE=Release", "-DHYPER_ENABLE_CUDA=ON"]
+    if fat:
+        # Every CUDA lane of the toolkit and every CPU instruction variant; CMake
+        # owns the lists, so no lane text and no native pin go on the command.
+        command.append("-DHYPER_FAT_BUILD=ON")
     # Pictures are part of every engine build (owner order): one hyper.exe
     # with the encoder linked in, no side binary at run time.
     if "HYPER_ENABLE_VISION" not in extra_text:
         command.append("-DHYPER_ENABLE_VISION=ON")
-    if arch_out:
+    if arch_out and not fat:
         command.append(f"-DCMAKE_CUDA_ARCHITECTURES={arch_out}")
-    if sm60_on:
+    if sm60_on and not fat:
         command.append("-DHYPER_EXPERIMENTAL_SM60=ON")
     if generator == "ninja" and pick is not None:
         command.append(f"-DCMAKE_CUDA_COMPILER={pick.nvcc}")
@@ -1181,9 +1187,9 @@ def _build_command(
     # exactly what it was before.
     for language in cache_launchers(cache):
         command.append(f"-DCMAKE_{language}_COMPILER_LAUNCHER={cache}")
-    if "HYPER_ISA_FLOOR" not in extra_text:
+    if not fat and "HYPER_ISA_FLOOR" not in extra_text:
         command.append("-DGGML_NATIVE=OFF" if floor else "-DGGML_NATIVE=ON")
-    if floor and "HYPER_ISA_FLOOR" not in extra_text:
+    if floor and not fat and "HYPER_ISA_FLOOR" not in extra_text:
         command.append(f"-DHYPER_ISA_FLOOR={floor}")
     command += list(extra_tokens)
     return command
@@ -1280,6 +1286,7 @@ def plan(request: BuildRequest, host: Host) -> Plan:
     """Resolve one build request into the exact configure command."""
     notes: list[str] = []
     blockers: list[str] = []
+    fat = bool(request.fat)
     target_want = _text(request.target, "auto").strip().lower()
     if target_want not in ("auto", "windows", "linux", "macos"):
         target_want = "auto"
@@ -1304,13 +1311,13 @@ def plan(request: BuildRequest, host: Host) -> Plan:
 
     arch_text = _resolve_arch_text(request.arch, host)
     bases = arch_bases(arch_text)
-    if not bases:
+    if not bases and not fat:
         blockers.append("no CUDA arch is set; press C and type one such as 86-real")
-    if bases:
+    if bases and not fat:
         _check_arch_rules(bases, arch_text, host, os_name, blockers)
 
     low, high = family_split(bases)
-    if low and high and request.bundle:
+    if low and high and request.bundle and not fat:
         return _bundle_plan(request, host, notes)
 
     needs_sm60 = any(base < 75 for base in bases)
@@ -1408,9 +1415,9 @@ def plan(request: BuildRequest, host: Host) -> Plan:
         )
 
     floor_result = resolve_floor(request.floor, host)
-    floor = floor_result.floor
+    floor = "" if fat else floor_result.floor
     isa = floor_result.isa
-    if floor_result.warning:
+    if floor_result.warning and not fat:
         blockers.append(floor_result.warning)
     if floor and "HYPER_ISA_FLOOR" not in extra_text:
         label = _isa_label(floor)
@@ -1458,8 +1465,8 @@ def plan(request: BuildRequest, host: Host) -> Plan:
         )
 
     # The Pascal lane passes the bare number, as the proven CUDA 12.4 build did.
-    arch_out = arch_text
-    if needs_sm60:
+    arch_out = "" if fat else arch_text
+    if needs_sm60 and not fat:
         pieces = []
         for piece in arch_text.split(";"):
             item = re.sub(r"-(real|virtual)$", "", piece.strip())
@@ -1498,6 +1505,13 @@ def plan(request: BuildRequest, host: Host) -> Plan:
             "does not describe this build."
         )
 
+    if fat:
+        notes.append(
+            "fat build: one binary carries every CUDA lane the toolkit can build "
+            "and every CPU instruction variant; the lane and CPU picks are "
+            "ignored, because the binary chooses one at run time."
+        )
+
     command = _build_command(
         root=root,
         build_dir=build_dir,
@@ -1510,6 +1524,7 @@ def plan(request: BuildRequest, host: Host) -> Plan:
         extra_tokens=extra_tokens,
         src_cache=_text(request.src_cache).strip() or None,
         cache=_text(host.cache).strip(),
+        fat=fat,
     )
 
     exe_name = host_platform.engine_name(os_name)

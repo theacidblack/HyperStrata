@@ -78,6 +78,13 @@ if(HYPER_ENABLE_HIP)
     "This tree supports CUDA only.  HYPER_ENABLE_HIP is not wired here: no HIP language and no HIP target exist.  "
     "Configure with -DHYPER_ENABLE_CUDA=ON for an NVIDIA card, or leave both OFF for the CPU-only targets.")
 endif()
+# Fat build (owner order 2026-12-10): one artifact per CUDA toolkit major carrying SASS for every lane
+# of that toolkit, plus every CPU instruction variant ggml can build, chosen at run time.  It is an
+# explicit testing/shipping mode; the default stays the native build tuned for this PC.  OFF leaves the
+# native path byte-identical.  A fat compile is slower (nvcc compiles every lane, every CPU variant);
+# run-time speed on the owner's own lane is unchanged, because it runs the SASS built for its card and
+# the CPU variant its instruction set selects.
+option(HYPER_FAT_BUILD "Build every lane of the CUDA toolkit and every CPU instruction variant" OFF)
 option(HYPER_PREFILL_MMQ "Build the optional GGML MMQ prefill path" OFF)
 # MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K (Unsloth's UD-Q4/Q5/Q6_K_XL experts).
 option(HYPER_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the experts of Unsloth's K-quant files, and on HIP the dense GGUF projections (HYPER_DENSE_MMQ)" ON)
@@ -158,6 +165,11 @@ if(HYPER_ENABLE_CUDA)
   # B1: some CMake versions seed CMAKE_CUDA_ARCHITECTURES in the cache when the language is enabled, which
   # makes "did the caller pass a value?" unanswerable afterwards.  Record the answer before that seed exists.
   set(_hyper_cuda_archyper_arg "${CMAKE_CUDA_ARCHITECTURES}")
+  if(NOT HYPER_FAT_BUILD)
+    # A lane-pinned or native configure forgets the fat list it last wrote, so turning fat back on
+    # rebuilds the toolkit's list instead of treating the stale value as a caller's override.
+    unset(HYPER_FAT_ARCHS_WRITTEN CACHE)
+  endif()
   # The architecture rules below run BEFORE enable_language(CUDA).  CUDA's compiler test compiles for every arch in
   # the list, so a 60/61/70 lane on CUDA 13 dies inside nvcc with "Unsupported gpu architecture" before this file can
   # say what is wrong.  FindCUDAToolkit needs no language and reports the toolkit version those rules test; an explicit
@@ -236,7 +248,41 @@ if(HYPER_ENABLE_CUDA)
     message(STATUS "Hyper: not in the ${HYPER_LANE} lane list on CUDA ${_hyper_cuda_toolkit_version}: "
       "${_hyper_cuda_lane_dropped} (this toolkit cannot build them).")
   endif()
-  if(NOT _hyper_cuda_archyper_arg STREQUAL "")
+  if(HYPER_FAT_BUILD)
+    # Fat build: SASS for every lane this toolkit can compile.  A lane list belongs to the toolkit major,
+    # not to the project.  The two lists overlap on purpose: 75/80/86/89/90 run on CUDA 12 and on CUDA 13,
+    # so each artifact carries them and the user picks the artifact that matches the toolkit they build or
+    # install with.  Keep the overlap; do not deduplicate the lists into one.
+    if(_hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 13.0)
+      set(_hyper_cuda_fat_archs 75 80 86 89 90 100 103 120)
+    elseif(_hyper_cuda_toolkit_version VERSION_GREATER_EQUAL 12.0)
+      set(_hyper_cuda_fat_archs 60 61 70 75 80 86 89 90)
+    else()
+      set(_hyper_cuda_fat_archs 75)
+    endif()
+    # Pascal 60/61 and Volta 70 are in the CUDA 12 list, and they need the experimental code paths.
+    if(_hyper_cuda_toolkit_version VERSION_LESS 13.0 AND NOT HYPER_EXPERIMENTAL_SM60)
+      set(HYPER_EXPERIMENTAL_SM60 ON CACHE BOOL "Pascal/Volta code paths (needed by a CUDA 12 fat build)" FORCE)
+    endif()
+    set(_hyper_cuda_fat_text "")
+    foreach(_a IN LISTS _hyper_cuda_fat_archs)
+      list(APPEND _hyper_cuda_fat_text "${_a}-real")
+    endforeach()
+    # The list this file wrote last configure is not a caller's choice.  Any other non-empty value is an
+    # explicit CMAKE_CUDA_ARCHITECTURES and wins over the fat default, as the caller's always does.
+    if(NOT HYPER_FAT_ARCHS_WRITTEN STREQUAL ""
+       AND NOT _hyper_cuda_archyper_arg STREQUAL ""
+       AND NOT _hyper_cuda_archyper_arg STREQUAL "${HYPER_FAT_ARCHS_WRITTEN}")
+      message(STATUS "Hyper: HYPER_FAT_BUILD=ON, using the caller's arch list "
+        "'${_hyper_cuda_archyper_arg}' instead of the ${HYPER_LANE} fat list ${_hyper_cuda_fat_text}.")
+    else()
+      set(CMAKE_CUDA_ARCHITECTURES "${_hyper_cuda_fat_text}" CACHE STRING "CUDA architectures" FORCE)
+      set(HYPER_FAT_ARCHS_WRITTEN "${_hyper_cuda_fat_text}" CACHE INTERNAL "the fat list this file wrote" FORCE)
+      message(STATUS "Hyper: HYPER_FAT_BUILD=ON; SASS for every ${HYPER_LANE} lane: ${_hyper_cuda_fat_text}.  "
+        "Compile time is longer (nvcc per lane); run time on this PC is unchanged, because the card runs the SASS "
+        "built for it.  Pass -DCMAKE_CUDA_ARCHITECTURES=<list> to override.")
+    endif()
+  elseif(NOT _hyper_cuda_archyper_arg STREQUAL "")
     # The caller's value wins as it stands: `86`, `86-real` (the lab's form), a list `75;86`, or `native`
     # for the card in this machine (CMake resolves `native`; the card must be present at configure time).
     set(CMAKE_CUDA_ARCHITECTURES "${_hyper_cuda_archyper_arg}" CACHE STRING "CUDA architectures" FORCE)
@@ -2089,7 +2135,32 @@ if(HYPER_NATIVE_EXPERTS)
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  if(HYPER_ISA_FLOOR)
+  if(HYPER_FAT_BUILD)
+    # Fat build: no single host instruction set and no single CPU variant.  ggml-cpu is built once per
+    # instruction set (x64, SSE4.2, AVX, AVX2, AVX-512, AMX) and the backend whose features the CPU has is
+    # the one that runs.  This overrides the native pin below; the native build keeps GGML_NATIVE=ON.
+    if(HYPER_ISA_FLOOR)
+      message(FATAL_ERROR
+        "HYPER_FAT_BUILD=ON builds every CPU instruction variant; HYPER_ISA_FLOOR='${HYPER_ISA_FLOOR}' pins one.  "
+        "Use one or the other.")
+    endif()
+    message(STATUS "Hyper: HYPER_FAT_BUILD=ON overrides GGML_NATIVE=ON; ggml-cpu is built as every instruction-set "
+      "variant and picks this CPU's at run time.  ggml's all-variants build requires dynamic backends, so ggml "
+      "is shared here instead of static.")
+    set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+    set(GGML_STATIC OFF CACHE BOOL "" FORCE)
+    set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
+    # ggml names the CPU backends ggml-cpu-<variant> once they are dynamic, so the engine's direct
+    # `ggml-cpu` link and its `ggml_get_type_traits_cpu` calls (src/kernels/cpu/native_expert.cpp and the
+    # hyper/hyper_kernels_cpu targets) must be ported to that API before a fat build links.  Named here so
+    # the gap is not discovered as a bare "target ggml-cpu not found".
+    message(WARNING
+      "HYPER_FAT_BUILD=ON: ggml-cpu is now runtime-loaded variants (ggml-cpu-<isa>), not one static library.  "
+      "The engine's direct ggml-cpu link is not ported to that API yet, so this configuration does not link "
+      "until that port lands (src/kernels/cpu/native_expert.cpp plus the ggml-cpu link lines).")
+  elseif(HYPER_ISA_FLOOR)
     # A build for a named floor instead of this host: one ggml-cpu for that floor, never the build host's newer set.
     # From the Hyper_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,
     # then the floor's own features on.  MSVC implies FMA/F16C under AVX2/AVX512 and has no AMX.

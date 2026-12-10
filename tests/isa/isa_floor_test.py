@@ -61,6 +61,23 @@ def main() -> int:
     accepted = set(re.findall(r'avx512\|avx2\|avx\|none', cmake))
     s.eq(len(accepted), 1, "there is one accepted-floor list in CMake")
 
+    # The fat build is an explicit switch.  OFF keeps the native pin; ON replaces it with every
+    # instruction-set variant, chosen at run time.  The two lane lists belong to the toolkit major
+    # and overlap on purpose (75/80/86/89/90 run on CUDA 12 and 13), so both must stay spelled out.
+    s.has(cmake, "option(HYPER_FAT_BUILD", "the fat build is a cache switch")
+    s.has(cmake, "set(GGML_NATIVE ON CACHE BOOL \"\" FORCE)", "the native build keeps GGML_NATIVE=ON")
+    s.has(cmake, "set(GGML_NATIVE OFF CACHE BOOL \"\" FORCE)", "the fat build turns GGML_NATIVE off")
+    s.has(cmake, "set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL \"\" FORCE)", "the fat build runs every CPU variant")
+    s.has(cmake, "set(_hyper_cuda_fat_archs 60 61 70 75 80 86 89 90)", "the CUDA 12 fat lane list is exact")
+    s.has(cmake, "set(_hyper_cuda_fat_archs 75 80 86 89 90 100 103 120)", "the CUDA 13 fat lane list is exact")
+    s.has(cmake, "HYPER_EXPERIMENTAL_SM60 ON CACHE BOOL", "a CUDA 12 fat build opens the Pascal/Volta paths")
+
+    # The fat guard sits before the native ON pin, so -DGGML_NATIVE=ON on the command line is overridden.
+    s.eq(cmake.count("if(HYPER_FAT_BUILD)"), 2, "one fat guard for CUDA lanes, one for the CPU pin")
+    fat_block = cmake[cmake.index("if(HYPER_FAT_BUILD)") : cmake.index('set(GGML_NATIVE ON CACHE BOOL "" FORCE)')]
+    s.has(fat_block, 'set(GGML_NATIVE OFF CACHE BOOL "" FORCE)',
+          "fat forces GGML_NATIVE off before the native ON branch")
+
     return s.report()
 
 

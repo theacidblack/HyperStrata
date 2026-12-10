@@ -25,7 +25,7 @@
 # instruction variant selected at run time (HYPER_FAT_BUILD=ON).  The lane lists are toolkit-defined
 # and overlap on purpose: 75/80/86/89/90 run on either toolkit, so both artifacts carry them and the
 # user picks the artifact that matches their own toolkit.  Keep the overlap; do not deduplicate.
-# The default source build stays native (GGML_NATIVE=ON); only this shipping mode is fat.
+# The default source build keeps the native CPU pin; only this shipping mode is fat.
 #
 # No GPU is present on either runner: these are compile checks plus artifacts, not runs
 # and not speed numbers.

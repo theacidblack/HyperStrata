@@ -265,6 +265,18 @@ std::vector<int>& draft_of_scratch() {
     return v;
 }
 
+// The draft-fed ahead ask diffs the guess channel before and after the draft seed, so it names only the experts
+// this call's drafts newly predicted.  One buffer for the thread, never a heap allocation between two tokens.
+std::vector<float>& ahead_before_scratch() {
+    static thread_local std::vector<float> v;
+    return v;
+}
+
+// The last swap entries are the demand touch-promote's.  This mirrors pool.cpp's kBrainSwapReserve: a prediction
+// asked ahead of the pass is not more urgent than the copy the pass's own miss asks for, so it stops at the same
+// line and never starves the demand path.
+constexpr int kAheadSwapReserve = 2;
+
 // The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
 // and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
 class OnCard {
@@ -880,17 +892,129 @@ void Engine::window(const int32_t* tokens, int t) {
         // ends at each guess is exactly what the token-window predictor keys on, so ask it now, before run()
         // routes the window, which said what followed that suffix the last time it was accepted.  The answer
         // lands in the guessed-row channel (predicted_), the same probation channel the captured next row
-        // uses; a predicted expert is copied through the existing pool-ahead/prefetch path (follow() sets a
-        // swap's `ahead` from predicted(), and the stage budget bounds how many probation copies may be in
-        // flight).  It stores no table row: keep() is still the only learner, and only for the rows it keeps,
-        // so a rejected draft's set merely fades (fade_prediction) and can never teach a later window.
+        // uses; the copies are asked HERE, at window entry, through the pool-ahead/prefetch path (the ask below
+        // sets each swap's `ahead`, and the stage budget bounds how many probation copies may be in flight), so
+        // they start beside this verify window instead of after keep().  It stores no table row: keep() is still
+        // the only learner, and only for the rows it keeps, so a rejected draft's set merely fades
+        // (fade_prediction) and can never teach a later window.
         // Bounded to one verify window: rows 1..t-1 (t <= opt_.window), each proposing what its own layer
         // table holds, so the set is at most (t-1) * layers * kPolicyLayerMax experts, never a deeper guess.
         // HYPER_EXPERT_PREFETCH=1 arms it, because that is the arm that gives a predicted copy the pool's
         // in-flight copy stream; unset keeps today's path byte for byte.
         if (prefetch_on_ && cache_gen_ >= 2 && pred_context_) {
+            // Snapshot the guess channel, so the ask below names only the experts this verify window's drafts
+            // introduce, not every prediction still decaying from an earlier window.
+            std::vector<float>& before = ahead_before_scratch();
+            const size_t np = policy_->size();
+            before.resize(np);
+            for (size_t i = 0; i < np; ++i) before[i] = policy_->predicted(i);
             policy_->context_begin(tokens, t);
             for (int row = 1; row < t; ++row) policy_->context_predict_row(row);
+            // Ask the ahead copies HERE, at window entry, instead of leaving them for keep()'s follow().  The
+            // predictions above enter the probation channel; the follower starts them beside this verify window,
+            // and an expert the window routes is found in flight and claimed at its point of use (moe()).
+            // The admission is the promo/follow economy: the probation byte budget first, then the ordinary
+            // victim + swap_wins rule, and only a free swap entry beyond the demand reserve is taken.  The engine
+            // thread issues the ask and touches no CUDA; the follower copies.  A freeze asks nothing, so a frozen
+            // answer still sees a cache that never changes.  Arm off, none of this is reached.
+            //
+            // A rejected draft's prediction fades by the existing rule; the copy, already paid for at admission,
+            // simply lands as an ordinary cache entry.  Nothing here teaches a table: keep() is still the only
+            // learner, and only for the rows it keeps.
+            if (!freeze_experts_ && n_swap_ > 0) {
+                bool asked = false;
+                {
+                    std::lock_guard<std::mutex> l(swap_m_);
+                    const size_t ne = (size_t) n_expert_;
+                    int n_free = 0;
+                    for (int j = 0; j < n_swap_; ++j) n_free += swap_[(size_t) j].at.load() == Swap::kFree;
+                    // i ascends layer-major (layer * n_expert_ + expert), the order the whole way runs its layers.
+                    for (size_t x = 0; x < np && n_free > kAheadSwapReserve; ++x) {
+                        if (!(before[x] <= 0.f) || !(policy_->predicted(x) > 0.f)) continue;
+                        const int il = (int) (x / ne), ex = (int) (x % ne);
+                        if (il < 0 || il >= (int) layers_.size()) continue;
+                        Layer& L = layers_[(size_t) il];
+                        if (L.trade < 0 || (size_t) ex >= L.slot.size() || L.slot[(size_t) ex] != nullptr)
+                            continue;   // a layer with no trade, or an expert already resident
+                        if (coming_[x] != 0) continue;
+                        const float b = (float) L.slot_bytes;
+                        // Cheap refusal before the victim scan: skip a prediction that none of the three swap
+                        // rules could admit even with a victim in hand - the probation budget is spent, the v1
+                        // margin needs a history it lacks, the heat gate is off and the v2 expected-value rule
+                        // has no measured costs yet.  Keeps an unaffordable window from paying a per-layer scan.
+                        const bool stage_now = policy_->stage_candidate(x, b);
+                        if (!stage_now && !policy_->worth_swap(x) && !policy_->heat_gate() &&
+                            !(policy_->admission_v2() && policy_->admit_ready()))
+                            continue;
+                        // The least-rated resident this ask may give up: never one the pass protects, never one
+                        // its own rhythm says is due again now, and never one this same window predicts.
+                        int victim = -1;
+                        double best = 0.0;
+                        for (int o = 0; o < n_expert_; ++o) {
+                            const size_t xo = (size_t) il * ne + (size_t) o;
+                            if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0) continue;
+                            if (policy_->predicted(xo) > 0.f) continue;
+                            if (policy_->is_protected(xo) || policy_->imminent(xo)) continue;
+                            const double r = expert_rating(il, xo);
+                            if (victim < 0 || r < best) {
+                                victim = o;
+                                best = r;
+                            }
+                        }
+                        if (victim < 0) continue;
+                        const size_t xo = (size_t) il * ne + (size_t) victim;
+                        const float layer_best = best_il_.empty() ? 0.f : best_il_[(size_t) il];
+                        bool probation = false;
+                        if (!policy_->swap_wins(x, b, xo, b, layer_best, n_swap_)) {
+                            // STAGE, exactly as follow() admits a prediction below the ordinary margin: while the
+                            // probation byte budget has room and the victim is already below the warm line.
+                            if (!stage_now) continue;
+                            if (policy_->is_protected(xo)) continue;
+                            if (policy_->warmth(xo, layer_best) > 0.f) continue;
+                            probation = true;
+                        }
+                        Swap* s = nullptr;
+                        for (int j = 0; j < n_swap_ && s == nullptr; ++j)
+                            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+                        if (s == nullptr) break;
+                        if (probation) policy_->note_staged(x, b);
+                        s->il = il;
+                        s->e = ex;
+                        uint8_t*& given = L.slot[(size_t) victim];
+                        s->slot = given;
+                        given = nullptr;
+                        s->adds = false;
+                        staged_il_ = -1;   // the staging buffer holds what was not cached
+                        coming_[x] = 1;
+                        s->from = -1;
+                        if (!pool_of_.empty()) {
+                            const int32_t v = pool_of_[x];
+                            if (v >= 0 && pool_state_[(size_t) v].load(std::memory_order_acquire) == 0) {
+                                s->from = v;
+                                ++pool_pin_[(size_t) v];
+                            }
+                        }
+                        s->takes = -1;
+                        s->gets = -1;
+                        s->pin = -1;
+                        s->ahead = true;   // a prediction, so R04 may give its copy a pool entry of its own
+                        s->sched_start = -1.0;
+                        s->mapped = !pool_ || (x < kept_.size() && kept_[x] != 0);
+                        policy_->note_evicted(xo);
+                        if (pool_ && s->from >= 0 && xo < kept_.size() && kept_[xo] == 0) s->gets = (int64_t) xo;
+                        if (pool_ && x < kept_.size() && kept_[x] != 0) {
+                            kept_[x] = 0;
+                            kept_[xo] = 1;
+                            s->takes = (int64_t) xo;
+                        }
+                        s->at.store(Swap::kAsked);
+                        asked = true;
+                        --n_free;
+                    }
+                    if (asked) swap_cv_.notify_one();
+                }
+                if (asked) sched_plan_swaps();
+            }
         }
     }
     try {

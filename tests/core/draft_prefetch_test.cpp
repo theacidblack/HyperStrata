@@ -3,7 +3,7 @@
 // A verify window's guessed tokens are future token-window inputs.  The engine feeds each guess through the
 // confirmed-only context predictor before the window runs (decode.cpp, Engine::window), so the experts that
 // suffix routed the last time it was accepted are named early enough for the existing prefetch pool.  This
-// file pins the five laws that path must keep, and each check fails if the law is reverted:
+// file pins the laws that path must keep, and each check fails if the law is reverted:
 //
 //   1. a future row's prediction is keyed on the window that ENDS at that draft token, not on row 0's;
 //   2. predicting against a draft row stores no table row (only keep() learns), so a rejected draft that is
@@ -14,6 +14,10 @@
 //      is the engine-side gate that lets a predicted copy use the pool's copy stream);
 //   5. the prediction set is bounded: kPolicyLayerMax ids per layer per window, and the probation byte budget
 //      refuses a predicted copy that would overrun it.
+//   6. the ahead ask (window entry, before run()) diffs the guess channel around the seed, so it asks only the
+//      experts this call's drafts newly introduce, not ones already asked or already resident;
+//   7. the engine caller issues that ask after the seed and before run(), inside the prefetch arm, with the
+//      probation budget, the demand reserve and the freeze gate intact.
 #include "experts/policy/predictors.hpp"
 
 #include "../lib/check.hpp"
@@ -24,6 +28,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 int main() {
     using namespace hyper::core;
@@ -164,7 +169,46 @@ int main() {
         check(p.stage_candidate(1, 100.f), "one that fits the room left is still allowed");
     }
 
-    // ---- 6. the one engine caller, pinned: without it the policy path above is dead code ---------------------
+    // ---- 6. the ahead ask's snapshot/diff names only THIS call's new predictions -------------------------------
+    // window() snapshots the guess channel before seeding and asks only what the seed newly introduced.  The
+    // engine-side ask is source-checked below; this pins the shared premise it relies on, through the public
+    // policy API only.
+    {
+        ExpertPolicy p;
+        p.resize(4, 2);   // two layers of two experts
+        p.enable_predictors(false, true, false);
+        p.context_accept(accepted, kPolicyContextIds);
+        p.context_learn_window(win_row1, 0, ids_layer0, 2);
+        p.context_begin(tok, 3);
+        std::vector<float> before(p.size());
+        std::vector<std::size_t> fresh;
+        const auto diff = [&] {
+            fresh.clear();
+            for (std::size_t i = 0; i < p.size(); ++i)
+                if (before[i] <= 0.f && p.predicted(i) > 0.f) fresh.push_back(i);
+        };
+        for (std::size_t i = 0; i < p.size(); ++i) before[i] = p.predicted(i);
+        p.context_predict_row(1);
+        diff();
+        check_eq((long long) fresh.size(), 2,
+                 "the snapshot/diff names exactly the two experts this call's draft newly predicts");
+        // The same row seeded again, with no fade in between, introduces nothing new: a prediction still in the
+        // channel is not asked twice, so a window re-seed never re-takes a slot for it.
+        for (std::size_t i = 0; i < p.size(); ++i) before[i] = p.predicted(i);
+        p.context_predict_row(1);
+        diff();
+        check_eq((long long) fresh.size(), 0,
+                 "a prediction still in the channel is not new, so a second seed asks nothing");
+        // After the channel has faded to zero, the same draft predicts afresh.
+        p.fade_prediction((std::int64_t) (kPolicyGuessHalf * 8.f));
+        for (std::size_t i = 0; i < p.size(); ++i) before[i] = p.predicted(i);
+        p.context_predict_row(1);
+        diff();
+        check_eq((long long) fresh.size(), 2,
+                 "once the channel has faded, a draft's prediction is new again");
+    }
+
+    // ---- 7. the one engine caller, pinned: without it the policy path above is dead code ---------------------
     {
         std::filesystem::path dir = std::filesystem::path(__FILE__).parent_path();
         bool found = false;
@@ -177,6 +221,23 @@ int main() {
                       "decode.cpp feeds a verify window's drafts through the context predictor");
             check_has(text, "prefetch_on_ && cache_gen_ >= 2 && pred_context_",
                       "the draft feed is gated by the prefetch arm and the v2 context predictor");
+            // The ahead ask, and its three gates and budgets.
+            check_has(text, "ahead_before_scratch",
+                      "window() snapshots the guess channel before the draft seed, so only new ids are asked");
+            check_has(text, "kAheadSwapReserve",
+                      "the ahead ask leaves the demand touch-promote's swap entries, as pool.cpp's brain does");
+            check_has(text, "policy_->stage_candidate(x, b)",
+                      "the ahead ask spends the probation byte budget before the ordinary swap margin");
+            check_has(text, "!freeze_experts_ && n_swap_ > 0",
+                      "the ahead ask is skipped under a freeze, so a frozen cache never changes");
+            // The ask must land inside THIS window: after the draft seed and before run() routes it.
+            const std::size_t seed = text.find("for (int row = 1; row < t; ++row) policy_->context_predict_row(row);");
+            const std::size_t ask = text.find("s->ahead = true;   // a prediction, so R04");
+            const std::size_t run = text.find("run(tokens, t);");
+            check(seed != std::string::npos && ask != std::string::npos && run != std::string::npos,
+                  "the draft seed, the ahead ask and run() are all present in decode.cpp");
+            check(seed < ask && ask < run,
+                  "the ahead ask is issued after the draft seed and before run(), so it copies inside this window");
             found = true;
             break;
         }

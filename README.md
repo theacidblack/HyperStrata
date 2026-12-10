@@ -2,13 +2,21 @@
 
 HyperStrata is an experimental local-inference engine for one PC, Windows or Linux, with one NVIDIA
 card.
-It runs one engine, `hyper`, for three model families: Qwen3.6-35B-A3B and its distills, Flint
-40B-A2.5B, and Inkling-2-Mini. The shipped context setting is 131072 tokens, and the KV cache is
-sized for it. A full 128K working set is unproven: the longest recorded session here reached
-71,274 tokens, and every 128K cell in [BENCH.md](docs/BENCH.md) is PENDING. A PC with 16 GB of RAM
+It runs one engine, `hyper`, for four model families: Qwen4-35B-A3B (the primary model since
+2026-12-04), Qwen3.6-35B-A3B and its distills, Flint 40B-A2.5B, and Inkling-2-Mini. The shipped
+context setting is 131072 tokens, and the KV cache is sized for it. A full 128K working set is
+unproven: the longest recorded session here reached 71,274 tokens, and every 128K cell in
+[BENCH.md](docs/BENCH.md) is PENDING. A PC with 16 GB of RAM
 runs it more slowly because the model pages to disk. Before a start, the lab compares the model
 size with the PC's RAM and asks before it continues on a PC with less RAM than the model. It is not
 a product. Every build is a candidate, and only the workload you measured is a fact.
+
+HyperStrata is a personal research project. A large part of it is the owner learning how inference
+works by building it. It is not a competing engine, and it does not try to replace llama.cpp or any
+other inference program: it reuses their kernels where that is sound and takes its own path where
+the hardware demands it. Every release is an experimental candidate, not a product. The target is
+the memory-starved tier, one 8 GB card and 32 GB of RAM, where a 35B or 40B model does not fit in
+VRAM. Getting a long context out of that small a card is the research question.
 
 ![The lab, first start](docs/img/lab-boot.png)
 
@@ -23,7 +31,7 @@ Four parts, one tree.
 | lab | the terminal window, in `launcher/newlab/`. `hyper_lab.bat` on Windows and `hyper_lab.sh` on Linux start the same Python lab: it builds the engine, edits models, starts the server and shows speed and heat. `hyper_lab.command` opens the same lab on macOS, but a Mac cannot build or run the engine: it is CUDA only. |
 | docs | this page and `docs/`. The engine options, the models, the builds and the records. |
 
-One engine, `hyper.exe` on Windows and `hyper` on Linux, runs all three families. Only CUDA is
+One engine, `hyper.exe` on Windows and `hyper` on Linux, runs all four families. Only CUDA is
 supported and tested here: there is no CPU-only engine, and a PC with no NVIDIA card is refused at
 start. On CUDA the KV cache is q4_0 by default, the lab sets the context to 131072 and the prompt
 batch to 1024. The cache takes three formats only: `q4_0`, `q8_0` and `fp16`. `q8_0` and `fp16` are
@@ -32,7 +40,7 @@ The engine's own default context is 8192, so a hand-written command must pass `-
 
 The engine core is experimental. Flags, run-config fields and environment names can change
 between builds. A speed belongs to one binary and one arch; a number from another build is a
-question, not an answer. Only the three families below are supported. Any other GGUF architecture
+question, not an answer. Only the four families below are supported. Any other GGUF architecture
 is refused by name, before it loads.
 
 ## What you need first
@@ -235,7 +243,7 @@ compile is the long part: the first build compiles the whole engine for your car
 reuse what they can.
 
 This is not a generic llama.cpp build. The tree fetches a pinned llama.cpp for its kernels, then
-builds its own engine around them: one binary that carries three separate, tuned model units, each
+builds its own engine around them: one binary that carries four separate, tuned model units, each
 with its own loader, routing, KV rules, drafter policy and tests. The KV cache defaults to q4_0,
 which keeps the attention caches small enough for a long context. All of it is sized for one 8 GB
 card and 32 GB of RAM, where a 35B or 40B mixture-of-experts model does not fit and its experts
@@ -645,19 +653,6 @@ start as before.
   program: logs, run configs, tokenizer packs, engine backups and the model catalog. Set
   `LAB_HOME` to move it.
 
-## Notices and origin
-
-This fork descends from [Hyper](https://github.com/Niko1221/Strata) and
-[PolyStrata](https://github.com/VecSzn/PolyStrata). It carries one engine patch of its own: the
-q4_0 KV cache. It exists to maintain that engine, port the three arches to it, and tune the result
-for 8 GB of VRAM and 32 GB of RAM. That is why the model list is short. A model is added only when
-it runs well on that hardware, and an unmeasured file stays PENDING.
-
-HyperStrata is released under the MIT licence. It builds on llama.cpp and ggml by the ggml
-authors (MIT), on the NVIDIA CUDA toolkit, and on Python packages that keep their own licences.
-
-See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party list.
-
 ## Where to read next
 
 | page | what it covers |
@@ -678,3 +673,15 @@ See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party li
 | [docs/LAUNCHERS.md](docs/LAUNCHERS.md) | a launcher, a tokenizer pack and a server config |
 | [launcher/README.md](launcher/README.md) | the lab window, page by page |
 | [LICENSE](LICENSE) | the MIT terms |
+
+## Third parties
+
+HyperStrata was built from PolyStrata (https://github.com/VecSzn/PolyStrata), which was built on Strata (https://github.com/Niko1221/Strata). It carries one engine patch of its own: the
+q4_0 KV cache. It exists to maintain that engine, port the four arches to it, and tune the result
+for 8 GB of VRAM and 32 GB of RAM. That is why the model list is short. A model is added only when
+it runs well on that hardware, and an unmeasured file stays PENDING.
+
+HyperStrata is released under the MIT licence. It builds on llama.cpp and ggml by the ggml
+authors (MIT), on the NVIDIA CUDA toolkit, and on Python packages that keep their own licences.
+
+See [LICENSE](LICENSE) for the terms and [NOTICE](NOTICE) for the third-party list.

@@ -2343,6 +2343,8 @@ bool pick_split_enabled() {
     return on;
 }
 
+inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
+
 void fused_pick_rows(const float* logits, int rows, int n, float temperature, float top_p, float min_p, int top_k,
                      const float* uniforms, int32_t* out_ids, float* out_max, void* stream) {
     if (!logits || !uniforms || !out_ids || !out_max || !stream || rows <= 0 || n <= 0) return;
@@ -2618,7 +2620,6 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
 }
 
-inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
 inline int grid(size_t n, int block) { return int((n + block - 1) / block); }
 
 // The PTX version the kernels run from here, 0 under HIP: a card running an older card's PTX has only that card's

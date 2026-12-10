@@ -13,7 +13,10 @@ add_compile_definitions(HYPER_VERSION="${PROJECT_VERSION}")
 # Build stamp (owner order 2026-12-10): every engine prints HYPER_BUILD_ID next to its version, so a
 # binary in the wild names the commit it was built from and the UTC time the build was configured.
 # The lab reads it back through --version; a stamp older than the last commit means a stale binary.
-string(TIMESTAMP HYPER_BUILD_STAMP_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
+# Date only, never the clock time: configure_file rewrites the stamp header only when its content
+# changes, so a repeat press at the same commit on the same day recompiles and relinks nothing.
+# A seconds stamp changed on every configure and forced a full relink every press (2026-12-10).
+string(TIMESTAMP HYPER_BUILD_STAMP_UTC "%Y-%m-%d" UTC)
 set(HYPER_BUILD_COMMIT "nogit")
 find_package(Git QUIET)
 if(Git_FOUND)

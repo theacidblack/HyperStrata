@@ -546,15 +546,11 @@ def build_run_config(
     env: dict[str, str] = {}
     if family is not None and family.gdn_mma:
         env["HYPER_GDN_MMA"] = "1"
-    if family is not None and family.family == "qwen4":
-        # The prediction channels (layer, context, partner) and the staging budget that spends them.  Measured
-        # 2026-12-05 at an 11,430-token prompt: they lift the expert-cache hit rate from 46-48% to 52-60% and
-        # take about 1,000 CPU serves off a request.  They change placement only, never routing or results.
-        env["HYPER_EXPERT_CACHE"] = "v2"
-        # The heat map is only flushed at unload or every HYPER_HEATMAP_EVERY written tokens, and no run has ever
-        # reached either, so no .heat file exists and HYPER_EXPERT_PRELOAD reads an empty prior.  4096 written
-        # tokens costs one small atomic write and makes the load-time preload real from the second run on.
-        env["HYPER_HEATMAP_EVERY"] = "4096"
+    # The cache generation and the heat-map cadence follow the engine's own
+    # defaults: v1 and unload-only.  A run that wants v2 or in-run heat writes
+    # sets HYPER_EXPERT_CACHE / HYPER_HEATMAP_EVERY through their registry rows
+    # below, so the binary's --defaults and the launcher never disagree.
+
     # The RAM buffer: the engine reads HYPER_RAM_MARGIN_MIB (no flag parser exists for it), and the
     # shipped 512 MiB is below the engine default of 1024, so the row's value is written here.
     if ram_margin != archs.RAM_MARGIN_ENGINE_DEFAULT:

@@ -338,9 +338,13 @@ ENV_REGISTRY: tuple[Flag, ...] = (
     _f("HYPER_CARD_ROUTING", "switch", "ENVIRONMENT", default="unset", env=True,
        help="also report card-routed experts to the policy; off, only when all experts are in VRAM"),
     _f("HYPER_EXPERT_CACHE", "text", "ENVIRONMENT", default="unset", env=True,
-       help="v2 takes the second-generation cache (unset is v1); inside it "
+       row_set=True,
+       help="v2 takes the second-generation cache (unset is the engine's v1 default); inside it "
             "HYPER_EXPERT_CACHE_LAYER, HYPER_EXPERT_CACHE_CONTEXT and HYPER_EXPERT_CACHE_PARTNER "
             "=0 each turn one predictor off"),
+    _f("HYPER_HEATMAP_EVERY", "number", "ENVIRONMENT", default="0", env=True,
+       arches=("qwen4exp",), row_set=True, step=1, minimum=0,
+       help="Qwen4: written tokens between two heat-map writes during a run (0 or unset writes at unload only)"),
     _f("HYPER_EXPERT_ADMIT", "text", "ENVIRONMENT", default="unset", env=True,
        help="inside v2, admission is an expected-value decision in the engine's measured "
             "units (unset keeps the margin)"),
@@ -481,7 +485,7 @@ ENV_REGISTRY: tuple[Flag, ...] = (
     _f("HYPER_QWEN4_IDX_TIER", "switch", "ENVIRONMENT", default="auto", env=True,
        arches=("qwen4exp",),
        help="Qwen4: raw indexer keys in the host tier; 0 keeps them in VRAM"),
-    _f("HYPER_AUTOTUNE_EXPERTS", "switch", "ENVIRONMENT", default="auto", env=True,
+    _f("HYPER_AUTOTUNE_EXPERTS", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
        help="Qwen4: size the expert cache from the probe; 0 is the pre-autotune sizing, which keeps the KV in VRAM"),
     _f("HYPER_PLE_WARM_ROWS", "switch", "ENVIRONMENT", default="auto", env=True,
@@ -496,9 +500,9 @@ ENV_REGISTRY: tuple[Flag, ...] = (
     _f("HYPER_KV_HOST", "switch", "ENVIRONMENT", default="auto", env=True,
        arches=("qwen4exp",), row_set=True,
        help="Qwen4: let the solver keep the KV in the host tier; 0 forces the VRAM-only KV"),
-    _f("HYPER_BRAIN", "switch", "ENVIRONMENT", default="off", env=True,
+    _f("HYPER_BRAIN", "switch", "ENVIRONMENT", default="on", env=True,
        arches=("qwen4exp",), row_set=True,
-       help="Qwen4: the conductor drives the expert predictor; it needs --ram-experts-mib above 0"),
+       help="Qwen4: the conductor drives the expert predictor; it needs --ram-experts-mib above 0 (on by default; off disarms)"),
     _f("HYPER_SCHEDULE", "switch", "ENVIRONMENT", default="off", env=True,
        arches=("qwen4exp",), row_set=True,
        help="Qwen4: the transfer scheduler times each layer's moves and reorders them"),
@@ -635,6 +639,12 @@ ENV_REGISTRY: tuple[Flag, ...] = (
             "the Q8_1 image directly and h_ is not written; exact 1 arms it, unset, empty and "
             "every other word keep today's act + quantize pair; a GELU layer and a width that "
             "is not a multiple of 32 also keep the pair byte for byte"),
+    _f("HYPER_QWEN4_CAPTURE_PROBE", "switch", "ENVIRONMENT", default="off", env=True,
+       arches=("qwen4exp",), row_set=True,
+       help="Qwen4: =1 arms the C-1 capture legality probe - the seam records a probe event "
+            "after the whole pre launch on the same stream and outside any capture, so a set "
+            "landed event with an unset probe is the stale pick the replay would read; exact 1 "
+            "arms it, unset, empty and every other word leave it off"),
     _f("HYPER_SSM_A_SIGN", "text", "ENVIRONMENT", default="unset", env=True,
        arch_flags=True, row_set=True,
        help="Qwen3.6: normal or flipped, when the file's Mamba A sign disagrees with the arch's convention"),

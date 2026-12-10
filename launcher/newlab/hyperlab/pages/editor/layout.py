@@ -152,6 +152,9 @@ for _flag_row in flag_service.all_rows():
     if _flag_row.test or _flag_row.src:
         continue
     FLAG_GROUP.setdefault(_flag_row.name, "EXPERIMENTAL")
+# The shared expert-cache environment rows draw with the expert knobs they steer.
+for _token in ("HYPER_EXPERT_CACHE", "HYPER_HEATMAP_EVERY"):
+    FLAG_GROUP[_token] = "EXPERTS"
 # Every family's own flag is the ARCH group, whichever family owns it.
 for _arch_row in archs.arch_table():
     for _token in _arch_row.arch_group:
@@ -187,6 +190,7 @@ for _token in (
     "HYPER_QWEN4_GPU_GROUP",
     "HYPER_QWEN4_ROWS_DOWN",
     "HYPER_QWEN4_Q81_EPILOGUE",
+    "HYPER_QWEN4_CAPTURE_PROBE",
     "HYPER_QWEN4_PREFILL_CHUNK",
 ):
     FLAG_GROUP[_token] = "ARCH"
@@ -298,6 +302,8 @@ FLAG_LABELS: dict[str, str] = {
     "--expert-policy": "expert policy",
     "--expert-stage-mib": "expert stage MiB",
     "--expert-admit": "expert admit",
+    "HYPER_EXPERT_CACHE": "expert cache gen",
+    "HYPER_HEATMAP_EVERY": "heat map every",
     "--cpu-cores": "cpu cores (Settings)",
     "--attn-requant": "attention format",
     "--loop-bf16": "loop BF16",
@@ -320,6 +326,8 @@ FLAG_LABELS: dict[str, str] = {
     "HYPER_QWEN4_RING_GUARD": "ring guard",
     "HYPER_QWEN4_ADAPT_WINDOW": "adaptive window",
     "HYPER_QWEN4_DRAFT_MAX": "draft max",
+    "HYPER_AUTOTUNE_EXPERTS": "autotune experts",
+    "HYPER_SCHEDULE": "transfer schedule",
     "HYPER_QWEN4_GR_FAST": "float4 routed sum",
     "HYPER_QWEN4_PICK_SPLIT": "pick max split",
     "HYPER_QWEN4_SPEC_COST": "verify width cost",
@@ -349,6 +357,7 @@ FLAG_LABELS: dict[str, str] = {
     "HYPER_QWEN4_GPU_GROUP": "gpu expert grouping",
     "HYPER_QWEN4_ROWS_DOWN": "native rows down",
     "HYPER_QWEN4_Q81_EPILOGUE": "act q8_1 epilogue",
+    "HYPER_QWEN4_CAPTURE_PROBE": "capture probe",
     "HYPER_QWEN4_PREFILL_CHUNK": "prefill chunk rows",
 }
 

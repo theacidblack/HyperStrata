@@ -234,10 +234,12 @@ def test_the_admission_flag_takes_only_v1_or_v2() -> None:
 
 
 
-def test_only_qwen4_turns_on_the_prediction_channels_and_staging(tmp_path: Path) -> None:
-    """The measured hit-rate win is Qwen4's: v2 predictors plus a 128 MiB stage budget.
+def test_the_cache_envs_are_opt_in_and_registry_driven(tmp_path: Path) -> None:
+    """No arch writes the cache generation or heat cadence unless its row sets it.
 
-    Any other family must keep the engine default, so its cache placement cannot move.
+    The engine's compiled default is v1, and it writes the heat map only at
+    unload; the launcher must not override either with an unconditional literal.
+    A row choice reaches the run config through the registry row instead.
     """
     lab = make_lab(tmp_path)
     rows = {
@@ -257,9 +259,34 @@ def test_only_qwen4_turns_on_the_prediction_channels_and_staging(tmp_path: Path)
         args.initialize(row)
         cfg = runconfig.build_run_config(row, lab)
         env = cfg.get("env") or {}
+        assert "HYPER_EXPERT_CACHE" not in env, (arch, env)
+        assert "HYPER_HEATMAP_EVERY" not in env, (arch, env)
         if arch == "qwen4exp":
-            assert env.get("HYPER_EXPERT_CACHE") == "v2", env
             assert "128" == cfg["args"][cfg["args"].index("--expert-stage-mib") + 1]
         else:
-            assert "HYPER_EXPERT_CACHE" not in env, (arch, env)
             assert "--expert-stage-mib" not in cfg["args"], arch
+
+    # An explicit choice is written by its registry row, not by a literal.
+    row = {
+        "id": "cache-choice",
+        "name": "Cache choice",
+        "family": "qwen4",
+        "arch": "qwen4exp",
+        "gguf": "qwen4exp.gguf",
+    }
+    args.initialize(row)
+    ok, why = flags.set_flag_value(row, flags.flag("HYPER_EXPERT_CACHE"), "v2")
+    assert ok, why
+    ok, why = flags.set_flag_value(row, flags.flag("HYPER_HEATMAP_EVERY"), "4096")
+    assert ok, why
+    env = runconfig.build_run_config(row, lab)["env"]
+    assert env["HYPER_EXPERT_CACHE"] == "v2"
+    assert env["HYPER_HEATMAP_EVERY"] == "4096"
+
+    # Both rows are editable, default to the engine's own value, and document it.
+    for name, default in (("HYPER_EXPERT_CACHE", "unset"), ("HYPER_HEATMAP_EVERY", "0")):
+        flag_row = flags.flag(name)
+        assert flag_row is not None, name
+        assert flag_row.env is True and flag_row.row_set is True, name
+        assert flag_row.default == default, name
+        assert flag_docs.is_documented(name), name

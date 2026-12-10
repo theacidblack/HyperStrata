@@ -190,10 +190,12 @@ def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> Non
 def test_the_shipped_qwen4_preset_carries_the_live_system(tmp_path: Path) -> None:
     """The preset an owner applies ships engine defaults, no measured-slower pins.
 
-    Shipped-defaults reset (owner order 2026-12-10): the preset carries no
-    HYPER_BRAIN/HYPER_SCHEDULE pins - the brain measured 38.8 -> 26.2 t/s and
-    stays off behind its switch until its governor lands. The KV tier and the
-    expert sizing stay the solver's (engine defaults: host KV auto on).
+    The brain is on by owner order (2026-12-10, a main feature) and its launcher
+    row's default is on, so the preset needs no HYPER_BRAIN pin either way: the
+    row is off only when the owner sets it.  The record is kept: in a five-default
+    bundle the brain measured 38.8 -> 26.2 t/s, and the isolated same-binary
+    re-ask is owed (F1 record-truth fix, adaptive-systems-audit). The KV tier and
+    the expert sizing stay the solver's (engine defaults: host KV auto on).
     """
     shipped = Path(__file__).resolve().parents[2] / "presets.json"
     entries, _note = presets.read_presets(shipped)
@@ -413,5 +415,21 @@ def test_the_kv_slab_writes_only_when_it_differs_from_the_default(tmp_path: Path
                 assert argv[argv.index("--concurrency") + 1] == str(sequences), sequences
             else:
                 assert "--concurrency" not in argv, sequences
+
+
+def test_the_brain_row_defaults_on() -> None:
+    """HYPER_BRAIN is on by owner order 2026-12-10 (a main feature), so the launcher row says on.
+
+    The recorded harm is not erased: in a five-default bundle the brain measured
+    38.8 -> 26.2 t/s, and the isolated same-binary re-ask is owed (F1 record-truth
+    fix, adaptive-systems-audit).  The row's default must follow the binary's
+    compiled default (`default_brain` prints on), never the old off.
+    """
+    row = flags.flag("HYPER_BRAIN")
+    assert row is not None, "the launcher still has a HYPER_BRAIN row"
+    assert row.default == "on", row.default
+    doc = (NEWLAB_DIR / "hyperlab" / "services" / "flag_docs.py").read_text(encoding="utf-8")
+    assert '"HYPER_BRAIN": _env(' in doc
+    assert 'standard="on"' in doc.split('"HYPER_BRAIN": _env(', 1)[1].split("),", 1)[0]
 
 

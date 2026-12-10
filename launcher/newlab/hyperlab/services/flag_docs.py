@@ -131,6 +131,8 @@ FLAG_DOCS: dict[str, str] = {
     "--mtp-top-p": "Nucleus for the draft's confidence.",
     "--mtp-temperature": "Sharpens a guess, not the target.",
     "--mtp-max-depth": "Ceiling on draft rows; 1 to 3.",
+    "HYPER_EXPERT_CACHE": "v2 second-generation cache; unset is v1.",
+    "HYPER_HEATMAP_EVERY": "Heat map written every N tokens; 0 at unload only.",
     "HYPER_QWEN4_DOORBELL": "Router doorbell; 0 is the old sync.",
     "HYPER_QWEN4_SEL_ASYNC": "Selection doorbell; miss falls back.",
     "HYPER_QWEN4_CPU_POST": "Post CPU experts; join at moe_add.",
@@ -183,6 +185,7 @@ FLAG_DOCS: dict[str, str] = {
     "HYPER_QWEN4_ROWS_PATH": "One line a prompt's expert down dispatch.",
     "HYPER_QWEN4_ROWS_DOWN": "Fused rows-down; exact 1, dead until wired.",
     "HYPER_QWEN4_Q81_EPILOGUE": "MoE act + Q8_1 image in one launch; exact 1.",
+    "HYPER_QWEN4_CAPTURE_PROBE": "C-1 capture legality probe; exact 1.",
     "HYPER_QWEN4_PREFILL_CHUNK": "Prompt rows a call reads; 1024 default.",
     "HYPER_QWEN4_GPU_GROUP": "GPU hist shadow; no launch moves.",
     "HYPER_SSM_A_SIGN": "Mamba A sign: normal/flipped.",
@@ -897,9 +900,20 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         choices={"on": "report card-routed experts.", "off": "hide that count."},
     ),
     "HYPER_EXPERT_CACHE": _env(
-        "v2 takes the second-generation cache; unset is v1.",
+        "v2 takes the second-generation cache; unset is the engine's v1 default.",
         standard="unset",
+        why="unset is the engine's default, so the launcher writes nothing unless the row picks v2.",
+        row_set=True,
         choices={"v2": "the second-generation cache.", "unset": "the v1 cache."},
+    ),
+    "HYPER_HEATMAP_EVERY": _env(
+        "Qwen4 writes the expert heat map every N written tokens during a run; "
+        "0 or unset writes it only at unload.",
+        unit="tokens",
+        minimum=0,
+        standard="0",
+        why="0 is the engine default; the row writes nothing, so a normal run writes at unload only.",
+        row_set=True,
     ),
     "HYPER_EXPERT_ADMIT": _env(
         "Inside v2, admission is an expected-value decision in the engine's "
@@ -1351,6 +1365,20 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
             "off": "keep today's act + quantize pair, byte for byte.",
         },
     ),
+    "HYPER_QWEN4_CAPTURE_PROBE": _env(
+        "Qwen4 arms the C-1 capture legality probe: the seam records a probe "
+        "event after the whole pre launch on the same stream and outside any "
+        "capture, so a set landed event with an unset probe is the stale pick "
+        "the replay would read; a clean probe is one of the default-on criteria.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; only the exact word 1 arms it.",
+        row_set=True,
+        choices={
+            "on": "arm the C-1 capture legality probe.",
+            "off": "leave the probe off; unset, empty and every other word do.",
+        },
+    ),
     "HYPER_QWEN4_PREFILL_CHUNK": _env(
         "Qwen4 reads a prompt in N-token calls, N from 1024 to 4096; over "
         "1024 it wins over --prompt-batch and chunk-auto, and a value "
@@ -1617,8 +1645,8 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
     "HYPER_AUTOTUNE_EXPERTS": _env(
         "Sizes the expert cache from the probe; 0 is the pre-autotune sizing, "
         "which keeps the KV in VRAM.",
-        standard="auto",
-        why="auto keeps the compiled autotune; 0 runs the old sizing.",
+        standard="on",
+        why="on is the compiled default; 0 runs the old sizing.",
         row_set=True,
         choices={"on": "size the cache from the probe.", "off": "keep the old sizing."},
     ),
@@ -1651,8 +1679,9 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
     "HYPER_BRAIN": _env(
         "The conductor drives the expert predictor; it needs --ram-experts-mib "
         "above 0.",
-        standard="off",
-        why="off is the compiled default; the row is not saved.",
+        standard="on",
+        why="on is the compiled default (owner order 2026-12-10, a main feature); "
+        "off disarms it. The row is not saved.",
         row_set=True,
         choices={"on": "let the conductor drive the predictor.", "off": "no conductor."},
     ),

@@ -141,11 +141,21 @@ def engine_args(cfg: dict) -> list[str]:
     args += parallel_args(cfg, args)
     return learned_profile_args(cfg, args)
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
+def parallel_flag(cfg: dict) -> str:
+    """The flag this config's engine knows for its runner count.  Qwen4's parser names the count directly
+    (arch/qwen4/runtime/cli/args.cpp: --parallel/--concurrency N sets o.batch = N-1).  The other three engines'
+    parsers know only --batch/--slots, which count the sequences BESIDE the first, and they end an unknown option
+    by name ("hyper: unknown option --parallel", arch/qwen35/runtime/main.cpp): sending them --parallel would stop
+    the start.  An unknown or absent arch keeps --batch, what every preset written before the alias got."""
+    return "--parallel" if archs.family(cfg.get("arch")) == "qwen4" else "--batch"
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
-    """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
-    (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
-    is said and passed on: the engine warns and adjusts (recommend, never force)."""
-    if "--batch" in args or "--slots" in args:
+    """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots.
+    The flag is the one that engine's parser knows (parallel_flag): --parallel N for qwen4, where N is the runner
+    count; --batch N for the other three, which count the sequences beside the first (their cap and their note stay
+    theirs).  --prompt-batch (the 1024-token prefill chunk) is a different flag and is never touched here.
+    Absent: no flag (the engine default is 1 runner).  A value the engine cannot use
+    is said and passed on: the engine warns and adapts (recommend, never force)."""
+    if "--batch" in args or "--slots" in args or "--parallel" in args or "--concurrency" in args:
         return []
     n = cfg.get("parallel")
     if n is None or n is False:
@@ -154,12 +164,14 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         print(f'[hyper] "parallel" must be a whole number of requests (2..{PARALLEL_MAX}), not {n!r}: ignored',
               flush=True)
         return []
+    flag = parallel_flag(cfg)
     if n <= 1:
-        return []
+        # one runner is the engine's default: qwen4 is told so, the other three have no way to say it
+        return ["--parallel", "1"] if flag == "--parallel" else []
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("HYPER_BATCH_MTP", "0") in ("", "0"):
         print(f'[hyper] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
-    return ["--batch", str(n)]
+    return [flag, str(min(n, PARALLEL_MAX) if flag == "--parallel" else n)]
 def profile_shape(path: str) -> tuple[int, int] | None:
     """An expert profile's (layers, experts per layer), from its header (tools/make_profile.py's format), or None
     when the file is missing, is not one or is shorter than the pairs its header promises."""

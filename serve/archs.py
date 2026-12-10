@@ -128,6 +128,11 @@ def family_stop_ids(arch, special_ids=None) -> tuple:
     return tuple(sorted(found))
 
 
+def _same(values, text) -> dict:
+    """The `off` map for a switch whose listed values all select the same mechanism text."""
+    return {value: text for value in values}
+
+
 # The environment switches that change a family's mechanism away from its default.  A request answered while one
 # is set is logged once, naming it and its value, so an answer is never silently produced by a different
 # mechanism.  `off` maps each value that changes the mechanism to what it selects; a value that does not (the
@@ -139,6 +144,41 @@ MECHANISM_SWITCHES = {
         {"name": "HYPER_QWEN4_QSA", "default": "1",
          "off": {"0": "sparse indexer off, dense", "2": "mask at any length (A/B)",
                  "3": "mask kernel, dense selection (A/B)"}},
+        # The wave arms below the two mechanism switches.  GR_FAST, PICK_SPLIT, SPEC_COST and MOE_PERSISTENT
+        # default on, so their row names the path a disarmed value selects; BASINKV_GATHER and KV_SNAPSHOT_PACK
+        # default off, so their row names the path the arming value selects.  The last four rows are a seam or a
+        # skeleton in this build, and their text says so: arming one names its blocker and keeps today's path, so
+        # a note here never claims a mechanism that does not run.
+        {"name": "HYPER_QWEN4_GR_FAST", "default": "on",
+         "off": _same(("0",), "scalar kernels, no float4 MoE sum or hc tail write")},
+        {"name": "HYPER_QWEN4_PICK_SPLIT", "default": "on",
+         "off": _same(("0",), "one-block argmax pick, no multi-block split")},
+        {"name": "HYPER_QWEN4_SPEC_COST", "default": "on",
+         "off": _same(("0", "off", "no"), "acceptance-only gear, no cost window")},
+        {"name": "HYPER_QWEN4_MOE_PERSISTENT", "default": "on",
+         "off": _same(("0", "off", "no", "false"),
+                      "slots sequence, no persistent (k_fused) launch")},
+        {"name": "HYPER_QWEN4_BASINKV_GATHER", "default": "off",
+         "off": _same(("1",), "one fused host-to-slab gather a chunk (landed, A/B pending)")},
+        {"name": "HYPER_QWEN4_KV_SNAPSHOT_PACK", "default": "off",
+         "off": _same(("1",),
+                      "rows saved without the pooled indexer padding, load expands it back bit for bit")},
+        {"name": "HYPER_QWEN4_DFLASH2", "default": "off",
+         "off": _same(("1",), "seam only: DFlash2 is asked at the draft seam, no loader or forward yet")},
+        {"name": "HYPER_QWEN4_DMTP", "default": "off",
+         "off": _same(("1",), "seam only: DMTP is asked at the draft seam, no loader or forward yet")},
+        {"name": "HYPER_QWEN4_MULTI_SEG_BATCH", "default": "off",
+         "off": _same(("1", "on", "yes", "true"),
+                      "skeleton: no segment-aware kernel, today's per-row launches run")},
+        {"name": "HYPER_QWEN4_GRAPH_SPLIT", "default": "off",
+         "off": _same(("1", "on", "yes", "true"),
+                      "skeleton: the router cut is not cuttable, today's single capture runs")},
+        {"name": "HYPER_QWEN4_VERIFY_DEVICE_HITS", "default": "off",
+         "off": _same(("1", "on", "yes", "true"),
+                      "skeleton: the hit plan stays on the host, no device plan launch")},
+        {"name": "HYPER_QWEN4_QSA_MULTI", "default": "off",
+         "off": _same(("1",),
+                      "skeleton: the long decode pair is not carried, refused by name, today's kernels run")},
     ),
 }
 
@@ -173,8 +213,14 @@ FAMILY_MODEL_NAMES = {
 # min_p 0, repetition_penalty 1 and presence_penalty 0 are the engine's own "off", so they are not listed.
 MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
+    # Unsloth's recommended: temp 0.6 for coding, top_p 0.95, top_k 20; presence_penalty 0 means no penalize
+    # for either existing tokens in the prompt. Thinking uses temp 1.0 (card default for reasoning mode).
     "qwen36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
-               "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
+    "qwen36-cyber-tiel": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
+              "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
+    "qwen36-tiel36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
+               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
     # Flint always reasons and has no thinking switch; Unsloth and Recursive give one set: 1.0 / 0.95 / 20.
     # The thinking set carries the 1.5 presence penalty (anti-repetition while reasoning); the instruct set is unchanged.
     "flint": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},

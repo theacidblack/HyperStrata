@@ -32,6 +32,7 @@ IMAGE_FLAGS = ("--mmproj", "--images", "--image-pad")
 _IMAGE_REASON = "this engine has no vision encoder"
 _FALLBACK_REASON = "the engine did not answer --help, so an unknown flag is not sent"
 _PROBE_CACHE: dict[tuple[str, int, int], frozenset[str] | None] = {}
+_ENV_NAME_RE = re.compile(r"\bHYPER_[A-Z0-9_]+")
 #: The cache has not answered for this engine yet.  A cached failure is None.
 _UNPROBED = object()
 
@@ -61,8 +62,9 @@ def engine_probe_ready(engine: str | Path) -> bool:
 def probe_engine_options(engine: str | Path) -> frozenset[str] | None:
     """The options one engine file lists in ``--help``; None when it cannot run.
 
-    Cached by path, size and mtime, so a rebuilt engine is probed once again.
-    A timeout or a missing file never raises.
+    The set carries the ``--`` flags and the ``HYPER_`` env names the help
+    text names.  Cached by path, size and mtime, so a rebuilt engine is probed
+    once again.  A timeout or a missing file never raises.
     """
     target = Path(str(engine or ""))
     try:
@@ -81,8 +83,24 @@ def probe_engine_options(engine: str | Path) -> frozenset[str] | None:
             check=False,
         )
         text = (done.stdout or "") + "\n" + (done.stderr or "")
+        # Env names are collected into this same probed set, so a new env arm
+        # is discoverable beside the flags.  They do not merge into
+        # flag_service.env_registry(): that tuple is static Flag rows, and the
+        # env write loop in build_run_config needs each row's kind, arches,
+        # row_set and default (a switch becomes 1/0) -- none of which a --help
+        # token carries, so a synthesised row would write unknown values
+        # verbatim.  A name with a Flag row in flags.ENV_REGISTRY flows
+        # through that loop (see the widening there); a name with no row
+        # stays collected only and is never written.
         options = frozenset(
-            token.rstrip(",;:") for token in text.split() if token.startswith("--")
+            token.rstrip(",;:")
+            for token in text.split()
+            if token.startswith("--")
+        ) | frozenset(
+            name
+            for token in text.split()
+            if not token.startswith("--")
+            for name in _ENV_NAME_RE.findall(token.rstrip(",.;:"))
         )
         result = options or None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -419,8 +437,19 @@ def build_run_config(
     # ``--concurrency N`` and it is the worker count itself; one writes nothing and the default
     # run is unchanged.  A preset written before the flag existed may still carry ``--batch``,
     # which the engine reads as the extra sequences, so it is replaced rather than left behind.
+    #
+    # Qwen4 names the runner count as ``--parallel`` and args.model_engine_args writes it there
+    # (mirrors args._explicit_runner_flag, args.py:745: one writer owns the count).  When the argv
+    # already carries ``--parallel``, that launcher owns the runner count and this block must not
+    # add ``--concurrency`` on top of it.  Only Qwen4 has a ``--parallel`` parser (flint
+    # main.cpp:2359, inkling2:2363, qwen35:2354 do not), so other arches keep this emission.
+    arch_name = str(row.get("arch") or flag_service.arch_for_row(row))
+    parallel_named = (
+        (archs.arch_flag_name(arch_name) or arch_name) == "qwen4exp"
+        and "--parallel" in engine_args
+    )
     sequences = sequences_for(row)
-    if sequences > 1:
+    if sequences > 1 and not parallel_named:
         workers = str(sequences)
         for index in range(len(engine_args) - 1):
             if engine_args[index] in ("--batch", "--slots", "--concurrency"):
@@ -535,8 +564,17 @@ def build_run_config(
     # it: the lab keeps its own switch for both.
     # Per-launcher arch environment rows: a value the family's own group set.
     # They never reach the engine command line, so the argv stays flat and valid.
+    # Probe widening (proof): ``allowed`` above is this engine's probed help
+    # set, or None when unprobed.  A registry row the probe names joins the
+    # row_set rows here, so probed-intersect-registry rows flow through this
+    # same loop with their own kind conversion and arch gate below; the loop
+    # still iterates env_registry() only, so a probed name with no row stays
+    # collected only (see cached_engine_options) and is never written, and
+    # no row is synthesised for it.  Unprobed keeps the row_set set alone.
     for env_row in flag_service.env_registry():
-        if not env_row.row_set:
+        if not env_row.row_set and not (
+            allowed is not None and env_row.name in allowed
+        ):
             continue
         if not flag_service.test_flag_arch(env_row, arch):
             continue

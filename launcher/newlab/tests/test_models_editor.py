@@ -1032,6 +1032,71 @@ def test_probe_is_cached_by_path_size_and_mtime(tmp_path: Path, monkeypatch) -> 
     assert len(calls) == 2
 
 
+def test_probe_collects_env_names_without_touching_the_flags(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _fake_help(
+        monkeypatch,
+        "usage: hyper --model, --max-context; --kv: HYPER_NEW_ARM, HYPER_OTHER_X.",
+    )
+    engine = tmp_path / "hyper.exe"
+    engine.write_bytes(b"x")
+
+    options = runconfig.probe_engine_options(engine)
+
+    assert options is not None
+    # The collected env names, trailing punctuation stripped.
+    assert "HYPER_NEW_ARM" in options
+    assert "HYPER_OTHER_X" in options
+    # The flag collection itself is unchanged.
+    assert {name for name in options if name.startswith("--")} == {
+        "--model",
+        "--max-context",
+        "--kv",
+    }
+
+
+def test_probed_env_names_flow_only_with_a_registry_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from hyperlab.services import args as args_service
+
+    lab = make_lab(tmp_path)
+    lab.engine_file.parent.mkdir(parents=True, exist_ok=True)
+    lab.engine_file.write_bytes(b"fake engine")
+    _fake_help(
+        monkeypatch,
+        "usage: hyper --model --max-context --kv --threads "
+        "HYPER_POLICY_STATS HYPER_NEW_ARM HYPER_SSM_A_SIGN",
+    )
+    row = {
+        "id": "row-qwen4exp",
+        "name": "Row qwen4exp",
+        "family": "qwen4",
+        "arch": "qwen4exp",
+        "gguf": "qwen4exp.gguf",
+    }
+    args_service.initialize(row)
+    mapping = args_service.convert_args_to_map(row) or {}
+    # Registered switch, not row_set: only the probe widening writes it.
+    mapping["HYPER_POLICY_STATS"] = "on"
+    # Probed but with no registry row: collected only, never written.
+    mapping["HYPER_NEW_ARM"] = "on"
+    # Registered row_set row of another arch (qwen35moe): arch gate drops it.
+    mapping["HYPER_SSM_A_SIGN"] = "flipped"
+    args_service.set_model_args(row, mapping)
+
+    cfg = runconfig.build_run_config(row, lab)
+
+    env = cfg["env"]
+    assert env["HYPER_POLICY_STATS"] == "1"
+    assert "HYPER_NEW_ARM" not in env
+    assert "HYPER_SSM_A_SIGN" not in env
+    # Env rows never reach the engine command line; flags keep their set.
+    assert "--max-context" in cfg["args"]
+    assert not [token for token in cfg["args"] if token.startswith("HYPER_")]
+
+
 def test_run_config_never_puts_mmproj_in_the_engine_argv(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -115,6 +115,8 @@ _SYNTHESIZED = {
     "--vram-elastic": ("vram_elastic", "vram_segment_mib"),
     "--vram-segment-mib": ("vram_segment_mib",),
     "--batch": ("parallel",),
+    "--parallel": ("parallel",),
+    "--concurrency": ("parallel",),
     "--vision": ("vision",),
 }
 

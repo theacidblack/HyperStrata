@@ -222,8 +222,12 @@ def family_defaults(family: Family) -> dict[str, Any]:
         "pin": "auto",
         "stage_read_mib": "",
         "stage_mib": "",
-        "phase_prefill": 0,
-        "phase_decode": 0,
+        # Empty is the engine's own default (the cache is left as it is).  An
+        # int zero would read as "0,0": arg_value turns 0 into the string "0",
+        # which is truthy, so a blank launcher would emit --phase-swap 0,0 and
+        # pin the cache instead of leaving it free.
+        "phase_prefill": "",
+        "phase_decode": "",
         "kv_whole": False,
         "kv_rotate": True,
         "draft": family.defaults.get("draft", bool(family.draft)),

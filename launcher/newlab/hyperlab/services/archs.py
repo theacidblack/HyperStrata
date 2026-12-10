@@ -258,11 +258,13 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
         # experts a request, and thrash stayed at 0-1.5 with a 1.00 damper.  The budget is the hysteresis:
         # 512 MiB measured 99.8% prediction accuracy but churned 835 copies and thrashed 52 times.
         expert_stage_mib=128,
-        # Re-rate four times as often as the shipped cadence (64 against 256) and steer toward a 70% hit
-        # rate.  Measured 2026-12-05: the rate settles near 55-60% on an 11,430-token prompt, and the
-        # faster cadence follows a task change inside a short answer instead of at the request boundary.
+        # Re-rate four times as often as the shipped cadence (64 against 256) and steer toward the owner's
+        # band.  Measured 2026-12-05: 70 settled near 55-60% on an 11,430-token prompt; the 2026-12-09 run
+        # measured 57.9% and 44.5% on the two requests.  Owner order: above 80% is winning, 80-90 is the
+        # standard, below 80 is failure, so the preset steers to the middle of the band.  The A/B control is
+        # --expert-hit-target 70 on the same prompt.
         expert_adapt_every=64,
-        expert_hit_target=70,
+        expert_hit_target=85,
         # The step is row-independent (1 row 130 ms, 3 rows 113, 8 rows 108), so the window is the
         # decode lever: eight rows fed by the repeat lookup and two MTP guesses, the Qwen3.6 canon.
         # A wide window costs about what a narrow one costs and returns more tokens a pass.
@@ -306,6 +308,13 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "HYPER_QWEN4_PREFILL_ROOM": ("qwen4exp",),
             "HYPER_QWEN4_CPU_PIPE": ("qwen4exp",),
             "HYPER_QWEN4_RING_GUARD": ("qwen4exp",),
+            "HYPER_QWEN4_MIXED_ROUTE": ("qwen4exp",),
+            "HYPER_QWEN4_DEVICE_ROUTE": ("qwen4exp",),
+            "HYPER_QWEN4_MISS_PROMOTE": ("qwen4exp",),
+            "HYPER_QWEN4_STEP_DRAIN": ("qwen4exp",),
+            "HYPER_QWEN4_ATTN_FAST": ("qwen4exp",),
+            "HYPER_QWEN4_HOST_PATH": ("qwen4exp",),
+            "HYPER_QWEN4_CPU_DOWN": ("qwen4exp",),
             "HYPER_QWEN4_ADAPT_WINDOW": ("qwen4exp",),
             "HYPER_QWEN4_DRAFT_MAX": ("qwen4exp",),
             "--expert-adapt-every": ("qwen4exp",),
@@ -350,6 +359,13 @@ ARCH_TABLE: tuple[ArchRow, ...] = (
             "HYPER_QWEN4_PREFILL_ROOM",
             "HYPER_QWEN4_CPU_PIPE",
             "HYPER_QWEN4_RING_GUARD",
+            "HYPER_QWEN4_MIXED_ROUTE",
+            "HYPER_QWEN4_DEVICE_ROUTE",
+            "HYPER_QWEN4_MISS_PROMOTE",
+            "HYPER_QWEN4_STEP_DRAIN",
+            "HYPER_QWEN4_ATTN_FAST",
+            "HYPER_QWEN4_HOST_PATH",
+            "HYPER_QWEN4_CPU_DOWN",
             "HYPER_QWEN4_ADAPT_WINDOW",
             "HYPER_QWEN4_DRAFT_MAX",
         ),

@@ -93,10 +93,12 @@ CANON: dict[str, dict[str, str]] = {
         "--expert-admit": "v2",
         "--expert-stage-mib": "128",
         "--expert-adapt-every": "64",
-        "--expert-hit-target": "70",
+        "--expert-hit-target": "85",
         # Owner order 2026-12-09: the live system ships on.  The RAM pool is what
-        # the conductor drives, so a created Qwen4 launcher carries one.
-        "--ram-experts-mib": "12288",
+        # the conductor drives, so a created Qwen4 launcher carries one.  Empty is
+        # the engine's auto sizing (free RAM less the margin buffer), which is what
+        # the shipped row does; a fixed 12288 pinned one machine's free RAM.
+        "--ram-experts-mib": "",
     },
 }
 
@@ -126,15 +128,14 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
             # The QSA indexer cache storage: q4_0 is the engine's default; q8_0 and f16 are
             # opt-in and cost more VRAM.
             assert fields["idx_kv"] == "q4_0", family
-            # Thinking is the default and the owner's mode, so the shipped sampling is the
-            # card's thinking profile: temperature 1.0, top_p 0.95, top_k 20, no penalties.
-            # 0.7/0.8 is the non-thinking pair (the card pairs it with presence_penalty 1.5)
-            # and it looped in long sessions.  Owner order 2026-12-06.
+            # Thinking profile at temp 1.0 carries the card's presence penalty 1.5: the
+            # anti-repetition term must reach the engine (owner order 2026-12-10, shipped
+            # defaults reset; presence 0.0 loops with no recovery).
             assert fields["temp"] == 1.0, family
             assert fields["top_p"] == 0.95, family
             assert fields["top_k"] == 20, family
             assert fields["min_p"] == 0.0, family
-            assert fields["presence"] == 0.0, family
+            assert fields["presence"] == 1.5, family
         # Unsloth's own recommended settings per model (checked 2026-12-06): Qwen3.6 thinking
         # precise coding 0.6/0.95/20, Flint 1.0/0.95/20, Inkling 2 1.0/1.0/0 (top_k off),
         # Qwen4 thinking 1.0/0.95/20.
@@ -157,6 +158,9 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert fields["threads"] == "auto", family
         assert fields.get("expert_policy", "classic") == canon["--expert-policy"], family
         assert fields.get("expert_admit", "") == canon.get("--expert-admit", ""), family
+        if "--expert-hit-target" in canon:
+            # The live system steers to the owner's 80-90 band; the A/B control was 70.
+            assert str(fields["expert_hit_target"]) == canon["--expert-hit-target"], family
         if "--ram-experts-mib" in canon:
             assert str(fields["ram_experts"]) == canon["--ram-experts-mib"], family
         if "--vram-reserve-mib" in canon:

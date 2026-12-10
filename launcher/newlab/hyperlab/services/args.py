@@ -712,6 +712,48 @@ def normalize(row: dict[str, Any]) -> bool:
 # --------------------------------------------------------------------------
 # argv
 # --------------------------------------------------------------------------
+PARALLEL_MAX: int = 8
+"""The engine's ``--parallel`` window (Qwen4 runtime/cli/args.cpp): 1 to 8 runners.
+
+The engine counts the extra sequences (``--batch N`` is N+1 runners), while
+``--parallel N`` names the runner count itself.  A launcher writes the runner
+count as ``--parallel`` per owner order, never the legacy ``--batch``.
+"""
+
+
+def parallel_runners(row: dict[str, Any] | None) -> int:
+    """The runner count a Qwen4 row asks for, clamped to the engine's 1..8 window.
+
+    The row's ``sequences`` ladder is the runner count (1, 2, 3, 4, 6, 8); a row
+    that carries none asks for the engine's own default of one.
+    """
+    value = (row or {}).get("sequences")
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return 1
+    if number > PARALLEL_MAX:
+        # The same sentence serve/config.py prints for an oversize "parallel".
+        print(
+            f'[hyper] "parallel": {number} - the engine runs at most '
+            f"{PARALLEL_MAX} requests together; it will use {PARALLEL_MAX}",
+            flush=True,
+        )
+    return max(1, min(PARALLEL_MAX, number))
+
+
+def _explicit_runner_flag(work: dict[str, str]) -> bool:
+    """True when the owner set ``--batch`` or ``--slots`` themselves.
+
+    The map's ``--batch`` default is ``"0"`` (one runner); a different value, or
+    any ``--slots`` value, is the owner's own and wins over the runner count.
+    """
+    if str(work.get("--slots", "")).strip():
+        return True
+    batch = str(work.get("--batch", "")).strip()
+    return bool(batch) and batch != "0"
+
+
 def model_engine_args(row: dict[str, Any]) -> list[str]:
     """The engine arguments a launcher writes, in registry order."""
     if not row:
@@ -741,6 +783,17 @@ def model_engine_args(row: dict[str, Any]) -> list[str]:
             stage_off = int(float(stage)) <= 0
         except ValueError:
             stage_off = False
+    # Qwen4 names the runner count with --parallel (1..8); the legacy --batch
+    # default is dropped.  An explicit --batch/--slots is the owner's own value
+    # and wins, exactly as serve/config.py leaves an explicit flag alone.
+    arch = str(row.get("arch") or flags.arch_for_row(row))
+    emit_parallel = (
+        (archs.arch_flag_name(arch) or arch) == "qwen4exp"
+        and not _explicit_runner_flag(work)
+    )
+    runners = parallel_runners(row) if emit_parallel else 0
+    if emit_parallel:
+        work.pop("--batch", None)
     out: list[str] = []
     for flag_row in flags.all_rows():
         if flag_row.env or flag_row.test or flag_row.src:
@@ -763,6 +816,8 @@ def model_engine_args(row: dict[str, Any]) -> list[str]:
             continue
         if value:
             out.extend([name, value])
+    if emit_parallel:
+        out.extend(["--parallel", str(runners)])
     return out
 
 

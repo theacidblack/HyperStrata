@@ -730,6 +730,35 @@ def _vision_stage(
     return True
 
 
+def _vision_fresh(root: Path, folder: Path) -> bool:
+    """True when the pictures binary exists and nothing it is built from is newer.
+
+    Incremental rule (owner order 2026-12-10): with an engine already installed, a rebuild
+    re-runs only what changed.  The pictures stage configures its own tree and rebuilds
+    llama.cpp, which is minutes for no change.  A binary newer than every source, header and
+    CMake file under tools/vision is up to date; anything newer, or a missing binary, runs
+    the stage exactly as before.
+    """
+    binary = folder / "bin" / "Release" / "strata-vision.exe"
+    if not binary.exists():
+        return False
+    stamp = binary.stat().st_mtime
+    base = root / "tools" / "vision"
+    if not base.is_dir():
+        return False
+    for item in base.rglob("*"):
+        if not item.is_file():
+            continue
+        if item.suffix.lower() not in {".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".txt", ".cmake"}:
+            continue
+        try:
+            if item.stat().st_mtime > stamp:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def vision_path(lab, os_name: str | None = None) -> Path:
     """Where the picture encoder is installed: beside the engine file.
 
@@ -913,6 +942,8 @@ def _run_build(
             warning = " ".join(
                 item for item in (warning, f"{pictures_skip}.") if item
             )
+        elif _vision_fresh(Path(lab.dev_root), Path(lab.dev_root) / "build-vision"):
+            log("[skip] pictures are up to date (incremental rebuild).")
         elif not _vision_stage(
             current, settings, lab, runner, env_result.env, log, host
         ):

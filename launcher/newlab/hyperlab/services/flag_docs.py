@@ -146,8 +146,45 @@ FLAG_DOCS: dict[str, str] = {
     "HYPER_QWEN4_PREFILL_ROOM": "Prefill swing and staging lend take their room.",
     "HYPER_QWEN4_CPU_PIPE": "CPU expert sum uses two host buffers.",
     "HYPER_QWEN4_RING_GUARD": "Deferred KV row appends only if kept.",
+    "HYPER_QWEN4_MIXED_ROUTE": "Any resident expert routes on the card.",
+    "HYPER_QWEN4_DEVICE_ROUTE": "A full layer routes and sums on the card.",
+    "HYPER_QWEN4_MISS_PROMOTE": "Promote a miss at the miss itself.",
+    "HYPER_QWEN4_STEP_DRAIN": "One step drain, not three.",
+    "HYPER_QWEN4_ATTN_FAST": "One merge CTA a head row.",
+    "HYPER_QWEN4_HOST_PATH": "Sampler keeps the k best, no heap.",
+    "HYPER_QWEN4_CPU_DOWN": "Native down kernel on the host; moves bits.",
     "HYPER_QWEN4_ADAPT_WINDOW": "Live draft gear; 0 fixes window.",
     "HYPER_QWEN4_DRAFT_MAX": "Draft rows ceiling; never above 3.",
+    "HYPER_QWEN4_GR_FAST": "Float4 routed sum and tail write.",
+    "HYPER_QWEN4_PICK_SPLIT": "Splits the pick's max across blocks.",
+    "HYPER_QWEN4_SPEC_COST": "Prices verify width by round time.",
+    "HYPER_QWEN4_HC_MERGE_INJECT": "Forms b from the raw gate rows.",
+    "HYPER_QWEN4_PLE_EARLY_ISSUE": "PLE rows issued before the embed.",
+    "HYPER_QWEN4_PROMPT_EVENT_SYNC": "Prompt drains wait on one event.",
+    "HYPER_QWEN4_GRAPH_SPLIT": "Split graph ask; one capture stays.",
+    "HYPER_QWEN4_VERIFY_DEVICE_HITS": "Hit plan on card; host plan stays.",
+    "HYPER_QWEN4_QSA_MULTI": "Multi-CTA select ask; one CTA stays.",
+    "HYPER_QWEN4_BRAIN_STATS": "One conductor line a request.",
+    "HYPER_QWEN4_BRAIN_READERS": "Budget priced at the pool's count.",
+    "HYPER_QWEN4_BRAIN_EVICT_ROOM": "Reserves evict room inside the cap.",
+    "HYPER_QWEN4_EXPERT_FETCH": "Admits CPU experts by usual rules.",
+    "HYPER_QWEN4_MOE_PERSISTENT": "One persistent launch a group.",
+    "HYPER_QWEN4_DFLASH2": "DFlash2 ask; block-40 draft stays.",
+    "HYPER_QWEN4_DMTP": "DMTP ask; block 40 still drafts.",
+    "HYPER_QWEN4_MULTI_SEG_BATCH": "One capture a slot; per-row stays.",
+    "HYPER_QWEN4_PLE_CACHE_ROWS": "PLE row cache rows; 0 keeps it.",
+    "HYPER_QWEN4_AUTO_EXPERT_PROFILE": "Loads the bundled expert profile.",
+    "HYPER_QWEN4_KV_SNAPSHOT_PACK": "Packs saved rows; 7,326 B/tok.",
+    "HYPER_QWEN4_GDN_AB_UNROLL": "Unrolled GDN a/b body; same maths.",
+    "HYPER_QWEN4_LIN_PATH": "Prints a line a dense GEMM path.",
+    "HYPER_QWEN4_BASINKV_GATHER": "One fused KV gather a chunk.",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE": "CPU workers a prompt may use.",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE_NT": "Caps the share at N experts a chunk.",
+    "HYPER_QWEN4_ROWS_PATH": "One line a prompt's expert down dispatch.",
+    "HYPER_QWEN4_ROWS_DOWN": "Fused rows-down; exact 1, dead until wired.",
+    "HYPER_QWEN4_Q81_EPILOGUE": "MoE act + Q8_1 image in one launch; exact 1.",
+    "HYPER_QWEN4_PREFILL_CHUNK": "Prompt rows a call reads; 1024 default.",
+    "HYPER_QWEN4_GPU_GROUP": "GPU hist shadow; no launch moves.",
     "HYPER_SSM_A_SIGN": "Mamba A sign: normal/flipped.",
     "--attn-requant": "Experimental: requant attention.",
     "--loop-bf16": "Experimental: loop in BF16.",
@@ -1073,6 +1110,93 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
             "off": "restore the unchecked append.",
         },
     ),
+    "HYPER_QWEN4_MIXED_ROUTE": _env(
+        "A layer with any resident expert routes on the card, dispatches the "
+        "resident picks from the card's own slot table, zeroes each miss's "
+        "weight there, and hands the host only the misses; the router fence "
+        "leaves the step.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "route on the card; the host gets only the misses.",
+            "off": "restore the host route and its fence.",
+        },
+    ),
+    "HYPER_QWEN4_DEVICE_ROUTE": _env(
+        "A layer whose every routed expert has a VRAM slot keeps its picks and "
+        "weights on the card and sums there.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "route, dispatch and sum a full layer on the card.",
+            "off": "restore the host route for that layer.",
+        },
+    ),
+    "HYPER_QWEN4_MISS_PROMOTE": _env(
+        "A missed expert is asked for at the miss itself instead of at the "
+        "next eval's follow, so the copy starts a layer earlier.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask at the miss.",
+            "off": "ask at the next eval's follow.",
+        },
+    ),
+    "HYPER_QWEN4_STEP_DRAIN": _env(
+        "The step drains once, through events and per-step buffers, instead of "
+        "three full stream drains.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "one drain a step.",
+            "off": "restore the three full drains.",
+        },
+    ),
+    "HYPER_QWEN4_ATTN_FAST": _env(
+        "The split attention's merge plans one CTA a head row instead of two "
+        "CTAs for 2,048 outputs, and skips the scratch round trip.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "the fixed merge plan.",
+            "off": "keep the two-CTA merge and the scratch round trip.",
+        },
+    ),
+    "HYPER_QWEN4_HOST_PATH": _env(
+        "The sampler keeps the k best in one traversal with no heap, instead of "
+        "building a heap and popping it.",
+        unit="switch",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "one traversal, no heap.",
+            "off": "restore the heap of the k best.",
+        },
+    ),
+    "HYPER_QWEN4_CPU_DOWN": _env(
+        "A host-served expert's down projection runs the native kernel instead "
+        "of ggml-cpu's vec_dot.  It moves the last bits (relative 1e-5), so it "
+        "is off by default.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "native down kernel on the host.",
+            "off": "keep ggml-cpu's vec_dot.",
+        },
+    ),
     "HYPER_QWEN4_DRAFT_MAX": _env(
         "Hard ceiling on draft rows; 4 or more is never proposed.",
         unit="slots",
@@ -1080,6 +1204,372 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
         maximum=3,
         standard="3",
         why="3 is the registry's stated default ceiling.",
+        row_set=True,
+    ),
+    # The arms the 2026-12-10 audit added to the registry.  Each default is the
+    # row's own, printed by --defaults; none changes a result, only placement,
+    # launch shape or instrumentation.  An arm whose engine seam has no
+    # pipeline yet names that in its sentence and keeps today's path.
+    "HYPER_QWEN4_GR_FAST": _env(
+        "Qwen4's MoE routed sum and hyper-connection tail write run a float4 a "
+        "channel (Strata GR_FAST); 0 keeps the scalar kernels.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "float4 routed sum and tail write.",
+            "off": "the scalar kernels.",
+        },
+    ),
+    "HYPER_QWEN4_PICK_SPLIT": _env(
+        "Qwen4 splits a fused pick row's max and tie scan across that row's "
+        "blocks and merges the partials in id order; histogram, cut and draw "
+        "stay in one block.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "split the max and tie scan across blocks.",
+            "off": "keep the one-block pick.",
+        },
+    ),
+    "HYPER_QWEN4_SPEC_COST": _env(
+        "Qwen4 prices each verify width by its own measured round time and "
+        "drafts on only while a wider window could pay; it chooses which rows "
+        "are verified, so no token changes.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "price the verify width by round time.",
+            "off": "keep the acceptance-only gear.",
+        },
+    ),
+    "HYPER_QWEN4_HC_MERGE_INJECT": _env(
+        "Qwen4 writes the hyper-connection branch with b = 2*sigmoid(raw/4) "
+        "from the read's raw gate rows, in the fused write-back; 0 keeps the "
+        "stored b.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "form b from the read's raw gate rows.",
+            "off": "keep the stored b.",
+        },
+    ),
+    "HYPER_QWEN4_PLE_EARLY_ISSUE": _env(
+        "Qwen4 issues a call's PLE rows at the top of the forward, before the "
+        "embed and layer 0, in one bounded ahead batch; 0 issues them at "
+        "layer 0's head.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "issue the rows at the top of the forward.",
+            "off": "issue them at layer 0's head.",
+        },
+    ),
+    "HYPER_QWEN4_PROMPT_EVENT_SYNC": _env(
+        "Qwen4 waits the prompt's staging and rows streams on one event "
+        "ordered against st_, in place of three whole-stream drains; the "
+        "other host drains stay.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "wait the two streams on one event.",
+            "off": "keep the whole-stream drains.",
+        },
+    ),
+    "HYPER_QWEN4_GRAPH_SPLIT": _env(
+        "Qwen4 asks for a pre-router graph and a post graph with the host's "
+        "CPU experts between them; the cut is not cuttable yet, so today's "
+        "single capture stays.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for the split capture.",
+            "off": "keep today's single graph.",
+        },
+    ),
+    "HYPER_QWEN4_VERIFY_DEVICE_HITS": _env(
+        "Qwen4 asks for a resident expert group's hit plan to be built on the "
+        "card; the grouped launches still read the host array, so the plan "
+        "stays on the host.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for the card-side hit plan.",
+            "off": "keep the host plan.",
+        },
+    ),
+    # The prefill S2 arms: the rows-path instrument (off, exact word 1) and the
+    # prompt-chunk widen (numeric, 1024 to 4096).  Both defaults are the ones
+    # --defaults prints with the variable unset.
+    "HYPER_QWEN4_ROWS_PATH": _env(
+        "Qwen4 prints one line an expert down dispatch of a prompt's routed "
+        "rows - the site, the launch's matrices, the rows its activation "
+        "covers, its widest expert and the path taken - for the first 64 "
+        "dispatches of a process, then one suppress line; it changes no "
+        "arithmetic, allocation or launch.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; only the exact word 1 arms it.",
+        row_set=True,
+        choices={
+            "on": "print the dispatch line, capped at 64 a process.",
+            "off": "print nothing; one cached bool read a dispatch.",
+        },
+    ),
+    "HYPER_QWEN4_ROWS_DOWN": _env(
+        "Qwen4 runs the down GEMM over a prompt class's grouped rows, one "
+        "expert a grid slice, with each expert's exact row count instead of "
+        "the class's padded tile width; it is dead until the rows.cpp switch, "
+        "so today's two down launches stay.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; only the exact word 1 arms it.",
+        row_set=True,
+        choices={
+            "on": "arm the exact-row rows-down launch.",
+            "off": "keep today's two down launches.",
+        },
+    ),
+    "HYPER_QWEN4_Q81_EPILOGUE": _env(
+        "Qwen4 runs the routed MoE act and Q8_1 image in one launch: the fused "
+        "kernel writes the Q8_1 image directly and h_ is not written. A GELU "
+        "layer and a width that is not a multiple of 32 keep today's act + "
+        "quantize pair byte for byte, as does an unset variable.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; only the exact word 1 arms it.",
+        row_set=True,
+        choices={
+            "on": "run the fused act + Q8_1 epilogue launch.",
+            "off": "keep today's act + quantize pair, byte for byte.",
+        },
+    ),
+    "HYPER_QWEN4_PREFILL_CHUNK": _env(
+        "Qwen4 reads a prompt in N-token calls, N from 1024 to 4096; over "
+        "1024 it wins over --prompt-batch and chunk-auto, and a value "
+        "outside 1024..4096 is refused by name.",
+        unit="tokens",
+        minimum=0,
+        standard="1024",
+        why="1024 is the compiled default; 0 or unset keeps today's chunk.",
+        row_set=True,
+    ),
+    "HYPER_QWEN4_GPU_GROUP": _env(
+        "Qwen4 runs the F3 S1 GPU histogram shadow: the card counts the routed "
+        "picks beside the host's count_routed_ids() and the two are compared, "
+        "with a mismatch counter and one stderr line; observe only, the host "
+        "counts still group and no launch moves.",
+        unit="switch",
+        standard="off",
+        why="off is the compiled default; only the exact word 1 arms it.",
+        row_set=True,
+        choices={
+            "on": "count on the card and compare with the host.",
+            "off": "no shadow count, no launch.",
+        },
+    ),
+    "HYPER_QWEN4_QSA_MULTI": _env(
+        "Qwen4 asks for the long-context decode select and its block score "
+        "over several CTAs a query; this build carries the arm and both "
+        "pipelines, and an eager call of 1..8 consecutive rows hands its own "
+        "positions to the pair at_; the arm is off by default, so today's "
+        "one-CTA select stays.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for the multi-CTA select.",
+            "off": "keep the one-CTA select.",
+        },
+    ),
+    "HYPER_QWEN4_BRAIN_STATS": _env(
+        "Qwen4 prints one line a request with the conductor's ticks, routed "
+        "uses and hits, preloads, evicts and budget; it never plans, so the "
+        "answer is unchanged.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "print the conductor line a request.",
+            "off": "print nothing extra.",
+        },
+    ),
+    "HYPER_QWEN4_BRAIN_READERS": _env(
+        "Qwen4 prices the conductor's copy budget at the pool's own reader "
+        "count instead of one; unset keeps the one-reader budget.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "price the budget at the pool's reader count.",
+            "off": "price it at one reader.",
+        },
+    ),
+    "HYPER_QWEN4_BRAIN_EVICT_ROOM": _env(
+        "Qwen4 reserves the evict block's room inside the tick's cap, so a "
+        "full view still emits evictions; unset asks the planner for all of "
+        "it.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "reserve the evict room inside the cap.",
+            "off": "ask the planner for all of it.",
+        },
+    ),
+    "HYPER_QWEN4_EXPERT_FETCH": _env(
+        "Qwen4 admits CPU-served experts to VRAM on the ordinary rules "
+        "(Strata ADAPT_FETCH); 0 refuses an expert cheaper to serve than to "
+        "copy.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "admit on the ordinary rules.",
+            "off": "refuse an expert cheaper to serve than copy.",
+        },
+    ),
+    "HYPER_QWEN4_MOE_PERSISTENT": _env(
+        "Qwen4 runs a decode expert group in one persistent launch over a "
+        "device queue (gate/up, SwiGLU and down); 0 keeps the slots sequence "
+        "launch.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "one persistent launch a group.",
+            "off": "the slots sequence launch.",
+        },
+    ),
+    "HYPER_QWEN4_DFLASH2": _env(
+        "Qwen4 asks the session draft seam for Strata DFlash2 drafting; slice "
+        "1 carries the arm only, so today's block-40 MTP draft still runs.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for DFlash2 drafting.",
+            "off": "keep the block-40 MTP draft.",
+        },
+    ),
+    "HYPER_QWEN4_DMTP": _env(
+        "Qwen4 asks the same draft seam for the DMTP block drafter; slice 1 "
+        "carries the arm only, so block 40 still drafts.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for the DMTP block drafter.",
+            "off": "keep block 40's draft.",
+        },
+    ),
+    "HYPER_QWEN4_MULTI_SEG_BATCH": _env(
+        "Qwen4 asks for one capture and launch over every active --batch "
+        "slot's window, each slot its own segment; the segment-aware kernel "
+        "is not ported, so today's per-row launches run.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "ask for one capture over every slot.",
+            "off": "keep the per-row launches.",
+        },
+    ),
+    "HYPER_QWEN4_PLE_CACHE_ROWS": _env(
+        "Qwen4 caps the PLE row cache at N rows, converted at the table's "
+        "stride and clamped to the 608 MiB default budget; 0 or unset keeps "
+        "--ple-cache-mb.",
+        unit="rows",
+        minimum=0,
+        standard="0",
+        why="0 is the registry's default; the row writes nothing and "
+        "--ple-cache-mb decides.",
+        row_set=True,
+    ),
+    "HYPER_QWEN4_AUTO_EXPERT_PROFILE": _env(
+        "Qwen4 auto-loads the bundled profiles/qwen4exp-40x256.prof when no "
+        "--expert-profile is given, at 40 or 41 layers and 256 experts; 0 "
+        "keeps the cold start.",
+        standard="on",
+        why="on is the compiled default; unset loads, an exact 0 keeps the cold start.",
+        row_set=True,
+        choices={
+            "on": "load the bundled profile.",
+            "off": "keep the cold start.",
+        },
+    ),
+    "HYPER_QWEN4_KV_SNAPSHOT_PACK": _env(
+        "Qwen4 saves conversation rows without the pooled indexer padding "
+        "(7,326 against 7,920 B/tok) and expands them back on load; 0 keeps "
+        "today's snapshot byte for byte.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "save the unpacked rows.",
+            "off": "keep today's snapshot byte for byte.",
+        },
+    ),
+    "HYPER_QWEN4_GDN_AB_UNROLL": _env(
+        "Qwen4 runs the GDN a/b loop's unrolled n==2048 body, arithmetic "
+        "unchanged; 0 keeps today's runtime loop.",
+        standard="on",
+        why="on is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "run the unrolled body.",
+            "off": "keep the runtime loop.",
+        },
+    ),
+    "HYPER_QWEN4_LIN_PATH": _env(
+        "Qwen4 prints one line a dense projection decision (type, shape, "
+        "tokens, path) for the first 64 of a process; it changes no "
+        "arithmetic and no launch.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "print a line a decision.",
+            "off": "print nothing.",
+        },
+    ),
+    "HYPER_QWEN4_BASINKV_GATHER": _env(
+        "Qwen4 runs one fused gather a chunk over the host KV tier's claims, "
+        "then ring fixups; it needs a page-locked arena, else today's copies "
+        "stay.",
+        standard="off",
+        why="off is the compiled default; the row writes 1 or 0.",
+        row_set=True,
+        choices={
+            "on": "one fused gather a chunk.",
+            "off": "keep the per-block copies.",
+        },
+    ),
+    "HYPER_QWEN4_PREFILL_CPU_SHARE": _env(
+        "Qwen4 sets the CPU workers a prompt may use, clamped to the machine "
+        "and the one pool; 0 keeps the auto count, one a physical core.",
+        unit="threads",
+        minimum=0,
+        standard="32",
+        why="32 is the registry's default; the row writes the chosen count.",
+        row_set=True,
+    ),
+    "HYPER_QWEN4_PREFILL_CPU_SHARE_NT": _env(
+        "Qwen4 lets the CPU share take only the experts at most N of a "
+        "chunk's tokens routed to, cheapest first, chunks up to 6144; 0 or "
+        "unset keeps the unbounded share.",
+        unit="tokens",
+        minimum=0,
+        standard="0",
+        why="0 is the registry's default; the row writes nothing and the "
+        "share stays unbounded.",
         row_set=True,
     ),
     "HYPER_QWEN4_GRAPH_PRUNE": _env(

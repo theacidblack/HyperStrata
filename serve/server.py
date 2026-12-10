@@ -102,8 +102,8 @@ from serve.engine_service import (  # noqa: E402
     EngineNonFinite, EngineSilent, EngineStarting, EngineStuck, GpuBusy, ModelBusy, SessionRefused, HyperEngine,
     SwitchFailed, _BTRACE, _WIN_CRASH, _echoing, add_carry, btrace, carry_leg, conversation_cache_view,
     conversation_slots, cpu_isa_words, echo_requests, engine_crashed, engine_exit_words, engine_frozen,
-    experts_loading_words, narrate_start, hyper_engine, start_exit_note, start_failure_hint, start_log_marks,
-    start_log_tail, transient_start_failure, request_idle_s, unload_wait)
+    experts_loading_words, narrate_start, hyper_engine, parallel_asked, start_exit_note, start_failure_hint,
+    start_log_marks, start_log_tail, transient_start_failure, request_idle_s, unload_wait)
 
 from serve import engine_gate as gate  # noqa: E402
 from serve.console import (console, note_line, phase_line, read_line,  # noqa: E402
@@ -1169,7 +1169,7 @@ class Service:
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-        self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.reasoning_close_retry = True            # #1053: close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -3373,6 +3373,8 @@ class Service:
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
+                            # DO NOT re-prefill the prompt: the engine already holds the prefix. Just feed the
+                            # </think> to the parser, yield the events, and continue from the engine's state.
                             close_retried = True
                             extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end), parse_special=True)
                             if max_new - n - len(extra) >= 1:
@@ -3386,9 +3388,11 @@ class Service:
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
+                                # Do NOT re-prefill: the engine already holds the prefix. Just yield the closed thinking
+                                # and let the engine generate from its own state. Finish the reply on the next pass.
                                 prompt = prompt + seg + extra
-                                finish = "length"
-                                continue
+                                finish = "stop"  # keep it as "stop" so the next gen() call continues naturally
+                                break
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a

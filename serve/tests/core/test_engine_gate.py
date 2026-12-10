@@ -129,6 +129,16 @@ class RemoveFlag(unittest.TestCase):
         self.assertTrue(gate.remove_flag(cfg, "--batch"))
         self.assertNotIn("parallel", cfg)
 
+    def test_parallel_key_goes_with_the_flag_qwen4_knows(self):
+        # the server sends --parallel to qwen4 (config.parallel_flag): an older build that names it unknown is
+        # removed, and the config key goes with it, so it is not sent again on the next start
+        for flag in ("--parallel", "--concurrency"):
+            with self.subTest(flag=flag):
+                cfg = {"args": ["--model", "m.gguf", flag, "4"], "parallel": 4}
+                self.assertTrue(gate.remove_flag(cfg, flag))
+                self.assertNotIn(flag, cfg["args"])
+                self.assertNotIn("parallel", cfg)
+
     def test_vram_elastic_keys_go_together(self):
         cfg = {"args": [], "vram_elastic": True, "vram_segment_mib": 512}
         self.assertTrue(gate.remove_flag(cfg, "--vram-elastic"))

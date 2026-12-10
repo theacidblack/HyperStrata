@@ -66,13 +66,16 @@ inline size_t window_scratch_bytes(int requested, size_t rec_n, size_t n_vocab, 
 }
 
 /// The snapshots a window of t takes: all but the last token when there is a place for each, else `places` of them,
-/// the first and the others spread over the window.  A bit a token.
+/// spread over the window with both ends anchored: the first token always, and the last snapshot-able token
+/// (index most-1) always.  A bit a token.  The old spread i*most/places left the last place at row 4 of an
+/// 8-window, so a fully accepted keep(8) replayed 3 already-correct tokens; anchored, it replays 1.
 inline unsigned window_snap_bits(int t, int places) {
     const int most = t - 1;
-    if (most <= 0) return 0u;
+    if (most <= 0 || places <= 0) return 0u;
     if (most <= places) return (1u << most) - 1u;
+    if (places == 1) return 1u;   // one place must stay at token 0: keep(1) needs a snapshot at or below row 0
     unsigned bits = 0;
-    for (int i = 0; i < places; ++i) bits |= 1u << (i * most / places);
+    for (int i = 0; i < places; ++i) bits |= 1u << (i * (most - 1) / (places - 1));
     return bits;
 }
 

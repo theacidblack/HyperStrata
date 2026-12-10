@@ -116,3 +116,20 @@ def test_a_new_launcher_defaults_to_auto() -> None:
     family = models.FAMILIES[0]
     assert models.family_defaults(family).get("pin") == "auto"
     assert pin_selection.selection_from_json("auto").is_auto
+
+
+def test_the_phase_swap_fields_start_empty_and_write_no_flag(tmp_path: Path) -> None:
+    # Empty is the engine's default ("the cache is left as it is"); an int 0
+    # becomes the string "0", which arg_value counts as set, and a blank
+    # launcher would emit --phase-swap 0,0 instead.
+    family = next(item for item in models.FAMILIES if item.key == "qwen4")
+    defaults = models.family_defaults(family)
+    assert defaults["phase_prefill"] == ""
+    assert defaults["phase_decode"] == ""
+
+    row = make_row("auto")
+    row["phase_prefill"] = defaults["phase_prefill"]
+    row["phase_decode"] = defaults["phase_decode"]
+    args.sync_fields_to_args(row)
+    argv = runconfig.build_run_config(row, make_lab(tmp_path))["args"]
+    assert "--phase-swap" not in argv

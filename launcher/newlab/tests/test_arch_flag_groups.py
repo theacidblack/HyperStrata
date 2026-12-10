@@ -63,6 +63,13 @@ ARCH_GROUPS: dict[str, tuple[str, ...]] = {
         "HYPER_QWEN4_PREFILL_ROOM",
         "HYPER_QWEN4_CPU_PIPE",
         "HYPER_QWEN4_RING_GUARD",
+        "HYPER_QWEN4_MIXED_ROUTE",
+        "HYPER_QWEN4_DEVICE_ROUTE",
+        "HYPER_QWEN4_MISS_PROMOTE",
+        "HYPER_QWEN4_STEP_DRAIN",
+        "HYPER_QWEN4_ATTN_FAST",
+        "HYPER_QWEN4_HOST_PATH",
+        "HYPER_QWEN4_CPU_DOWN",
         "HYPER_QWEN4_ADAPT_WINDOW",
         "HYPER_QWEN4_DRAFT_MAX",
     ),
@@ -181,13 +188,12 @@ def test_the_qwen4_run_config_carries_its_arch_flags_only(tmp_path: Path) -> Non
 
 
 def test_the_shipped_qwen4_preset_carries_the_live_system(tmp_path: Path) -> None:
-    """The preset an owner applies must arm the pool, the conductor and the scheduler.
+    """The preset an owner applies ships engine defaults, no measured-slower pins.
 
-    The live self-adjusting system is opt-in: the conductor needs a RAM pool
-    (--ram-experts-mib above 0), and the scheduler and the brain are environment
-    arms.  The KV tier and the expert sizing stay the solver's: owner order
-    2026-12-09 is an offloaded KV with the attention working set in VRAM.
-    A preset without the pool and the arms is the run that measured 396 t/s.
+    Shipped-defaults reset (owner order 2026-12-10): the preset carries no
+    HYPER_BRAIN/HYPER_SCHEDULE pins - the brain measured 38.8 -> 26.2 t/s and
+    stays off behind its switch until its governor lands. The KV tier and the
+    expert sizing stay the solver's (engine defaults: host KV auto on).
     """
     shipped = Path(__file__).resolve().parents[2] / "presets.json"
     entries, _note = presets.read_presets(shipped)
@@ -197,8 +203,9 @@ def test_the_shipped_qwen4_preset_carries_the_live_system(tmp_path: Path) -> Non
 
     cfg = runconfig.build_run_config(row, make_lab(tmp_path))
     env = cfg["env"]
-    assert env["HYPER_BRAIN"] == "1"
-    assert env["HYPER_SCHEDULE"] == "1"
+    assert "HYPER_BRAIN" not in env
+    assert "HYPER_SCHEDULE" not in env
+    assert cfg["sampling"]["presence_penalty"] == 1.5
     # The KV and the expert sizing stay the solver's: owner order 2026-12-09 is an
     # offloaded KV with the attention working set in VRAM, not a hand-set tier.
     assert "HYPER_AUTOTUNE_EXPERTS" not in env
@@ -314,13 +321,75 @@ def test_the_sequence_ladder_writes_concurrency_and_one_writes_nothing(tmp_path:
     """
     lab = make_lab(tmp_path)
     for sequences, expected in ((1, None), (4, "4"), (8, "8")):
-        row = make_row("qwen4exp")
+        row = make_row("qwen35moe")
         row["sequences"] = sequences
         argv = runconfig.build_run_config(row, lab)["args"]
         if expected is None:
             assert "--concurrency" not in argv, sequences
         else:
             assert argv[argv.index("--concurrency") + 1] == expected, sequences
+
+
+def test_a_qwen4_launcher_names_the_runner_count_as_parallel() -> None:
+    """The preset path writes --parallel 1..8, never the legacy --batch default.
+
+    The row's sequences ladder is the runner count itself; the engine's --parallel
+    N sets that count (--batch N would be N+1 runners).  One runner is written
+    explicitly as --parallel 1, the preset default stops emitting --batch, an
+    explicit --batch/--slots in the args map is the owner's own value and wins,
+    and --prompt-batch (the prefill chunk) is never touched.
+    """
+    row = make_row("qwen4exp")
+    argv = args.model_engine_args(row)
+    assert "--batch" not in argv, argv
+    assert argv[argv.index("--parallel") + 1] == "1", argv
+    assert argv[argv.index("--prompt-batch") + 1] == "1024", argv
+
+    for sequences, expected in ((2, "2"), (4, "4"), (8, "8"), (12, "8")):
+        row = make_row("qwen4exp")
+        row["sequences"] = sequences
+        argv = args.model_engine_args(row)
+        assert "--batch" not in argv, (sequences, argv)
+        assert argv[argv.index("--parallel") + 1] == expected, (sequences, argv)
+
+    # The owner's own --batch in the args map wins: no --parallel is written.
+    row = make_row("qwen4exp")
+    args.set_model_arg_value(row, "--batch", "3")
+    argv = args.model_engine_args(row)
+    assert "--parallel" not in argv, argv
+    assert argv[argv.index("--batch") + 1] == "3", argv
+
+    # An explicit --slots wins the same way.
+    row = make_row("qwen4exp")
+    args.set_model_arg_value(row, "--slots", "2")
+    argv = args.model_engine_args(row)
+    assert "--parallel" not in argv, argv
+    assert argv[argv.index("--slots") + 1] == "2", argv
+
+
+def test_a_qwen4_run_config_names_the_runner_count_once(tmp_path: Path) -> None:
+    """Qwen4 gets --parallel from args.py and no --concurrency on top of it.
+
+    runconfig used to append --concurrency N from the same sequences ladder, so
+    the engine saw both flags.  The count is named once: --parallel for qwen4exp
+    (args.model_engine_args), --concurrency for every other arch, whose parsers
+    have no --parallel (flint main.cpp:2359, inkling2:2363, qwen35:2354).
+    """
+    lab = make_lab(tmp_path)
+    row = make_row("qwen4exp")
+    row["sequences"] = 4
+    argv = runconfig.build_run_config(row, lab)["args"]
+    assert "--concurrency" not in argv, argv
+    assert argv.count("--parallel") == 1, argv
+    assert argv[argv.index("--parallel") + 1] == "4", argv
+
+    for arch in ("qwen35moe", "flint", "inkling2"):
+        other = make_row(arch)
+        other["sequences"] = 4
+        argv = runconfig.build_run_config(other, lab)["args"]
+        assert "--parallel" not in argv, (arch, argv)
+        assert argv.count("--concurrency") == 1, (arch, argv)
+        assert argv[argv.index("--concurrency") + 1] == "4", (arch, argv)
 
 
 def test_the_kv_slab_writes_only_when_it_differs_from_the_default(tmp_path: Path) -> None:
@@ -332,7 +401,7 @@ def test_the_kv_slab_writes_only_when_it_differs_from_the_default(tmp_path: Path
     lab = make_lab(tmp_path)
     for sequences in (1, 3):
         for kv_slab, expected in ((0, None), (512, "512")):
-            row = make_row("qwen4exp")
+            row = make_row("qwen35moe")
             row["sequences"] = sequences
             row["kv_slab"] = kv_slab
             argv = runconfig.build_run_config(row, lab)["args"]

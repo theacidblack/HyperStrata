@@ -1,4 +1,4 @@
-"""#465: "parallel": N - several requests decode together in the engine's batch slots (--batch N).
+"""#465: "parallel": N - several requests decode together (--parallel 1..8 on the engine).
 
 A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / BADM / BSTOP lines) runs behind the
 real HyperEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, Service, HyperEngine, engine_args, parallel_args, serve
+from serve.server import ByteTokenizer, Service, HyperEngine, engine_args, parallel_args, parallel_asked, serve
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -189,13 +189,25 @@ while True:
 
 class ParallelArgs(unittest.TestCase):
     def test_parallel_config_key(self):
-        self.assertEqual(parallel_args({"parallel": 4}, []), ["--batch", "4"])
-        self.assertEqual(parallel_args({"parallel": 1}, []), [])
+        self.assertEqual(parallel_args({"parallel": 4, "arch": "qwen4exp"}, []),
+                         ["--parallel", "4"])   # qwen4: --parallel names the runner count 1..8
+        self.assertEqual(parallel_args({"parallel": 1, "arch": "qwen4exp"}, []), ["--parallel", "1"])
         self.assertEqual(parallel_args({}, []), [])
-        self.assertEqual(parallel_args({"parallel": 2}, ["--batch", "3"]), [])       # the args' own value wins
-        self.assertEqual(parallel_args({"parallel": "4"}, []), [])                   # said and ignored
-        self.assertEqual(parallel_args({"parallel": True}, []), [])
-        self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])     # the engine warns and caps
+        self.assertEqual(parallel_args({"parallel": 2, "arch": "qwen4exp"}, ["--batch", "3"]), [])  # the args win
+        self.assertEqual(parallel_args({"parallel": "4", "arch": "qwen4exp"}, []), [])               # said, ignored
+        self.assertEqual(parallel_args({"parallel": True, "arch": "qwen4exp"}, []), [])
+        self.assertEqual(parallel_args({"parallel": 12, "arch": "qwen4exp"}, []),
+                         ["--parallel", "8"])   # clamped to the engine's 8; said above
+    def test_the_other_three_engines_get_the_flag_their_parser_knows(self):
+        # arch/qwen35/runtime/main.cpp ends an unknown option ("hyper: unknown option --parallel", exit 2); only
+        # qwen4's parser has the alias.  These engines count the sequences BESIDE the first, as they always did, so
+        # "--parallel" reaching one of them is a start that never says READY.
+        for arch in ("qwen35moe", "clover_moe", "tiel36", "flint", "inkling2", "inkling2_loop"):
+            with self.subTest(arch=arch):
+                self.assertEqual(parallel_args({"parallel": 4, "arch": arch}, []), ["--batch", "4"])
+                self.assertEqual(parallel_args({"parallel": 1, "arch": arch}, []), [])   # one runner: no flag
+                self.assertEqual(parallel_args({"parallel": 12, "arch": arch}, []), ["--batch", "12"])
+        self.assertEqual(parallel_args({"parallel": 4}, []), ["--batch", "4"])          # no arch: as before
     def test_parallel_above_the_window_says_so_unless_batch_mtp(self):
         import contextlib, io, os
         def said(args, env):
@@ -207,21 +219,34 @@ class ParallelArgs(unittest.TestCase):
                 os.environ["HYPER_BATCH_MTP"] = env
             try:
                 with contextlib.redirect_stdout(buf):
-                    r = parallel_args({"parallel": 12}, args)
+                    r = parallel_args({"parallel": 12, "arch": "qwen4exp"}, args)
             finally:
                 if old is None:
                     os.environ.pop("HYPER_BATCH_MTP", None)
                 else:
                     os.environ["HYPER_BATCH_MTP"] = old
-            self.assertEqual(r, ["--batch", "12"])
+            self.assertEqual(r, ["--parallel", "8"])
             return "at most" in buf.getvalue()
         self.assertTrue(said([], None))                  # 0.1.39: the window holds 8 rows
         self.assertTrue(said([], "0"))
         self.assertFalse(said(["--batch-mtp"], None))    # --batch-mtp waves more through the window
         self.assertFalse(said([], "1"))
 
-        args = engine_args({"args": ["--pack", "p"], "parallel": 2})
-        self.assertEqual(args[-2:], ["--batch", "2"])
+        args = engine_args({"args": ["--pack", "p"], "parallel": 2, "arch": "qwen4exp"})
+        self.assertEqual(args[-2:], ["--parallel", "2"])
+
+    def test_the_asked_runner_count_is_what_the_engine_reports(self):
+        # INFO batch_slots is the engine's o.batch: the sequences BESIDE the first.  --parallel N is N-1 of them,
+        # --batch N is N, and the last such flag in the args wins, as in the engine's own parser.
+        self.assertEqual(parallel_asked(["--parallel", "4"]), 3)
+        self.assertEqual(parallel_asked(["--parallel", "1"]), 0)
+        self.assertEqual(parallel_asked(["--concurrency", "2"]), 1)
+        self.assertEqual(parallel_asked(["--batch", "2"]), 2)
+        self.assertEqual(parallel_asked(["--slots", "3"]), 3)
+        self.assertEqual(parallel_asked(["--batch", "2", "--parallel", "5"]), 4)
+        self.assertEqual(parallel_asked(["--pack", "p", "--native", "m.gguf"]), 0)
+        self.assertEqual(parallel_asked(["--parallel"]), 0)          # no value: nothing to read
+        self.assertEqual(parallel_asked([]), 0)
 
 
 class PickSlot(unittest.TestCase):

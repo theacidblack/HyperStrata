@@ -156,6 +156,40 @@ for _flag_row in flag_service.all_rows():
 for _arch_row in archs.arch_table():
     for _token in _arch_row.arch_group:
         FLAG_GROUP[_token] = "ARCH"
+# Qwen4's 2026-12-10 registry arms draw with the family's other arms.
+for _token in (
+    "HYPER_QWEN4_GR_FAST",
+    "HYPER_QWEN4_PICK_SPLIT",
+    "HYPER_QWEN4_SPEC_COST",
+    "HYPER_QWEN4_HC_MERGE_INJECT",
+    "HYPER_QWEN4_PLE_EARLY_ISSUE",
+    "HYPER_QWEN4_PROMPT_EVENT_SYNC",
+    "HYPER_QWEN4_GRAPH_SPLIT",
+    "HYPER_QWEN4_VERIFY_DEVICE_HITS",
+    "HYPER_QWEN4_QSA_MULTI",
+    "HYPER_QWEN4_BRAIN_STATS",
+    "HYPER_QWEN4_BRAIN_READERS",
+    "HYPER_QWEN4_BRAIN_EVICT_ROOM",
+    "HYPER_QWEN4_EXPERT_FETCH",
+    "HYPER_QWEN4_MOE_PERSISTENT",
+    "HYPER_QWEN4_DFLASH2",
+    "HYPER_QWEN4_DMTP",
+    "HYPER_QWEN4_MULTI_SEG_BATCH",
+    "HYPER_QWEN4_PLE_CACHE_ROWS",
+    "HYPER_QWEN4_AUTO_EXPERT_PROFILE",
+    "HYPER_QWEN4_KV_SNAPSHOT_PACK",
+    "HYPER_QWEN4_GDN_AB_UNROLL",
+    "HYPER_QWEN4_LIN_PATH",
+    "HYPER_QWEN4_BASINKV_GATHER",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE_NT",
+    "HYPER_QWEN4_ROWS_PATH",
+    "HYPER_QWEN4_GPU_GROUP",
+    "HYPER_QWEN4_ROWS_DOWN",
+    "HYPER_QWEN4_Q81_EPILOGUE",
+    "HYPER_QWEN4_PREFILL_CHUNK",
+):
+    FLAG_GROUP[_token] = "ARCH"
 
 #: Field groups, kept for callers that read the split as data.
 LEFT_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
@@ -286,6 +320,36 @@ FLAG_LABELS: dict[str, str] = {
     "HYPER_QWEN4_RING_GUARD": "ring guard",
     "HYPER_QWEN4_ADAPT_WINDOW": "adaptive window",
     "HYPER_QWEN4_DRAFT_MAX": "draft max",
+    "HYPER_QWEN4_GR_FAST": "float4 routed sum",
+    "HYPER_QWEN4_PICK_SPLIT": "pick max split",
+    "HYPER_QWEN4_SPEC_COST": "verify width cost",
+    "HYPER_QWEN4_HC_MERGE_INJECT": "HC merge inject",
+    "HYPER_QWEN4_PLE_EARLY_ISSUE": "PLE early issue",
+    "HYPER_QWEN4_PROMPT_EVENT_SYNC": "prompt event sync",
+    "HYPER_QWEN4_GRAPH_SPLIT": "graph split",
+    "HYPER_QWEN4_VERIFY_DEVICE_HITS": "device hit plan",
+    "HYPER_QWEN4_QSA_MULTI": "QSA multi-CTA",
+    "HYPER_QWEN4_BRAIN_STATS": "brain stats",
+    "HYPER_QWEN4_BRAIN_READERS": "brain readers",
+    "HYPER_QWEN4_BRAIN_EVICT_ROOM": "brain evict room",
+    "HYPER_QWEN4_EXPERT_FETCH": "expert fetch",
+    "HYPER_QWEN4_MOE_PERSISTENT": "MoE persistent",
+    "HYPER_QWEN4_DFLASH2": "DFlash2 ask",
+    "HYPER_QWEN4_DMTP": "DMTP ask",
+    "HYPER_QWEN4_MULTI_SEG_BATCH": "multi-seg batch",
+    "HYPER_QWEN4_PLE_CACHE_ROWS": "PLE cache rows",
+    "HYPER_QWEN4_AUTO_EXPERT_PROFILE": "auto expert profile",
+    "HYPER_QWEN4_KV_SNAPSHOT_PACK": "KV snapshot pack",
+    "HYPER_QWEN4_GDN_AB_UNROLL": "GDN a/b unroll",
+    "HYPER_QWEN4_LIN_PATH": "GEMM line path",
+    "HYPER_QWEN4_BASINKV_GATHER": "fused KV gather",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE": "prefill CPU share",
+    "HYPER_QWEN4_PREFILL_CPU_SHARE_NT": "prefill share cap",
+    "HYPER_QWEN4_ROWS_PATH": "expert rows path",
+    "HYPER_QWEN4_GPU_GROUP": "gpu expert grouping",
+    "HYPER_QWEN4_ROWS_DOWN": "native rows down",
+    "HYPER_QWEN4_Q81_EPILOGUE": "act q8_1 epilogue",
+    "HYPER_QWEN4_PREFILL_CHUNK": "prefill chunk rows",
 }
 
 

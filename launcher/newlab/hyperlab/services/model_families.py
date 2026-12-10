@@ -161,7 +161,7 @@ FAMILIES: tuple[Family, ...] = (
             "top_p": 0.95,
             "top_k": 20,
             "min_p": 0.0,
-            "presence": 0.0,
+            "presence": 1.5,
             "batch": 1024,
             "window": 8,
             "tail_skip": 2,

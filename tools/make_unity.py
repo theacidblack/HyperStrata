@@ -94,11 +94,10 @@ def emit(arch: str, src_root: Path) -> list[Path]:
     folder = src_root / "arch" / arch
     gen = src_root / "shell" / "gen" / arch
     gen.mkdir(parents=True, exist_ok=True)
-    # Drop stale wrappers from an earlier source list.
-    for old in gen.glob("w_*.cpp"):
-        old.unlink()
-    for old in gen.glob("w_*.cu"):
-        old.unlink()
+    # A wrapper is rewritten only when its text changes, and a wrapper whose source left the manifest
+    # is deleted after the new set is known.  Rewriting every file (or unlinking the whole folder, as
+    # this used to) gives every translation unit a new mtime, and the next incremental build then
+    # recompiles the whole engine: a 10-minute build for a one-file change.
 
     sources = read_sources(arch, folder)
     outs = [f"w_{Path(n).stem}{Path(n).suffix}" for n in sources]
@@ -109,6 +108,7 @@ def emit(arch: str, src_root: Path) -> list[Path]:
         raise SystemExit(f"{arch}: two sources share a wrapper name: {sorted(dupes)}")
 
     written: list[Path] = []
+    wanted: set[str] = set()
     for name in sources:
         suffix = Path(name).suffix
         base = Path(name).name
@@ -141,8 +141,16 @@ def emit(arch: str, src_root: Path) -> list[Path]:
             lines.append(f'#include "../../../arch/{arch}/{name}"')
             lines += [f"}}  // namespace hyper_{arch}"]
             out = gen / f"w_{Path(name).stem}.cu"
-        out.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
-        written.append(out)
+        text = "\n".join(lines) + "\n"
+        wanted.add(out.name)
+        if not out.exists() or out.read_text(encoding="ascii", errors="replace") != text:
+            out.write_text(text, encoding="ascii", newline="\n")
+            written.append(out)
+
+    # A source that left the manifest takes its wrapper with it, once the new set is complete.
+    for old in list(gen.glob("w_*.cpp")) + list(gen.glob("w_*.cu")):
+        if old.name not in wanted:
+            old.unlink()
 
     return written
 

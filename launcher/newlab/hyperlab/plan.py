@@ -1350,8 +1350,16 @@ def plan(request: BuildRequest, host: Host) -> Plan:
                 "vcvars64.bat first."
             )
 
+    # Pictures are part of every engine build (owner order 2026-12-10): Qwen4 answers images and
+    # video through the encoder, so no request, preset or flag may produce an engine without it.
+    # A Windows host always carries the encoder.  A non-Windows host has no encoder program to
+    # build at all (it is a Windows binary), which is a platform fact and not an option.
     raw_vision = _text(request.vision, "").strip().lower()
-    vision = windows and raw_vision not in ("0", "off", "false", "no")
+    vision = windows
+    if windows and raw_vision in ("0", "off", "false", "no"):
+        notes.append(
+            "pictures stay on: every engine build carries the encoder (owner order)."
+        )
     if not windows and raw_vision in ("1", "on", "true", "yes"):
         notes.append(
             "the picture encoder is a Windows program, so this build skips it."

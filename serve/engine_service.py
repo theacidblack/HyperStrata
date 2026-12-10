@@ -492,6 +492,23 @@ _BTRACE = bool(os.environ.get("HYPER_BATCH_TRACE"))
 def btrace(*a):
     if _BTRACE:
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
+# The flag each engine's parser knows for its runner count, and how many sequences it keeps BESIDE the first
+# (cli/args.cpp: --parallel N sets o.batch = N-1; --batch N sets o.batch = N).  An unknown option stops the start
+# on the three engines that know only --batch, so the server must read the flag it actually sent.
+_RUNNER_FLAGS = (("--parallel", 1), ("--concurrency", 1), ("--batch", 0), ("--slots", 0))
+def parallel_asked(args: list[str]) -> int:
+    """How many extra sequences the args ask the engine to run: the engine's own `o.batch`, which is what its
+    INFO `batch_slots` reports, or 0 when the args name no such flag.  The last one wins, as in its parser."""
+    asked = 0
+    for i, a in enumerate(args[:-1]):
+        extra = next((e for name, e in _RUNNER_FLAGS if name == a), None)
+        if extra is None:
+            continue
+        try:
+            asked = max(0, int(args[i + 1]) - extra)
+        except (TypeError, ValueError):
+            pass
+    return asked
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
@@ -677,7 +694,7 @@ class HyperEngine:
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
-        asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
+        asked = parallel_asked(args)
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[hyper] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -1077,7 +1094,7 @@ class HyperEngine:
             beat = time.monotonic()
             if line is None:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-            if not line.startswith(("PP ", "INFO")):
+            if not line.startswith(("PP ", "INFO")) and _BTRACE:  # the arguments build a string: only when tracing
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
             if line.startswith("T "):
                 on_token(int(line[2:]))

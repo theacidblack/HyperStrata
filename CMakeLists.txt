@@ -540,6 +540,159 @@ if(HYPER_BUILD_TESTS)
   target_include_directories(qwen4_hc_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/inkling2 ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/flint)
   add_test(NAME qwen4_hc_math_test COMMAND qwen4_hc_math_test)
 
+  # the low-residency cache rules (swap damper, half-life clamp) and that nothing moves at 25 percent or above
+  add_executable(qwen4_low_residency_rules_test tests/engines/qwen4/host/qwen4_low_residency_rules_test.cpp)
+  target_include_directories(qwen4_low_residency_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_low_residency_rules_test COMMAND qwen4_low_residency_rules_test)
+
+  # step(): a guess is not conditioned on the batched head, and the refusal names what is actually missing
+  add_executable(qwen4_steps_guesses_gate_test tests/engines/qwen4/host/qwen4_steps_guesses_gate_test.cpp)
+  target_include_directories(qwen4_steps_guesses_gate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_steps_guesses_gate_test COMMAND qwen4_steps_guesses_gate_test)
+
+  # the KV selection window: 0/0 is exactly today's top-k, and the split is sink + top + local + tail, ascending
+  add_executable(qwen4_qsa_window_test tests/engines/qwen4/model/qwen4_qsa_window_test.cpp src/hyper/arch/qwen4/attention/qwen4_qsa.cpp)
+  target_include_directories(qwen4_qsa_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_qsa_window_test COMMAND qwen4_qsa_window_test)
+
+  # the CPU/GPU partition of a layer's misses: five call-size buckets, the self-tune, and the no-walls guard
+  add_executable(qwen4_cpu_share_test tests/engines/qwen4/host/qwen4_cpu_share_test.cpp)
+  target_include_directories(qwen4_cpu_share_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_cpu_share_test COMMAND qwen4_cpu_share_test)
+
+  # the three arms the product path runs with: brain and host KV tier on, tail auto, and one word to turn each off
+  add_executable(arms_defaults_test tests/engines/qwen4/host/arms_defaults_test.cpp)
+  target_include_directories(arms_defaults_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME arms_defaults_test COMMAND arms_defaults_test)
+
+  # the mixed lane reproduces the host's tail skip exactly, residents exempt, and the lane is admitted with one on
+  add_executable(mixed_tail_test tests/engines/qwen4/host/mixed_tail_test.cpp)
+  target_include_directories(mixed_tail_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME mixed_tail_test COMMAND mixed_tail_test)
+
+  # the KV prefetch scheduler: fetch order, LRU residency, no double fetch, and a late block is reported not resident
+  add_executable(qwen4_kv_prefetch_test tests/engines/qwen4/host/kv_prefetch_scheduler_test.cpp)
+  target_include_directories(qwen4_kv_prefetch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_kv_prefetch_test COMMAND qwen4_kv_prefetch_test)
+
+  # the expert slot arithmetic: per-layer strides, the 16-byte alignment, and the mean-slot control that reproduces 1,553
+  add_executable(qwen4_cache_slot_size_test tests/engines/qwen4/host/cache_slot_size_test.cpp)
+  target_include_directories(qwen4_cache_slot_size_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_cache_slot_size_test COMMAND qwen4_cache_slot_size_test)
+
+  # the 8-row Q4_K host kernel against the scalar reference, with GFLOP/s at one and six threads
+  add_executable(qwen4_cpu_q4k8_q4k_test tests/engines/qwen4/host/cpu_q4k8_q4k_test.cpp src/hyper/arch/qwen4/experts/cpu_iq8.cpp)
+  target_include_directories(qwen4_cpu_q4k8_q4k_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gg}/include ${_hyper_gg}/src)
+  target_link_libraries(qwen4_cpu_q4k8_q4k_test PRIVATE llama hyper_kernels_cpu)
+  if(MSVC)
+    target_compile_options(qwen4_cpu_q4k8_q4k_test PRIVATE /arch:AVX2)
+  else()
+    target_compile_options(qwen4_cpu_q4k8_q4k_test PRIVATE -mavx2 -mfma -mf16c)
+  endif()
+  add_test(NAME qwen4_cpu_q4k8_q4k_test COMMAND qwen4_cpu_q4k8_q4k_test)
+
+  # the 8-row Q5_K host kernel against ggml's own vec_dot, with the arm's three states
+  add_executable(qwen4_cpu_q5k_test tests/engines/qwen4/host/cpu_q5k_test.cpp src/hyper/arch/qwen4/experts/cpu_q5k.cpp)
+  target_include_directories(qwen4_cpu_q5k_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gg}/include ${_hyper_gg}/src)
+  target_link_libraries(qwen4_cpu_q5k_test PRIVATE llama hyper_kernels_cpu)
+  if(MSVC)
+    target_compile_options(qwen4_cpu_q5k_test PRIVATE /arch:AVX2)
+  else()
+    target_compile_options(qwen4_cpu_q5k_test PRIVATE -mavx2 -mfma -mf16c)
+  endif()
+  add_test(NAME qwen4_cpu_q5k_test COMMAND qwen4_cpu_q5k_test)
+
+  # the Strata/Basalt ports (2026-12-10): each pins its own arm, its fallback and its arithmetic
+  hyper_add_suite_test(moe_fused_iq_test tests/engines/qwen4/host/moe_fused_iq_test.cpp)
+  target_include_directories(moe_fused_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(moe_persistent_test tests/engines/qwen4/host/moe_persistent_test.cpp)
+  target_include_directories(moe_persistent_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(hc_gr_fused_test tests/engines/qwen4/host/hc_gr_fused_test.cpp)
+  target_include_directories(hc_gr_fused_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(hc_merge1_test tests/engines/qwen4/host/hc_merge1_test.cpp)
+  target_include_directories(hc_merge1_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(attend_two_cells_test tests/engines/qwen4/host/attend_two_cells_test.cpp)
+  target_include_directories(attend_two_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(gdn_wide64_test tests/engines/qwen4/host/gdn_wide64_test.cpp)
+  target_include_directories(gdn_wide64_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(prefill_mmq_down_test tests/engines/qwen4/host/prefill_mmq_down_test.cpp)
+  target_include_directories(prefill_mmq_down_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(fat_build_lanes_test tests/engines/qwen4/host/fat_build_lanes_test.cpp)
+  target_include_directories(fat_build_lanes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(hc_plan72_test tests/engines/qwen4/host/hc_plan72_test.cpp)
+  target_include_directories(hc_plan72_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  # the per-sequence state table needs its own .cpp compiled in
+  add_executable(qwen4_seq_state_test tests/engines/qwen4/host/seq_state_test.cpp src/hyper/arch/qwen4/runtime/multi/seq_state.cpp)
+  target_include_directories(qwen4_seq_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_seq_state_test COMMAND qwen4_seq_state_test)
+  # the PLE-ahead handle needs the PLE reader, prefetch and block compiled in
+  add_executable(qwen4_ple_ahead_test tests/engines/qwen4/host/ple_ahead_test.cpp
+                                      src/hyper/arch/qwen4/ple/qwen4_ple.cpp
+                                      src/hyper/arch/qwen4/ple/reader/qwen4_ple_reader.cpp
+                                      src/hyper/arch/qwen4/ple/prefetch/qwen4_ple_prefetch.cpp
+                                      src/hyper/arch/qwen4/ple/prefetch/ple_ahead.cpp
+                                      src/hyper/arch/qwen4/ple/block/qwen4_ple_block.cpp)
+  target_include_directories(qwen4_ple_ahead_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+  add_test(NAME qwen4_ple_ahead_test COMMAND qwen4_ple_ahead_test)
+  # the mapped CPU-tier buffer
+  add_executable(qwen4_mapped_tier_test tests/engines/qwen4/host/mapped_tier_test.cpp src/hyper/arch/qwen4/runtime/engine/experts/mapped_tier.cpp)
+  target_include_directories(qwen4_mapped_tier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_mapped_tier_test COMMAND qwen4_mapped_tier_test)
+  add_executable(qwen4_video_frames_test tests/engines/qwen4/host/video_frames_test.cpp src/hyper/arch/qwen4/vision/qwen4_video.cpp)
+  target_include_directories(qwen4_video_frames_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_video_frames_test COMMAND qwen4_video_frames_test)
+  hyper_add_suite_test(qsa_select_radix_test tests/engines/qwen4/host/qsa_select_radix_test.cpp)
+  target_include_directories(qsa_select_radix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(brain_tuned_test tests/engines/qwen4/host/brain_tuned_test.cpp)
+  target_include_directories(brain_tuned_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_executable(qwen4_prefill_stats_test tests/engines/qwen4/host/prefill_stats_test.cpp)
+  target_include_directories(qwen4_prefill_stats_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_prefill_stats_test COMMAND qwen4_prefill_stats_test)
+
+  # the prefill staging ring: slot g % STAGE, no reuse of an unsignalled slot, lookahead 2, a late group waits on
+  # the GPU and never on the host, an unpinned source goes through the pinned bounce, arm off replays the old order
+  add_executable(qwen4_stage_ring_test tests/engines/qwen4/host/stage_ring_test.cpp)
+  target_include_directories(qwen4_stage_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  add_test(NAME qwen4_stage_ring_test COMMAND qwen4_stage_ring_test)
+
+  # the prompt chunk's own budget: candidates, the shared byte budget, the 90 percent loan cap and the fallback
+  hyper_add_suite_test(chunk_auto_test tests/engines/qwen4/host/chunk_auto_test.cpp)
+  target_include_directories(chunk_auto_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
+  # the KV slab is one pool for the admitted sequences: 256 MiB at concurrency 1, four shares at four, and a
+  # refusal by name with sequences / MiB needed / MiB available when the budget cannot carry them
+  add_executable(qwen4_kv_slab_count_test tests/engines/qwen4/host/kv_slab_count_test.cpp)
+  target_include_directories(qwen4_kv_slab_count_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_kv_slab_count_test COMMAND qwen4_kv_slab_count_test)
+
+  # per-layer admission bands: the partition totals exactly the pool, empty bands under slots < layers, and the
+  # ranked fill plus the no-evict-inside-a-step gate
+  hyper_add_suite_test(layer_bands_test tests/engines/qwen4/host/layer_bands_test.cpp
+    src/hyper/arch/qwen4/experts/policy/layer_bands.cpp)
+  target_include_directories(layer_bands_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
+  # the pinned RAM complement: one arena, a flat (layer, expert) index, every non-resident pair read once, and a
+  # named fallback when the cap, the free RAM or the lock refuses
+  hyper_add_suite_test(expert_complement_test tests/engines/qwen4/host/expert_complement_test.cpp
+    src/hyper/arch/qwen4/cache/host/expert_complement.cpp src/hyper/arch/qwen4/platform/memory.cpp)
+  target_include_directories(expert_complement_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 include)
+
+  # a sequence bind is a pointer swap: the plan's laws, and the two halves of alloc_caches()
+  add_executable(cache_plan_bind_test tests/engines/qwen4/host/cache_plan_bind_test.cpp)
+  target_include_directories(cache_plan_bind_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME cache_plan_bind_test COMMAND cache_plan_bind_test)
+
+  # the PLE block hashes each row from that row's own sequence: the row rule, the dispatch and the arm's gate
+  add_executable(ple_row_dispatch_test tests/engines/qwen4/host/ple_row_dispatch_test.cpp)
+  target_include_directories(ple_row_dispatch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME ple_row_dispatch_test COMMAND ple_row_dispatch_test)
+
+  # the sm_86 draft-confidence default is off, and only lane 86 with an untouched flag can take it
+  add_executable(qwen4_mtp_sm86_default_test tests/engines/qwen4/host/mtp_sm86_default_test.cpp)
+  target_include_directories(qwen4_mtp_sm86_default_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  add_test(NAME qwen4_mtp_sm86_default_test COMMAND qwen4_mtp_sm86_default_test)
+
   # Qwen4's shared expert fused for decode: the fused reference against a double oracle and the split six steps
   # over the same synthetic Q8_0 / Q8_1 bytes (host only, no GPU, no model)
   hyper_add_suite_test(qwen4_shexp_test tests/core/qwen4_shexp_test.cpp)
@@ -671,6 +824,50 @@ target_include_directories(disk_tier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sr
 endif()
 
 if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's fused grouped MoE: gate+up+SwiGLU+Q8_1 then down, byte-exact to the unfused sequence
+add_executable(qwen4_moe_fused_parity_test tests/engines/qwen4/kernels/moe_fused_parity_test.cu
+  src/hyper/arch/qwen4/kernels/misc/kernels.cu src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_moe_fused_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_moe_fused_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_moe_fused_parity_test COMMAND qwen4_moe_fused_parity_test)
+set_tests_properties(qwen4_moe_fused_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4 native rows-down: exact per-expert row counts, bit-equal to native_q5_k_mmvq row by row
+add_executable(qwen4_mmvq_rows_down_parity_test tests/engines/qwen4/kernels/mmvq_rows_down_parity_test.cu
+  src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_mmvq_rows_down_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_mmvq_rows_down_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_mmvq_rows_down_parity_test COMMAND qwen4_mmvq_rows_down_parity_test)
+set_tests_properties(qwen4_mmvq_rows_down_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4 act Q8_1 epilogue: fused act+quantize memcmp Q8_1 and bit-equal vs act-then-quantize sequence
+add_executable(qwen4_act_q8_1_parity_test tests/engines/qwen4/kernels/act_q8_1_parity_test.cu
+  src/hyper/arch/qwen4/kernels/misc/kernels.cu)
+target_include_directories(qwen4_act_q8_1_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_act_q8_1_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_act_q8_1_parity_test COMMAND qwen4_act_q8_1_parity_test)
+set_tests_properties(qwen4_act_q8_1_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4 fused IQ MoE (IQ4_XS gate/up + Q5_K down): bit-equal vs native unfused sequence, memcmp
+add_executable(qwen4_moe_fused_iq_parity_test tests/engines/qwen4/kernels/moe_fused_iq_parity_test.cu
+  src/hyper/arch/qwen4/kernels/moe/moe_fused_iq.cu src/hyper/arch/qwen4/kernels/misc/kernels.cu src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_moe_fused_iq_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_moe_fused_iq_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_moe_fused_iq_parity_test COMMAND qwen4_moe_fused_iq_parity_test)
+set_tests_properties(qwen4_moe_fused_iq_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
   # Qwen4's host KV gather: one kernel moves every planned block of every plane from the pinned host
   # arena into the slab and maps its rows; a second plan leaves an untouched slot byte for byte alone.
   add_executable(qwen4_kv_host_gather_test tests/engines/qwen4/model/kv_host_gather_test.cu src/hyper/arch/qwen4/cache/kv_host/gather.cu)
@@ -679,6 +876,119 @@ if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
   target_link_libraries(qwen4_kv_host_gather_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
   add_test(NAME qwen4_kv_host_gather_test COMMAND qwen4_kv_host_gather_test)
   set_tests_properties(qwen4_kv_host_gather_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+  # Qwen4's CPU rows in mapped pinned memory: the host writes a layer's rows straight into the ring, the device
+  # reads them back byte for byte, and a slot nobody touched reads as zeros (the pinning is honest)
+  add_executable(qwen4_cpu_mapped_rows_test tests/engines/qwen4/kernels/cpu_mapped_rows_test.cu
+    src/hyper/arch/qwen4/runtime/doorbell.cu)
+  target_include_directories(qwen4_cpu_mapped_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gpu_include_directories})
+  target_link_libraries(qwen4_cpu_mapped_rows_test PRIVATE ${_hyper_gpu_runtime_target})
+  add_test(NAME qwen4_cpu_mapped_rows_test COMMAND qwen4_cpu_mapped_rows_test)
+  set_tests_properties(qwen4_cpu_mapped_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's tier plan: the card's plan equals a host reference, the tier combine is add_scaled's bits when all
+# resident, and a 3-entry delta travels as arguments while a 300-entry delta travels as a span copy
+add_executable(qwen4_tier_plan_parity_test tests/engines/qwen4/kernels/tier_plan_parity_test.cu
+  src/hyper/arch/qwen4/kernels/misc/kernels.cu src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_tier_plan_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_tier_plan_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_tier_plan_parity_test COMMAND qwen4_tier_plan_parity_test)
+set_tests_properties(qwen4_tier_plan_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's KV selection window on the CARD: every shape selects the same block list the host oracle selects, and
+# the 0/0 arm is exactly today's full top-k
+add_executable(qwen4_qsa_device_window_test tests/engines/qwen4/model/qwen4_qsa_device_window_test.cu
+  src/hyper/arch/qwen4/attention/qwen4_qsa.cpp src/hyper/arch/qwen4/attention/qsa/pool.cu
+  src/hyper/arch/qwen4/attention/qsa/score.cu src/hyper/arch/qwen4/attention/qsa/select.cu
+  src/hyper/arch/qwen4/attention/qsa/cache.cu)
+target_include_directories(qwen4_qsa_device_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_qsa_device_window_test PRIVATE ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_qsa_device_window_test COMMAND qwen4_qsa_device_window_test)
+set_tests_properties(qwen4_qsa_device_window_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's split argmax: bit-identical to the serial scan including ties, NaN and -inf, and faster at 151,936
+add_executable(qwen4_argmax_multi_test tests/engines/qwen4/kernels/argmax_multi_test.cu
+  src/hyper/arch/qwen4/drafter/argmax_multi.cu src/hyper/arch/qwen4/platform/device.cu)
+target_include_directories(qwen4_argmax_multi_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4
+  ${CMAKE_CURRENT_BINARY_DIR}/generated ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_argmax_multi_test PRIVATE ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_argmax_multi_test COMMAND qwen4_argmax_multi_test)
+set_tests_properties(qwen4_argmax_multi_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# The PLE block run a row at a time on its own position ring: a row is its own ring's single-row call bit for
+# bit, and neither ring is changed outside its own row's slot
+add_executable(qwen4_ple_row_ring_test tests/core/qwen4_ple_row_ring_test.cpp
+  src/hyper/arch/qwen4/ple/qwen4_ple_block.cu)
+target_include_directories(qwen4_ple_row_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_ple_row_ring_test PRIVATE ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_ple_row_ring_test COMMAND qwen4_ple_row_ring_test)
+set_tests_properties(qwen4_ple_row_ring_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's one-launch router: ids and weights equal the gemv+softmax+top-k sequence, including ties and a
+# duplicate-score row, and the launch count for a routing call drops from 3 to 1
+add_executable(qwen4_router_fused_test tests/engines/qwen4/kernels/router_fused_test.cu
+  src/hyper/arch/qwen4/experts/router_fused.cu src/hyper/arch/qwen4/runtime/doorbell.cu)
+target_include_directories(qwen4_router_fused_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_router_fused_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_router_fused_test COMMAND qwen4_router_fused_test)
+set_tests_properties(qwen4_router_fused_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's shared expert as the 9th row of the routed grid: the same numbers as 8 routed rows plus the separate
+# shared launch, and 4 launches fewer a layer
+add_executable(qwen4_moe_shexp_fold_test tests/engines/qwen4/kernels/moe_shexp_fold_test.cu
+  src/hyper/arch/qwen4/experts/shexp_fold.cu src/hyper/arch/qwen4/kernels/misc/kernels.cu
+  src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_moe_shexp_fold_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gg}/include ${_hyper_gg}/src ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_moe_shexp_fold_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_moe_shexp_fold_test COMMAND qwen4_moe_shexp_fold_test)
+set_tests_properties(qwen4_moe_shexp_fold_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's fused pair on the PROMPT grouped path: the same bytes as the unfused sequence at 64 and 256 rows, and
+# a class's launch count drops from 4 to 2
+add_executable(qwen4_moe_fused_prompt_parity_test tests/engines/qwen4/kernels/moe_fused_prompt_parity_test.cu
+  src/hyper/arch/qwen4/kernels/misc/kernels.cu src/hyper/arch/qwen4/kernels/native/native_mmvq.cu)
+target_include_directories(qwen4_moe_fused_prompt_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_moe_fused_prompt_parity_test PRIVATE ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_moe_fused_prompt_parity_test COMMAND qwen4_moe_fused_prompt_parity_test)
+set_tests_properties(qwen4_moe_fused_prompt_parity_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
+endif()
+
+if(HYPER_BUILD_TESTS AND HYPER_ENABLE_CUDA)
+# Qwen4's two launch-saving hyper-connection arms: each gives the default read's bytes, and the two-launch arm
+# issues 2 launches where the default issues 3
+add_executable(qwen4_hc_two_launch_test tests/engines/qwen4/model/qwen4_hc_two_launch_test.cu
+  src/hyper/arch/qwen4/hyper_connections/qwen4_hc.cu)
+target_include_directories(qwen4_hc_two_launch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests/lib ${_hyper_gpu_include_directories})
+target_link_libraries(qwen4_hc_two_launch_test PRIVATE ${_hyper_gpu_runtime_target})
+add_test(NAME qwen4_hc_two_launch_test COMMAND qwen4_hc_two_launch_test)
+set_tests_properties(qwen4_hc_two_launch_test PROPERTIES SKIP_RETURN_CODE 77 LABELS hardware)
 endif()
 
 hyper_add_suite_test(kv_park_store_test tests/core/kv_park_store_test.cpp
@@ -2461,6 +2771,19 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     # this arch: the other three do not define it and their behaviour is unchanged.
     if(_arch STREQUAL "qwen4")
       target_compile_definitions(hyper_qwen4 PRIVATE HYPER_GDN_MMA_KERNELS=1)
+      # The 8-row Q4_K host expert kernel (experts/cpu_iq8.cpp) checks AVX2/FMA/F16C at run time.
+      # The TU that includes it must be built with that ISA, or the check can only ever fall back.
+      if(MSVC)
+        set_source_files_properties(
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_iq8.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_q5k.cpp"
+          PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      else()
+        set_source_files_properties(
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_iq8.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_q5k.cpp"
+          PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      endif()
     endif()
     if(MSVC)
       # /bigobj is an MSVC object flag. Passed bare to nvcc it is read as a second
@@ -2612,7 +2935,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
         add_test(NAME ${_qeng}_${_t} COMMAND ${_qeng}_${_t})
       endif()
     endforeach()
-    foreach(_t iq1s_parity_test iq1_s_test iq1_s_parity_test mmq_fallback_test mmvq_splitk_parity_test)
+    foreach(_t iq1s_parity_test iq1_s_test iq1_s_parity_test mmq_fallback_test mmvq_splitk_parity_test mmvq_planned_down_parity_test)
       if(EXISTS ${_qts}/kernels/${_t}.cu)
         add_executable(${_qeng}_${_t}
           ${_qts}/kernels/${_t}.cu
@@ -2941,6 +3264,47 @@ if(HYPER_BUILD_TESTS)
   target_include_directories(prefill_room_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(cpu_pipe_test tests/engines/qwen4/host/cpu_pipe_test.cpp)
   target_include_directories(cpu_pipe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_down_test tests/engines/qwen4/host/cpu_down_test.cpp src/hyper/arch/qwen4/experts/cpu_experts.cpp)
+  target_include_directories(cpu_down_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4 ${CMAKE_CURRENT_SOURCE_DIR}/include ${_hyper_gg}/include)
+  target_link_libraries(cpu_down_test PRIVATE hyper_kernels_cpu ggml-cpu ggml-base Threads::Threads)
+  hyper_add_suite_test(step_drain_test tests/engines/qwen4/host/step_drain_test.cpp)
+  target_include_directories(step_drain_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(attn_fast_plan_test tests/engines/qwen4/host/attn_fast_plan_test.cpp)
+  target_include_directories(attn_fast_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(capture_miss_test tests/engines/qwen4/host/capture_miss_test.cpp)
+  target_include_directories(capture_miss_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(miss_promote_test tests/engines/qwen4/host/miss_promote_test.cpp src/hyper/arch/qwen4/runtime/net_load/schedule.cpp)
+  target_include_directories(miss_promote_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_spin_placement_test tests/engines/qwen4/host/cpu_spin_placement_test.cpp)
+  target_include_directories(cpu_spin_placement_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(layer_graph_test tests/engines/qwen4/host/layer_graph_test.cpp)
+  target_include_directories(layer_graph_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_pool_budget_test tests/engines/qwen4/host/cpu_pool_budget_test.cpp)
+  target_include_directories(cpu_pool_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_run_tile_test tests/engines/qwen4/host/cpu_run_tile_test.cpp)
+  target_include_directories(cpu_run_tile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(host_path_test tests/engines/qwen4/host/host_path_test.cpp)
+  target_include_directories(host_path_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(policy_v3_test tests/engines/qwen4/host/policy_v3_test.cpp
+    src/hyper/arch/qwen4/experts/policy/value.cpp
+    src/hyper/arch/qwen4/experts/policy/admit.cpp
+    src/hyper/arch/qwen4/experts/policy/evict.cpp
+    src/hyper/arch/qwen4/experts/policy/predictors.cpp)
+  target_include_directories(policy_v3_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(device_route_test tests/engines/qwen4/host/device_route_test.cpp)
+  target_include_directories(device_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(tier_plan_test tests/engines/qwen4/host/tier_plan_test.cpp
+    src/hyper/arch/qwen4/experts/brain/tier_plan.cpp)
+  target_include_directories(tier_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(netload_executor_test tests/engines/qwen4/host/netload_executor_test.cpp
+    src/hyper/arch/qwen4/runtime/net_load/executor.cpp
+    src/hyper/arch/qwen4/runtime/net_load/hit_rate.cpp)
+  target_include_directories(netload_executor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(expert_predictor_test tests/engines/qwen4/host/expert_predictor_test.cpp
+    src/hyper/arch/qwen4/experts/brain/expert_predictor.cpp)
+  target_include_directories(expert_predictor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(mixed_route_test tests/engines/qwen4/host/mixed_route_test.cpp)
+  target_include_directories(mixed_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
 endif()
 
 # Qwen4's QSA indexer: mean-pool then norm then rope, the rectified head score, top-512 selection with ties

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -681,6 +682,112 @@ def test_execute_build_reports_a_failed_configure(tmp_path: Path) -> None:
     assert any("CMake Error" in line for line in lines)
 
 
+def _build_dir_under(tmp_path: Path, current: plan.Plan) -> Path:
+    folder = Path(current.build_dir)
+    return folder if folder.is_absolute() else tmp_path / folder
+
+
+def test_a_build_that_finds_no_cache_configures_then_builds(tmp_path: Path) -> None:
+    """Owner rule 2026-12-10: no cache means the full configure, then build."""
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    assert not _build_dir_under(tmp_path, current).exists()
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.command): (["-- Configuring done"], 0),
+            tuple(current.build): (["[1/1] linking hyper"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok, outcome
+    ran = [call[0] for call in runner.calls]
+    configure_at = ran.index(tuple(current.command))
+    build_at = ran.index(tuple(current.build))
+    assert configure_at < build_at, ran
+    assert any("[stage] configure engine" in line for line in lines)
+
+
+def test_a_build_that_finds_a_cache_runs_only_the_build(tmp_path: Path) -> None:
+    """A configured folder must not see ``cmake -S`` again on B."""
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    folder = _build_dir_under(tmp_path, current)
+    folder.mkdir(parents=True)
+    (folder / "CMakeCache.txt").write_text("", encoding="utf-8")
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.build): (["[1/1] linking hyper"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok, outcome
+    ran = [call[0] for call in runner.calls]
+    assert tuple(current.build) in ran
+    assert tuple(current.command) not in ran
+    assert not [cmd for cmd in ran if cmd and cmd[0] == "cmake" and cmd[1:2] == ["-S"]]
+    assert any("[skip] configure engine" in line for line in lines)
+
+
+def test_a_newer_cmake_file_still_takes_the_build_only_path(
+    tmp_path: Path,
+) -> None:
+    """CMake reconfigures itself inside the build; the lab adds no rerun."""
+    paths = make_paths(tmp_path)
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="6"
+    )
+    current = plan.plan(build_config.to_request(settings), fake_host())
+    folder = _build_dir_under(tmp_path, current)
+    folder.mkdir(parents=True)
+    cache = folder / "CMakeCache.txt"
+    cache.write_text("", encoding="utf-8")
+    (tmp_path / "CMakeLists.txt").write_text("# changed\n", encoding="utf-8")
+    os.utime(cache, (1, 1))
+    runner = RecordingRunner(
+        {
+            vcvars_key(): (["PATH=C:\\VS"], 0),
+            tuple(current.build): (["-- Configuring done", "[1/1] linking"], 0),
+        }
+    )
+    lines: list[str] = []
+    outcome = build.execute_build(
+        current, settings, paths, fake_host(), runner, lines.append, base_env={}
+    )
+    assert outcome.ok, outcome
+    ran = [call[0] for call in runner.calls]
+    assert tuple(current.build) in ran
+    assert tuple(current.command) not in ran
+
+
+def test_the_job_count_does_not_move_the_build_folder() -> None:
+    """Jobs reshape the build command, never the configured folder."""
+    settings = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="4"
+    )
+    other = build_config.BuildSettings(
+        lanes=(86,), toolkit="13.3", generator="vs", vision="0", jobs="9"
+    )
+    first = plan.plan(build_config.to_request(settings), fake_host())
+    second = plan.plan(build_config.to_request(other), fake_host())
+    assert first.build_dir == second.build_dir
+    assert first.command == second.command
+    assert first.build != second.build
+
+
 def test_a_successful_build_installs_backs_up_and_records_the_engine(
     tmp_path: Path,
 ) -> None:
@@ -1201,13 +1308,14 @@ def test_the_pictures_stage_installs_over_an_existing_vision_binary(
     assert backups[0].read_bytes() == b"old vision"
 
 
-def test_the_pictures_tree_keeps_the_generator_it_was_configured_with(
+def test_the_pictures_tree_skips_configure_when_its_cache_exists(
     tmp_path: Path,
 ) -> None:
-    """A tuned Ninja build must not reconfigure an existing Visual Studio tree.
+    """Owner rule 2026-12-10: a folder with a cache takes the build only.
 
-    CMake refuses to change a folder's generator, so the pictures stage read
-    ``CMAKE_GENERATOR`` from its own cache and reuses it.
+    The pictures tree keeps the generator it was configured with, because the
+    stage never re-runs ``cmake -S`` there.  CMake reconfigures itself inside
+    ``cmake --build`` when its own files change.
     """
     paths = make_paths(tmp_path)
     tools = paths.dev_root / "tools" / "vision"
@@ -1233,9 +1341,8 @@ def test_the_pictures_tree_keeps_the_generator_it_was_configured_with(
         current, settings, paths, runner, {}, lines.append, plan.Host(os="windows")
     )
     assert ok is True, lines
-    configure = next(call for call, _cwd in runner.calls if "-S" in call)
-    assert "Visual Studio 17 2022" in configure
-    assert "Ninja" not in configure
+    assert not [call for call, _cwd in runner.calls if "-S" in call], runner.calls
+    assert any("already configured" in line for line in lines)
     picture_build = next(call for call, _cwd in runner.calls if "--target" in call)
     assert "--config" in picture_build and "Release" in picture_build
 

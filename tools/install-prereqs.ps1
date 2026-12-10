@@ -173,6 +173,19 @@ else {
     $missing += 'ninja'
 }
 
+Write-Head 'sccache (the compiler cache the lab wires in when it is on PATH)'
+# winget id "Mozilla.sccache" is the upstream project's package.  It was not
+# verified in this change (the change was written without running winget).  If
+# winget does not know it, install the release zip from
+# https://github.com/mozilla/sccache/releases and put sccache.exe on PATH.
+if (Test-Command 'sccache') {
+    Write-Ok 'sccache found.'
+}
+else {
+    Write-Note 'sccache not found (an unchanged file is recompiled without it).'
+    $missing += 'sccache'
+}
+
 Write-Head 'Python 3.11 or newer (the lab)'
 $pythonVersion = Get-PythonVersion
 if ($pythonVersion -and ($pythonVersion -ge [version]'3.11')) {
@@ -241,6 +254,10 @@ foreach ($item in $missing) {
                 Write-Head 'Installing Ninja'
                 Invoke-Winget 'Ninja-build.Ninja'
             }
+            'sccache' {
+                Write-Head 'Installing sccache'
+                Invoke-Winget 'Mozilla.sccache'
+            }
             'python' {
                 Write-Head 'Installing Python 3.12'
                 Invoke-Winget 'Python.Python.3.12'
@@ -266,6 +283,7 @@ if ((Get-VcToolsPath)) { Write-Ok 'C++ tools are available.' } else { Write-Atte
 $cmakeVersion = Get-CMakeVersion
 if ($cmakeVersion -and ($cmakeVersion -ge [version]'3.24')) { Write-Ok ('cmake ' + $cmakeVersion) } else { Write-Attention 'CMake is still missing or too old.'; $stillMissing += 'CMake' }
 if (Test-Command 'ninja') { Write-Ok 'ninja is available.' } else { Write-Attention 'ninja is not on PATH yet.'; $stillMissing += 'ninja' }
+if (Test-Command 'sccache') { Write-Ok 'sccache is available.' } else { Write-Attention 'sccache is not on PATH yet.'; $stillMissing += 'sccache' }
 $pythonVersion = Get-PythonVersion
 if ($pythonVersion -and ($pythonVersion -ge [version]'3.11')) { Write-Ok ('python ' + $pythonVersion) } else { Write-Attention 'Python is still missing or too old.'; $stillMissing += 'Python' }
 

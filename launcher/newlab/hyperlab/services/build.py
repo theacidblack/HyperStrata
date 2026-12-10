@@ -109,6 +109,19 @@ def build_folder(lab, current: plan.Plan) -> Path:
     return Path(lab.dev_root) / folder
 
 
+def configure_needed(lab, current: plan.Plan) -> bool:
+    """True only when this build folder has no CMake cache yet.
+
+    Owner rule (2026-12-10): a folder with no cache takes the full configure
+    then build.  A folder that is already configured takes ``cmake --build``
+    only; CMake re-runs its own configure inside the build when a CMakeLists or
+    ``*.cmake`` file changed, which is correct and cheap.  A settings change
+    (generator, lanes, toolkit) lands in a different folder by ``plan``, so it
+    finds no cache and takes the full path.
+    """
+    return not (build_folder(lab, current) / "CMakeCache.txt").is_file()
+
+
 def folder_report(lab, current: plan.Plan) -> FolderReport:
     folder = build_folder(lab, current)
     exists = folder.is_dir()
@@ -706,27 +719,33 @@ def _vision_stage(
             f"{llama}. Put one there and build again."
         )
         return False
-    on_line("[stage] configure pictures")
     vision_generator, generator_args = _vision_generator(folder, current)
-    configure = [
-        "cmake",
-        "-S",
-        str(tools),
-        "-B",
-        str(folder),
-        f"-DLLAMA_DIR={llama}",
-    ]
-    configure += generator_args
-    configure.append("-DCMAKE_BUILD_TYPE=Release")
-    code = runner.run(configure, on_line, cwd=str(root), env=dict(env))
-    if _stopped(runner):
-        return False
-    if code != 0:
+    if not (folder / "CMakeCache.txt").is_file():
+        on_line("[stage] configure pictures")
+        configure = [
+            "cmake",
+            "-S",
+            str(tools),
+            "-B",
+            str(folder),
+            f"-DLLAMA_DIR={llama}",
+        ]
+        configure += generator_args
+        configure.append("-DCMAKE_BUILD_TYPE=Release")
+        code = runner.run(configure, on_line, cwd=str(root), env=dict(env))
+        if _stopped(runner):
+            return False
+        if code != 0:
+            on_line(
+                f"[ERROR] pictures: configure failed with exit code {code}"
+                f"{explain_code(code)}."
+            )
+            return False
+    else:
         on_line(
-            f"[ERROR] pictures: configure failed with exit code {code}"
-            f"{explain_code(code)}."
+            "[skip] configure pictures: the folder is already configured; "
+            "CMake reconfigures itself when its files change."
         )
-        return False
     on_line("[stage] build pictures")
     build = ["cmake", "--build", str(folder), "--target", "hyper-vision"]
     if vision_generator == "vs":
@@ -952,17 +971,26 @@ def _run_build(
     parts = current.bundle or (current,)
     for part in parts:
         label = part.arch or "the engine"
-        log(f"[stage] configure engine ({label})")
-        code = runner.run(part.command, log, cwd=root, env=env_result.env)
-        if _stopped(runner):
-            log("[stop] cancelled at configure; nothing was installed.")
-            return BuildOutcome(
-                False, "Cancelled", code, cancelled=True, env_lines=env_result.lines
-            )
-        if code != 0:
-            log(f"[ERROR] configure failed with exit code {code}{explain_code(code)}.")
-            return BuildOutcome(
-                False, "Configure", code, env_lines=env_result.lines
+        if configure_needed(lab, part):
+            log(f"[stage] configure engine ({label})")
+            code = runner.run(part.command, log, cwd=root, env=env_result.env)
+            if _stopped(runner):
+                log("[stop] cancelled at configure; nothing was installed.")
+                return BuildOutcome(
+                    False, "Cancelled", code, cancelled=True, env_lines=env_result.lines
+                )
+            if code != 0:
+                log(
+                    f"[ERROR] configure failed with exit code {code}"
+                    f"{explain_code(code)}."
+                )
+                return BuildOutcome(
+                    False, "Configure", code, env_lines=env_result.lines
+                )
+        else:
+            log(
+                f"[skip] configure engine ({label}): the folder is already "
+                "configured; CMake reconfigures itself when its files change."
             )
         log(f"[stage] build engine ({label})")
         code = runner.run(part.build, log, cwd=root, env=env_result.env)
@@ -1064,6 +1092,7 @@ __all__ = [
     "build_log_path",
     "built_exe",
     "capture_vcvars",
+    "configure_needed",
     "copy_side_dlls",
     "dll_source",
     "environment",

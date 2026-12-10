@@ -521,21 +521,22 @@ void Qwen4::kv_store_host(Block& B, int64_t pos, int n, int vrot) {
 // The arena copy covers the rows the host has already appended.  A row still in the deferred ring has not
 // been appended, so it is copied from the ring over the arena's stale row: the block the attention reads is
 // the same bytes it would have read had the append already run (HYPER_QWEN4_KV_ASYNC).
-void Qwen4::kv_place_block(int ord, int block, int slot) {
+void Qwen4::kv_place_block(int ord, int block, int slot, void* stream) {
     const int quota = kv_host_.slots_per_sequence();
     if (quota <= 0 || slot < 0 || slot >= kv_host_.slots_per_layer())
         throw std::runtime_error("the host KV tier was handed a slab slot outside its pool");
     const int seq = slot / quota;
+    const cudaStream_t s = stream != nullptr ? (cudaStream_t) stream : cs(st_);
     for (int p = 0; p < kv_planes_; ++p) {
         const uint8_t* src = kv_host_.arena(ord, p, seq).block_ptr(block);
         if (src == nullptr)
             throw std::runtime_error("the host KV tier has no arena block " + std::to_string(block));
         const size_t bytes = kv_plane_row_[p] * 4;
         ck(cudaMemcpyAsync(kv_slab_[p][(size_t) ord] + (size_t) slot * bytes, src, bytes, cudaMemcpyHostToDevice,
-                           cs(st_)),
+                           s),
            "host KV slab");
     }
-    kv_place_ring_fixups(ord, block, slot);
+    kv_place_ring_fixups(ord, block, slot, stream);
 }
 
 // The deferred-ring half of kv_place_block, split out for the BasinKV gather seam (K1 slice 2,
@@ -543,12 +544,13 @@ void Qwen4::kv_place_block(int ord, int block, int slot) {
 // rows still in the ring, on the same stream, exactly as the tail of kv_place_block always did.
 // It recomputes quota/seq itself, so there is one derivation site, and it self-gates on the ring
 // being absent, off, or short of this layer.
-void Qwen4::kv_place_ring_fixups(int ord, int block, int slot) {
+void Qwen4::kv_place_ring_fixups(int ord, int block, int slot, void* stream) {
     const int quota = kv_host_.slots_per_sequence();
     if (quota <= 0) return;
     const int seq = slot / quota;
     const KvAppendRing* R = kv_append_ring_find(this);
     if (R == nullptr || !R->ring.on() || (size_t) ord >= R->dev.size()) return;
+    const cudaStream_t s = stream != nullptr ? (cudaStream_t) stream : cs(st_);
     for (int r = 0; r < 4; ++r) {
         const int64_t p = (int64_t) block * 4 + r;
         const int idx = R->ring.row(ord, seq, p);
@@ -557,7 +559,7 @@ void Qwen4::kv_place_ring_fixups(int ord, int block, int slot) {
             const size_t rb = kv_plane_row_[pl];
             ck(cudaMemcpyAsync(kv_slab_[pl][(size_t) ord] + (size_t) slot * 4 * rb + (size_t) r * rb,
                                R->dev[(size_t) ord] + R->off[pl] + (size_t) idx * rb, rb,
-                               cudaMemcpyDeviceToDevice, cs(st_)),
+                               cudaMemcpyDeviceToDevice, s),
                "host KV slab");
         }
     }

@@ -251,11 +251,13 @@ private:
     /// The host KV tier's store: pack the rows into the device stage, copy them to the pinned host stage,
     /// append them to the authoritative host planes and place the rows the slab already holds.
     void kv_store_host(Block& B, int64_t pos, int n, int vrot);
-    /// Copy one whole block from the host arena into its slab slot, plane by plane.
-    void kv_place_block(int ord, int block, int slot);
+    /// Copy one whole block from the host arena into its slab slot, plane by plane.  `stream` is the
+    /// device stream the copies and the ring fixups queue on: null keeps the compute stream (st_),
+    /// and the BasinKV gather passes its own stream so the prefetch and the fixups stay in its order.
+    void kv_place_block(int ord, int block, int slot, void* stream = nullptr);
     /// The deferred-ring half of kv_place_block, split out so the BasinKV gather seam can run it
     /// after the gather. Self-gates on the ring being absent, off, or short of this layer.
-    void kv_place_ring_fixups(int ord, int block, int slot);
+    void kv_place_ring_fixups(int ord, int block, int slot, void* stream = nullptr);
     /// The gather seam's ring gate: true unless the opened append ring's live window belongs to
     /// another sequence (ring.seq(ord) < 0 || ring.seq(ord) == seq).
     bool kv_gather_ring_ok(int ord, int seq);

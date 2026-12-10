@@ -85,6 +85,60 @@ void basin_gather_fallback(const char* why) {
                  why);
 }
 
+// K1 slice 3 (HYPER_QWEN4_BASINKV_GATHER=1, off by default): the gather's own non-blocking stream and the
+// two event pairs the one-step-ahead pipeline needs.  It is one lane an engine: created on the first armed
+// call, cached for the run, never a token.  ev_pre says "the compute stream has enqueued everything that
+// may still touch the slots this gather is about to overwrite"; ev_gather says "this chunk's rows are in
+// the slab".  Two of each, because chunk N's read waits ev_gather while chunk N+1 records into the other.
+// A lane that cannot be created is remembered as failed and the gather issues in-call, exactly as slice 2
+// left it: an armed run never gains a synchronisation it did not have, and never loses a chunk.
+struct BasinGatherLane {
+    const void* owner = nullptr;
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev_pre[2] = {nullptr, nullptr};
+    cudaEvent_t ev_gather[2] = {nullptr, nullptr};
+    bool ok = false;
+};
+
+std::vector<BasinGatherLane>& basin_gather_lanes() {
+    static std::vector<BasinGatherLane> lanes;
+    return lanes;
+}
+
+// The engine's lane, or one opened now.  Open failure is one named line and a lane that stays failed for
+// the life of the engine, so the armed path falls back to the in-call issue and never retries a token.
+BasinGatherLane* basin_gather_lane(const void* owner) {
+    for (BasinGatherLane& l : basin_gather_lanes())
+        if (l.owner == owner) return &l;
+    basin_gather_lanes().emplace_back();
+    BasinGatherLane& l = basin_gather_lanes().back();
+    l.owner = owner;
+    cudaError_t err = cudaStreamCreateWithFlags(&l.st, cudaStreamNonBlocking);
+    for (int i = 0; err == cudaSuccess && i < 2; ++i)
+        err = cudaEventCreateWithFlags(&l.ev_pre[i], cudaEventDisableTiming);
+    for (int i = 0; err == cudaSuccess && i < 2; ++i)
+        err = cudaEventCreateWithFlags(&l.ev_gather[i], cudaEventDisableTiming);
+    l.ok = err == cudaSuccess;
+    if (!l.ok) {
+        // A refused creation is a fallback, not a device fault: clear the sticky error, drop whatever did
+        // open, and say once why the gather stays in-call.
+        (void) cudaGetLastError();
+        for (int i = 0; i < 2; ++i) {
+            if (l.ev_gather[i] != nullptr) (void) cudaEventDestroy(l.ev_gather[i]), l.ev_gather[i] = nullptr;
+            if (l.ev_pre[i] != nullptr) (void) cudaEventDestroy(l.ev_pre[i]), l.ev_pre[i] = nullptr;
+        }
+        if (l.st != nullptr) (void) cudaStreamDestroy(l.st), l.st = nullptr;
+        std::fprintf(stderr,
+                     "hyper: qwen4exp: BasinKV gather: the gather stream or its events did not open (%s); "
+                     "the gather issues in-call this run\n", cudaGetErrorString(err));
+    } else {
+        std::fprintf(stderr,
+                     "hyper: qwen4exp: BasinKV gather: one chunk ahead on its own stream "
+                     "(HYPER_QWEN4_BASINKV_GATHER=1)\n");
+    }
+    return &l;
+}
+
 
 struct SelDoorbell {
     bool ok = false;
@@ -469,6 +523,16 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             std::vector<int32_t> chunk_blocks;
             chunk_blocks.reserve((size_t) qwen4::kQsaTopBlocks + 1);
             std::vector<int> chunk_no((size_t) kv_host_.max_sequences(), 0);
+            // K1 slice 3: the gather moves to its own stream, exactly one chunk ahead of the reader.
+            // The pin law slice 2 landed is what makes the issue legal: while chunk N's attention reads
+            // its stage, chunk N+1's gather writes the other stage and neither can be evicted.  The
+            // depth is the ring and nothing more (kStagingStages stages, one ahead of the reader); a
+            // deeper queue would need more pins than the quota holds and is never attempted here.
+            // A lane that cannot open, or a recorded launch (an event inside a capture is illegal),
+            // keeps slice 2's in-call issue: the reader then takes no wait at all.
+            BasinGatherLane* lane = hold_pins ? basin_gather_lane(this) : nullptr;
+            const bool async_ok = lane != nullptr && lane->ok;
+            const cudaStream_t gst = async_ok ? lane->st : cs(st_);
             // The tier reads the selection here, so idx_run must have filled it on the host.  A card
             // selection writes idx_sel_ only; reading it as a host vector was the 2026-12-09 crash.
             if (idx_hsel_.size() < (size_t) n * (size_t) qwen4::kQsaTopBlocks ||
@@ -492,6 +556,18 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
             // A chunk is a run of consecutive rows of ONE sequence at consecutive positions: one launch walks
             // one sequence's row table from the chunk's first position, so a run never spans two sequences and
             // never carries a gap.  Within the run the chunk is still bounded by the quota above.
+            // The descriptor list is built first, device-free: a chunk is one run of consecutive rows of
+            // ONE sequence at consecutive positions, bounded by the quota.  The slice-3 pipeline then
+            // prepares descriptor i+1 before it reads descriptor i, so the gather for the next chunk is in
+            // flight while this chunk's attention runs.
+            struct Chunk {
+                int seq = 0;
+                int c0 = 0;
+                int cr = 0;
+                int stage = 0;
+                int32_t* rs = nullptr;   // this sequence's row table: what the sparse read translates through
+            };
+            std::vector<Chunk> chunks;
             for (int r0 = 0; r0 < n;) {
                 const int seq = row_seq(r0);
                 int run = 1;
@@ -504,11 +580,46 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 for (int c0 = r0; c0 < r0 + run; c0 += chunk_rows) {
                     const int cr = std::min(chunk_rows, r0 + run - c0);
                     const int stage_idx = seq * ring + (chunk_no[(size_t) seq] % ring);
+                    ++chunk_no[(size_t) seq];
+                    Chunk job;
+                    job.seq = seq;
+                    job.c0 = c0;
+                    job.cr = cr;
+                    job.stage = stage_idx;
+                    job.rs = rs;
+                    chunks.push_back(job);
+                }
+                r0 += run;
+            }
+            // One chunk, two halves.  do_read == false is the prefetch half: the gather is issued on the
+            // gather stream and pinned; do_read == true is the reader, which waits that gather's event on
+            // the compute stream before the attention launch reads a staged block.  With the lane off
+            // (arm off, a capture, or a failed stream) the same call does both halves in slice 2's order
+            // on the compute stream, and the reader takes no wait.
+            const auto run_chunk = [&](const Chunk& job, bool do_read, size_t idx) {
+                const int seq = job.seq;
+                const int c0 = job.c0;
+                const int cr = job.cr;
+                const int stage_idx = job.stage;
+                int32_t* rs = job.rs;
+                const bool do_prepare = !do_read || !async_ok;
+                if (do_prepare) {
+                if (async_ok) {
+                    // The gather may overwrite a slot a read is still using.  This record names everything
+                    // the compute stream has enqueued so far, which includes the read of the chunk `ring`
+                    // before this one -- the only earlier read that shared this stage -- so the gather
+                    // cannot start before that read is done.  It does not include this chunk's own read,
+                    // which is enqueued after this prepare: that gap is the overlap, exactly one chunk.
+                    ck(cudaEventRecord(lane->ev_pre[idx % 2], cs(st_)), "the BasinKV gather stream");
+                    ck(cudaStreamWaitEvent(gst, lane->ev_pre[idx % 2], 0), "the BasinKV gather stream");
+                }
                     if (hold_pins) {
-                        // This chunk's stage is the one the chunk `ring` before it used: its read is long
-                        // complete (its attention was enqueued first on this stream), so the stage is
-                        // free.  Releasing before the resolve below is what makes the half available;
-                        // the other stage stays pinned, so the next chunk's blocks still cannot be taken.
+                        // This chunk's stage is the one the chunk `ring` before it used.  Its read was
+                        // enqueued first on the compute stream, and the record at the top of this prepare
+                        // names it, so on the gather stream the read is provably done before the gather
+                        // below touches that stage.  Releasing before the resolve is what makes the half
+                        // available; the other stage stays pinned, so the next chunk's blocks still
+                        // cannot be taken.
                         std::vector<int32_t>& old = stage_blocks[(size_t) stage_idx];
                         kv_host_.unpin(ord, old.data(), (int) old.size(), seq);
                         old.clear();
@@ -538,8 +649,8 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         // scheduler records each block resolve() actually places (land() at the fetch below), so
                         // its residency stays exact.  The forecast call that used to run here was dead: it
                         // computed a prefetch plan, discarded it, and left phantom pending entries for copies
-                        // that never happened, so it is gone.  The async copy that would make a real prefetch is
-                        // still the TODO at the fetch below.
+                        // that never happened, so it is gone.  The copy itself is the gather below, issued on
+                        // the gather stream one chunk ahead by K1 slice 3.
                         kv_host::PrefetchScheduler* pf = kv_host_.prefetch_scheduler(ord, seq);
                         const int got = kv_host_.resolve(ord, ext.data(), m, 0, (int32_t) rp, ++kv_epoch_, rs,
                                                          resolved.data(), (int) resolved.size(),
@@ -555,7 +666,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         // one fused gather over the whole chunk in place of the per-block, per-plane
                         // arena copies below, then the ring fixups after it (pick A: the gather
                         // replaces only the plane copies; rows still in the deferred append ring
-                        // stay a D2D pass after the gather, on this stream). The kernel moves what
+                        // stay a D2D pass after the gather, ordered on the gather stream). The kernel moves what
                         // the host arena already holds, so the seam must prove the arena
                         // page-locked (Arena::pinned) and the ring gate: if the ring is opened for
                         // this engine, its live window is not another sequence's --
@@ -603,7 +714,7 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                                             gslots[(size_t) c] = resolved[(size_t) c].slot;
                                         }
                                         gathered = kv_host::kv_host_gather_claims(
-                                            plan, gblocks.data(), gslots.data(), got, cs(st_));
+                                            plan, gblocks.data(), gslots.data(), got, gst);
                                         if (!gathered)
                                             basin_gather_fallback("the gather refused the chunk's plan");
                                     }
@@ -617,24 +728,25 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         // launched nothing, so the fallback below never double-writes.
                         if (gathered)
                             for (int c = 0; c < got; ++c)
-                                kv_place_ring_fixups(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
+                                kv_place_ring_fixups(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot, gst);
                         if (!gathered)
                             for (int c = 0; c < got; ++c)
                                 // kv_place_block() reads the sequence back from the claim's absolute slab slot, so
                                 // it places a block in the arena that owns it.
-                                kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);
-                        // TODO(prefetch-gather): K1 above replaces the copy, not its place in the call: the
-                        // fetch still lands stream-ordered right before this chunk's attention reads it.  To
-                        // make it a prefetch: (1) launch the gather on a second, non-blocking stream before the
-                        // next row's QSA selection; (2) give the staging area its own block->slot allocator so
-                        // resolve() and the gather agree on a slot claimed ahead of the read (PageTable::claim
-                        // owns slab slots today, which is why K1 reuses the slot resolve() already named); (3)
-                        // record an event and have attention wait on it.  Until then the arm replaces the
-                        // copies and nothing else; the default path is untouched and the answer is exact.
+                                kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot, gst);
+                        // K1 slice 3 placed the gather here: the prepare half of this chunk issues it on the
+                        // gather stream, and the reader waits its event before the attention launch.  The
+                        // depth is one chunk (the ring's other stage); resolve() still owns the slab slot,
+                        // so the gather and the read agree on it, and the pins hold it across the wait.
                         if (pf != nullptr) {
                             for (int c = 0; c < got; ++c) pf->land(resolved[(size_t) c].block);
                         }
                     }
+                    if (async_ok)
+                        // The chunk's rows are in the slab: every copy of this prepare (the gather, the
+                        // ring fixups, a refused gather's per-block fallback) is enqueued above on the
+                        // gather stream, so one record answers all of them on the compute stream.
+                        ck(cudaEventRecord(lane->ev_gather[idx % 2], gst), "the BasinKV gather stream");
                     if (hold_pins) {
                         // Everything this chunk resolved (resident + freshly claimed) is held until its
                         // stage is reused `ring` chunks later.  The list is exactly what the row tables
@@ -644,10 +756,14 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                         stage.assign(chunk_blocks.begin(), chunk_blocks.end());
                         kv_host_.pin(ord, stage.data(), (int) stage.size(), seq);
                     }
-                    ++chunk_no[(size_t) seq];
                     chunk_blocks.clear();
-                    const int64_t cpos = row_pos(c0);
-                    const size_t rowoff = (size_t) c0 * (size_t) n_head_ * (size_t) head_dim_;
+                }
+                chunk_blocks.clear();
+                if (!do_read) return;
+                if (async_ok)
+                    ck(cudaStreamWaitEvent(cs(st_), lane->ev_gather[idx % 2], 0), "the BasinKV gather stream");
+                const int64_t cpos = row_pos(c0);
+                const size_t rowoff = (size_t) c0 * (size_t) n_head_ * (size_t) head_dim_;
                     const float* cq = q_ + rowoff;
                     float* cout = att_ + rowoff;
                     const int32_t* csel = idx_sel_ + (size_t) c0 * (size_t) qwen4::kQsaTopBlocks;
@@ -691,8 +807,15 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                             qwen4::attend_mask_f16(cq, B.keys, B.vals, cpos, cr, head_dim_, n_head_, n_kv_, attn_scale_,
                                                    csel, qwen4::kQsaTopBlocks, ctail, cout, st_, cat, rs);
                     }
-                }
-                r0 += run;
+                };
+            // One chunk ahead, never two: descriptor i+1 is prepared while descriptor i is read, so the
+            // gather for the next chunk is in flight (or done) when this chunk's attention starts, and
+            // the gather stream never runs more than one chunk ahead of the reader.
+            if (async_ok && !chunks.empty()) run_chunk(chunks[0], false, 0);
+            for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                if (async_ok && ci + 1 < chunks.size())
+                    run_chunk(chunks[(size_t) ci + 1], false, (size_t) ci + 1);
+                run_chunk(chunks[ci], true, ci);
             }
             if (hold_pins) {
                 // The call leaves no pin behind: every stage is released after the last chunk's

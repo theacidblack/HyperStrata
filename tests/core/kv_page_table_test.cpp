@@ -253,6 +253,53 @@ void test_bounds() {
     check_eq(t.claim(250, 1), -1, "bounds: claim on an out-of-range block is refused");
 }
 
+// Case 13 (K1 slice 2, compiled): the pin hold lives outside the call window.  begin_call() and
+// end_call() never clear it, victim() never hands out a held slot, the hold is reference counted, an
+// unbalanced unpin is a no-op, and an explicit demotion cannot free a held slot.  This is the law the
+// slice-3 gather stream rests on: chunk N's staged blocks stay pinned while chunk N+1's resolve runs.
+void test_pin_hold() {
+    PageTable t(2, 8);
+    t.begin_call(nullptr, 0, 0);
+    load(t, 0, 1);  // slot 0
+    load(t, 1, 2);  // slot 1
+    t.end_call();
+    check_eq(t.victim(), 0, "pin: block 0's slot is the oldest victim");
+    check_eq(t.pin(7), -1, "pin: a block with no slot has nothing to hold");
+    check_eq(t.pin(0), 0, "pin: block 0 pins slot 0");
+    check_eq(t.pinned(0), 1, "pin: slot 0 counts one hold");
+
+    // The next call's begin_call/claim/end_call never touch the hold.
+    const int blocks[1] = {5};
+    t.begin_call(blocks, 1, 3);
+    t.end_call();
+    check_eq(t.pinned(0), 1, "pin: begin_call/end_call never clear the hold");
+    check_eq(t.victim(), 1, "pin: victim() skips a held slot");
+
+    check_eq(t.pin(0), 0, "pin: a second hold on the same block returns its slot");
+    check_eq(t.pinned(0), 2, "pin: the hold is reference counted");
+    t.unpin(0);
+    check_eq(t.pinned(0), 1, "pin: one release leaves the other hold");
+    check_eq(t.victim(), 1, "pin: the slot is still not a victim");
+    t.unpin(0);
+    check_eq(t.pinned(0), 0, "pin: the last release frees the hold");
+    t.begin_call(nullptr, 0, 0);
+    t.end_call();  // the CLOCK sweep clears the reference bit the hold had set
+    check_eq(t.victim(), 0, "pin: unpin restores eviction");
+
+    t.unpin(0);
+    check_eq(t.pinned(0), 0, "pin: an unbalanced release does not underflow");
+
+    check_eq(t.pin(1), 1, "pin: block 1 pins slot 1");
+    const Res before = t.residence(1);
+    t.set_residence(1, Res::Ram);
+    check_eq(t.pinned(1), 1, "pin: set_residence does not release a held slot");
+    check(t.residence(1) == before, "pin: the held block keeps its residency");
+    check(t.slot_of(1) >= 0, "pin: the held block keeps its slab slot");
+    t.unpin(1);
+    t.set_residence(1, Res::Ram);
+    check_eq(t.slot_of(1), -1, "pin: after the release a demotion frees the slot as before");
+}
+
 }  // namespace
 
 int main() {
@@ -268,5 +315,6 @@ int main() {
     test_nvme_hit();
     test_demotion();
     test_bounds();
+    test_pin_hold();
     return hyper::test::report("kv_page_table_test");
 }

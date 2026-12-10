@@ -88,12 +88,12 @@ def main() -> int:
     s.has(begin, "} else if (st.res == Res::Ram) {", "a host hit is still counted the same way")
     s.has(begin, "return hits_;", "begin_call still returns the hit count")
 
-    # --- no async claim: the in-call gather TODO and the per-call pin lifetime stay, which is why
-    #     async-ahead is still open work rather than something this file may imply is done.
-    s.has(attend, "TODO(prefetch-gather): K1 above replaces the copy, not its place in the call",
-          "the remaining async-ahead work is still named in the call site")
-    s.has(pt_cpp, "void PageTable::end_call() {",
-          "the pin lifetime is still per call (async-ahead needs it widened)")
+    # --- the async issue landed in slice 3; the pin that made it legal is slice 2's staging ring, and
+    #     resolve() is still host code (the gather is issued from the host, not from a capture).
+    s.has(attend, "K1 slice 3 placed the gather here",
+          "the async issue point is named at the call site")
+    s.has((SRC / "cache/kv_host/kv_tier.hpp").read_text(encoding="utf-8"), "kStagingStages",
+          "the hold that lets the gather run one chunk ahead is the staging ring")
     s.has((SRC / "cache/kv_host/kv_tier.hpp").read_text(encoding="utf-8"),
           "THIS CALL IS HOST CODE AND CANNOT BE CAPTURED IN A CUDA GRAPH",
           "resolve() is still host-only")

@@ -98,33 +98,33 @@ def main() -> int:
     s.has(attend, "the host arena is pageable, not page-locked", "the pageable fallback says why")
     s.has(attend, "gathered = kv_host::kv_host_gather_claims(",
           "the seam launches the claim-list gather")
-    s.has(attend, "gslots.data(), got, cs(st_))",
-          "the launch is on the attention's own stream, in today's copy order")
+    s.has(attend, "gslots.data(), got, gst)",
+          "the launch is on the gather stream, so the read can wait its event")
     s.has(attend, "if (!gathered)", "the fallback is a decision, not an assumption")
-    s.has(attend, "kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);",
-          "the fallback is today's per-block copy, byte for byte")
+    s.has(attend, "kv_place_block(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot, gst);",
+          "the fallback is today's per-block copy, in the gather stream's order")
     s.has(store, "ck(cudaMemcpyAsync(kv_slab_[p][(size_t) ord] + (size_t) slot * bytes, src, bytes,",
           "kv_place_block's own copy is untouched")
     s.has(attend, "basin_gather_fallback(", "an armed fallback prints one line a run")
-    s.has(attend, "TODO(prefetch-gather): K1 above replaces the copy, not its place in the call",
-          "the remaining prefetch work is named, not claimed")
+    s.has(attend, "K1 slice 3 placed the gather here",
+          "the prefetch work names where slice 3 placed the issue, not claimed")
 
     # --- slice 2 (pick A): the fixup split, the seq-match gate, and fixups after the gather.
-    s.has(qwen4_hpp, "void kv_place_ring_fixups(int ord, int block, int slot);",
+    s.has(qwen4_hpp, "void kv_place_ring_fixups(int ord, int block, int slot, void* stream = nullptr);",
           "the fixup helper is declared beside kv_place_block")
     s.has(qwen4_hpp, "bool kv_gather_ring_ok(int ord, int seq);",
           "the seq-match gate is declared beside it")
-    s.has(store, "void Qwen4::kv_place_ring_fixups(int ord, int block, int slot) {",
+    s.has(store, "void Qwen4::kv_place_ring_fixups(int ord, int block, int slot, void* stream) {",
           "the ring fixups live in their own helper")
     s.has(store, "bool Qwen4::kv_gather_ring_ok(int ord, int seq) {",
           "the seq-match gate is defined next to the helper")
-    wrap_at = store.index("void Qwen4::kv_place_block(int ord, int block, int slot) {")
+    wrap_at = store.index("void Qwen4::kv_place_block(int ord, int block, int slot, void* stream) {")
     wrap = store[wrap_at:store.index("void Qwen4::kv_place_ring_fixups", wrap_at)]
-    help_at = store.index("void Qwen4::kv_place_ring_fixups(int ord, int block, int slot) {")
+    help_at = store.index("void Qwen4::kv_place_ring_fixups(int ord, int block, int slot, void* stream) {")
     helper = store[help_at:store.index("bool Qwen4::kv_gather_ring_ok", help_at)]
     ok_at = store.index("bool Qwen4::kv_gather_ring_ok(int ord, int seq) {")
     ring_ok = store[ok_at:store.index("size_t Qwen4::card_row_bytes", ok_at)]
-    s.has(wrap, "kv_place_ring_fixups(ord, block, slot);",
+    s.has(wrap, "kv_place_ring_fixups(ord, block, slot, stream);",
           "kv_place_block is the arena copies plus the fixup call (the fallback, byte for byte)")
     s.lacks(wrap, "kv_append_ring_find(this)",
             "the wrapper carries no second copy of the fixup block")
@@ -139,14 +139,14 @@ def main() -> int:
         "const int idx = R->ring.row(ord, seq, p);",
         "if (idx < 0) continue;   // appended: the arena copy above is this row",
         "R->dev[(size_t) ord] + R->off[pl] + (size_t) idx * rb, rb,",
-        "cudaMemcpyDeviceToDevice, cs(st_)),",
+        "cudaMemcpyDeviceToDevice, s),",
     ):
         s.has(helper, line, "the fixup block moved verbatim into the helper")
     s.check(store.count("R->ring.row(ord, seq, p)") == 1,
             "the ring row probe lives in exactly one place (no duplicate fixup block)")
     s.check(store.count("R->dev[(size_t) ord] + R->off[pl]") == 1,
             "the ring D2D source lives in exactly one place")
-    s.check(store.count("void Qwen4::kv_place_block(int ord, int block, int slot) {") == 1,
+    s.check(store.count("void Qwen4::kv_place_block(int ord, int block, int slot, void* stream) {") == 1,
             "kv_place_block itself is unchanged as the fallback entry point")
     s.has(ring_ok, "return R->ring.seq(ord) < 0 || R->ring.seq(ord) == seq;",
           "the gate is the design's condition: the live window is empty or this sequence's")
@@ -158,7 +158,7 @@ def main() -> int:
           "a seq mismatch falls back to today's loop")
     gather_at = attend.find("gathered = kv_host::kv_host_gather_claims(")
     fixup_at = attend.find(
-        "kv_place_ring_fixups(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot);",
+        "kv_place_ring_fixups(ord, resolved[(size_t) c].block, resolved[(size_t) c].slot, gst);",
         gather_at if gather_at >= 0 else 0)
     gated_at = attend.find("if (gathered)", gather_at if gather_at >= 0 else 0)
     s.check(gather_at >= 0 and fixup_at > gather_at,

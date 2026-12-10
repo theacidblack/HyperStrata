@@ -25,7 +25,7 @@ What this file protects:
 - the prefix-retention hand-off is named (serve.cpp's checkpoint), not duplicated here.
 
 Source-shape test: no card, no model, no build.  The runtime half (pin survives a real claim sweep)
-belongs in tests/core/kv_page_table_test.cpp; that is the named remaining step in TODO.md K1.
+now lives in tests/core/kv_page_table_test.cpp (Case 13, K1 slice 3).
 """
 from __future__ import annotations
 

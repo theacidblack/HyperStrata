@@ -1,9 +1,10 @@
 """serve/test_model_card_sampling.py - a request that sends no sampling gets the model card's, not greedy (mock engine).
 
 Qwen3.6's card: thinking mode temperature 1.0 / top_p 0.95 / top_k 20 / presence_penalty 1.5, non-thinking
-0.7 / 0.8 / 20 / 1.5.  Flint and Inkling 2 have no recorded card values, so the request/config value wins.  The
-request's own fields win, then the Chat settings shared with apps, then the config's `sampling` block, then the card;
-temperature 0 asked for is still greedy.
+0.6 / 0.95 / 20 with no presence penalty.  Every family has a card row; an unknown architecture keeps the
+request/config value.  The request's own fields win, then the Chat settings shared with apps, then the config's
+`sampling` block, then the card.  Temperature 0 in thinking mode gets the card's thinking temperature (greedy
+decoding loops while thinking); in non-thinking mode it is greedy.
 
     python -m unittest serve.test_model_card_sampling -v
 """
@@ -63,12 +64,12 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("qwen35moe", True),
                          {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("clover_moe", False),
-                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+                         {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0})
         self.assertEqual(model_card_sampling("tiel36", True), model_card_sampling("qwen35moe", True))
         self.assertEqual(model_card_sampling("flint", True),
-                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("inkling2", True),
-                         {"temperature": 1.0, "top_p": 1.0, "top_k": 0})
+                         {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
@@ -81,18 +82,21 @@ class ModelCardSampling(unittest.TestCase):
 
     def test_non_thinking_default(self):
         k = self.keys(reasoning_effort="none")
-        self.assertIn("temperature=0.7", k)
-        self.assertIn("top_p=0.8", k)
-        self.assertIn("penalty_present=1.5", k)
+        self.assertIn("temperature=0.6", k)
+        self.assertIn("top_p=0.95", k)
+        self.assertNotIn("penalty_present", k)              # the instruct set carries no presence penalty
 
-    def test_a_family_without_card_values_keeps_the_request_and_config(self):
-        self.svc.model_arch = "flint"
+    def test_an_unknown_arch_keeps_the_request_and_config(self):
+        self.svc.model_arch = "llama"
         self.assertEqual(self.keys(), "")
         self.svc.sampling_defaults = {"temperature": 0.6}
         self.assertEqual(self.keys().strip(), "temperature=0.6")
 
     def test_request_wins_and_zero_is_greedy(self):
-        k = self.keys(temperature=0)
+        k = self.keys(temperature=0)                        # thinking: the card's floor replaces greedy
+        self.assertIn("temperature=1.0", k)
+        self.assertIn("top_k=20", k)
+        k = self.keys(temperature=0, reasoning_effort="none")   # non-thinking: greedy is honored
         self.assertNotIn("temperature", k)
         self.assertIn("top_k=20", k)
         k = self.keys(temperature=0.3, top_p=0.5)
@@ -109,7 +113,8 @@ class ModelCardSampling(unittest.TestCase):
         self.assertIn("temperature=0.2", self.keys())
         self.svc.sampling_defaults = {"temperature": 0}
         self.svc.shared = {}
-        self.assertNotIn("temperature", self.keys())     # a config that asks for greedy gets it
+        self.assertIn("temperature=1.0", self.keys())    # thinking: a config that asks for greedy gets the floor
+        self.assertNotIn("temperature", self.keys(reasoning_effort="none"))   # non-thinking: greedy is honored
 
     def test_no_family_no_defaults(self):
         self.svc.model_arch = None

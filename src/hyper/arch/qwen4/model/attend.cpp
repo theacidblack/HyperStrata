@@ -506,15 +506,12 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                             for (int b = 0; b <= last; ++b) ext[(size_t) m++] = b;
                         }
                         // HYPER_QWEN4_KV_PREFETCH (off by default; the scheduler exists only when armed).  The
-                        // blocks this row's QSA selection names that are not already in the staging window are
-                        // exactly the blocks resolve() is about to fetch from the host arena.  The scheduler
-                        // records them in selection order and names the resident block each new fetch evicts;
-                        // a block already resident or in flight is not queued again.  This is the wiring point:
-                        // the correct copy still runs through kv_place_block() below, and each placed block is
-                        // landed in the scheduler, so the next row's forecast is exact.  The async copy that
-                        // would turn this into a real prefetch is the TODO at the fetch below.
+                        // scheduler records each block resolve() actually places (land() at the fetch below), so
+                        // its residency stays exact.  The forecast call that used to run here was dead: it
+                        // computed a prefetch plan, discarded it, and left phantom pending entries for copies
+                        // that never happened, so it is gone.  The async copy that would make a real prefetch is
+                        // still the TODO at the fetch below.
                         kv_host::PrefetchScheduler* pf = kv_host_.prefetch_scheduler(ord, seq);
-                        if (pf != nullptr) pf->prefetch(reinterpret_cast<const int*>(ext.data()), m);
                         const int got = kv_host_.resolve(ord, ext.data(), m, 0, (int32_t) rp, ++kv_epoch_, rs,
                                                          resolved.data(), (int) resolved.size(),
                                                          kv_host::CallKind::Unknown, 0, seq);

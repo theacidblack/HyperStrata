@@ -2721,7 +2721,7 @@ class PeerDevice(unittest.TestCase):
         # it has no such option; setup writes its path as this system writes one
         for exe in ("engine-hyper/hyper", os.path.join(os.sep, "x", "engine-hyper", "hyper.exe")):
             hyper = ["--model", "x.gguf"]
-            self.assertEqual(engine_args({"exe": exe, "args": list(poly), "vision": {"exe": "v", "gpu": True}}), poly)
+            self.assertEqual(engine_args({"exe": exe, "args": list(hyper), "vision": {"exe": "v", "gpu": True}}), hyper)
 
     def test_split_added_for_several_gpus(self):
         self.assertEqual(engine_args({"args": ["--native", "x"], "gpu": [0, 1]}),

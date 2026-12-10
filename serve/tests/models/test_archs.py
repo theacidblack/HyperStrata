@@ -48,8 +48,10 @@ def test_family_names_are_the_three():
 def test_qwen_card_sets_unchanged():
     assert MODEL_CARD_SAMPLING["qwen36"]["thinking"] == {
         "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}
+    # Qwen3.6's instruct set is the card's general-task set (0.6 / 0.95 / 20), with no presence penalty:
+    # 0.7 / 0.8 with a 1.5 penalty is Qwen4's instruct row, not this family's.
     assert MODEL_CARD_SAMPLING["qwen36"]["instruct"] == {
-        "temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
 
 
 def test_other_families_carry_their_card_values():

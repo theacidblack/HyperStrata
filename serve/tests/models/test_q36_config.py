@@ -1,5 +1,6 @@
 """serve/test_q36_config.py - what the server hands the Qwen3.6-35B-A3B engine (arch qwen35moe): the config's pictures
-("vision" section -> --vision) and parallel requests ("parallel": N -> --batch N), as for Flash-Next's engine.
+(a "vision" section -> --vision for an engine that takes the flag; hyper reads them in-engine and has no such option)
+and parallel requests ("parallel": N -> --batch N).
 
     python -m unittest serve.test_q36_config
 """
@@ -34,10 +35,15 @@ class Q36Config(unittest.TestCase):
     def test_a_vision_section_starts_the_engine_with_pictures(self):
         v = {"exe": "hyper-vision", "mmproj": "/m/mmproj-F16.gguf", "model": "/m/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
              "gpu": False, "max_tokens": 300}
-        self.assertIn("--vision", engine_args(cfg(vision=v)))
-        self.assertIn("--vision", engine_args(cfg(vision=v, args=cfg()["args"] + ["--vision"])))
-        self.assertEqual(engine_args(cfg(vision=v, args=cfg()["args"] + ["--vision"])).count("--vision"), 1)
-        self.assertNotIn("--vision", engine_args(cfg()))
+        # hyper has no --vision option (it reads a request's pictures in-engine): the section must not add a flag
+        # the engine would end on as unknown
+        self.assertNotIn("--vision", engine_args(cfg(vision=v)))
+        # another engine is started with --vision by the section, and the flag is never doubled
+        other = {"exe": "engine-other/llama-server"}
+        self.assertIn("--vision", engine_args(cfg(vision=v, **other)))
+        self.assertIn("--vision", engine_args(cfg(vision=v, args=cfg()["args"] + ["--vision"], **other)))
+        self.assertEqual(engine_args(cfg(vision=v, args=cfg()["args"] + ["--vision"], **other)).count("--vision"), 1)
+        self.assertNotIn("--vision", engine_args(cfg(**other)))
 
     def test_an_explicit_batch_in_the_args_wins(self):
         c = cfg(parallel=4, args=cfg()["args"] + ["--batch", "2"])

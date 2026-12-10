@@ -806,25 +806,33 @@ void Engine::load(const Options& o) {
     // The KV-to-host trade, decided here because alloc() below is where the attention caches take VRAM: a KV
     // that only fits by growing out of the expert cache is what leaves 12.5% of the experts resident at 131072.
     // The live sizing policy (net_load::plan_memory, the same rules autotune.hpp binds) already answers whether
-    // the whole context's KV fits in VRAM beside the dense floor and the reserve; when it does not, the KV moves
-    // to the host tier and the VRAM it would have mapped stays with the expert cache in the same load.  The
-    // operator always wins: a reserve, a RAM pool or a host-KV value asked for by hand is left exactly as asked,
-    // and HYPER_AUTOTUNE_EXPERTS=0 restores the sizing without the trade.
+    // every sequence's whole context's KV fits in VRAM beside the dense floor and the reserve; when it does not,
+    // the KV moves to the host tier and the VRAM it would have mapped stays with the expert cache in the same
+    // load.  The fit is per (context, sequences): sequences = Options::batch + 1, the value --defaults prints as
+    // "concurrency" (main.cpp refuses batch > 7, so 1..8).  The hardware is the measured card and machine, never
+    // a constant: cudaMemGetInfo below and hyper::platform::total_physical_memory().  The operator always wins:
+    // a reserve, a RAM pool or a host-KV value asked for by hand is left exactly as asked, and
+    // HYPER_AUTOTUNE_EXPERTS=0 restores the sizing without the trade.
     {
         const char* arm = std::getenv("HYPER_AUTOTUNE_EXPERTS");
         const bool arm_off = arm && arm[0] == '0' && arm[1] == '\0';
         const bool hand_kv = opt_.kv_host_mib > 0 || std::getenv("HYPER_KV_HOST") != nullptr ||
                              std::getenv("HYPER_KV_HOST_MIB") != nullptr;
         if (!arm_off && !hand_kv && opt_.gpu_experts && opt_.vram_reserve_mib < 0 &&
-            opt_.ram_experts_mib == -2 && opt_.batch == 0 && n_moe_ > 0) {
-            // The whole context's KV as the architecture sizes it (model/qwen4_layout.hpp's own arithmetic), not
-            // the mapped rows: the question is whether the context fits, and cover() maps it as it grows.
+            opt_.ram_experts_mib == -2 && n_moe_ > 0) {
+            // Every sequence's whole context's KV as the host tier sizes it (kv_host_bytes_per_token: K and V
+            // only; the indexer cache is its own VRAM), not the mapped rows: the question is whether the run's
+            // context fits, and cover() maps it as it grows.  seqs is the run's concurrency, batch + 1.
+            int seqs = opt_.batch + 1;
+            if (seqs < 1) seqs = 1;
+            if (seqs > 8) seqs = 8;   // qwen4.cpp refuses more by name; clamp so the fit is not oversized
             hyper::Qwen4Shape kv_shape;
             std::string kv_err;
             auto get = [&](const char* key) { return gg_->get(key); };
             unsigned long long kv_bytes = 0;
             if (read_qwen4_shape(get, kv_shape, kv_err))
-                kv_bytes = qwen4::kv_bytes_per_token(kv_shape, kv_shape.n_attn) * (unsigned long long) opt_.max_context;
+                kv_bytes = (unsigned long long) kv_host_bytes_per_token(kv_shape, opt_.kv_format) *
+                           (unsigned long long) opt_.max_context * (unsigned long long) seqs;
             unsigned long long expert_bytes = 0;
             for (const Layer& L : layers_)
                 if (L.moe) expert_bytes += (unsigned long long) n_expert_ * (unsigned long long) (L.gu2() + L.d_bytes);
@@ -850,12 +858,14 @@ void Engine::load(const Options& o) {
             const char* prefer = std::getenv("HYPER_KV_HOST_PREFER_EXPERTS");
             const bool prefer_experts = prefer && prefer[0] == '1' && prefer[1] == '\0';
             if (plan.kv_host > 0 || (prefer_experts && plan.vram_experts < needs.expert_bytes)) {
-                opt_.kv_host_mib = 1;   // the tier's default slab; the whole context lives in pinned host RAM
+                opt_.kv_host_mib = 1;   // the tier's default slab; every sequence's context lives in pinned host RAM
                 std::fprintf(stderr,
-                             "hyper: autotune: the fit is not roomy (%llu of %llu MiB of experts in VRAM), so the "
-                             "%llu MiB KV moves to the host and the expert cache keeps the VRAM (HYPER_KV_HOST wins; "
-                             "HYPER_AUTOTUNE_EXPERTS=0 restores the old sizing)\n",
-                             plan.vram_experts >> 20, needs.expert_bytes >> 20, kv_bytes >> 20);
+                             "hyper: autotune: the fit is not roomy (%llu of %llu MiB of experts in VRAM, %d "
+                             "sequence(s) at context %d), so the %llu MiB KV moves to the host and the expert cache "
+                             "keeps the VRAM (HYPER_KV_HOST wins; HYPER_AUTOTUNE_EXPERTS=0 restores the old "
+                             "sizing)\n",
+                             plan.vram_experts >> 20, needs.expert_bytes >> 20, seqs, opt_.max_context,
+                             kv_bytes >> 20);
             }
         }
     }

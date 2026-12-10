@@ -1504,8 +1504,22 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const int e = promo_e[q];
                 const size_t x = (size_t) il * ne_p + (size_t) e;
                 if (L.slot[(size_t) e] != nullptr || coming_[x] != 0) continue;
-                // follow()'s floor: an expert used twice lately is the least that pays for a copy.
-                if (recent_[x] < kSwapMin) continue;
+                // First touch is the point.  follow()'s floor (`recent_[x] < kSwapMin`, 2) skipped a first
+                // touch, because the miss site already raised recent_ to 1 by the time the ask is made; that
+                // is why only a second miss ever got a copy asked, and the first touch stayed cold.  This list
+                // holds only experts THIS call missed and computed on the CPU, so every entry has already
+                // paid for its bytes once and its copy is the one that makes the next touch a GPU hit.  The
+                // floor stays where it guards a general admission (follow() in decode.cpp, the cache-size
+                // pass in cache_size.cpp); it is not applied to this path.
+                //
+                // Thrash bound, stated honestly: with no reuse every miss asks one copy and evicts the
+                // least-rated resident, so a streaming workload pays one slot's copy bandwidth per miss.
+                // That bandwidth is the brake's cost, never unbounded: victim = least-rated (promo_used keeps
+                // every expert this call routed, is_protected() and imminent() keep the protected and the
+                // due-again-now), worth_swap() may refuse the copy, swap_wins() (or the 1.25x/1.15x classic
+                // rule) may refuse the replacement, and only a kFree entry of the n_swap_ table is taken,
+                // with the ask stopping when none is free.  An expert that cannot justify a replacement
+                // still fails worth_swap()/swap_wins() and is not copied.
                 if (policy_ && !policy_->worth_swap(x)) continue;
                 // The least rated resident this call did not route, never one the pass protects and never one its
                 // own rhythm says is due again now.

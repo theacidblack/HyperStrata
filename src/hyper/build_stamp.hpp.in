@@ -1,0 +1,5 @@
+#pragma once
+// Generated at configure time (CMakeLists.txt): the build stamp every engine prints with its version.
+// Only the files that print the version include this header, so a new stamp rebuilds those translation
+// units alone - never the whole tree (owner order 2026-12-10: incremental builds stay incremental).
+#define HYPER_BUILD_ID "@HYPER_BUILD_STAMP_UTC@+@HYPER_BUILD_COMMIT@"

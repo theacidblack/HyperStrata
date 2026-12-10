@@ -76,6 +76,9 @@
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
 #endif
+#if __has_include("hyper_build_stamp.hpp")
+#include "hyper_build_stamp.hpp"
+#endif
 #ifndef HYPER_BUILD_ID
 #define HYPER_BUILD_ID "unstamped"
 #endif

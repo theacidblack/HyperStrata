@@ -25,7 +25,12 @@ if(Git_FOUND)
     set(HYPER_BUILD_COMMIT "nogit")
   endif()
 endif()
-add_compile_definitions(HYPER_BUILD_ID="${HYPER_BUILD_STAMP_UTC}+${HYPER_BUILD_COMMIT}")
+# The stamp reaches code as a generated header, included only by the files that print the version.
+# A global compile definition would change value at every configure and rebuild the whole tree;
+# the header rebuilds only its includers (owner order 2026-12-10: incremental stays incremental).
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/build_stamp.hpp.in
+               ${CMAKE_BINARY_DIR}/generated/hyper_build_stamp.hpp @ONLY)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line.  `$<CONFIG:Release>`, not CMAKE_BUILD_TYPE: that variable is empty under the
 # Visual Studio multi-config generator, which is the documented Windows path, so the old test never applied there.

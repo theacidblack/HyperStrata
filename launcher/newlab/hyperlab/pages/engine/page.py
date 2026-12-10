@@ -30,7 +30,7 @@ from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
 from hyperlab.components import Dialog, KvRow
 from hyperlab.pages.base import LabPage
-from hyperlab.services import build, build_config, engines, linux_build, update_source
+from hyperlab.services import build, build_config, bundle, engines, linux_build, update_source
 from hyperlab.tokens import palette
 from hyperlab.services.process import Runner
 from hyperlab.services.server import ServerService, get_service, port_is_open
@@ -1618,6 +1618,16 @@ class EnginePage(LabPage):
         if self._server_alive():
             return ActionResult(False, "the engine is running; stop the server first")
         ok, message, backup = engines.install_engine(self._lab_paths(), source)
+        if ok:
+            # The engine resolves its own lane at load.  Say the lab's verdict
+            # beside the install, so a bundle picked by hand for the wrong
+            # toolkit family is named now, not at the first start.
+            host = self._host()
+            note = bundle.install_note(
+                host.gpu_cc, plan._host_os(host), Path(str(source)).name
+            )
+            if note:
+                message = f"{message}; {note}"
         self._set_note(message if ok else _sentence(message))
         if ok:
             self.reload()

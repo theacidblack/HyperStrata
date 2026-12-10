@@ -204,6 +204,44 @@ def test_install_needs_a_confirm_and_backs_up_first(tmp_path: Path) -> None:
     assert "sha-256" in note.read_text(encoding="utf-8").lower()
 
 
+def test_install_surfaces_the_bundle_refusal_for_a_jetson_card(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    source = tmp_path / "download" / "hyper.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"new-engine")
+
+    page = make_page(lab)
+    page.host = replace(fake_host(), gpu_cc="7.2")
+    result = page.install(source, confirm=True)
+    assert result.ok, result.message
+    assert "Jetson Xavier" in result.message, "the refusal is said at install time"
+
+
+def test_install_surfaces_a_bundle_named_for_the_wrong_toolkit(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    source = tmp_path / "download" / "hyper-cu12-0.2.0.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"new-engine")
+
+    page = make_page(lab)  # the fake host is sm_86, so cuda13 is its bundle
+    result = page.install(source, confirm=True)
+    assert result.ok, result.message
+    assert "cu12" in result.message and "cuda13" in result.message
+
+
+def test_install_leaves_a_matching_bundle_message_alone(tmp_path: Path) -> None:
+    lab = make_lab(tmp_path)
+    source = tmp_path / "download" / "hyper-cu13-0.2.0.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"new-engine")
+
+    page = make_page(lab)
+    result = page.install(source, confirm=True)
+    assert result.ok, result.message
+    assert "cuda13" not in result.message
+    assert "cuda12" not in result.message
+
+
 def test_install_refuses_the_installed_file_and_a_running_server(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     page = make_page(lab)

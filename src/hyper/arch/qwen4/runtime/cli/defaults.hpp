@@ -111,9 +111,10 @@ inline std::string default_idx_kv(const Args&) {
 // file and rule the constant stands for.  None of these is read from the environment: --defaults prints what this
 // build does with the variable unset, never what one shell set.
 inline constexpr bool kEnvSelAsyncDefault = true;      // model/attend.cpp: on unless HYPER_QWEN4_SEL_ASYNC=0/off/no
-// runtime/engine/load.cpp: the arm takes the exact word "1" (HYPER_BRAIN=1) and the member starts false
-// (runtime/engine.hpp, `bool brain_on_ = false`), so this build runs with the conductor off.
-inline constexpr bool kEnvBrainDefault = false;
+// runtime/engine/load.cpp: the arm is ON by owner order (2026-12-10, a main feature).  Unset and empty arm
+// it, only the exact word "0" (HYPER_BRAIN=0) disarms it, and "1" still arms it.  The member still starts
+// false (runtime/engine.hpp, `bool brain_on_ = false`); load() sets it true where the pool and lookahead exist.
+inline constexpr bool kEnvBrainDefault = true;
 // experts/brain/brain_stats.hpp: parse_stats_armed() takes only 1/on/yes, so this build prints nothing.
 inline constexpr bool kEnvBrainStatsDefault = false;
 // runtime/engine/load.cpp: HYPER_QWEN4_BRAIN_READERS=1 prices budget() at pool_threads_.size(), the pool's real
@@ -184,9 +185,20 @@ inline constexpr bool kEnvRowsDownDefault = false;
 // of 32 keep today's act + quantize pair byte for byte, as does an unset variable.  The reader lives beside moe.cpp,
 // so this constant is the compiled default it reads with the variable unset, and the row below prints it.
 inline constexpr bool kEnvQ81EpilogueDefault = false;
+// runtime/engine/capture_probe.hpp: the C-1 capture legality probe is OFF, and only the exact word "1"
+// (HYPER_QWEN4_CAPTURE_PROBE=1) arms it; unset is the compiled default, off, and any other word leaves it off.
+// A probe build is for evidence, so the arm stays off until its own runs are recorded; the reader lives
+// beside the probe, so this constant is the compiled default it reads with the variable unset.
+inline constexpr bool kEnvCaptureProbeDefault = false;
 // runtime/engine/load.cpp: the bundled expert profile auto-load is ON by default; only the exact word
 // "0" (HYPER_QWEN4_AUTO_EXPERT_PROFILE=0) keeps the cold start, unset or any other word loads it.
 inline constexpr bool kEnvAutoExpertProfileDefault = true;
+// runtime/engine/load.cpp: the KV-to-host trade arms unless the word is exactly "0"
+// (HYPER_AUTOTUNE_EXPERTS=0), so this build's answer is on.
+inline constexpr bool kEnvAutotuneExpertsDefault = true;
+// runtime/engine/load.cpp: the transfer scheduler arms only on the exact word "1"
+// (HYPER_SCHEDULE=1); unset, empty and every other word leave it off.
+inline constexpr bool kEnvScheduleDefault = false;
 inline constexpr bool kEnvPhaseWarmDefault = true;     // engine/prompt.cpp: only HYPER_QWEN4_PHASE_WARM=0 restores the swap
 inline constexpr bool kEnvPrefillRoomDefault = true;   // experts/vram_hysteresis.hpp: only HYPER_QWEN4_PREFILL_ROOM=0 caps the read at the floor
 inline constexpr bool kEnvRingGuardDefault = true;     // model/attend_store.cpp: only HYPER_QWEN4_RING_GUARD=0 appends an unkept row
@@ -340,7 +352,10 @@ inline std::string default_cpu_spin(const Args&) {
     return default_on_off(hyper::cpu_spin::armed_with(nullptr, hyper::cpu_spin::kEnvCpuSpinDefault));
 }
 inline std::string default_cache_decay(const Args&) { return default_on_off(kEnvCacheDecayDefault); }
-inline std::string default_brain(const Args&) { return default_arm(kEnvBrainDefault); }
+inline std::string default_brain(const Args&) {
+    static_assert(kEnvBrainDefault, "the brain is on by default");
+    return default_arm(kEnvBrainDefault);
+}
 inline std::string default_brain_stats(const Args&) {
     // experts/brain/brain_stats.hpp owns the arm's rule; ask it with the variable unset, so the printed default
     // is the reader's own answer and not a second copy of the rule.
@@ -459,10 +474,27 @@ inline std::string default_q81_epilogue(const Args&) {
     static_assert(!kEnvQ81EpilogueDefault, "the q8_1 epilogue arm is off by default");
     return default_on_off(kEnvQ81EpilogueDefault);
 }
+inline std::string default_capture_probe(const Args&) {
+    // runtime/engine/capture_probe.hpp: parse_armed() is the one place the arm's word rule lives, and it is exact
+    // "1" only; the reader lives beside the probe, so the compiled constant is printed here.
+    static_assert(!kEnvCaptureProbeDefault, "the capture probe is off by default");
+    return default_on_off(kEnvCaptureProbeDefault);
+}
 inline std::string default_auto_expert_profile(const Args&) {
     // runtime/engine/load.cpp: auto-load is on unless the word is exactly "0", so this build's answer is on.
     static_assert(kEnvAutoExpertProfileDefault, "the auto expert profile arm is on by default");
     return default_on_off(kEnvAutoExpertProfileDefault);
+}
+inline std::string default_autotune_experts(const Args&) {
+    // runtime/engine/load.cpp: the trade is on unless the word is exactly "0"
+    // (HYPER_AUTOTUNE_EXPERTS=0), so this build's answer is on.
+    static_assert(kEnvAutotuneExpertsDefault, "the autotune expert sizing trade is on by default");
+    return default_on_off(kEnvAutotuneExpertsDefault);
+}
+inline std::string default_schedule(const Args&) {
+    // runtime/engine/load.cpp: schedule_on_ takes only the exact word "1", so this build's answer is off.
+    static_assert(!kEnvScheduleDefault, "the transfer scheduler is off by default");
+    return default_on_off(kEnvScheduleDefault);
 }
 inline std::string default_phase_warm(const Args&) { return default_on_off(kEnvPhaseWarmDefault); }
 inline std::string default_prefill_room(const Args&) { return default_on_off(kEnvPrefillRoomDefault); }
@@ -593,7 +625,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"cpu-post", default_cpu_post, "environment arm: HYPER_QWEN4_CPU_POST=0 posts CPU experts late (default on)"},
         {"cpu-pipe", default_cpu_pipe, "environment arm: HYPER_QWEN4_CPU_PIPE=0 keeps one host sum buffer (default on)"},
         {"cpu-spin", default_cpu_spin, "environment arm: HYPER_QWEN4_CPU_SPIN=0 keeps the full-quantum spin and the unpinned caller (default on)"},
-        {"brain", default_brain, "environment arm: HYPER_BRAIN=1 arms the conductor's preload/evict decisions (default off: measured hit rate fell 83-87% to 53-56% with it on, b25 A/B)"},
+        {"brain", default_brain, "environment arm: HYPER_BRAIN on arms the conductor's preload/evict decisions (default on, owner order 2026-12-10; =0 disarms it.  The recorded harm stands: turned on inside a five-default bundle it measured hit rate 83-87% to 53-56% and decode 38.8 -> 26.2 t/s, b25 A/B; the isolated same-binary re-ask is owed with the F1 record-truth fix, adaptive-systems-audit)"},
         {"brain-stats", default_brain_stats, "environment arm: HYPER_QWEN4_BRAIN_STATS=1 prints one line a request with the conductor's ticks, routed uses and their VRAM hits, preloads/evicts asked, decay actions and the budget inputs; it never plans, so the answer is unchanged and only the arm bears on HYPER_BRAIN's A/B (default off)"},
         {"brain-readers", default_brain_readers, "environment arm: HYPER_QWEN4_BRAIN_READERS=1 prices the conductor's copy budget at the pool's own reader count (pool_threads_, eight today) instead of one; =0 or unset keeps the one-reader budget (default off)"},
         {"brain-evict-room", default_brain_evict_room, "environment arm: HYPER_QWEN4_BRAIN_EVICT_ROOM=1 reserves the evict block's room inside the tick's cap (plan_preloads gets cap minus one slot a planned layer), so a tick whose view fills the cap still emits its evictions; =0 or unset asks the planner for the whole cap (default off)"},
@@ -624,6 +656,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"gpu-group", default_gpu_group, "environment arm: HYPER_QWEN4_GPU_GROUP=1 runs the F3 S1 GPU histogram shadow - moe_route_hist() counts the card-resident routed picks beside the host's count_routed_ids() and the two are compared (a mismatch counter and one stderr line); observe only, the host counts still group and no launch moves (default off)"},
         {"rows-down", default_rows_down, "environment arm: HYPER_QWEN4_ROWS_DOWN=1 arms the F2 rows-down down GEMM over a prompt class's grouped rows - one expert a grid.y slice, each expert's EXACT row count instead of the class's padded tile width (r.most); DEAD until the rows.cpp switch (F3-S4 + the HYPER_QWEN4_ROWS_PATH measurement), no caller in rows.cpp today and the fallback is today's two mmq_->mul statements byte for byte (default off)"},
         {"q81-epilogue", default_q81_epilogue, "environment arm: HYPER_QWEN4_Q81_EPILOGUE=1 runs the routed MoE act and its Q8_1 image in one launch - the fused kernel writes the Q8_1 image directly and h_ is not written; a GELU layer and a width that is not a multiple of 32 keep today's act + quantize pair byte for byte, as does an unset variable (default off)"},
+        {"capture-probe", default_capture_probe, "environment arm: HYPER_QWEN4_CAPTURE_PROBE=1 arms the C-1 capture legality probe - the seam's probe event is recorded after the whole pre launch on the same stream and outside any capture, so a set landed event with an unset probe is the stale pick the replay would read; unset, empty and every other word leave it off, and a clean probe is one of the default-on criteria (default off)"},
         {"phase-warm", default_phase_warm, "environment arm: HYPER_QWEN4_PHASE_WARM=0 swaps the cache out for every read (default on)"},
         {"prefill-room", default_prefill_room, "environment arm: HYPER_QWEN4_PREFILL_ROOM=0 caps a phase swap and the read's lend at the floor (default on)"},
         {"ring-guard", default_ring_guard, "environment arm: HYPER_QWEN4_RING_GUARD=0 appends a pending KV row without the kept-position and generation test (default on)"},
@@ -639,6 +672,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"mixed-route", default_mixed_route, "environment arm: HYPER_QWEN4_MIXED_ROUTE=0 restores the host route and its fence (default on)"},
         {"tier-plan", default_tier_plan, "environment arm: HYPER_QWEN4_TIER_PLAN=1 arms the unified tier planner (plan_tiers, not yet wired into the product path); unset keeps the separate tier subsystems (default off)"},
         {"netload-exec", default_netload_exec, "environment arm: HYPER_QWEN4_NETLOAD_EXEC=0 leaves the hands idle and the moves queued (default on)"},
+        {"schedule", default_schedule, "environment arm: HYPER_SCHEDULE=1 arms the transfer scheduler read once at load (HYPER_SCHEDULE_BW, HYPER_SCHEDULE_LAYER_MS and HYPER_SCHEDULE_SAFETY tune it); unset, empty and every other word keep it off (default off)"},
         {"graph-split", default_graph_split, "environment arm: HYPER_QWEN4_GRAPH_SPLIT=1 splits a mixed layer's card capture in two around the host seam (pre ends at moe_sum(), post is moe_add()); every refusal and the unset arm keep today's single launch (default off)"},
         {"verify-device-hits", default_verify_device_hits, "environment arm: HYPER_QWEN4_VERIFY_DEVICE_HITS=1 asks for a resident expert group's hit plan to be built on the card (Strata device_plan_/device_hits_, 64-byte skip word); the grouped-slot launches still read the host's array, so the plan stays on the host (default off)"},
         {"cpu-down", default_cpu_down, "environment arm: HYPER_QWEN4_CPU_DOWN=0 keeps ggml-cpu's vec_dot for the down projection (default off)"},
@@ -660,6 +694,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT runs a decode expert group in one Strata-style persistent launch; =0 keeps the slots sequence (default on)"},
         {"expert-fetch", default_expert_fetch, "environment arm: HYPER_QWEN4_EXPERT_FETCH admits CPU-served experts to VRAM on the ordinary rules (Strata ADAPT_FETCH); =0 refuses cheap-to-serve experts (default on)"},
         {"auto-expert-profile", default_auto_expert_profile, "environment arm: HYPER_QWEN4_AUTO_EXPERT_PROFILE=0 keeps the cold start; unset or any other word auto-loads the bundled profiles/qwen4exp-40x256.prof (executable directory first, then the working directory) into the expert cache order when no --expert-profile is given and the shape is 40 or 41 layers with 256 experts (default on)"},
+        {"autotune-experts", default_autotune_experts, "environment arm: HYPER_AUTOTUNE_EXPERTS=0 keeps the fixed expert sizing; unset lets the load move the whole context's KV to the host when the live sizing policy says the context cannot fit beside the dense floor (default on)"},
         {"gemv-group", default_gemv_group, "environment arm: HYPER_QWEN4_GEMV_GROUP=1 keeps per=1; =32 groups a whole verify window's cached experts per GEMV launch (default 32=kSlots when wide, 8 otherwise)"},
     };
     count = (int) (sizeof(kRows) / sizeof(kRows[0]));

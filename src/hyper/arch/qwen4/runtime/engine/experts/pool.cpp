@@ -230,20 +230,32 @@ bool Engine::prefetch_wanted() {
 // The net-load executor's copy path (runtime/net_load/executor.hpp): one move, carried by the engine's own
 // claim/evict so the lane and the brain share one loader.  A move to VRAM is pool_claim() (a queue, never a wait);
 // an eviction is brain_evict()'s pool release.  A refused claim is reported false and stays queued in order.
+// The path also reports where the bytes actually landed: this engine has no standalone card-slot fill, so a claim
+// fills a host pool slot and the move lands in Ram even when the planner asked for Vram.  That placed tier is
+// what the executor records, so the record and tier_now() agree (adaptive-systems-audit, F1).
 struct BrainCopyPort final : hyper::net_load::CopyPort {
     Engine* e = nullptr;
     double copy_ms = 0.146;
-    bool apply(const hyper::net_load::Move& m, unsigned long long* bytes, double* ms) override {
+    bool apply(const hyper::net_load::Move& m, unsigned long long* bytes, double* ms,
+               hyper::expert_brain::Home* placed) override {
+        using hyper::expert_brain::Home;
         const Layer& L = e->layers_[(std::size_t) m.layer];
-        if (m.to == hyper::expert_brain::Home::Vram) {
+        const std::size_t x = (std::size_t) m.layer * (std::size_t) e->n_expert_ + (std::size_t) m.expert;
+        if (m.to == Home::Vram) {
             if (e->pool_claim(m.layer, (std::size_t) m.expert) == Engine::Claim::NoSlot) return false;
             *bytes = (unsigned long long) L.slot_bytes;
             *ms = copy_ms;
-            return true;
+        } else {
+            e->brain_evict(m.layer, m.expert);
+            *bytes = (unsigned long long) L.slot_bytes;
+            *ms = 0.0;
         }
-        e->brain_evict(m.layer, m.expert);
-        *bytes = (unsigned long long) L.slot_bytes;
-        *ms = 0.0;
+        if (placed != nullptr) {
+            // The same three facts tier_now() reads: layers_[].slot is the card, kept_ and pool_of_ are RAM.
+            if (L.slot[(std::size_t) m.expert]) *placed = Home::Vram;
+            else if ((!e->kept_.empty() && e->kept_[x]) || (e->pool_ && e->pool_of_[x] >= 0)) *placed = Home::Ram;
+            else *placed = Home::Nvme;
+        }
         return true;
     }
 };
@@ -384,8 +396,8 @@ void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyp
         netload_moves_.push_back(m);
     }
     // The budget's units are one expert's slot and the conductor's own preload count (what the copy service can
-    // hide under this layer).  Every tier is unbounded, so the executor never spills to make room: only a listed
-    // move runs, in the planner's order.
+    // hide under this layer).  Only a listed move runs, in the planner's order; NVMe and RAM stay unbounded here
+    // because this engine never spills and never evicts a card slot to make room.
     std::size_t slot_bytes = 0;
     for (const Layer& M : layers_)
         if (M.moe) {
@@ -394,7 +406,10 @@ void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyp
         }
     hyper::net_load::ExecLimits lim;
     lim.ms_budget = (double) std::max(1, conductor_->budget()) * copy_ms;
-    lim.slots.vram_slots = -1;
+    // F1 (adaptive-systems-audit): the card's real slot capacity, never -1 ("unbounded").  load/experts_fill.cpp:511
+    // is the count site - `cache_experts_ += n_expert_` for every layer whose slots it queues in layers_[].slot,
+    // and :560 sets -1 when no arena exists - so this is the number the filler actually sized, not a second count.
+    lim.slots.vram_slots = cache_experts_ > 0 ? cache_experts_ : 0;
     lim.slots.ram_slots = -1;
     lim.slots.nvme_slots = -1;
     lim.slot_bytes = (unsigned long long) slot_bytes;

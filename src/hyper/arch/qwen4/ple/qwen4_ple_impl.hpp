@@ -116,6 +116,10 @@ struct PleTable::Impl {
 
     void touch_page(uint64_t page) const;
 
+    /// Opt-in HYPER_PLE_RAM: advise and touch the table extent into the OS file cache. Read-only and
+    /// evictable; this is not a private/locked/VRAM copy and does not fill the bounded row cache.
+    void warm_all_mapped(uint64_t offset, uint64_t bytes, int threads);
+
     void pf_worker();
 
     /// Copies rows [0, n) out of the file view into the row cache, empty slots only.  Pool thread only.

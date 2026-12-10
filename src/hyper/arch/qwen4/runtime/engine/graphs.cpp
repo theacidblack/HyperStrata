@@ -1,6 +1,8 @@
 // src/hyper/arch/qwen4/runtime/engine/graphs.cpp - the graphs path of the Qwen4 engine, split out of engine.cpp.
 #include "runtime/engine.hpp"
 #include "runtime/engine/graph_split.hpp"
+#include "runtime/engine/capture_probe.hpp"
+#include "runtime/engine/experts/card_route.hpp"
 #include "runtime/engine/guesses_gate.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
@@ -29,6 +31,7 @@
 #include "kernels/native/native_mmvq.hpp"
 #include "platform/memory.hpp"
 #include "platform/utf8_path.hpp"
+#include "runtime/cli/defaults.hpp"
 
 #include "ggml.h"
 
@@ -233,7 +236,134 @@ void* Engine::record(F&& work) {
     return exec;
 }
 
-// A head slot is numbered head_key(il, m) * recs + rec, and only an attention layer's key moves with the room()
+// C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md sections 2b/2c/3): the
+// one fact the graph split rests on is that a captured route_card() + its mixed D2H copy and event record, launched,
+// land the same picks one eager route + copy does, with the event set when the launch has returned.  This asks it on
+// a throwaway graph - never a real pre slot, so a comparison can neither record nor poison one - and prints one line
+// a process.  Off (the compiled default) it returns at the cached bool read, so the arm-off capture path is today's,
+// byte for byte.  A finding is the poison word's third source, beside a buffer growth and a refused pre: the lane is
+// one-way to moe_card_eager() and this call is rerun through it, so no post graph launches on state a graph did not
+// write.  The reference is the probe's own eager route, synchronised before the graph is launched; route_rows is
+// deterministic for one rl_ and weight set, so any difference is a capture difference, not sampling.
+bool Engine::moe_card_probe(Layer& L, int il, int n) {
+    if (!qwen4::capture_probe::armed() || probe_done_) return false;
+    // The gates moe_card_plan() asks before it returns kMixed, asked here so a call that would keep today's body is
+    // never captured.  The arm readers are this translation unit's because moe.cpp's are file-static; they read the
+    // same environment and the same compiled defaults.
+    if (L.card == 0 || n < 2 || all_cached()) return false;
+    if (block_pass_ || recording_ || split_moe_ || split_stage_ != nullptr || opt_.dump || opt_.cache_bias > 0.f)
+        return false;
+    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
+        !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+        !kernels::native_mmvq_ids_supported((int) L.d_type))
+        return false;
+    static const bool card_arm = [] {
+        const char* v = std::getenv("HYPER_QWEN4_DEVICE_ROUTE");
+        const bool device = v != nullptr ? !(v[0] == '0' && v[1] == '\0') : cli::kEnvDeviceRouteDefault;
+        const char* c = std::getenv("HYPER_QWEN4_CARD_ROUTE");
+        const bool legacy = c != nullptr && c[0] == '1' && c[1] == '\0';
+        return device || legacy;
+    }();
+    static const bool mixed_arm = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MIXED_ROUTE");
+        if (v != nullptr) return !(v[0] == '0' && v[1] == '\0');
+        return cli::kEnvMixedRouteDefault;
+    }();
+    if (qwen4::card_route_layer(card_arm, n_expert_, L.slot.data(), n, n_used_, card_rows(), d_slots_ != nullptr))
+        return false;   // the whole-layer card lane, not the mixed lane this probe is for
+    int have = 0;
+    for (int e = 0; e < n_expert_; ++e)
+        if (L.slot[(size_t) e] != nullptr) ++have;
+    if (!qwen4::mixed_route_layer(mixed_arm, d_slots_ != nullptr, n_expert_, n, n_used_,
+                                  std::min(card_rows(), kMaxUsed), have))
+        return false;
+    if (!route_card(il, n, d_ids_, d_wts_)) return false;   // no capture to compare; a later call may still ask
+
+    probe_done_ = true;   // one comparison a process: a recorded graph's bytes are fixed once it exists
+    const int rr = n * n_used_;
+    const size_t ib = (size_t) rr * sizeof(int32_t), wb = (size_t) rr * sizeof(float);
+    ck(cudaHostAlloc(&probe_ids_, ib, cudaHostAllocDefault), "capture probe");
+    ck(cudaHostAlloc(&probe_w_, wb, cudaHostAllocDefault), "capture probe");
+    ck(cudaHostAlloc(&probe_ref_ids_, ib, cudaHostAllocDefault), "capture probe");
+    ck(cudaHostAlloc(&probe_ref_w_, wb, cudaHostAllocDefault), "capture probe");
+    ck(cudaEventCreateWithFlags((cudaEvent_t*) &probe_ev_, cudaEventDisableTiming), "capture probe");
+    const auto drop = [&] {
+        if (probe_ev_ != nullptr) {
+            cudaEventDestroy((cudaEvent_t) probe_ev_);
+            probe_ev_ = nullptr;
+        }
+        if (probe_ids_ != nullptr) cudaFreeHost(probe_ids_), probe_ids_ = nullptr;
+        if (probe_w_ != nullptr) cudaFreeHost(probe_w_), probe_w_ = nullptr;
+        if (probe_ref_ids_ != nullptr) cudaFreeHost(probe_ref_ids_), probe_ref_ids_ = nullptr;
+        if (probe_ref_w_ != nullptr) cudaFreeHost(probe_ref_w_), probe_ref_w_ = nullptr;
+    };
+
+    // The reference: one eager route and the same copy shape moe_card_pre() makes, drained before the graph launches.
+    copy2(d_ids_, probe_ref_ids_, rr, d_wts_, probe_ref_w_, rr, st_);
+    ck(cudaStreamSynchronize(cs(st_)), "capture probe");
+
+    // The throwaway capture: route_card(), the mixed copy, and this probe's own event, all inside one graph.
+    void* const exec = record([&] {
+        route_card(il, n, d_ids_, d_wts_);
+        copy2(d_ids_, probe_ids_, rr, d_wts_, probe_w_, rr, st_);
+        ck(cudaEventRecord((cudaEvent_t) probe_ev_, cs(st_)), "capture probe");
+    });
+    ck(cudaGraphLaunch((cudaGraphExec_t) exec, cs(st_)), "capture probe");
+    // The query is OUTSIDE the capture, spinning exactly as the seam does: a set event after the launch returned is
+    // the fact, not a second wait.  cudaGetLastError() reads the driver's view after the poll.
+    for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) probe_ev_) == cudaErrorNotReady; ++spins) {
+        if (spins < 20000ul) {
+            _mm_pause();
+        } else {
+            SwitchToThread();
+        }
+    }
+    const cudaError_t probe_q = cudaEventQuery((cudaEvent_t) probe_ev_);
+    (void) cudaGetLastError();
+    // The throwaway exec leaves graphs_ before it is destroyed: it is not a slot and must not enter the census.
+    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), exec), graphs_.end());
+    if (probe_q != cudaSuccess) {
+        ck(cudaStreamSynchronize(cs(st_)), "capture probe");   // the exec may still be in flight before it goes
+        cudaGraphExecDestroy((cudaGraphExec_t) exec);
+        std::fprintf(stderr,
+                     "hyper: qwen4 graph split: capture NOT legal, the landed event was not set after the launch "
+                     "(cudaEventQuery %d); the eager lane stays\n",
+                     (int) probe_q);
+        card_split_poisoned_ = true;
+        drop();
+        return moe_card_eager(L, il, n);
+    }
+    cudaGraphExecDestroy((cudaGraphExec_t) exec);
+    bool weights_differ = std::memcmp(probe_w_, probe_ref_w_, wb) != 0;
+    int bad = 0, first_bad = -1;
+    if (std::memcmp(probe_ids_, probe_ref_ids_, ib) != 0) {
+        const int32_t* got = (const int32_t*) probe_ids_;
+        const int32_t* ref = (const int32_t*) probe_ref_ids_;
+        for (int i = 0; i < rr; ++i) {
+            if (got[i] != ref[i]) {
+                if (bad == 0) first_bad = i;
+                ++bad;
+            }
+        }
+    }
+    if (bad != 0 || weights_differ) {
+        std::fprintf(stderr,
+                     "hyper: qwen4 graph split: capture NOT legal, %d of %d picks differ at first pick %d "
+                     "(layer %d); the eager lane stays\n",
+                     bad, rr, first_bad, il);
+        card_split_poisoned_ = true;
+        drop();
+        return moe_card_eager(L, il, n);
+    }
+    std::fprintf(stderr,
+                 "hyper: qwen4 graph split: capture legal, %d picks equal at layer %d; cudaEventQuery set after the "
+                 "launch\n",
+                 rr, il);
+    drop();
+    return false;
+}
+
+ and only an attention layer's key moves with the room()
 // band: a gated delta net answers 0 at every call width (qwen4.hpp head_key()).  Asking the key at a width past
 // every context separates the two here, so the sweep below never takes a gated delta net's live key-0 graph.
 bool Engine::head_sized_by_room(int il) const {
@@ -660,27 +790,42 @@ void Engine::run(const int32_t* tokens, int n) {
             // host work runs first, the pre body is one graph (route_card through moe_sum, the landed event
             // inside it), the host seam runs between the launches, and the post body is a second graph (moe_add)
             // launched only when the seam found a miss.  A plan that refuses falls back to today's body.
-            const CardCut pc = moe_card_plan(L, il, m);
-            if (pc != CardCut::kMixed) {
-                if (!moe_card_eager(L, il, m)) return false;
+            // The C-1 probe runs before the plan, so it sees the call that would make the first pre graph, and its
+            // thrown-away capture can neither fill nor poison a real slot.  A failed probe already ran this call
+            // through moe_card_eager(); the poison word says so, and nothing below may record.
+            const bool probe_rerouted = moe_card_probe(L, il, m);
+            if (card_split_poisoned_) {
+                if (!probe_rerouted) return false;
             } else {
-                if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
-                if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, m, CardCut::kMixed); });
-                ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
-                // The routing's copy-back cannot live in a capture (recording_ is true when the graph is made,
-                // and a replay never re-runs the host branch), so it is issued here, after the pre launch.
-                if (card_learn_now_ && h_card_ids_) {
-                    const size_t cap = (size_t) kStageRows * (size_t) n_used_;
-                    ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
-                                       (size_t) (m * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
-                       "card routing");
-                    card_pending_ = m;
-                }
-                const int n_miss = moe_card_seam(L, il, m);
-                if (n_miss > 0) {
-                    if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
-                    if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(m); });
-                    ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
+                const CardCut pc = moe_card_plan(L, il, m);
+                if (pc != CardCut::kMixed) {
+                    if (!moe_card_eager(L, il, m)) return false;
+                } else {
+                    if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
+                    if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, m, CardCut::kMixed); });
+                    // moe_card_pre() refuses before it enqueues anything and sets L.card = 0; moe.cpp's moe_card()
+                    // takes moe_card_eager() at exactly that point.  The recording it left is empty, so its slot is
+                    // dropped (graphs_ still owns the exec) and this layer keeps today's body, moe() + moe_add().
+                    if (L.card == 0) {
+                        L.card_pre[rec] = nullptr;
+                        return false;
+                    }
+                    ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
+                    // The routing's copy-back cannot live in a capture (recording_ is true when the graph is made,
+                    // and a replay never re-runs the host branch), so it is issued here, after the pre launch.
+                    if (card_learn_now_ && h_card_ids_) {
+                        const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                        ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
+                                           (size_t) (m * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+                           "card routing");
+                        card_pending_ = m;
+                    }
+                    const int n_miss = moe_card_seam(L, il, m);
+                    if (n_miss > 0) {
+                        if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
+                        if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(m); });
+                        ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
+                    }
                 }
             }
         } else if (!moe_card(L, il, m)) {
@@ -939,10 +1084,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         const Row*& p;
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
-    rows_of_ = rows.data();
     n_rows_of_ = R;
     // S4a (RAW/ref/qwen4-upstream-2026-12-10/verify-s4-device-tables-design.md sections 2-3): fill the
-    // device row table from the host Row state just published, before any record below (S3's whole-window
+    // device row table from the host Row state built above, before any record below (S3's whole-window
     // graphs, S2's one-call head, S1's two-graph cut are the capture sites S4b will read it from).
     // Design producer: "step() after rseq/at/rsnap built ... and before any record: pack host row_table
     // from rseq/at/rsnap, one H2D copy2 on st_ (like h_at_ above)".  Layout is "4xuint64 = 32B/row"
@@ -979,6 +1123,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
         copy2(h_rowtab_, d_rowtab_, R * (int) (sizeof(RowTabRow) / sizeof(uint32_t)), nullptr, nullptr, 0, st_);
     }
+    // S4d slice D2 (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md, the same-step fill
+    // invariant): publish the Row list only now, after this step's row-table upload has been enqueued on st_.
+    // A consumer that sees rows_of_ non-null therefore knows the table it reads was filled from exactly these
+    // rows in this step, and the copy2 above is stream-ordered ahead of every launch, so no pointer to rows
+    // whose words are not yet uploaded can be observed.  The arm-off path publishes here too; with no table the
+    // D1 gate's table term is null and every consumer keeps today's host path byte for byte.  Any proof fail
+    // at a consumer is that same null path.
+    rows_of_ = rows.data();
     // S4b (design section 4): "seq_table (state/KV base per seq) for GDN+attention; removes B1. Fallback if
     // seq_buf offset not buffer-uniform: refuse rows_cross / multi-seq steps to per-row head." Producer:
     // seqtab_publish() in kv.cpp (bind()/hold() via park_bound()/take_bound(), version++ there). Consumer
@@ -1196,31 +1348,49 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 // The pre body is one graph (route_card through moe_sum, the landed event inside it), the host
                 // seam runs between the launches, and the post body is a second graph (moe_add) launched only
                 // when the seam found a miss.  A plan that refuses falls back to today's body.
-                const CardCut pc = moe_card_plan(L, il, R);
-                if (pc != CardCut::kMixed) {
-                    if (moe_card_eager(L, il, R)) stats_.gpu_experts += R * n_used_;
+                // The C-1 probe runs before the plan at this site too; its once-a-process flag means only the first
+                // gated mixed call in the process (run()'s or this one) makes the comparison.
+                const bool probe_rerouted = moe_card_probe(L, il, R);
+                if (card_split_poisoned_) {
+                    if (probe_rerouted) stats_.gpu_experts += R * n_used_;
                     else if (moe(L, il, R)) moe_add(R);
                 } else {
-                    if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
-                    if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, R, CardCut::kMixed); });
-                    ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
-                    // The routing's copy-back cannot live in a capture (recording_ is true when the graph is made,
-                    // and a replay never re-runs the host branch), so it is issued here, after the pre launch.
-                    if (card_learn_now_ && h_card_ids_) {
-                        const size_t cap = (size_t) kStageRows * (size_t) n_used_;
-                        ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
-                                           (size_t) (R * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                           cs(st_)),
-                           "card routing");
-                        card_pending_ = R;
+                    const CardCut pc = moe_card_plan(L, il, R);
+                    if (pc != CardCut::kMixed) {
+                        if (moe_card_eager(L, il, R)) stats_.gpu_experts += R * n_used_;
+                        else if (moe(L, il, R)) moe_add(R);
+                    } else {
+                        if (L.card_pre.size() <= rec) L.card_pre.resize(rec + 1, nullptr);
+                        if (!L.card_pre[rec]) L.card_pre[rec] = record([&] { moe_card_pre(L, il, R, CardCut::kMixed); });
+                        // The same refused pre as run()'s site: nothing was enqueued, so the empty recording's slot
+                        // is dropped (graphs_ still owns the exec) and the layer keeps today's body, the one the
+                        // else-if chain below runs when the plan refuses.
+                        if (L.card == 0) {
+                            L.card_pre[rec] = nullptr;
+                            if (moe_card_eager(L, il, R)) stats_.gpu_experts += R * n_used_;
+                            else if (moe(L, il, R)) moe_add(R);
+                        } else {
+                            ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");
+                            // The routing's copy-back cannot live in a capture (recording_ is true when the graph is
+                            // made, and a replay never re-runs the host branch), so it is issued here, after the pre
+                            // launch.
+                            if (card_learn_now_ && h_card_ids_) {
+                                const size_t cap = (size_t) kStageRows * (size_t) n_used_;
+                                ck(cudaMemcpyAsync(h_card_ids_ + (size_t) il * cap, d_ids_,
+                                                   (size_t) (R * n_used_) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                                   cs(st_)),
+                                   "card routing");
+                                card_pending_ = R;
+                            }
+                            const int n_miss = moe_card_seam(L, il, R);
+                            if (n_miss > 0) {
+                                if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
+                                if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(R); });
+                                ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
+                            }
+                            stats_.gpu_experts += R * n_used_;
+                        }
                     }
-                    const int n_miss = moe_card_seam(L, il, R);
-                    if (n_miss > 0) {
-                        if (L.card_post.size() <= rec) L.card_post.resize(rec + 1, nullptr);
-                        if (!L.card_post[rec]) L.card_post[rec] = record([&] { moe_card_post(R); });
-                        ck(cudaGraphLaunch((cudaGraphExec_t) L.card_post[rec], cs(st_)), "graph split post");
-                    }
-                    stats_.gpu_experts += R * n_used_;
                 }
             } else if (card && moe_card(L, il, R)) {
                 stats_.gpu_experts += R * n_used_;

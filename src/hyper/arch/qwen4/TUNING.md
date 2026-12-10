@@ -44,7 +44,7 @@ Each is ON by default once its result is bit-identical or measured; `=0` is the 
 
 | arm | default | meaning |
 | --- | --- | --- |
-| `HYPER_BRAIN` | off | the conductor drives the predictor |
+| `HYPER_BRAIN` | on | the conductor drives the predictor; `0` disarms it (recorded harm: 38.8 -> 26.2 t/s in a five-default b25 A/B, re-ask owed) |
 | `HYPER_QWEN4_ACTIVATION` | on (with the brain) | no signature built, no loop line, no depth seed |
 | `HYPER_SCHEDULE` | off | deadline scheduler orders the copies |
 | `HYPER_HEATMAP` | on when a profile path exists | `0` is the control arm, changes no byte |

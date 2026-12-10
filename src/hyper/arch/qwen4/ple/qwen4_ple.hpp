@@ -20,10 +20,12 @@
 // 3. Prefill: prefault_tokens_async(ids, n) once per read, before the first layer; it hashes and faults in
 //    prompt order.  rows_for_context per position over the ubatch's ids, then gather over the whole row list;
 //    pages dedupe.
-// 4. Never read it whole and never copy it into RAM; 608 MiB is the row-cache default.  The default
-//    backing is the OS file cache over a read-only mapping.  The unbuffered positioned-read arm
-//    (HYPER_PLE_MMAP=0) measured ~6 ms a 4 KiB page here and stalled decode; the mapping reads at
-//    ~0.3 ms a page because the page cache and its readahead absorb the random touches.
+// 4. Never copy the table whole into private RAM or VRAM; the bounded row-cache default is 608 MiB.
+//    The default backing is the OS file cache over a read-only mapping.  HYPER_PLE_RAM=1 is the opt-in
+//    RAM preload: it advises and touches the mapping so the OS file cache stages the table on machines
+//    with spare RAM, but those pages stay evictable and are never a process-private/VRAM copy.  The
+//    unbuffered positioned-read arm (HYPER_PLE_MMAP=0) measured ~6 ms a 4 KiB page here and stalled
+//    decode; the mapping reads at ~0.3 ms a page because the page cache and readahead absorb touches.
 // 5. One thread owns the table; gather() is not thread safe and must run on the compute thread.
 #pragma once
 

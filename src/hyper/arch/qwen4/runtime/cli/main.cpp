@@ -640,6 +640,11 @@ void usage() {
                   "                             h_ is not written; a GELU layer and a width that is not a\n"
                   "                             multiple of 32 keep today's act + quantize pair byte for byte,\n"
                   "                             as does an unset variable\n"
+                  "  HYPER_QWEN4_CAPTURE_PROBE  off: =1 arms the C-1 capture legality probe - the seam\n"
+                  "                             records its probe event after the whole pre launch on the same\n"
+                  "                             stream and outside any capture, so a set landed event with an\n"
+                  "                             unset probe is the stale pick the replay would read; unset,\n"
+                  "                             empty and every other word leave it off\n"
                   "  HYPER_QWEN4_PHASE_WARM      on: =0 swaps the expert cache out for every read of 2,048 rows\n"
                   "  HYPER_QWEN4_PREFILL_ROOM    on: =0 caps a phase swap and the read's staging lend at the floor\n"
                  "  HYPER_QWEN4_KV_ASYNC        on: =0 blocks on the host KV append instead of the ring\n"
@@ -667,6 +672,10 @@ void usage() {
                   "  HYPER_QWEN4_TIER_PLAN       off: =1 arms the unified tier planner (not yet wired\n"
                   "                         into the product path); unset keeps the separate subsystems\n"
                  "  HYPER_QWEN4_NETLOAD_EXEC    on: =0 leaves the hands idle and the moves queued\n"
+                  "  HYPER_SCHEDULE              off: =1 arms the transfer scheduler read once at load\n"
+                  "                             (HYPER_SCHEDULE_BW, HYPER_SCHEDULE_LAYER_MS and\n"
+                  "                             HYPER_SCHEDULE_SAFETY tune it); unset, empty and every\n"
+                  "                             other word keep it off\n"
                  "  HYPER_QWEN4_GRAPH_SPLIT     off: =1 asks for a pre-router graph and a post graph with the\n"
                  "                             host's CPU experts between them; taken for a mixed layer on an\n"
                  "                             eager multi-row pass (pre ends at moe_sum(), post is moe_add())\n"
@@ -696,12 +705,17 @@ void usage() {
                    "  HYPER_QWEN4_AUTO_EXPERT_PROFILE on: auto-loads the bundled profiles/qwen4exp-40x256.prof; =0 keeps the cold start\n"
                    "                             when no --expert-profile is given (40/41 layers, 256 experts only;\n"
                    "                             executable directory first, then the working directory)\n"
+                   "  HYPER_AUTOTUNE_EXPERTS      on: =0 keeps the fixed expert sizing; unset lets the load\n"
+                   "                             move the whole context's KV to the host when the live sizing\n"
+                   "                             policy says the context cannot fit beside the dense floor\n"
                   "  HYPER_QWEN4_MOE_PERSISTENT  on: runs a decode expert group in one Strata-style persistent; =0 keeps the slots sequence\n"
                   "                             launch (gate/up+SwiGLU+down over a device queue)\n"
                  "  HYPER_QWEN4_DRAFT_MAX       3: the widest adaptive draft gear, 1 to 8, clamped\n"
                  "  HYPER_QWEN4_CHUNK_AUTO      off: =1 sizes the prompt chunk from free VRAM and the cache's lend\n"
-                 "  HYPER_BRAIN                 off: =1 arms the conductor's preload/evict decisions (measured:\n"
-                 "                             hit rate fell 83-87% to 53-56% with it on, b25 A/B)\n"
+                 "  HYPER_BRAIN                 on: the conductor's preload/evict decisions (default on, owner order\n"
+                 "                             2026-12-10; =0 disarms it). Recorded harm kept: 38.8 -> 26.2 t/s and\n"
+                 "                             hit rate 83-87% to 53-56% in a five-default b25 A/B; the isolated\n"
+                 "                             same-binary re-ask is owed (F1 record-truth fix, adaptive-systems-audit)\n"
                   "  HYPER_QWEN4_BRAIN_STATS     off: =1 prints one line a request with the conductor's ticks, routed\n"
                   "                             uses and their VRAM hits, preloads and evicts asked, decay actions,\n"
                   "                             depth and budget inputs; it never plans, so the answer is unchanged\n"
@@ -712,6 +726,8 @@ void usage() {
                   "                             tick whose view fills it still emits evictions instead of computing\n"
                   "                             them and dropping them every layer; unset asks the planner for all of it\n"
                  "  HYPER_PLE_MMAP              on: =0 reads the PLE table with positioned reads, not a mapping\n"
+                  "  HYPER_PLE_RAM               off: =1 warms the mapped PLE table into OS RAM at open; pages stay in\n"
+                  "                             the evictable file cache, never a private/VRAM copy\n"
                  "  HYPER_QWEN4_QSA             1: indexer mode 0 dense, 1 sparse above 2048, 2 mask at any length,\n"
                  "                         3 mask with an empty selection\n"
                  "  HYPER_QWEN4_PLE             on: =0 runs without the per-layer embedding\n"
@@ -994,9 +1010,11 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    if (o.batch < 0 || o.batch > 8 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
-        std::fprintf(stderr, "hyper: --batch takes 0 to 8, and --check-batch at most --batch prompts, each "
-                             "with tokens left of --tokens\n");
+    // o.batch is the extra sequences, so the owner's cap of 8 answers is batch 0..7.  --concurrency N
+    // arrives here as batch N-1, so this is also the --concurrency/--parallel 1..8 refusal.
+    if (o.batch < 0 || o.batch > 7 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
+        std::fprintf(stderr, "hyper: --batch takes 0 to 7 extra sequences (at most 8 answers at once), and "
+                             "--check-batch at most --batch prompts, each with tokens left of --tokens\n");
         return 2;
     }
     apply_env(a);

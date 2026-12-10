@@ -717,9 +717,14 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     im.prefetch = !(prefetch_env != nullptr && prefetch_env[0] == '0');
     if (!im.prefetch) std::fprintf(stderr, "hyper: qwen4 ple: page prefetch off (HYPER_PLE_PREFETCH=0)\n");
 
-    // Open, then check the file against the metadata.  The default backing is unbuffered positioned reads;
-    // HYPER_PLE_MMAP=1 asks for a read-only mapping instead.  A volume that refuses a mapping falls back
-    // to the positioned-read path rather than failing the load.
+    const char* ram_env = std::getenv("HYPER_PLE_RAM");
+    const bool ram_warm = ram_env != nullptr && ram_env[0] != '\0' &&
+                          !(std::strcmp(ram_env, "0") == 0 || std::strcmp(ram_env, "off") == 0 ||
+                            std::strcmp(ram_env, "no") == 0 || std::strcmp(ram_env, "false") == 0);
+
+    // Open, then check the file against the metadata.  The default backing is the read-only mapping;
+    // HYPER_PLE_MMAP=0 asks for unbuffered positioned reads instead.  A volume that refuses a mapping falls
+    // back to the positioned-read path rather than failing the load.
     if (im.want_map) {
         if (im.open_map(err)) {
             im.mapped = true;
@@ -817,6 +822,22 @@ bool PleTable::open_impl(const std::string& path, const PleTableMeta& meta, size
     im.opened = true;
     im.logged = false;
     im.stats = Stats{};
+    if (ram_warm && production) {
+        if (im.mapped && im.map_base != nullptr) {
+            const double gib = (double) need / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "hyper: qwen4 ple: HYPER_PLE_RAM=1: warming %.2f GiB read-only mapping into OS RAM "
+                         "(evictable file cache; no private or VRAM copy)\n",
+                         gib);
+            im.warm_all_mapped((uint64_t) first, (uint64_t) need, 0);
+            std::fprintf(stderr,
+                         "hyper: qwen4 ple: RAM warm complete; PLE pages stay evictable OS file cache\n");
+        } else {
+            std::fprintf(stderr,
+                         "hyper: qwen4 ple: HYPER_PLE_RAM=1 needs the mapped PLE backing; positioned reads "
+                         "are active, so no RAM warm was done\n");
+        }
+    }
     im.fault_pending = im.fault_mode != 0;  // the first post-open batch is the injected one (test hook only)
     if (production) {
         g_live_table = this;

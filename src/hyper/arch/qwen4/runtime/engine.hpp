@@ -971,6 +971,12 @@ protected:
     /// The host half of the cut: class gate, slot row upload, pinned buffer growth, residency row.  Never
     /// captured.  kNone means the layer keeps moe() and its fence.
     CardCut moe_card_plan(Layer& L, int il, int n);
+    /// C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2b,
+    /// runtime/engine/capture_probe.hpp): a throwaway capture of route_card() + the mixed copy and its own event,
+    /// launched and queried outside any capture, compared bit for bit with one eager route + copy.  One comparison
+    /// a process, before any pre graph is recorded.  False: the caller keeps its path.  On a finding it poisons the
+    /// lane and returns moe_card_eager()'s answer for this call.
+    bool moe_card_probe(Layer& L, int il, int n);
     /// The captured body up to moe_sum(): route_card(), the mixed D2H copy and event, gate/up, act, q8_1, down,
     /// sum.  Never reads recording_ (the class was decided by plan()).
     void moe_card_pre(Layer& L, int il, int n, CardCut cut);
@@ -1205,6 +1211,15 @@ protected:
     /// HYPER_QWEN4_GRAPH_SPLIT: a mixed-lane buffer grew after it was captured, so a recorded pre graph may hold a
     /// pointer that moved.  Sticky: every later call takes moe_card_eager() instead of a stale graph.
     bool card_split_poisoned_ = false;
+    /// HYPER_QWEN4_CAPTURE_PROBE's throwaway capture (graphs.cpp: Engine::moe_card_probe): its two pinned pairs, its
+    /// own event, and the one-comparison-a-process flag.  Allocated for the one call and freed at its end; declared
+    /// here so the probe's state sits beside the poison word it may raise.
+    void* probe_ids_ = nullptr;      ///< pinned: the throwaway graph's copied picks
+    void* probe_w_ = nullptr;        ///< pinned: their weights
+    void* probe_ref_ids_ = nullptr;  ///< pinned: one eager route's picks, the reference
+    void* probe_ref_w_ = nullptr;    ///< pinned: their weights
+    void* probe_ev_ = nullptr;       ///< recorded inside the throwaway graph, queried outside it
+    bool probe_done_ = false;        ///< the comparison has run (or been declined) for this process
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
@@ -1240,20 +1255,37 @@ protected:
     RowTabRow* d_rowtab_ = nullptr;  ///< device row table: dmalloc()'d once at the first armed step()
     RowTabRow* h_rowtab_ = nullptr;  ///< its pinned staging buffer, hmalloc()'d with it
     int rowtab_rows_ = 0;            ///< rows the table was allocated for (rows_ at that first step)
-    // S4b (design section 2 (a)): per-sequence {state_base_ptr, kv_base_ptr, idx_base_ptr} = 24B/seq,
-    // published by seqtab_publish() (kv.cpp) at bind()/hold() when a sequence's state/bufs change,
-    // version++ a publish.  idx stays 0: no single named indexer-base field exists in Seq/bufs_ (blocker,
-    // S4c+), never guessed.  Immortal like the row table: dmalloc()'d once at the first armed publish.
+    // S4d slice D4 (design section 3, option A): the cap of the per-sequence base array.  The widest plan this
+    // engine builds is five CacheRequests an attention block (four KV buffers - each format's own four, and the
+    // host slab's four planes - plus the indexer pool) over eleven full-attention blocks, plus the PLE pair:
+    // 11 x 5 + 2 = 57.  The eleven are runtime/multi/seq_state.hpp's kSeqStateAttnLayers; f16 asks three a block,
+    // so it sits under the cap.  A shape that asks for more disarms the table by name (kv.cpp), never overflows.
+    static constexpr int kSeqTabBaseCap = 57;
+    static_assert(kSeqTabBaseCap == 11 * 5 + 2,
+                  "S4d base array: 11 attention blocks x 5 CacheRequests + 2 PLE = 57 (kSeqStateAttnLayers, "
+                  "runtime/multi/seq_state.hpp)");
+    // S4b (design section 2 (a)): per-sequence {state_base_ptr, kv_base_ptr, idx_base_ptr}, published by
+    // seqtab_publish() (kv.cpp) at bind()/hold() when a sequence's state/bufs change, version++ a publish.  idx
+    // stays 0: no single named indexer-base field exists in Seq/bufs_ (blocker, S4c+), never guessed.  S4d adds
+    // buf: every base the plan handed the sequence, in plan order, so a consumer names a request index instead
+    // of guessing an offset between separate allocations.  Immortal like the row table: dmalloc()'d once.
     struct SeqTabRow {
         uint64_t state = 0;  ///< state_base_ptr
         uint64_t kv = 0;     ///< kv_base_ptr (first Kv buffer's base)
         uint64_t idx = 0;    ///< idx_base_ptr: reserved 0 (see above)
+        uint64_t buf[kSeqTabBaseCap] = {};  ///< S4d: seqs_[s].bufs[i].p for every i, in plan order
     };
-    static_assert(sizeof(SeqTabRow) == 24, "S4b seq table is 3xuint64 = 24B/seq (design section 2)");
+    static_assert(sizeof(SeqTabRow) == 24 + kSeqTabBaseCap * 8,
+                  "S4b/S4d seq table is 3xuint64 + 57xuint64 = 480B/seq");
     SeqTabRow* d_seqtab_ = nullptr;  ///< device seq table: dmalloc()'d once at the first armed publish
     SeqTabRow* h_seqtab_ = nullptr;  ///< its pinned staging buffer, hmalloc()'d with it
     int seqtab_seqs_ = 0;            ///< sequences the table was allocated for (seqs_.size() then)
+    int seqtab_bases_ = 0;           ///< S4d: the shape's base count, recorded at the first publish (a bind
+                                     ///< replays one plan, so every later sequence must match it, or disarm)
     uint64_t seqtab_gen_ = 0;        ///< publish generation: version++ in seqtab_publish() (design section 3)
+    /// S4d: a plan wider than kSeqTabBaseCap, or one a sequence's bufs_ does not match, disarms the table for the
+    /// process by name (kv.cpp): no base array is published and every consumer keeps today's host argument.
+    bool seqtab_disarmed_ = false;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
     bool recorded_ = false;       ///< took_record()
 
@@ -1727,8 +1759,10 @@ protected:
     int prefetch_k_ = 0;   ///< the next MoE layer's guessed top k
     float* ahead_dev_ = nullptr;
     float* h_ahead_ = nullptr;
-    // HYPER_BRAIN=1: the conductor that turns the lookahead into the pool's preload/evict set.  Off by default:
-    // brain_on_ is false, conductor_ is null, and no line in moe(), moe_router() or pool_ahead() changes.
+    // HYPER_BRAIN: the conductor that turns the lookahead into the pool's preload/evict set.  ON by default (owner
+    // order 2026-12-10: a main feature); only HYPER_BRAIN=0 disarms it.  This member still starts false and
+    // load() sets it true only when the pool slots and lookahead buffers exist, so a model without them keeps
+    // conductor_ null and no line in moe(), moe_router() or pool_ahead() changes.
     bool brain_on_ = false;
     std::unique_ptr<hyper::expert_brain::Conductor> conductor_;
     /// Per (layer, expert), 1 when the engine holds it (card slot, kept_ or a pool slot).  Rewritten from those
@@ -1790,8 +1824,8 @@ protected:
     Claim pool_claim(int j, size_t e);
     /// One claim inside the layer's band; allow_evict is true only while the boundary drains its deferrals.
     Claim pool_claim_band(int j, size_t e, bool allow_evict);
-    // HYPER_BRAIN=1: one conductor decision point, from the lookahead moe_router() left in h_ahead_ and this
-    // layer's routing already on the host in h_rl_.  Off, its first line returns.
+    // HYPER_BRAIN (on by owner order, =0 disarms): one conductor decision point, from the lookahead moe_router()
+    // left in h_ahead_ and this layer's routing already on the host in h_rl_.  With the arm off, its first line returns.
     void brain_prefetch(int il, int n, size_t part);
     /// layers_[].slot, kept_ and pool_of_ for one layer, as the brain's resident map: 1 = the engine holds it.
     /// Rewritten from the engine's own arrays at every tick; never stored back.

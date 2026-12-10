@@ -99,13 +99,17 @@ int Executor::apply_one(int pos, LiveRecord* rec, int n_rec, const ExecLimits& l
 
     unsigned long long bytes = 0;
     double ms = 0.0;
-    if (!port.apply(m, &bytes, &ms)) {
+    Home placed = m.to;   // a path that reports nothing leaves the request as the record's answer
+    if (!port.apply(m, &bytes, &ms, &placed)) {
         ++r.refused;   // the copy path refused; a hardware failure is not a plan failure
         return -1;
     }
-    at.tier = m.to;
+    // The record follows the slot the path actually filled, not the tier the planner asked for.  A brain
+    // Preload to VRAM carried by a host pool claim is a Ram expert, and saying Vram here is what made the
+    // next tick re-ask for the same move (adaptive-systems-audit, F1).
+    at.tier = placed;
     if (used_[home_index(m.from)] > 0) --used_[home_index(m.from)];
-    ++used_[home_index(m.to)];
+    ++used_[home_index(placed)];
     q.done = true;
     ++r.completed;
     r.bytes_moved += bytes;

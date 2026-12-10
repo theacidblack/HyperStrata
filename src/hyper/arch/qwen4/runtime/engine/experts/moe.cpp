@@ -16,7 +16,6 @@
 #include "runtime/engine/experts/cpu_post.hpp"
 #include "runtime/engine/experts/device_hits.hpp"
 #include "runtime/engine/graph_split.hpp"
-#include "runtime/engine/capture_probe.hpp"
 #include "experts/qwen4_row_table.hpp"
 #include "experts/brain/heat_map.hpp"
 #include "runtime/cli/defaults.hpp"
@@ -440,7 +439,14 @@ bool mmq_small_rows(int n) {
 }  // namespace
 
 bool Engine::batched(const Layer& L, int n) const {
-    return mmq_ && L.mmq && (n >= kStageRows || mmq_small_rows(n));
+    // A batched decode call's rows are the step's published Row list (rows_of_), one row a sequence, so with two
+    // or more runners active the call crosses sequences.  kStageRows (32) is never reached at concurrency, so the
+    // grouped twin never fired there; admit it at 4 such rows - the point the per-(row,expert) read stops paying.
+    // The term uses only what this call already carries: n, the published list and rows_cross().  It cannot admit
+    // n == 1 (a single row never crosses), nor a prompt/window call (rows_of_ is null or one sequence's), so the
+    // per-row path and the n >= kStageRows term are unchanged; mmq_small_rows() stays the owner's control arm.
+    const bool multi_seq = n >= 4 && rows_of_ != nullptr && n_rows_of_ == n && qwen4::rows_cross(rows_of_, n);
+    return mmq_ && L.mmq && (n >= kStageRows || multi_seq || mmq_small_rows(n));
 }
 
 int Engine::card_rows() const { return block_guess_ ? std::max(kSumRows, opt_.window * n_used_) : kSumRows; }
@@ -1980,32 +1986,9 @@ void Engine::moe_card_pre(Layer& L, int il, int n, Engine::CardCut cut) {
 // The host seam between the two launches: the landed event's poll (the small copy only, never the card's expert
 // work), the next layer's prefetch, the miss compaction and tail rule, and the CPU experts.  h_cpu_ is cleared
 // first, exactly as the eager mixed lane clears it; the sum's H2D and add are moe_card_post()'s.  Returns the
-// misses it ran, so a seam with none launches no post graph and adds no stale row; it returns 0 too when the C-1
-// probe rerouted this layer through moe_card_eager(), which carried the sum itself.
+// misses it ran, so a seam with none launches no post graph and adds no stale row.
 int Engine::moe_card_seam(Layer& L, int il, int n) {
     const int rr = n * n_used_;
-    // C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2):
-    // HYPER_QWEN4_CAPTURE_PROBE=1 exactly, off by default, one cached bool at this one site and nothing else off.
-    // Armed, one probe event is created per process and recorded here, after the whole pre launch and outside any
-    // capture, so it can only be set once this launch's graph has completed; the graph's own `landed` record is
-    // inside it and a replay re-fires that one shared record.  The seam's poll below is untouched; after it, a set
-    // `landed` while the probe is not set is the stale pick, and on the first armed mixed call the routing the graph
-    // copied is also compared with a direct D2H of the same device buffers.  Either finding prints one line, poisons
-    // the lane and reruns this layer through moe_card_eager() - never a launch of the captured post with state the
-    // graph did not write.  Off, the statements below this block are the seam it always was, byte for byte.
-    struct ProbeState {
-        cudaEvent_t ev = nullptr;    // one per process; no timing, never recorded inside a capture
-        bool first = true;           // the content compare runs on the first armed mixed call only
-        std::vector<int32_t> ids;    // this call's routing, read straight from the card
-        std::vector<float> wts;      // and its weights
-    };
-    static ProbeState* probe = nullptr;   // null-initialized: the off arm allocates and constructs nothing
-    const bool probe_on = qwen4::capture_probe::armed();
-    if (probe_on) {
-        if (probe == nullptr) probe = new ProbeState();
-        if (probe->ev == nullptr) ck(cudaEventCreateWithFlags(&probe->ev, cudaEventDisableTiming), "capture probe");
-        ck(cudaEventRecord(probe->ev, cs(st_)), "capture probe");
-    }
     // The only wait the mixed lane takes: the small copy's event, polled rather than handed to the driver's
     // blocking wait (a satisfied event answers at once and the busy one costs less than a scheduler quantum on
     // Windows).  The card's expert launches are queued behind the copy on st_ and are not waited for here, so
@@ -2019,64 +2002,6 @@ int Engine::moe_card_seam(Layer& L, int il, int n) {
         }
     }
     (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
-    if (probe_on) {
-        // The poll above left only on a set `landed`; the probe, recorded after the whole pre launch, says whether
-        // the graph that recorded it has finished.  This is the invariant read, not a second wait.
-        const bool landed_set = true;
-        const bool probe_set = cudaEventQuery(probe->ev) != cudaErrorNotReady;
-        (void) cudaGetLastError();   // a probe miss is reported below, not through the driver's last error
-        if (!qwen4::capture_probe::fresh(landed_set, probe_set)) {
-            static bool said_stale = false;
-            if (!said_stale) {
-                said_stale = true;
-                std::fprintf(stderr,
-                             "hyper: qwen4 capture probe: stale pick at layer %d (landed set, probe not) - "
-                             "refusing the graph split\n",
-                             il);
-            }
-            card_split_poisoned_ = true;
-            moe_card_eager(L, il, n);
-            return 0;   // the eager rerun carried the layer; no post launch on state the graph did not write
-        }
-        if (probe->first && rr > 0 && rr <= kMaxUsed) {
-            // The graph's D2H must equal a direct D2H of the same device buffers, bit for bit: any difference is an
-            // illegal capture, not a rounding difference.  First armed mixed call only, so the copy and its sync
-            // cost one call a process.
-            probe->first = false;
-            probe->ids.resize((size_t) rr);
-            probe->wts.resize((size_t) rr);
-            ck(cudaMemcpyAsync(probe->ids.data(), d_ids_, (size_t) rr * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "capture probe ids");
-            ck(cudaMemcpyAsync(probe->wts.data(), d_wts_, (size_t) rr * sizeof(float), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "capture probe weights");
-            ck(cudaStreamSynchronize(cs(st_)), "capture probe");
-            int bad = 0, first_bad = -1;
-            for (int i = 0; i < rr; ++i) {
-                uint32_t a = 0, b = 0;
-                std::memcpy(&a, &g_mixed.h_w[i], sizeof a);
-                std::memcpy(&b, &probe->wts[(size_t) i], sizeof b);
-                if (probe->ids[(size_t) i] != g_mixed.h_ids[i] || a != b) {
-                    if (bad == 0) first_bad = i;
-                    ++bad;
-                }
-            }
-            if (bad != 0) {
-                static bool said_content = false;
-                if (!said_content) {
-                    said_content = true;
-                    std::fprintf(stderr,
-                                 "hyper: qwen4 capture probe: content mismatch at layer %d (%d word(s)); "
-                                 "pre ids word %d = %d, fresh = %d - refusing the graph split\n",
-                                 il, bad, first_bad, g_mixed.h_ids[first_bad], probe->ids[(size_t) first_bad]);
-                }
-                card_split_poisoned_ = true;
-                moe_card_eager(L, il, n);
-                return 0;   // the eager rerun carried the layer; no post launch on state the graph did not write
-            }
-        }
-    }
     // The next MoE layer's reads are issued here, under this layer's card work and CPU work, exactly where
     // moe() issues them: the event above orders them after moe_router()'s lookahead copy, so h_ahead_ is
     // landed.  Without this the lane would lose the overlap that hides an expert's bytes.

@@ -21,7 +21,7 @@ This slice wires the smallest thing that can be measured: one call, behind one n
 
 The fallback is the point: with the variable unset, nothing calls set_reader_threads(), the
 conductor's reader_threads_ stays 1, and budget() is today's arithmetic byte for byte.  This
-arm does not touch HYPER_BRAIN (still off) and does not touch F1 (evict room, a separate slice).
+arm does not move HYPER_BRAIN (on by owner order, pinned by qwen4_brain_test) and does not touch F1 (evict room, a separate slice).
 
 Source-shape only (no card, no model, no build).
 """
@@ -95,13 +95,13 @@ def main() -> int:
     s.has(cond_cpp, 'std::getenv("HYPER_QWEN4_CACHE_DECAY")', "and so is the decay arm")
     s.has(cond_cpp, 'readers %d, ', "the stats line still prints the reader count, so an A/B can see it")
 
-    # --- 4. HYPER_BRAIN's own default is untouched by this slice.
+    # --- 4. HYPER_BRAIN's own default moved with the owner order, never with this slice.
     s.has(load_cpp, 'const char* v = std::getenv("HYPER_BRAIN");', "the brain's own arm reader is unchanged")
-    s.has(load_cpp, "const bool arm = v && v[0] == '1' && v[1] == '\\0';",
-          "HYPER_BRAIN still arms only on the exact word 1")
+    s.has(load_cpp, "const bool arm = !(v != nullptr && v[0] == '0' && v[1] == '\\0');",
+          "HYPER_BRAIN is on unless the exact word 0 disarms it")
     s.has(load_cpp, "if (arm && pool_ && prefetch_k_ > 0 && h_ahead_ && ahead_dev_ && n_used_ <= kMaxUsed) {",
           "the conductor is still built only beside a pool and the lookahead buffers")
-    s.has(defaults, "inline constexpr bool kEnvBrainDefault = false;", "HYPER_BRAIN stays off by default")
+    s.has(defaults, "inline constexpr bool kEnvBrainDefault = true;", "HYPER_BRAIN is on by default (owner order 2026-12-10)")
 
     # --- 5. Registration: the arm is printed by --defaults and --help.
     s.has(defaults, "inline constexpr bool kEnvBrainReadersDefault = false;",

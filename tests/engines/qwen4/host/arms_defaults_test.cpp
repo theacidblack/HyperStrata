@@ -5,7 +5,8 @@
 // 262144 context prefill decayed 511 -> 113 t/s and decode 22.0 -> 4.6 t/s as the prompt grew; the
 // brain alone cost decode 38.8 -> 26.2 t/s).  The header is a tombstone now.  This test pins the
 // restored shapes by reading the sources: plain literals in runtime/engine.hpp, the direct
-// HYPER_BRAIN=1 test in load.cpp, and the fused pair's own env read in moe.cpp/rows.cpp.  Host only.
+// HYPER_BRAIN test in load.cpp (on by owner order 2026-12-10, only =0 disarms), and the fused
+// pair's own env read in moe.cpp/rows.cpp.  Host only.
 #include "../../../lib/check.hpp"
 
 #include <cstdio>
@@ -45,7 +46,7 @@ int main() {
 
     const std::string load = read_source(qwen4 / "runtime" / "engine" / "load.cpp");
     check_has(load, "std::getenv(\"HYPER_BRAIN\")", "the brain reads its own env var");
-    check_has(load, "v[0] == '1'", "only HYPER_BRAIN=1 arms the brain");
+    check_has(load, "v[0] == '0'", "only HYPER_BRAIN=0 disarms the brain; unset and 1 arm it");
     check(lacks(load, "brain_armed"), "load.cpp names no arms parser");
     check(lacks(load, "arms.hpp"), "load.cpp does not include the removed header");
 

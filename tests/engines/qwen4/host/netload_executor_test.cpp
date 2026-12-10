@@ -11,6 +11,10 @@
 // Host only: no card, no model, no file.  The copy path is a fake that records calls.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #include "runtime/net_load/executor.hpp"
 #include "runtime/net_load/hit_rate.hpp"
@@ -50,8 +54,14 @@ struct FakePort : CopyPort {
     Call calls[32];
     int n = 0;
     bool refuse = false;
+    // Where this path actually puts the bytes.  By default a faithful path lands where the move asked.  A forced
+    // placement models the engine's pool claim (a Vram Preload that lands in Ram); `report_placed` false models a
+    // legacy port that writes nothing, the case the executor's own `placed = m.to` fallback covers.
+    Home placed_home = Home::Ram;
+    bool force_placed = false;
+    bool report_placed = true;
 
-    bool apply(const Move& m, unsigned long long* bytes, double* ms) override {
+    bool apply(const Move& m, unsigned long long* bytes, double* ms, Home* placed) override {
         if (refuse) return false;
         if (n < 32) {
             calls[n].layer = m.layer;
@@ -60,6 +70,7 @@ struct FakePort : CopyPort {
             calls[n].to = m.to;
             ++n;
         }
+        if (report_placed && placed != nullptr) *placed = force_placed ? placed_home : m.to;
         *bytes = 2 * kMib;
         *ms = 0.146;
         return true;
@@ -198,6 +209,66 @@ void test_hit_rate_report() {
     check(h.window() == 2 && h.uses() == 0 && h.hit_percent() == 100.0, "a new window starts empty");
 }
 
+// 5. The record follows the slot the copy path actually filled, not the tier it was asked for (F1).
+void test_record_follows_placed_tier() {
+    Fixture f(2);
+    f.seed(2);
+    Move promote = mk(0, 1, Home::Nvme, Home::Vram, 0.9f);
+    FakePort port;
+    port.force_placed = true;
+    port.placed_home = Home::Ram;   // the engine carries a Vram Preload with a host pool claim
+    const ExecResult r = f.ex.execute(&promote, 1, f.rec, 2, f.lim, port);
+    check(r.completed == 1, "the move was applied");
+    check(f.rec[1].tier == Home::Ram, "the record ends at the tier the path placed, not the requested Vram");
+    check(f.ex.used(Home::Ram) == 1 && f.ex.used(Home::Vram) == 0, "the tier accounting counts the placed home");
+    check(r.ram_used == 1 && r.vram_used == 0, "the by-tier answer follows the placed home too");
+    check(r.bytes_moved == 2 * kMib, "the path's byte report is unchanged");
+
+    // The same move again: the record no longer sits at `from`, so it is stale and is not carried out a second
+    // time.  This is the "move is not re-issued" half of the paper's step-1 pin.
+    const ExecResult again = f.ex.execute(&promote, 1, f.rec, 2, f.lim, port);
+    check(again.completed == 0 && again.queued == 0 && again.stale == 1, "the same move is not re-issued");
+    check(f.rec[1].tier == Home::Ram, "the record stays where the bytes landed");
+}
+
+// 6. A legacy port that reports no placed tier leaves the executor's fallback, the requested tier, in place.
+void test_legacy_port_falls_back_to_to() {
+    Fixture f(2);
+    f.seed(2);
+    Move promote = mk(0, 1, Home::Nvme, Home::Vram, 0.9f);
+    FakePort port;
+    port.placed_home = Home::Ram;
+    port.report_placed = false;   // a port that does not write the out-param
+    const ExecResult r = f.ex.execute(&promote, 1, f.rec, 2, f.lim, port);
+    check(r.completed == 1, "the move was applied");
+    check(f.rec[1].tier == Home::Vram, "with no placed report the requested tier stands (documented fallback)");
+}
+
+// 7. The source keeps the two step-1 facts that a host-only executor test cannot reach: the record is written
+//    from `placed`, and the engine seeds vram_slots from its real card-slot count instead of -1 (F1).
+void test_source_pins() {
+    std::filesystem::path dev = std::filesystem::absolute(std::filesystem::path(__FILE__)).parent_path();
+    for (int up = 0; up < 4; ++up) dev = dev.parent_path();   // host -> qwen4 -> engines -> tests -> dev
+    const std::filesystem::path unit = dev / "src/hyper/arch/qwen4";
+    auto read = [](const std::filesystem::path& p, std::string& out) {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return false;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        out = ss.str();
+        return true;
+    };
+    std::string ex, pool;
+    check(read(unit / "runtime/net_load/executor.cpp", ex), "executor.cpp is readable");
+    check(read(unit / "runtime/engine/experts/pool.cpp", pool), "experts/pool.cpp is readable");
+    check(ex.find("at.tier = placed;") != std::string::npos, "executor records the placed tier");
+    check(ex.find("++used_[home_index(placed)]") != std::string::npos, "executor accounts the placed tier");
+    check(ex.find("at.tier = m.to;") == std::string::npos, "executor no longer records the requested tier");
+    check(pool.find("lim.slots.vram_slots = cache_experts_") != std::string::npos,
+          "pool seeds vram_slots from the engine's card-slot capacity");
+    check(pool.find("lim.slots.vram_slots = -1") == std::string::npos, "vram_slots is never seeded -1");
+}
+
 }  // namespace
 
 int main() {
@@ -206,6 +277,9 @@ int main() {
     test_eviction_precedes_promotion();
     test_spill_only_when_planned();
     test_hit_rate_report();
+    test_record_follows_placed_tier();
+    test_legacy_port_falls_back_to_to();
+    test_source_pins();
     if (failures != 0) {
         std::fprintf(stderr, "netload_executor_test: %d of %d checks failed\n", failures, checks);
         return 1;

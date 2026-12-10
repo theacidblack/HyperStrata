@@ -713,6 +713,11 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
                 // d_rowtab_, which graphs.cpp allocates only under qwen4::graph_split::armed().  Any gate fail
                 // passes nullptr and the kernels keep today's expression byte for byte, and the per-row loop below
                 // stays null: one row a launch gains nothing from the table.  The one-sequence law is kept.
+                // S4d slice D2 (proof-only) makes the freshness explicit: graphs.cpp publishes rows_of_ only
+                // after the same step's row-table copy2 is enqueued on st_, so the rows_of_ term below is itself
+                // the proof that d_rowtab_ holds this step's words for these n rows, stream-ordered ahead of this
+                // launch.  No term is added; a call that never reached that fill sees rows_of_ null and takes the
+                // nullptr expression, and the per-row loop stays null until D3.
                 static_assert(sizeof(qwen4::RowTabWord) == sizeof(RowTabRow),
                               "S4d kernel word and Engine::RowTabRow must agree");
                 static_assert(offsetof(qwen4::RowTabWord, pos) == offsetof(RowTabRow, pos),

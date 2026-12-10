@@ -141,6 +141,11 @@ int main() {
     check_text(value("multi-block-argmax"), on_off(hyper::cli::kEnvMultiBlockArgmaxDefault),
                "multi-block-argmax is its compiled default");
     check_text(value("multi-block-argmax"), "on", "multi-block-argmax is on by default");
+    check_text(value("autotune-experts"), on_off(hyper::cli::kEnvAutotuneExpertsDefault),
+               "autotune-experts is its compiled default");
+    check_text(value("autotune-experts"), "on", "autotune-experts is on by default (load.cpp: only HYPER_AUTOTUNE_EXPERTS=0 disarms)");
+    check_text(value("schedule"), on_off(hyper::cli::kEnvScheduleDefault), "schedule is its compiled default");
+    check_text(value("schedule"), "off", "schedule is off by default (load.cpp: only HYPER_SCHEDULE=1 arms)");
 
     for (int i = 0; i < count; ++i) {
         if (std::string(rows[i].name) == "doorbell" || std::string(rows[i].name) == "adapt-window")
@@ -160,7 +165,7 @@ int main() {
              "HYPER_QWEN4_CACHE_FLOOR", "HYPER_QWEN4_ADAPT_WINDOW", "HYPER_QWEN4_DRAFT_MAX", "HYPER_PLE_MMAP",
              "HYPER_QWEN4_QSA", "HYPER_QWEN4_PLE", "HYPER_QWEN4_PHASE_WARM", "HYPER_QWEN4_KV_ASYNC",
              "HYPER_QWEN4_PREFILL_STAGE", "HYPER_QWEN4_ROUTER_FUSED", "HYPER_QWEN4_HC_TWO_LAUNCH",
-             "HYPER_QWEN4_HC_RPW1", "HYPER_MULTI_BLOCK_ARGMAX",
+             "HYPER_QWEN4_HC_RPW1", "HYPER_MULTI_BLOCK_ARGMAX", "HYPER_AUTOTUNE_EXPERTS", "HYPER_SCHEDULE",
          })
         check_has(main_src, arm, "usage() names an environment arm the engine reads");
 
@@ -169,6 +174,14 @@ int main() {
     check_has(main_src, "--mtp-top-p", "usage() documents --mtp-top-p");
     check_has(main_src, "--mtp-temperature", "usage() documents --mtp-temperature");
     check_has(main_src, "--mtp-max-depth", "usage() documents --mtp-max-depth");
+
+    // The concurrency cap is 8 answers, which is --batch 0..7 extra sequences.  --concurrency N becomes
+    // batch N-1, so the refusal must reject batch 8 (a ninth answer) or --concurrency 9 slips through and
+    // the KV slab silently clamps to 8 while the run holds 9 sequences.
+    check_has(main_src, "o.batch > 7", "the --batch/--concurrency refusal caps a run at 8 answers (batch 0..7)");
+    check(main_src.find("o.batch > 8") == std::string::npos,
+          "the refusal no longer admits a ninth answer (the old batch > 8 off-by-one)");
+    check_has(main_src, "0 to 7 extra sequences", "the refusal's words name the 0..7 batch range");
 
     return hyper::test::report("launcher_defaults_test");
 }

@@ -76,7 +76,7 @@ int main() {
     const std::filesystem::path engine_dir = dev / "src/hyper/arch/qwen4/runtime/engine";
 
     std::string graphs, defaults, load, kernels_cu, qwen4hpp, enginehpp, kv, gdnhpp, gdncu, blockcpp;
-    std::string moe, probehpp;
+    std::string moe, probehpp, attend, rows;
     check(read_file(engine_dir / "kv.cpp", kv), "kv.cpp is readable");
     check(read_file(engine_dir / "graphs.cpp", graphs), "graphs.cpp is readable");
     check(read_file(dev / "src/hyper/arch/qwen4/runtime/cli/defaults.hpp", defaults), "defaults.hpp is readable");
@@ -88,10 +88,12 @@ int main() {
     check(read_file(dev / "src/hyper/arch/qwen4/gdn/qwen4_gdn.cu", gdncu), "qwen4_gdn.cu is readable");
     check(read_file(dev / "src/hyper/arch/qwen4/model/block.cpp", blockcpp), "block.cpp is readable");
     check(read_file(engine_dir / "experts/moe.cpp", moe), "moe.cpp is readable");
+    check(read_file(engine_dir / "experts/rows.cpp", rows), "rows.cpp is readable");
     check(read_file(engine_dir / "capture_probe.hpp", probehpp), "capture_probe.hpp is readable");
+    check(read_file(dev / "src/hyper/arch/qwen4/model/attend.cpp", attend), "attend.cpp is readable");
     if (graphs.empty() || defaults.empty() || load.empty() || kernels_cu.empty() || qwen4hpp.empty() ||
         enginehpp.empty() || kv.empty() || gdnhpp.empty() || gdncu.empty() || blockcpp.empty() || moe.empty() ||
-        probehpp.empty()) {
+        probehpp.empty() || attend.empty() || rows.empty()) {
         std::printf("layer_graph_test: %d checks, %d FAIL\n", g_checks, g_fail);
         return 1;
     }
@@ -205,6 +207,27 @@ int main() {
           "a batched step takes the one-call head branch: recorded under its gate, eager otherwise");
     check(has(step, "if (batched(L, R)) {") && has(step, "moe_rows(L, il, R);"),
           "the MMQ row path stays on the submission");
+
+    // The grouped twin's gate (Engine::batched, moe.cpp) admits a batched decode call's rows at 4: a step's rows
+    // are its published Row list, one row a sequence, so with two runners active they cross sequences - the one
+    // exact predicate (rows_of_ && n_rows_of_ == n && rows_cross()) this call already carries.  Both older terms
+    // stay: kStageRows (32) for a prompt call and mmq_small_rows() for the owner's control arm.  A single row never
+    // crosses and never reaches 4, so the per-row path stays byte for byte, and the twin body in rows.cpp is
+    // untouched: the gate moved, the work it selects did not.
+    const std::string gate = body(moe, "bool Engine::batched(const Layer& L, int n) const {", "int Engine::card_rows() const");
+    check(!gate.empty(), "Engine::batched()'s gate is found in moe.cpp");
+    check(has(gate, "n >= kStageRows"), "the n >= 32 prompt term is retained");
+    check(has(gate, "mmq_small_rows(n)"), "the owner's HYPER_QWEN4_MMQ_ROWS control arm is retained");
+    check(has(gate, "const bool multi_seq = n >= 4 && rows_of_ != nullptr && n_rows_of_ == n && "
+                    "qwen4::rows_cross(rows_of_, n);"),
+          "a batched decode call's rows are admitted at 4 by the exact multi-seq predicate");
+    check(has(gate, "return mmq_ && L.mmq && (n >= kStageRows || multi_seq || mmq_small_rows(n));"),
+          "the OR-term sits between the prompt term and the control arm, every other condition unchanged");
+    check(!has(gate, "n >= 1") && !has(gate, "n > 1"), "no lower threshold is lowered: a single row is not admitted");
+    check(has(rows, "void Engine::moe_rows(Layer& L, int il, int n) {") && has(rows, "router_scores(L, n);") &&
+              has(rows, "moe_shared(L, il, n);") && ordered(rows, "void Engine::moe_rows(Layer& L, int il, int n) {", "router_scores(L, n);"),
+          "the grouped twin body is untouched: it still routes and runs the shared expert itself");
+    check(!has(rows, "const bool multi_seq = n >= 4"), "the gate is moe.cpp's alone: no copy in the twin body");
     check(has(step, "float* snap = rsnap[(size_t) i];") && has(step, "if (replay && L.fixed && !snap)"),
           "a row with a recurrent snapshot runs its head eager");
     check(has(step, "if (card && L.card == 1 && replay) {"),
@@ -324,7 +347,7 @@ int main() {
               ordered(step, "copy2(h_rowtab_, d_rowtab_,", "pre = record(") &&
               ordered(step, "copy2(h_rowtab_, d_rowtab_,", "if (batch_heads() && R > 1 && !s4b_cross) {") &&
               ordered(step, "copy2(h_rowtab_, d_rowtab_,", "L.card_pre[rec]"),
-          "the fill lands after the rows publish and before every capture site S4b will read from (S3, S2, S1)");
+          "the fill lands after the row count publishes and before every capture site S4b reads; D2 publishes the Row pointer after the fill (pinned below)");
     check(count_of(step, "d_rowtab_") == 5 && count_of(graphs, "d_rowtab_") == 5,
           "S4b's consumer is present: the S4a null-check/alloc/copy2, S4b's gate read (d_rowtab_ != nullptr) "
           "and S2's snap-key gate only");
@@ -340,15 +363,29 @@ int main() {
     check(has(s4bpub, "if (!qwen4::graph_split::armed()) return;") &&
               ordered(s4bpub, "if (!qwen4::graph_split::armed()) return;", "d_seqtab_ = (SeqTabRow*) dmalloc"),
           "arm off (HYPER_QWEN4_GRAPH_SPLIT) is zero alloc and zero fill in the producer too");
-    check(has(enginehpp, "static_assert(sizeof(SeqTabRow) == 24") &&
+    check(has(enginehpp, "static constexpr int kSeqTabBaseCap = 57;") &&
+              has(enginehpp, "static_assert(kSeqTabBaseCap == 11 * 5 + 2,") &&
+              has(enginehpp, "uint64_t buf[kSeqTabBaseCap] = {};") &&
+              has(enginehpp, "static_assert(sizeof(SeqTabRow) == 24 + kSeqTabBaseCap * 8,") &&
               has(enginehpp, "SeqTabRow* d_seqtab_ = nullptr;") && has(enginehpp, "int seqtab_seqs_ = 0;") &&
+              has(enginehpp, "int seqtab_bases_ = 0;") && has(enginehpp, "bool seqtab_disarmed_ = false;") &&
               has(enginehpp, "uint64_t seqtab_gen_ = 0;") && has(enginehpp, "void seqtab_publish(int s);"),
-          "the seq table is the design's 3xuint64 = 24B/seq, pinned in engine.hpp with its generation");
+          "the seq table is 3 words plus S4d's 57-base array (11 attention blocks x 5 requests + 2 PLE), with its "
+          "disarm and generation, pinned in engine.hpp");
     check(has(s4bpub, "++seqtab_gen_;") &&
               has(s4bpub, "cudaMemcpyAsync(h_seqtab_ + s, d_seqtab_ + s, sizeof(SeqTabRow)"),
           "version++ a publish, one entry uploaded on st_ (design section 3)");
-    check(has(s4bpub, "t.state = (uint64_t) (uintptr_t)") && has(s4bpub, "t.kv = (uint64_t)") && has(s4bpub, "t.idx = 0;"),
-          "state/KV bases are published; idx_base stays 0 reserved (no named field, never guessed)");
+    check(has(s4bpub, "t.state = (uint64_t) (uintptr_t)") && has(s4bpub, "t.kv = (uint64_t)") && has(s4bpub, "t.idx = 0;") &&
+              ordered(s4bpub, "const std::vector<Buf>& bases = !q.bufs.empty() ? q.bufs : bufs_;",
+                      "t.buf[i] = (uint64_t) (uintptr_t) bases[i].p;"),
+          "state/KV bases are published; idx_base stays 0 reserved; S4d publishes every base in plan order, from "
+          "the parked sequence's bufs_ or the bound one's");
+    check(has(s4bpub, "(int) bases.size() > kSeqTabBaseCap || (int) bases.size() != seqtab_bases_") &&
+              has(s4bpub, "seqtab_disarmed_ = true;") &&
+              ordered(s4bpub, "seqtab_disarmed_ = true;", "std::memset(t.buf, 0, sizeof(t.buf));"),
+          "a plan wider than the cap, or not the shape's, disarms the table by name and publishes no base array");
+    check(has(s4bpub, "if (s >= seqtab_seqs_)") && has(s4bpub, "is outside the immortal seq table"),
+          "the existing outside-the-table refusal is kept as it fired before");
     check(count_of(kv, "seqtab_publish(bound_);") == 1 && count_of(kv, "seqtab_publish(s);") == 1 &&
               ordered(kv, "void Engine::park_bound() {", "seqtab_publish(bound_);") &&
               ordered(kv, "void Engine::take_bound(int s) {", "seqtab_publish(s);"),
@@ -409,62 +446,108 @@ int main() {
               has(s4a, "t.packed = (row.snap != nullptr ? 1ull : 0ull) | ((uint64_t) (uint32_t) row.seq << 1);"),
           "the producer writes snap_offset (-1 none) and the snap bit, the two words the GDN table read needs");
     check(!has(graphs, "d_seqtab_[(size_t)") && !has(kv, "t.idx = (uint64_t)"),
-          "S4c reads no idx_base_ptr: the unresolved field stays reserved 0");
+          "S4c reads no idx_base_ptr: the unresolved field stays reserved 0 (S4d publishes bases as buf[], "
+          "never through idx)");
 
-    // C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md section 2): one
-    // arm, one site, one invariant.  HYPER_QWEN4_CAPTURE_PROBE=1 exactly, read once and compiled off; the site is
-    // the seam's first statements, before its own poll; the invariant is landed set => probe set, from a probe event
-    // recorded outside any capture after the whole pre launch; the first armed mixed call also compares the graph's
-    // copied routing with a direct D2H, bit for bit.  A finding prints one line, poisons the lane and reruns this
-    // layer through moe_card_eager(): the captured post is never launched on state the graph did not write.
+    // S4d slice D2 (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md, the same-step fill
+    // invariant): the row table's words are proven current to a consumer, not assumed.  graphs.cpp publishes
+    // rows_of_ only after the step's H2D copy2 is enqueued on st_, so a consumer's rows_of_ non-null is the
+    // proof that the table it reads was filled from exactly these rows this step, ordered ahead of the launch.
+    // attend.cpp's batched q4_0 head keeps the D1 gate terms unchanged, decides that gate before the read, and
+    // any proof fail (the pointer null) passes nullptr: today's kernel expression, byte for byte.  Proof-only;
+    // the per-row loop still passes nullptr, and D3 collapses it.
+    check(count_of(step, "rows_of_ = rows.data();") == 1 &&
+              ordered(step, "copy2(h_rowtab_, d_rowtab_,", "rows_of_ = rows.data();"),
+          "D2 proof: rows_of_ is published only after the same step's row-table copy2 on st_");
+    check(has(step, "S4d slice D2") && has(attend, "S4d slice D2 (proof-only)"),
+          "the proof site and its consumer name the slice and the same-step fill");
+    check(has(attend, "!recording_ && d_rowtab_ != nullptr && rows_of_ != nullptr && n_rows_of_ == n;"),
+          "D2 keeps the D1 gate: arm (via d_rowtab_), table live, rows published, count, no recording");
+    check(ordered(attend, "!recording_ && d_rowtab_ != nullptr && rows_of_ != nullptr && n_rows_of_ == n;",
+                  "sparse_read(B, pos, n, q_, att_, idx_sel_, idx_tail_, at,"),
+          "the proof gate is decided before the batched head's read");
+    check(has(attend, "rowtab_pos ? (const qwen4::RowTabWord*) (const void*) d_rowtab_ : nullptr"),
+          "any proof fail falls to nullptr: the pre-D1 expression, byte for byte");
+    check(has(attend, "at ? at + 2 * (size_t) r : nullptr, nullptr);"),
+          "D2 is proof-only: the per-row loop still passes nullptr (D3 collapses it)");
+
+    // C-1 capture legality probe (RAW/ref/qwen4-upstream-2026-12-10/c1-capture-legality-probe.md sections 2b/2c/3):
+    // one arm, one throwaway capture.  HYPER_QWEN4_CAPTURE_PROBE=1 exactly, read once and compiled off; the
+    // comparison is its own graph in graphs.cpp beside record() - route_card(), the mixed copy and the probe's own
+    // event inside the capture, launch and cudaEventQuery outside it - against one eager route + copy synchronised
+    // before the launch.  One comparison a process (probe_done_), before the first pre graph.  A finding poisons the
+    // lane and reruns the call through moe_card_eager(); the seam keeps its own poll, unchanged, and no longer
+    // consults the probe.  Off, the probe returns at the cached bool read and never records.
     check(has(probehpp, "namespace hyper::qwen4::capture_probe"), "capture_probe.hpp is the CUDA-free reader");
     check(has(probehpp, "inline constexpr bool kCaptureProbeDefault = false;"), "the probe is compiled off");
     check(has(probehpp, "return value[0] == '1' && value[1] == '\\0';"), "the arm is exact-1, as S10's is");
     check(has(probehpp, "static const bool on = parse_armed(std::getenv(\"HYPER_QWEN4_CAPTURE_PROBE\"));"),
           "the arm is read once and cached, the shape graph_split::armed() has");
-    check(has(probehpp, "inline bool fresh(bool landed_set, bool probe_set)") &&
-              has(probehpp, "return !landed_set || probe_set;"),
-          "the one invariant: a landed record with an unset probe is the stale pick");
+    check(!has(probehpp, "inline bool fresh(") && !has(probehpp, "return !landed_set || probe_set;"),
+          "the seam's landed-set => probe-set invariant is gone: the throwaway capture is the legality test");
     check(!has(probehpp, "cuda"), "the reader stays CUDA-free, as graph_split.hpp is");
-    check(has(moe, "#include \"runtime/engine/capture_probe.hpp\""), "moe.cpp includes the probe reader");
-    check(count_of(moe, "qwen4::capture_probe::armed()") == 1,
-          "the seam is the one site that consults the probe arm");
+    check(!has(moe, "capture_probe") && !has(moe, "qwen4::capture_probe::armed()"),
+          "moe.cpp's seam no longer consults the probe; the probe is not a seam site");
+    check(has(enginehpp, "bool moe_card_probe(Layer& L, int il, int n);"),
+          "engine.hpp declares the probe beside moe_card_plan()");
+    check(has(enginehpp, "bool probe_done_ = false;"),
+          "the one-comparison-a-process flag is an engine member beside the poison word");
+
+    const std::string probe = body(graphs, "bool Engine::moe_card_probe(Layer& L, int il, int n) {",
+                                   "bool Engine::head_sized_by_room(int il) const {");
+    check(!probe.empty(), "the probe body is found in graphs.cpp beside record()");
+    check(has(probe, "qwen4::capture_probe::armed()") && has(probe, "|| probe_done_)"),
+          "off, one cached bool read; armed, one comparison a process");
+    check(has(probe, "if (L.card == 0 || n < 2 || all_cached()) return false;"),
+          "the probe only runs on a gated mixed call");
+    check(has(probe, "qwen4::card_route_layer(") && has(probe, "qwen4::mixed_route_layer(") &&
+              has(probe, "block_pass_ || recording_ || split_moe_ || split_stage_ != nullptr"),
+          "the mixed lane's gates are asked by hand, as moe_card_plan() asks them");
+    check(has(probe, "record([&] {") && has(probe, "route_card(il, n, d_ids_, d_wts_);") &&
+              has(probe, "copy2(d_ids_, probe_ids_, rr, d_wts_, probe_w_, rr, st_);") &&
+              has(probe, "cudaEventRecord((cudaEvent_t) probe_ev_, cs(st_))"),
+          "the throwaway capture bakes route_card, the mixed copy and its own event");
+    const std::string capture = body(probe, "void* const exec = record([&] {", "ck(cudaGraphLaunch");
+    check(!capture.empty() && !has(capture, "cudaEventQuery("),
+          "no cudaEventQuery inside the capture");
+    check(ordered(probe, "cudaGraphLaunch((cudaGraphExec_t) exec", "cudaEventQuery((cudaEvent_t) probe_ev_)"),
+          "the probe event is queried outside the capture, after the launch returned");
+    check(has(probe, "copy2(d_ids_, probe_ref_ids_, rr, d_wts_, probe_ref_w_, rr, st_);") &&
+              ordered(probe, "copy2(d_ids_, probe_ref_ids_, rr, d_wts_, probe_ref_w_, rr, st_);",
+                      "ck(cudaStreamSynchronize(cs(st_)), \"capture probe\");"),
+          "the reference is one eager route + copy, drained before the graph launches");
+    check(has(probe, "std::memcmp(probe_ids_, probe_ref_ids_, ib)") &&
+              has(probe, "std::memcmp(probe_w_, probe_ref_w_, wb)"),
+          "both pinned pairs are compared bit for bit");
+    check(has(probe, "card_split_poisoned_ = true;") &&
+              ordered(probe, "card_split_poisoned_ = true;", "return moe_card_eager(L, il, n);"),
+          "a finding poisons the lane and reruns this call through moe_card_eager()");
+    check(has(probe, "capture legal,") && has(probe, "capture NOT legal,"),
+          "both log lines exist, one a process");
+    check(has(probe, "(cudaEventQuery %d); the eager lane stays"),
+          "the event failure names the query result and keeps the eager lane");
+    check(has(graphs, "const bool probe_rerouted = moe_card_probe(L, il, m);") &&
+              has(graphs, "const bool probe_rerouted = moe_card_probe(L, il, R);"),
+          "both capture sites call the probe");
+    check(ordered(graphs, "const bool probe_rerouted = moe_card_probe(L, il, m);",
+                  "const CardCut pc = moe_card_plan(L, il, m);") &&
+              ordered(graphs, "const bool probe_rerouted = moe_card_probe(L, il, R);",
+                      "const CardCut pc = moe_card_plan(L, il, R);"),
+          "the probe runs before the plan, so before the first pre graph is recorded");
+    check(has(graphs, "\"HYPER_QWEN4_DEVICE_ROUTE\"") && has(graphs, "\"HYPER_QWEN4_MIXED_ROUTE\""),
+          "the probe asks the mixed-lane arms by hand, at this site");
 
     const std::string seam = body(moe, "int Engine::moe_card_seam(Layer& L, int il, int n) {",
                                   "qwen4::MixedMiss miss[kMaxUsed];");
     check(!seam.empty(), "the seam body is found, up to its miss compaction");
-    check(has(seam, "const bool probe_on = qwen4::capture_probe::armed();"),
-          "off, the site costs one cached bool read");
-    check(ordered(seam, "ck(cudaEventRecord(probe->ev, cs(st_)), \"capture probe\");",
-                  "for (unsigned long spins = 0; cudaEventQuery(g_mixed.landed)"),
-          "the probe event is recorded on st_ before the seam's own poll, outside any capture");
+    check(!has(seam, "capture_probe") && !has(seam, "fresh("),
+          "the unsound seam liveness check is removed");
     check(has(seam, "for (unsigned long spins = 0; cudaEventQuery(g_mixed.landed) == cudaErrorNotReady; ++spins) {") &&
               has(seam, "(void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error"),
           "the seam's poll and its error clear are today's text, unchanged");
-    check(has(seam, "if (!qwen4::capture_probe::fresh(landed_set, probe_set)) {"),
-          "the landed-set => probe-set invariant is checked right after the poll");
-    check(ordered(seam, "if (!qwen4::capture_probe::fresh(landed_set, probe_set)) {",
-                  "moe_card_eager(L, il, n);") &&
-              ordered(seam, "card_split_poisoned_ = true;", "moe_card_eager(L, il, n);"),
-          "a stale pick poisons the lane and reruns this layer through moe_card_eager()");
-    check(count_of(seam, "return 0;   // the eager rerun carried the layer") == 2,
-          "both findings return 0, so the caller launches no post graph on state the graph did not write");
-    check(has(seam, "cudaMemcpyAsync(probe->ids.data(), d_ids_,") && has(seam, "probe->wts.data(), d_wts_,") &&
-              has(seam, "ck(cudaStreamSynchronize(cs(st_)), \"capture probe\");"),
-          "the first armed mixed call compares a direct D2H of d_ids_/d_wts_ with the graph's copy");
-    check(has(seam, "std::memcpy(&a, &g_mixed.h_w[i], sizeof a);") &&
-              has(seam, "std::memcpy(&b, &probe->wts[(size_t) i], sizeof b);"),
-          "the weights are compared bit for bit, not by value");
-    check(has(seam, "probe->first && rr > 0 && rr <= kMaxUsed") && has(seam, "probe->first = false;"),
-          "the content compare runs on the first armed mixed call only");
-    check(has(seam, "hyper: qwen4 capture probe: stale pick at layer %d (landed set, probe not) - ") &&
-              has(seam, "hyper: qwen4 capture probe: content mismatch at layer %d") &&
-              has(seam, "refusing the graph split"),
-          "both findings print one line a process, naming the refusal");
-    check(!has(seam, "qwen4::graph_split::armed()"), "the seam adds no second arm read");
-    check(!has(graphs, "HYPER_QWEN4_CAPTURE_PROBE") && !has(kv, "HYPER_QWEN4_CAPTURE_PROBE") &&
-              count_of(moe, "HYPER_QWEN4_CAPTURE_PROBE") == 0,
-          "the probe's env name lives in its reader alone: moe.cpp reads it through armed()");
+    check(ordered(seam, "for (unsigned long spins = 0; cudaEventQuery(g_mixed.landed)",
+                  "qwen4::mixed_pick_misses(g_mixed.h_ids"),
+          "the seam's poll still runs before the miss compaction");
 
     // stream in note_graphs(); the cap dies with HYPER_QWEN4_TRIM_STACK=0.  The cuBLAS workspace is 4 MiB
     // explicit with the :16:8 config, attached in load() after blas_create.

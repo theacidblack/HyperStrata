@@ -1345,14 +1345,18 @@ void Engine::load(const Options& o) {
         pre_ready_ = true;
     }
     // HYPER_BRAIN: the conductor, built only where its actions can land - a pool with slots, and the lookahead
-    // buffers that carry the prediction.  Off by default (remediation 2026-12-10: measured on, decode fell
-    // 38.8 -> 26.2 t/s); HYPER_BRAIN=1 arms it.  Without either of those resources brain_on_ stays false and every
-    // branch in this file is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once
+    // buffers that carry the prediction.  ON by owner order (2026-12-10: the brain is a main feature and is
+    // supposed to be on): unset and empty arm it, only the exact word "0" disarms it, and "1" still arms it.
+    // The recorded harm is kept, not erased: flipped on inside a five-default bundle it measured decode
+    // 38.8 -> 26.2 t/s (remediation 2026-12-10, b25 A/B).  That record is the re-ask: the F1 record-truth fix
+    // (adaptive-systems-audit) is in flight, and the isolated same-binary A/B is owed there before any speed
+    // claim, not here.  Without either of those resources brain_on_ stays false and every branch in this file
+    // is one bool test.  The cadence is the tier machine's own: moe() steps the conductor once
     // per routed layer, the conductor advances its clock and decays heat once per token group
     // (layers_per_token), and it runs adapt() once every brain_every_ written tokens.
     {
         const char* v = std::getenv("HYPER_BRAIN");
-        const bool arm = v && v[0] == '1' && v[1] == '\0';
+        const bool arm = !(v != nullptr && v[0] == '0' && v[1] == '\0');
         if (arm && pool_ && prefetch_k_ > 0 && h_ahead_ && ahead_dev_ && n_used_ <= kMaxUsed) {
             conductor_ = std::make_unique<hyper::expert_brain::Conductor>(n_layer_, n_expert_);
             brain_resident_.assign((size_t) n_layer_ * (size_t) n_expert_, 0);

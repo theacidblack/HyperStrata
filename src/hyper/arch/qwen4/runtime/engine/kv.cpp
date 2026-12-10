@@ -295,6 +295,9 @@ void* Engine::seq_alloc(size_t bytes, const char* what) {
 // just parked into seqs_[s]) and take_bound() (the seq just bound: its stored entry is exchanged into the
 // members, so a null stored field falls back to the bound members, exactly seq_state()/seq_buf()'s split
 // below).  Arm off (HYPER_QWEN4_GRAPH_SPLIT, the S4a gate) is zero alloc and zero fill.
+// S4d slice D4 (design section 3, option A): the same publish also writes every base the plan handed the
+// sequence into SeqTabRow::buf, in plan order, so a consumer names a request index instead of guessing an
+// offset between separate allocations.
 void Engine::seqtab_publish(int s) {
     if (!qwen4::graph_split::armed()) return;
     if (s < 0 || s >= (int) seqs_.size()) return;
@@ -314,6 +317,23 @@ void Engine::seqtab_publish(int s) {
     t.state = (uint64_t) (uintptr_t) (q.state != nullptr ? q.state : (s == bound_ ? state_ : nullptr));
     t.kv = (uint64_t) (!q.kv.empty() ? q.kv[0].base : (s == bound_ && !kv_.empty() ? kv_[0].base : 0ULL));
     t.idx = 0;  // no single named indexer-base field in Seq/bufs_; reserved, never guessed (S4c+ blocker)
+    // A parked sequence's bases are in its place; the bound one's are the members, because take_bound() has
+    // just exchanged them out of seqs_[s] (the same split the two words above and seq_buf() take).
+    const std::vector<Buf>& bases = !q.bufs.empty() ? q.bufs : bufs_;
+    if (seqtab_bases_ == 0) seqtab_bases_ = (int) bases.size();
+    // The widest plan this engine builds is 11 attention blocks x 5 CacheRequests + 2 PLE = kSeqTabBaseCap;
+    // a wider one, or a sequence whose base count is not the shape's (a bind replays one plan), is refused by
+    // name instead of overflowing the fixed array: no base is published for it and the table stays disarmed.
+    if ((int) bases.size() > kSeqTabBaseCap || (int) bases.size() != seqtab_bases_) {
+        if (!seqtab_disarmed_)
+            std::fprintf(stderr, "hyper: qwen4exp: seq table disarmed: a sequence has %d cache bases, the shape's %d "
+                                 "(cap %d); every consumer keeps today's host argument\n",
+                         (int) bases.size(), seqtab_bases_, kSeqTabBaseCap);
+        seqtab_disarmed_ = true;
+        std::memset(t.buf, 0, sizeof(t.buf));
+    } else {
+        for (size_t i = 0; i < bases.size(); ++i) t.buf[i] = (uint64_t) (uintptr_t) bases[i].p;
+    }
     ++seqtab_gen_;
     ck(cudaMemcpyAsync(h_seqtab_ + s, d_seqtab_ + s, sizeof(SeqTabRow), cudaMemcpyHostToDevice, cs(st_)), "seq table");
 }

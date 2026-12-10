@@ -221,8 +221,9 @@ bool native_mmvq_slots_planned_down(int ggml_type, const MmvqPlanned& planned, i
 // it reads the Q8_1 row src[e] and writes the destination row dst[e]. Because dst is one word an entry (the twin's
 // dst[], the same index rows.cpp's d_place holds), a gapped place table writes the right row and never a contiguous
 // column that misses it. The activation row is src[e], never a base plus an ordinal, and the expert's weight is
-// table[id[g]] + w_offset (the down offset, L.gu2() in rows.cpp). The GEMV fragment body is the planned-down twin's
-// (native_mmvq_slots_planned_down_kernel), sourced by entry, so one output column agrees bitwise with native_q5_k_mmvq.
+// table[id[g]] + w_offset (L.gu2() for a cached slot, 0 for a staged pointer that already names its down). The GEMV
+// fragment body is the planned-down twin's (native_mmvq_slots_planned_down_kernel), sourced by entry, so one output
+// column agrees bitwise with native_q5_k_mmvq.
 //
 // Refusals by name (false, nothing launched), mirroring the planned-down wrapper plus the design's list: a type other
 // than Q5_K (13) / IQ4_XS (23) - the design names only those two down instances; experts outside 1..kMmvqPlannedGroupsMax;

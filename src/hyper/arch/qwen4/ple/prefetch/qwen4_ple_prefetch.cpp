@@ -206,6 +206,65 @@ void PleTable::Impl::touch_page(uint64_t page) const {
     (void) *(const volatile uint8_t*) (map_base + page * (uint64_t) kPlePageBytes);
 }
 
+void PleTable::Impl::warm_all_mapped(uint64_t offset, uint64_t bytes, int threads) {
+    if (!mapped || map_base == nullptr || bytes == 0 || file_size == 0) return;
+    if (offset > file_size || bytes > file_size - offset) return;
+
+    const uint64_t begin = offset / (uint64_t) kPlePageBytes;
+    const uint64_t end_byte = offset + bytes;
+    uint64_t end = (end_byte + (uint64_t) kPlePageBytes - 1) / (uint64_t) kPlePageBytes;
+    const uint64_t last_page = (file_size - 1) / (uint64_t) kPlePageBytes;
+    if (end > last_page + 1) end = last_page + 1;
+    if (begin >= end) return;
+
+    constexpr uint64_t kChunkPages = 65536;  // 256 MiB of contiguous virtual range per OS advise call
+    for (uint64_t p = begin; p < end;) {
+        const uint64_t pages = std::min<uint64_t>(kChunkPages, end - p);
+        const uint64_t addr_off = p * (uint64_t) kPlePageBytes;
+        size_t len = (size_t) (pages * (uint64_t) kPlePageBytes);
+        if (addr_off + (uint64_t) len > file_size) len = (size_t) (file_size - addr_off);
+        if (len > 0) {
+#if defined(_WIN32)
+            const PrefetchFn fn = prefetch_virtual_memory();
+            if (fn != nullptr) {
+                MemRange range{(void*) (map_base + addr_off), (SIZE_T) len};
+                fn(GetCurrentProcess(), (ULONG_PTR) 1, &range, 0);
+            }
+#else
+            posix_madvise((void*) (map_base + addr_off), len, POSIX_MADV_WILLNEED);
+#endif
+        }
+        p += pages;
+    }
+
+    unsigned workers = threads > 0 ? (unsigned) threads : std::thread::hardware_concurrency();
+    if (workers == 0) workers = 1;
+    if (workers > 8) workers = 8;
+    const uint64_t page_count = end - begin;
+    if ((uint64_t) workers > page_count) workers = (unsigned) page_count;
+
+    if (workers <= 1) {
+        for (uint64_t page = begin; page < end; ++page) touch_page(page);
+        return;
+    }
+
+    std::atomic<uint64_t> next{begin};
+    const auto worker = [&] {
+        for (;;) {
+            const uint64_t p = next.fetch_add(64, std::memory_order_relaxed);
+            if (p >= end) break;
+            const uint64_t hi = std::min<uint64_t>(p + 64, end);
+            for (uint64_t page = p; page < hi; ++page) touch_page(page);
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(workers - 1);
+    for (unsigned w = 1; w < workers; ++w) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+}
+
 void PleTable::Impl::pf_worker() {
     std::vector<int32_t> block;       // this block's token ids, copied under the lock
     std::vector<uint32_t> rows;       // this block's row ids

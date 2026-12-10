@@ -23,8 +23,8 @@ This slice arms the smallest faithful fix, off by default:
 
 The fallback is the point: with the variable unset every assignment above leaves `evict_room` at 0,
 `plan_room == room`, and the preload block, the evict block, the decay block and the return are
-today's arithmetic statement for statement.  This arm does not touch HYPER_BRAIN (still off) and
-does not touch the conductor's budget or readers (HYPER_QWEN4_BRAIN_READERS, a separate slice).
+today's arithmetic statement for statement.  This arm does not move HYPER_BRAIN (on by owner order, pinned by
+qwen4_brain_test) and does not touch the conductor's budget or readers (HYPER_QWEN4_BRAIN_READERS, a separate slice).
 
 Source-shape only (no card, no model, no build).
 """
@@ -121,7 +121,7 @@ def main() -> int:
     # The two older arms of this function are not this slice's: HYPER_BRAIN stays off.
     s.has(engine_hpp, "bool brain_on_ = false;", "HYPER_BRAIN's member is still false")
     s.has(load_cpp, 'const char* v = std::getenv("HYPER_BRAIN");', "HYPER_BRAIN's reader is unchanged")
-    s.has(defaults, "inline constexpr bool kEnvBrainDefault = false;", "HYPER_BRAIN is still printed as off")
+    s.has(defaults, "inline constexpr bool kEnvBrainDefault = true;", "HYPER_BRAIN is printed as on (owner order)")
 
     # --- 5. Registration: the arm is printed by --defaults and --help.
     s.has(defaults, '#include "experts/brain/conductor.hpp"',

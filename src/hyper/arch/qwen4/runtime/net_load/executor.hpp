@@ -51,7 +51,12 @@ public:
     virtual ~CopyPort() = default;
     /// Copy one move.  On true, `bytes` is what moved and `ms` is what it cost; both are reported
     /// by the path, never estimated here, so the budget is spent on measured cost.
-    virtual bool apply(const Move& m, unsigned long long* bytes, double* ms) = 0;
+    ///
+    /// `placed` is where the bytes actually landed, which is not always `m.to`: the engine carries a
+    /// brain Preload to VRAM with a host pool claim, so that move lands in RAM.  The path writes the
+    /// real Home here; the executor records that tier, not the request.  A port that does not write it
+    /// (a legacy impl or a null pointer) leaves the caller's own fallback in place, which is `m.to`.
+    virtual bool apply(const Move& m, unsigned long long* bytes, double* ms, Home* placed = nullptr) = 0;
 };
 
 /// What one call may spend.  A zero byte budget or a non-positive millisecond budget means that

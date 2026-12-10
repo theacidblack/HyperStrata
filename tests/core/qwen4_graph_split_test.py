@@ -103,6 +103,9 @@ def main() -> int:
     s.check("if (n_miss > 0) moe_card_post(n);" in wrapper,
             "post launches only when the seam found a miss")
     s.check("if (cut == CardCut::kMixed)" in wrapper, "only the mixed lane takes the seam and post")
+    s.check(wrapper.index("moe_card_pre(L, il, n, cut)") <
+            wrapper.index("if (L.card == 0) return moe_card_eager(L, il, n);"),
+            "moe_card() tests L.card == 0 after the pre body, the refusal the capture sites mirror")
 
     # --- the pre body ends at moe_sum(); the seam holds the poll, compaction and CPU experts; the order holds.
     pre_at = moe.index("void Engine::moe_card_pre(")
@@ -205,6 +208,28 @@ def main() -> int:
           "step's all-resident card_moe path is untouched")
     s.has(graphs, "moe_card_pre(L, il, m, CardCut::kMixed)", "run()'s own capture site is unchanged")
     s.has(graphs, "const int n_miss = moe_card_seam(L, il, m);", "run()'s seam call is unchanged")
+
+    # --- the refused-capture guard (C-1 probe design, section 1d): a pre body that refused set L.card = 0 and
+    # enqueued nothing, so its empty recording is dropped and the layer keeps today's body.  moe_card() refuses
+    # at the same point, after the pre body and before the seam; the guard is the same term at both sites.
+    guard = "if (L.card == 0) {"
+    s.check(graphs.count(guard) == 2, "both capture sites carry the L.card == 0 guard")
+    s.check(graphs.count("L.card_pre[rec] = nullptr;") == 2,
+            "a refused recording's slot is dropped at both sites, never launched later")
+    s.check(graphs.index("L.card_pre[rec] = record([&] { moe_card_pre(L, il, m, CardCut::kMixed); });") <
+            graphs.index(guard) <
+            graphs.index('ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");'),
+            "run()'s pre launch is gated on L.card == 0, after its recording")
+    s.check(step.index("L.card_pre[rec] = record([&] { moe_card_pre(L, il, R, CardCut::kMixed); });") <
+            step.index(guard) <
+            step.index('ck(cudaGraphLaunch((cudaGraphExec_t) L.card_pre[rec], cs(st_)), "graph split pre");'),
+            "step's pre launch is gated on L.card == 0, after its recording")
+    s.has(graphs, "else if (!on_card(il, n, (size_t) n - 1) && moe(L, il, n)) moe_add(n);",
+          "run()'s refusal falls to the capture-less caller's moe() + moe_add()")
+    s.has(step, "if (moe_card_eager(L, il, R)) stats_.gpu_experts += R * n_used_;",
+          "step's refusal keeps the eager body the refused plan already calls")
+    s.has(step, "else if (moe(L, il, R)) moe_add(R);",
+          "step's refusal keeps the host path the else-if chain already runs")
 
     arm_at = graphs.index("qwen4::graph_split::armed()")
     gate_at = graphs.index("whole = L.fixed && (!L.moe || L.card == 1);")

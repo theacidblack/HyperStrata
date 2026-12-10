@@ -299,6 +299,14 @@ void Engine::brain_prefetch(int il, int n, size_t part) {
         view.rows = n;
         view.per_row = per_row;
         view.experts = n_expert_;
+        // The probation set: the routing this view predicts for the next MoE layer is exactly what the
+        // model will ask for next, so the tier machine remembers it as its prediction set (Brain::predict).
+        // Until 2026-12-11 predict() had no caller at runtime: the C/W/B/P state machine could promote a
+        // confirmed prediction but no site ever installed one. A confirmed member becomes Buffer (and a
+        // load intent, wired below in the conductor); a miss returns to Out after Weights::probation, so a
+        // wrong guess is bounded by the probation window rather than kept. predict() gates on that same
+        // window itself, so the call is cheap and a set is replaced only once it has had its chance.
+        conductor_->brain().predict(j, cand, n * per_row);
         ++n_views;
     }
     brain_fill_resident(il);

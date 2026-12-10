@@ -225,6 +225,31 @@ int Conductor::step(const Tick& t, Action* out, int cap) {
         n_dec = brain_.adapt(decs_.data(), room);
         tokens_since_pass_ = 0;
     }
+    // 3b. The tier machine's load intent.  adapt() names two kinds of act: a demotion (evict) and a
+    //     promotion (load: a confirmed prediction entering Buffer, or a second hit lifting it to Working).
+    //     Only the evicts were gathered below, so a promotion the brain had decided on was dropped on the
+    //     floor - the prediction set installed from the lookahead could be confirmed and still ask for
+    //     nothing.  A resident key needs no act (the loader would not move it), so only a non-resident one
+    //     is emitted, as a Preload, after the planner's value-descending picks and before the evicts, inside
+    //     the same room and the same single-key rule.  Its value is the brain's own score, so the copy lane
+    //     prices it in the currency it already uses.  Off is one bool: with no adapt pass, n_dec is 0.
+    for (int i = 0; i < n_dec && n_pre_ < plan_room; ++i) {
+        const Decision& d = decs_[(std::size_t) i];
+        if (!d.load || d.evict) continue;
+        if (is_resident(t, d.layer, d.expert)) continue;
+        bool dup = false;
+        for (int k = 0; k < n_pre_ && !dup; ++k)
+            dup = scratch_[(std::size_t) k].layer == d.layer && scratch_[(std::size_t) k].expert == d.expert;
+        if (dup) continue;
+        Action& a = scratch_[(std::size_t) n_pre_];
+        a.kind = ActKind::Preload;
+        a.layer = d.layer;
+        a.expert = d.expert;
+        a.value = d.score;
+        a.distance = 1;
+        a.guessed = d.explore;
+        ++n_pre_;
+    }
     int n_evi_buf = 0;
     for (int i = 0; i < n_dec; ++i) {
         const Decision& d = decs_[(std::size_t) i];

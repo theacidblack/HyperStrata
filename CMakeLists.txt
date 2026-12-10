@@ -2161,16 +2161,35 @@ if(HYPER_NATIVE_EXPERTS)
       target_link_libraries(ggml-cpu INTERFACE ggml-base ggml)
     endif()
     set(_hyper_fat_define HYPER_FAT_BUILD=1)
-    # The backend-DL CPU interface (ggml_backend_reg_get_proc_address) exposes set_n_threads,
-    # get_features, abort, numa, use_ref and the threadpool calls only.  It has no type-traits
-    # accessor, so ggml_get_type_traits_cpu is not reachable through the loaded module.  The ported
-    # sites (src/kernels/cpu/native_expert.cpp and the four arch cpu_experts.cpp) load the CPU
-    # backend with ggml_backend_load_all() and refuse the native CPU expert path by name instead of
-    # linking the module symbol.  tests/isa/isa_floor_test.py pins both halves.
+    # A local llama.cpp checkout belongs to the user and is never rewritten for a build.  The
+    # whitelist patch below edits the fetched tree only, so a fat build names the conflict instead.
+    if(HYPER_GGML_DIR)
+      message(FATAL_ERROR
+        "HYPER_FAT_BUILD=ON is not supported with HYPER_GGML_DIR='${HYPER_GGML_DIR}'.  The fat build "
+        "adds the type-traits proc to the ggml source it fetches; a local checkout is left untouched.  "
+        "Drop HYPER_GGML_DIR or build without HYPER_FAT_BUILD.")
+    endif()
+    # The backend-DL interface (ggml_backend_reg_get_proc_address) reaches a fixed list of ggml-cpu
+    # functions, and that list does not name ggml_get_type_traits_cpu.  The loaded variant's table is
+    # the table a native build links, so the accessor is added to the list in the fetched tree before
+    # ggml is added.  The patch is idempotent: it writes only when the line is not there yet.
+    set(_hyper_ggml_cpu_cpp "${_hyper_gg}/src/ggml-cpu/ggml-cpu.cpp")
+    if(EXISTS "${_hyper_ggml_cpu_cpp}")
+      file(READ "${_hyper_ggml_cpu_cpp}" _hyper_ggml_cpu_text)
+      string(FIND "${_hyper_ggml_cpu_text}" "ggml_get_type_traits_cpu\") == 0" _hyper_ggml_proc_hit)
+      if(_hyper_ggml_proc_hit EQUAL -1)
+        string(REPLACE "    if (strcmp(name, \"ggml_backend_cpu_set_threadpool\") == 0) {"
+          "    if (strcmp(name, \"ggml_get_type_traits_cpu\") == 0) {\n        return (void *)ggml_get_type_traits_cpu;\n    }\n    if (strcmp(name, \"ggml_backend_cpu_set_threadpool\") == 0) {"
+          _hyper_ggml_cpu_patched "${_hyper_ggml_cpu_text}")
+        if(NOT _hyper_ggml_cpu_patched STREQUAL _hyper_ggml_cpu_text)
+          file(WRITE "${_hyper_ggml_cpu_cpp}" "${_hyper_ggml_cpu_patched}")
+        endif()
+      endif()
+    endif()
     message(STATUS
-      "Hyper: HYPER_FAT_BUILD=ON: ggml-cpu is runtime-loaded variants; the engine resolves the CPU "
-      "backend through ggml_backend_load_all() and refuses the direct ggml_get_type_traits_cpu path "
-      "by name.")
+      "Hyper: HYPER_FAT_BUILD=ON: ggml-cpu is runtime-loaded variants; each engine resolves "
+      "ggml_get_type_traits_cpu through the loaded CPU backend's proc address, and refuses the CPU "
+      "expert path by name when that proc is absent.")
   elseif(HYPER_ISA_FLOOR)
     # A build for a named floor instead of this host: one ggml-cpu for that floor, never the build host's newer set.
     # From the Hyper_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here,

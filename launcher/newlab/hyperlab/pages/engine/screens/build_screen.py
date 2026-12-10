@@ -61,6 +61,9 @@ class BuildScreen(Screen[None]):
         *keymap.page_bindings("build"),
         # b/B come from the page's own key map; repeating them here made two
         # bindings for one action.  o is the tuned build; t is the target.
+        # Priority B: same fix as the engine page - the footer build key
+        # must fire even when a field or log widget has focus.
+        Binding("B", "build", "Build", show=False, priority=True),
         Binding("t", "target", "Target", show=True),
         Binding("c", "cancel", "Stop build", show=True),
         Binding("C", "cancel", "Stop build", show=False),

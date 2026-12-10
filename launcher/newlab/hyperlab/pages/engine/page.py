@@ -208,7 +208,14 @@ class EnginePage(LabPage):
         display: none;
     }
     """
-    BINDINGS = keymap.page_bindings("engine")
+    # B is priority: the generated page binding alone lost to the focused
+    # inline-edit field / app-level keys, so the footer key did nothing
+    # while Enter on the build row worked. Priority makes shift+B build
+    # from anywhere on this page except while actually editing a value.
+    BINDINGS = [
+        *keymap.page_bindings("engine"),
+        Binding("B", "build", "Build", show=False, priority=True),
+    ]
 
     def __init__(self, server: ServerService | None = None, **kwargs) -> None:
         super().__init__(**kwargs)

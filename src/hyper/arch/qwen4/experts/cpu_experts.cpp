@@ -49,13 +49,27 @@ constexpr int kSpinsBeforeSleep = 20000;   // about a millisecond of pause instr
 constexpr int kYieldsBeforeSleep = 64;     // then a yield a turn: the core goes to whoever is waiting on it
 
 #ifdef HYPER_FAT_BUILD
-// Fat build: ggml-cpu is a run-time loaded module (ggml-cpu-<isa>).  Load it the way llama.cpp does
-// and refuse the direct type-traits path, which backend-DL does not expose.
-const ggml_type_traits_cpu* traits(int /*type*/) { return nullptr; }
+// Fat build: ggml-cpu is a run-time loaded module (ggml-cpu-<isa>), and ggml's registry hands out
+// that module's ggml_get_type_traits_cpu by name (the accessor is in the backend-DL whitelist
+// through the configure-time patch in CMakeLists.txt).  The table is therefore the variant ggml
+// picked for this CPU - the same bytes a native build links.  A module without the proc leaves the
+// pointer null, and cpu_expert_types_ok's named refusal stands instead of a wrong answer.
+extern "C" { typedef const ggml_type_traits_cpu* (*traits_fn)(ggml_type); }
+traits_fn g_traits = nullptr;
 
 void init_once() {
     static std::once_flag once;
-    std::call_once(once, [] { ggml_backend_load_all(); });
+    std::call_once(once, [] {
+        ggml_backend_load_all();
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        if (reg != nullptr)
+            g_traits = (traits_fn) ggml_backend_reg_get_proc_address(reg, "ggml_get_type_traits_cpu");
+    });
+}
+
+const ggml_type_traits_cpu* traits(int type) {
+    init_once();
+    return g_traits ? g_traits((ggml_type) type) : nullptr;
 }
 #else
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }

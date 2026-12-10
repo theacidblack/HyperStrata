@@ -91,6 +91,28 @@ def main() -> int:
     s.has(cmake, "target_link_libraries(hyper_kernels_cpu PUBLIC ggml-cpu ggml-base)",
           "the native path still links the static ggml-cpu target")
 
+    # The fat build reaches the loaded variant's own traits table instead of refusing it.  The
+    # backend-DL whitelist does not name the accessor, so a configure-time patch adds it to the
+    # fetched tree: idempotent (it checks before it writes), refused for a user checkout (never
+    # rewritten), and applied before ggml is added.
+    s.has(fat_block, r'ggml_get_type_traits_cpu\") == 0',
+          "the configure patch finds or adds the accessor in the backend-DL whitelist")
+    s.has(fat_block, "(void *)ggml_get_type_traits_cpu",
+          "the whitelist entry returns the loaded module's own accessor")
+    s.has(fat_block, "_hyper_ggml_proc_hit EQUAL -1",
+          "the patch is idempotent: it writes only when the line is absent")
+    s.has(fat_block, "HYPER_FAT_BUILD=ON is not supported with HYPER_GGML_DIR",
+          "a fat build refuses a user checkout instead of editing it")
+    s.lacks(fat_block, "has no type-traits accessor",
+          "the STATUS text no longer declares the closed DL gap")
+    s.has(fat_block, "ggml_get_type_traits_cpu through the loaded CPU backend",
+          "the STATUS text names the proc the engines now resolve")
+    s.has(cmake, "set(_hyper_ggml_cpu_cpp \"${_hyper_gg}/src/ggml-cpu/ggml-cpu.cpp\")",
+          "the patch edits the pinned/fetched ggml-cpu.cpp, never the checkout")
+    order_patch = cmake.index(r'ggml_get_type_traits_cpu\") == 0')
+    order_add = cmake.index("add_subdirectory(${_hyper_gg}")
+    s.eq(order_patch < order_add, True, "the whitelist patch lands before ggml is added")
+
     ported = (
         "src/kernels/cpu/native_expert.cpp",
         "src/hyper/arch/qwen35/experts/cpu_experts.cpp",
@@ -102,6 +124,11 @@ def main() -> int:
         text = (DEV / rel).read_text(encoding="utf-8")
         s.has(text, "#ifdef HYPER_FAT_BUILD", f"{rel} branches on the fat build")
         s.has(text, "ggml_backend_load_all()", f"{rel} loads the CPU backend through backend-DL")
+        s.has(text, 'ggml_backend_reg_by_name("CPU")', f"{rel} asks the registry for the CPU backend")
+        s.has(text, 'ggml_backend_reg_get_proc_address(reg, "ggml_get_type_traits_cpu")',
+              f"{rel} resolves the traits accessor by name")
+        s.has(text, "g_traits ? g_traits((ggml_type) type) : nullptr",
+              f"{rel} keeps the named refusal when the proc is absent")
         s.has(text, "ggml_get_type_traits_cpu((ggml_type) type)",
               f"{rel} keeps the native direct link for the OFF path")
 

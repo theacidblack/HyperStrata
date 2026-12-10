@@ -2338,15 +2338,16 @@ int pick_split_row_blocks(int n, int rows) {
     return std::min(std::max(by_tile, 1), cap);
 }
 
+}  // namespace (hyper): pick_split_enabled (declared in kernels.hpp at hyper scope), cs and
+     // fused_pick_rows (same) must carry external linkage; the anonymous-namespace helpers above stay
+     // visible from here through the implicit using-directive.
+
 bool pick_split_enabled() {
     static const bool on = pick_split_parse(std::getenv("HYPER_QWEN4_PICK_SPLIT"));
     return on;
 }
 
 inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
-
-}  // namespace (hyper): fused_pick_rows is declared in kernels.hpp at hyper scope, so its definition must
-     // carry external linkage; the anonymous-namespace helpers above stay visible from here.
 
 void fused_pick_rows(const float* logits, int rows, int n, float temperature, float top_p, float min_p, int top_k,
                      const float* uniforms, int32_t* out_ids, float* out_max, void* stream) {

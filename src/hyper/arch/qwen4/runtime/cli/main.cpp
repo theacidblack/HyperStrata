@@ -83,6 +83,9 @@
 #ifndef HYPER_VERSION
 #define HYPER_VERSION "dev"
 #endif
+#ifndef HYPER_BUILD_ID
+#define HYPER_BUILD_ID "unstamped"
+#endif
 // The release lane the build recorded: cu12, cu13, or dev when nothing named one.  Printed with the version so a
 // machine can tell which binary it is running without looking at the file name.
 #ifndef HYPER_LANE
@@ -964,6 +967,22 @@ int main(int argc, char** argv) {
     // it did when they were locals of main, so the run path is unchanged by the split.
     Args a;
     if (const int rc = parse_args(argc, argv, a); rc != kParseContinue) return rc;
+
+    // Run imprint (owner order 2026-12-10): every engine log opens with the build stamp and the exact
+    // flags this run was launched with, so a logged speed record names the commit and the full flag set
+    // that produced it - the blueprint is recoverable from the log alone.
+    {
+        std::string imprint = "hyper ";
+        imprint += HYPER_VERSION;
+        imprint += " build ";
+        imprint += HYPER_BUILD_ID;
+        imprint += " flags:";
+        for (int i = 1; i < argc; ++i) {
+            imprint += ' ';
+            imprint += argv[i] ? argv[i] : "";
+        }
+        std::fprintf(stderr, "%s\n", imprint.c_str());
+    }
 
     // HYPER_QWEN4_CPU_BENCH=<threads>: the CPU expert path alone over a synthetic layer, its GFLOP/s printed,
     // then exit 0.  A serve run never arms it: serving already owns the pool, and a bench inside it would be a

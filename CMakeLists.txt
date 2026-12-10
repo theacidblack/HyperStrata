@@ -3606,13 +3606,14 @@ endif()
 
 
 
-# ---- the lane's name --------------------------------------------------------
-# One binary a CUDA major, named for its lane and this engine's version: hyper-cu12-0.2.0.exe on a CUDA 12 build,
-# hyper-cu13-0.2.0.exe on a CUDA 13 build.  The name carries the two facts a machine has to know before it runs
-# the file: which toolkit built it, and which engine it is.  The plain hyper.exe the lab and the run chain look
-# for is written as a copy, so both names are the same binary and nothing downstream changes.
-set_target_properties(hyper PROPERTIES OUTPUT_NAME "hyper-${HYPER_LANE}-${PROJECT_VERSION}")
+# ---- the commit's name ------------------------------------------------------
+# The binary is named for the commit it was built from: hyper_74eacd05a.exe.  The name is a pointer -
+# any log, benchmark or record that names the file names the exact source state that produced it, so a
+# good result is always recoverable by checking out that commit (owner order 2026-12-10).  The plain
+# hyper.exe the lab and the run chain look for is written as a copy, so both names are the same binary
+# and nothing downstream changes.
+set_target_properties(hyper PROPERTIES OUTPUT_NAME "hyper_${HYPER_BUILD_COMMIT}")
 add_custom_command(TARGET hyper POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:hyper>"
           "$<TARGET_FILE_DIR:hyper>/hyper${CMAKE_EXECUTABLE_SUFFIX}"
-  COMMENT "hyper-${HYPER_LANE}-${PROJECT_VERSION} written, and hyper${CMAKE_EXECUTABLE_SUFFIX} as its copy")
+  COMMENT "hyper_${HYPER_BUILD_COMMIT} written, and hyper${CMAKE_EXECUTABLE_SUFFIX} as its copy")

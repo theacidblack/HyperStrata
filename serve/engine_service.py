@@ -169,6 +169,39 @@ ENGINE_REQUEST = re.compile(
     r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)"
     r"(?:, drafts accepted (?P<drafts_accepted>\d+) of (?P<drafts_offered>\d+))?")
 _echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs HyperEngine.__init__ again)
+_engine_stamps: dict = {}       # (exe lower, size, mtime) -> the binary's build stamp line, probed once per file
+
+
+def engine_build_stamp(exe) -> str:
+    """The engine binary's own build stamp (`build <UTC>+<commit>` from `<exe> --version`), or "".
+
+    Probed once per file identity and cached; any failure (dead file, timeout, a fake engine in a test)
+    answers "" so a launch never waits on the probe.  The stamp imprints the server log at every start
+    next to the flags, so a logged result names the commit that produced it.
+    """
+    try:
+        target = Path(exe)
+        stat = target.stat()
+        key = (str(target).lower(), stat.st_size, int(stat.st_mtime))
+    except OSError:
+        return ""
+    if key in _engine_stamps:
+        return _engine_stamps[key]
+    stamp = ""
+    try:
+        done = subprocess.run([str(target), "--version"], capture_output=True, text=True,
+                              timeout=5, stdin=subprocess.DEVNULL)
+        for line in (done.stdout or "").splitlines() + (done.stderr or "").splitlines():
+            match = re.match(r"^\s*build\s+(\S+)\s*$", line)
+            if match:
+                stamp = match.group(1)
+                break
+    except (OSError, ValueError, subprocess.SubprocessError):
+        stamp = ""
+    if len(_engine_stamps) > 64:
+        _engine_stamps.clear()
+    _engine_stamps[key] = stamp
+    return stamp
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
                    "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Add it to the "
@@ -598,8 +631,10 @@ class HyperEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
-                self.log.write(f"[hyper] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
-                               f"{' '.join(args)}\n")
+                stamp = engine_build_stamp(exe)
+                stamp_text = f" build {stamp}" if stamp else ""
+                self.log.write(f"[hyper] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started:{stamp_text} "
+                               f"{exe} --serve {' '.join(args)}\n")
                 self.log.flush()
             except OSError:
                 pass

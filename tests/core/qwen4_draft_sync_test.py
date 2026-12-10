@@ -55,12 +55,16 @@ def main() -> int:
     s.check(0 <= clear_at < ret_at < set_at,
             "cover() clears the flag, returns early when it has nothing to map, and sets it past that return")
 
-    # --- the engine reads the flag once at load, and only the exact value 1 arms the guard.
+    # --- the engine reads the flag once at load.  2026-12-10 audit: the guard is ON by default (same-stream
+    # launches already order a guess's KV write before the next read; the drain only orders cover()'s moves,
+    # and the rule above still drains then).  HYPER_QWEN4_DRAFT_SYNC=0 is the old one-drain control arm.
     s.has(engine_cpp, "HYPER_QWEN4_DRAFT_SYNC", "the arm has a name")
-    s.has(engine_cpp, "draft_sync_guard_ = v[0] == '1' && v[1] == '\\0'",
-          "only HYPER_QWEN4_DRAFT_SYNC=1 arms it; unset or another value keeps the one-drain path")
+    s.has(engine_cpp, "draft_sync_guard_ = true;",
+          "the guard is armed by default at load")
+    s.has(engine_cpp, "draft_sync_guard_ = !(v[0] == '0' && v[1] == '\\0')",
+          "only HYPER_QWEN4_DRAFT_SYNC=0 disarms it (the control arm)")
     s.has(engine_cpp, '#include "draft_sync.hpp"', "the engine uses the rule")
-    s.has(engine_hpp, "bool draft_sync_guard_ = false;", "the guard is off by default")
+    s.has(engine_hpp, "bool draft_sync_guard_ = false;", "the member starts disarmed until load arms it")
     s.has(engine_hpp, "bool cover_moved_ = false;", "cover()'s report is off by default")
 
     # --- the call site: the drain is taken when the rule says no, and it is still before draft_step().

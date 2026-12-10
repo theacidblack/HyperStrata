@@ -95,7 +95,22 @@ int main() {
         check_has(session, "const int cap = std::min(gear, wrote + 1);", "the verify window is clamped");
         check_has(session, "if (use.t > cap) use.t = cap;", "and the clamp is applied");
         const std::string seed = read_source("runtime/cli/session.cpp");
-        check_has(seed, "hyper::spec::kGearCeil", "the auto depth prints the gearbox's ceiling, not 4");
+        check_has(seed, "s.mtp_guesses < 0 ? 3 :", "the auto depth seeds at the proven gear, not the ceiling");
+    }
+
+    // (e) Brain lobotomy (2026-12-10): resident means VRAM only, and adapt_half_life() is the one
+    //     half-life writer. Reverting either fails here.
+    {
+        const std::string pool = read_source("runtime/engine/experts/pool.cpp");
+        check_has(pool, "row[e] = L.slot[(size_t) e] ? 1u : 0u;", "brain resident map is VRAM only");
+        const std::string res = read_source("runtime/engine/experts/residency.cpp");
+        check(res.find("nudge_half_life") == std::string::npos, "the hit-target nudge writer is gone");
+        check_has(res, "if (!brain_on_) policy_->adapt_half_life();",
+                  "the policy adapts the half-life only while the brain is off");
+        check_has(res, "conductor_->half_life()", "the pool reads the brain's half-life when it is on");
+        check_has(pool, "if (brain_on_) return;", "the stock top-k prefetch yields claims to the brain");
+        check_has(pool, "brain_preloads_ += conductor_->last_preloads();", "brain preloads are counted");
+        check_has(res, "hyper: brain card %d:", "brain actuation prints once a request");
     }
 
     return hyper::test::report("kv_ring_guard_test");

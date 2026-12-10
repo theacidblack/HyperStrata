@@ -15,6 +15,7 @@
 #include "runtime/engine/experts/cpu_post.hpp"
 #include "runtime/engine/experts/vram_hysteresis.hpp"
 #include "runtime/engine/keepwarm.hpp"
+#include "experts/router_fused.hpp"
 
 #include "../../../lib/check.hpp"
 
@@ -130,6 +131,16 @@ int main() {
     check_text(value("kv-async"), "on", "kv-async is on by default");
     check_text(value("prefill-stage"), on_off(hyper::cli::kEnvPrefillStageDefault), "prefill-stage is its compiled default");
     check_text(value("prefill-stage"), "on", "prefill-stage is on by default");
+    check_text(value("router-fused"), on_off(hyper::router_fused::parse_armed(nullptr)),
+               "router-fused is parse_armed's default");
+    check_text(value("router-fused"), "off", "router-fused is off by default");
+    check_text(value("hc-two-launch"), on_off(hyper::cli::kEnvHcTwoLaunchDefault), "hc-two-launch is its compiled default");
+    check_text(value("hc-two-launch"), "off", "hc-two-launch is off by default");
+    check_text(value("hc-rpw1"), on_off(hyper::cli::kEnvHcRpw1Default), "hc-rpw1 is its compiled default");
+    check_text(value("hc-rpw1"), "off", "hc-rpw1 is off by default");
+    check_text(value("multi-block-argmax"), on_off(hyper::cli::kEnvMultiBlockArgmaxDefault),
+               "multi-block-argmax is its compiled default");
+    check_text(value("multi-block-argmax"), "on", "multi-block-argmax is on by default");
 
     for (int i = 0; i < count; ++i) {
         if (std::string(rows[i].name) == "doorbell" || std::string(rows[i].name) == "adapt-window")
@@ -148,7 +159,8 @@ int main() {
              "HYPER_QWEN4_HEAD_SUBSET", "HYPER_QWEN4_PLE_SPLIT", "HYPER_QWEN4_PLE_LATENCY", "HYPER_QWEN4_KEEPWARM",
              "HYPER_QWEN4_CACHE_FLOOR", "HYPER_QWEN4_ADAPT_WINDOW", "HYPER_QWEN4_DRAFT_MAX", "HYPER_PLE_MMAP",
              "HYPER_QWEN4_QSA", "HYPER_QWEN4_PLE", "HYPER_QWEN4_PHASE_WARM", "HYPER_QWEN4_KV_ASYNC",
-             "HYPER_QWEN4_PREFILL_STAGE",
+             "HYPER_QWEN4_PREFILL_STAGE", "HYPER_QWEN4_ROUTER_FUSED", "HYPER_QWEN4_HC_TWO_LAUNCH",
+             "HYPER_QWEN4_HC_RPW1", "HYPER_MULTI_BLOCK_ARGMAX",
          })
         check_has(main_src, arm, "usage() names an environment arm the engine reads");
 

@@ -27,6 +27,10 @@ $folders = @("core", "gpu", "isa", "arch", "quality", "speed", "overload", "edge
 # The compiled tests, by the name CMake gives them.  They are found in the usual build folders so a
 # developer who built in a different one only has to pass -Full or copy the exe.
 $compiled = @(
+    "qwen4_cpu_q5k_test", "moe_fused_iq_test", "moe_persistent_test", "hc_gr_fused_test", "hc_plan72_test",
+    "attend_two_cells_test", "gdn_wide64_test", "prefill_mmq_down_test", "fat_build_lanes_test",
+    "qsa_select_radix_test", "qwen4_seq_state_test", "hc_merge1_test",
+    "qwen4_ple_ahead_test", "qwen4_mapped_tier_test", "qwen4_video_frames_test",
     "gpu_lane_test", "cuda_arch_test", "lane_occupancy_test", "kv_footprint_test",
     "quant_roundtrip_test", "numerics_test", "capacity_guard_test", "tdr_budget_test",
     "hold_quota_test", "qwen4_profile_test", "vision_registry_test", "qwen4_geometry_test", "qwen4_gdn_math_test",
@@ -37,8 +41,11 @@ $compiled = @(
     "cache_decay_test", "latency_census_test", "sel_doorbell_test", "ple_latency_test", "output_lin_draft_test",
     "mtp_gear_test", "keepwarm_test", "launcher_defaults_test", "phase_warm_test",
     "kv_append_ring_test", "portability_hygiene_test", "stage_chunk_plan_test",
-    "kv_ring_guard_test", "prefill_room_test", "cpu_pipe_test",
+    "kv_ring_guard_test", "prefill_room_test", "cpu_pipe_test", "cpu_down_test", "step_drain_test", "attn_fast_plan_test", "capture_miss_test", "miss_promote_test", "cpu_spin_placement_test", "layer_graph_test", "cpu_pool_budget_test", "cpu_run_tile_test", "host_path_test", "policy_v3_test", "device_route_test", "tier_plan_test", "netload_executor_test", "expert_predictor_test", "mixed_route_test",
     "qwen4_raw_store_test",
+    "qwen4_low_residency_rules_test", "qwen4_steps_guesses_gate_test", "qwen4_qsa_window_test",
+    "qwen4_cpu_share_test", "mixed_tail_test", "arms_defaults_test",
+    "cache_plan_bind_test", "ple_row_dispatch_test", "qwen4_ple_row_ring_test",
     "autotune_test",
     "fit_test",
     "disk_tier_test",

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -545,6 +546,140 @@ int scale_pin() {
     return bad;
 }
 
+// ---- S4d slice D1: the row table's word1 is the row's place ----
+//
+// The design (RAW/ref/qwen4-upstream-2026-12-10/s4d-attention-device-read-design.md section 4) names this check as
+// the slice's identity gate: the same words passed as `d_rows` must give today's answer bit for bit when the
+// places are the consecutive run `pos + row`, and a non-consecutive list - which the old expression cannot
+// express - must equal one launch a row at that row's own position.  Both q4_0 arms are measured: the one-launch
+// kernel and the split pair's slice kernel.  A revert that drops the word1 read fails the non-consecutive case; a
+// revert that drops the null fallback fails the consecutive case.
+int row_table_check(uint8_t* kq, uint16_t* ks, uint8_t* vq, uint16_t* vs) {
+    using hyper::qwen4::attend_flash_q4_split;
+    using hyper::qwen4::attend_flash_q4_split_scratch;
+    using hyper::qwen4::RowTabWord;
+    static_assert(sizeof(RowTabWord) == 32, "S4d row word is the S4a table's 32B/row");
+    static_assert(offsetof(RowTabWord, pos) == 8, "S4d pos is word1 of the row word");
+
+    const float scale = 1.f / 16.f;
+    const int rows = 8;
+    // Not consecutive: 100, 105, 111 repeat positions the old `pos + row` cannot express.
+    const int64_t places[rows] = {100, 105, 111, 100, 105, 111, 112, 120};
+    const int64_t pos = places[0];
+    std::mt19937 rng(20261211u);
+
+    std::vector<float> hq(size_t(rows) * kHeads * kD);
+    for (float& x : hq) x = 2.f * (float) (uniform(rng) * 2.0 - 1.0);
+    std::vector<int32_t> hsel(size_t(rows) * 512, -1);
+    std::vector<int32_t> htail(size_t(rows) * 2, -1);
+    for (int r = 0; r < rows; ++r) {
+        const int64_t here = places[r];
+        const int64_t complete = (here + 1) / 4;
+        std::vector<int32_t> blocks;
+        const int want = 1 + (int) (rng() % 16);
+        for (int i = 0; i < want && complete > 0; ++i) {
+            const int32_t b = (int32_t) (rng() % (uint32_t) complete);
+            if (std::find(blocks.begin(), blocks.end(), b) == blocks.end()) blocks.push_back(b);
+        }
+        std::sort(blocks.begin(), blocks.end());
+        for (size_t i = 0; i < blocks.size(); ++i) hsel[size_t(r) * 512 + i] = blocks[i];
+        htail[size_t(r) * 2] = (int32_t) (complete * 4);
+        htail[size_t(r) * 2 + 1] = (int32_t) here;
+    }
+
+    std::vector<RowTabWord> hwords(rows);
+    for (int r = 0; r < rows; ++r) hwords[r].pos = (uint64_t) places[r];
+    float* dq = upload(hq);
+    int32_t* dsel = upload(hsel);
+    int32_t* dtail = upload(htail);
+    RowTabWord* drows = upload(hwords);
+    float* tab = nullptr;
+    float* one = nullptr;   // one launch a row, at that row's own place: the reference for non-consecutive rows
+    float* nul = nullptr;   // nullptr table: today's expression
+    const size_t out_bytes = hq.size() * sizeof(float);
+    cudaMalloc(&tab, out_bytes);
+    cudaMalloc(&one, out_bytes);
+    cudaMalloc(&nul, out_bytes);
+    int bad = 0;
+
+    // (a) the table, one launch over all 8 rows.
+    cudaMemset(tab, 0, out_bytes);
+    attend_flash_q4(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, tab, nullptr, nullptr,
+                    nullptr, drows);
+    // (b) the same 8 places as 8 one-row launches: here = that row's own pos.
+    cudaMemset(one, 0, out_bytes);
+    for (int r = 0; r < rows; ++r) {
+        const size_t rowoff = size_t(r) * size_t(kHeads) * size_t(kD);
+        attend_flash_q4(dq + rowoff, kq, ks, vq, vs, places[r], 1, kD, kHeads, kKv, scale, dsel + size_t(r) * 512,
+                        512, dtail + size_t(r) * 2, one + rowoff, nullptr);
+    }
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL row table: CUDA %s\n", cudaGetErrorString(e));
+        ++bad;
+    } else {
+        const std::vector<float> a = download(tab, hq.size());
+        const std::vector<float> b = download(one, hq.size());
+        const bool same = std::memcmp(a.data(), b.data(), out_bytes) == 0;
+        if (!same) ++bad;
+        std::printf("%s row table word1: 8 non-consecutive places, one launch equals one launch a row (bit-identical)\n",
+                    same ? "ok  " : "FAIL");
+    }
+
+    // (c) consecutive places: the table must reproduce today's `pos + row` byte for byte, in both arms.
+    std::vector<RowTabWord> hrun(rows);
+    for (int r = 0; r < rows; ++r) hrun[r].pos = (uint64_t) (pos + r);
+    RowTabWord* drun = upload(hrun);
+    cudaMemset(tab, 0, out_bytes);
+    cudaMemset(nul, 0, out_bytes);
+    attend_flash_q4(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, tab, nullptr, nullptr,
+                    nullptr, drun);
+    attend_flash_q4(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, nul, nullptr);
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL row table consecutive: CUDA %s\n", cudaGetErrorString(e));
+        ++bad;
+    } else {
+        const std::vector<float> a = download(tab, hq.size());
+        const std::vector<float> b = download(nul, hq.size());
+        const bool same = std::memcmp(a.data(), b.data(), out_bytes) == 0;
+        if (!same) ++bad;
+        std::printf("%s row table consecutive: table and today's pos + row bit-identical (one launch)\n",
+                    same ? "ok  " : "FAIL");
+    }
+
+    // (d) the split pair's slice kernel, same two arms.
+    const size_t sbytes = attend_flash_q4_split_scratch(rows, kHeads, kKv, kD);
+    float* scratch = nullptr;
+    cudaMalloc(&scratch, sbytes);
+    cudaMemset(tab, 0, out_bytes);
+    cudaMemset(nul, 0, out_bytes);
+    attend_flash_q4_split(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, tab, scratch,
+                          nullptr, nullptr, nullptr, drun);
+    attend_flash_q4_split(dq, kq, ks, vq, vs, pos, rows, kD, kHeads, kKv, scale, dsel, 512, dtail, nul, scratch,
+                          nullptr);
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL row table split: CUDA %s\n", cudaGetErrorString(e));
+        ++bad;
+    } else {
+        const std::vector<float> a = download(tab, hq.size());
+        const std::vector<float> b = download(nul, hq.size());
+        const bool same = std::memcmp(a.data(), b.data(), out_bytes) == 0;
+        if (!same) ++bad;
+        std::printf("%s row table split slice: table and today's pos + row bit-identical (split pair)\n",
+                    same ? "ok  " : "FAIL");
+    }
+
+    cudaFree(scratch);
+    cudaFree(drun);
+    cudaFree(tab);
+    cudaFree(one);
+    cudaFree(nul);
+    cudaFree(drows);
+    cudaFree(dsel);
+    cudaFree(dtail);
+    cudaFree(dq);
+    return bad;
+}
+
 int run() {
     std::setbuf(stdout, nullptr);
     int devices = 0;
@@ -573,6 +708,7 @@ int run() {
     uint16_t* vs = upload(V.scales);
     bad += flash_check(kq, ks, vq, vs, cache_rows);
     bad += split_check(kq, ks, vq, vs, cache_rows);
+    bad += row_table_check(kq, ks, vq, vs);
     cudaFree(kq);
     cudaFree(ks);
     cudaFree(vq);

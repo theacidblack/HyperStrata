@@ -51,6 +51,9 @@ struct Fake {
     // The indexer cache's basis a session file is written and read in (the real Qwen4 unit: the rotation arm).
     int basis = 0;
     int indexer_basis() const { return basis; }
+    // The snapshot quantum (Engine::snapshot_quantum): 1 keeps park()'s unpacked body; the fake has no packed
+    // layout, so it is always one and the store's boundary rounding is a no-op here.
+    size_t snapshot_quantum() const { return 1; }
     int64_t loads = 0;   // load_rows() calls, so a refusal can prove no cache row was read
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
         std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);

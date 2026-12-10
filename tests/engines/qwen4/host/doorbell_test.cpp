@@ -75,7 +75,7 @@ int main() {
     check(should_publish(s, b, 1, false, false, 0), "decode call publishes");
     check(!should_publish(s, b, 1, true, false, 0), "block pass keeps the event");
     check(!should_publish(s, b, 1, false, true, 0), "a recorded launch keeps the event");
-    check(!should_publish(s, b, 1, false, false, 1), "a read-ahead layer keeps the event");
+    check(should_publish(s, b, 1, false, false, 1), "a read-ahead layer publishes too (2026-12-10: moe()'s fence waits ev_ before pool_ahead)");
     s.armed = false;
     check(!should_publish(s, b, 1, false, false, 0), "flag off keeps copy2");
 

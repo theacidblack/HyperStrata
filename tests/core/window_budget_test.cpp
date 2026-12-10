@@ -92,9 +92,10 @@ int main() {
         check(window_snap_bits(1, 7) == 0u, "a window of 1 leaves no snapshot");
         check(window_snap_bits(2, 7) == 1u, "a window of 2 snapshots after its first token");
         check(window_snap_bits(4, 7) == 0x7u, "a window of 4 with places for each snapshots 0, 1 and 2");
-        check(window_snap_bits(8, 3) == ((1u << 0) | (1u << 2) | (1u << 4)),
-              "a window of 8 with three places spreads them over the window");
-        check((window_snap_bits(8, 3) & (1u << 6)) == 0u, "the last token never leaves a snapshot");
+        check(window_snap_bits(8, 3) == ((1u << 0) | (1u << 3) | (1u << 6)),
+              "a window of 8 with three places spreads them over the window, both ends anchored");
+        check((window_snap_bits(8, 3) & (1u << 7)) == 0u, "the last token never leaves a snapshot");
+        check(window_snap_bits(8, 1) == 1u, "one place stays at token 0 so keep(1) always has a snapshot");
     }
 
     // keep(n) restores the highest snapshot below n and replays the rest.  The state it restores is after `from`
@@ -113,8 +114,8 @@ int main() {
                     ok = ok && std::popcount(window_snap_bits(t, places) & ((1u << from) - 1u)) == slot + 1;
                 }
         check(ok, "keep(n) restores the state after token from-1 and replays from..n-1");
-        check(window_keep_from(8, 8, 3) == 5 && window_keep_slot(8, 8, 3) == 2,
-              "keeping all 8 restores after token 4 and replays 5, 6 and 7");
+        check(window_keep_from(8, 8, 3) == 7 && window_keep_slot(8, 8, 3) == 2,
+              "keeping all 8 restores after token 6 and replays only token 7");
         check(window_keep_from(4, 2, 7) == 2 && window_keep_slot(4, 2, 7) == 1,
               "keeping 2 of 4 restores after token 1 with nothing to replay");
     }

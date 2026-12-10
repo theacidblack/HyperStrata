@@ -395,6 +395,14 @@ int main() {
         check(e.kv_bytes == 7326ull * 131072ull, "KV is q4_0: 7,326 B a token over 131,072 tokens");
         check(e.scratch_bytes > 0 && e.required_bytes() == e.resident_bytes + e.kv_bytes + e.scratch_bytes,
               "the required VRAM is weights + KV + scratch");
+        // C0: conv history is 3 rows of the full 2*ssm_inner width (3*8192 at reference), not 3*ssm_inner.
+        check(e.scratch_bytes == hyper::qwen4::scratch_bytes(s) &&
+                  hyper::qwen4::scratch_bytes(s) ==
+                      ((uint64_t) s.ssm_rank * (uint64_t) s.ssm_state * (uint64_t) s.ssm_state +
+                       6ull * (uint64_t) s.ssm_inner) *
+                              sizeof(float) * (uint64_t) s.n_recurrent +
+                          (uint64_t) s.n_head * (uint64_t) s.head_dim * sizeof(float) * (uint64_t) s.n_attn,
+              "scratch counts the GDN conv history at the full qkv width");
         check(e.mapped_bytes > 0 &&
                   e.required_bytes() < e.resident_bytes + e.mapped_bytes + e.kv_bytes + e.scratch_bytes,
               "the required VRAM still excludes the mapped term");

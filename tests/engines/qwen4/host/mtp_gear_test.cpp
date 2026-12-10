@@ -1,8 +1,9 @@
 // tests/engines/qwen4/host/mtp_gear_test.cpp - the Qwen4 draft gearbox and the drafter's own sampler.
 //
-// Two laws.  (1) The adaptive draft depth is a 1-2-3 gearbox on a 2-second clock (owner decision 2026-12-09): 1 -> 2
-// when the window's kept share says guessing pays, 2 -> 3 only when that share is high and the measured decode rate
-// did not fall, one step down otherwise, and never a fourth row.  (2) The draft sampler uses the drafter's own
+// Two laws.  (1) The adaptive draft depth is a gearbox on a 2-second clock (owner decision 2026-12-09, extended
+// 2026-12-10): 1 -> 2 when the window's kept share says guessing pays, every step above 2 only when that share is
+// high and the measured decode rate did not fall, one step down otherwise, ceiling 8 rows (the verify window).
+// (2) The draft sampler uses the drafter's own
 // min-p, top-p and temperature over the draft logits, never the target's sampling, and a draft under its min-p is
 // dropped.  Host only: both rules are pure functions, and the engine's wiring is read as source.
 #include "drafter/guesses.hpp"
@@ -58,11 +59,17 @@ int main() {
     check_eq(draft_gear_tick(2, 3, 0.50, 50.0, 50.0), 1, "poor acceptance drops 2 -> 1");
     check_eq(draft_gear_tick(1, 3, 0.00, 50.0, 50.0), 1, "the floor is 1");
 
-    // (d) The ceiling: depth 4 is never proposed, and a ceiling below the current depth clamps it.
-    check_eq(draft_gear_tick(3, 3, 0.99, 60.0, 50.0), 3, "depth 3 never climbs to 4");
+    // (d) The ceiling and the climb above 2: the gear earns one step a period only on high share at a steady
+    // rate, steps down one on a fall, and the window cap (8) binds every gear.
+    check_eq(draft_gear_tick(3, 8, 0.99, 60.0, 50.0), 4, "a steady high window climbs 3 -> 4, one step");
+    check_eq(draft_gear_tick(3, 8, 0.99, 40.0, 50.0), 2, "a rate fall steps 3 down to 2, never holds");
+    check_eq(draft_gear_tick(4, 8, 0.80, 60.0, 50.0), 4, "a share between rise and high holds at 4");
+    check_eq(draft_gear_tick(7, 8, 0.99, 60.0, 50.0), 8, "the climb reaches the window cap");
+    check_eq(draft_gear_tick(8, 8, 0.99, 60.0, 50.0), 8, "depth 8 never climbs past the window");
     check_eq(draft_gear_tick(3, 1, 0.99, 60.0, 50.0), 1, "a ceiling of 1 clamps the gear to 1");
     check_eq(draft_gear_tick(5, 3, 0.99, 60.0, 50.0), 3, "a depth above the ceiling is clamped to it");
-    check_eq(draft_gear_tick(3, 9, 0.99, 60.0, 50.0), 3, "a ceiling above 3 is clamped to 3");
+    check_eq(draft_gear_tick(3, 3, 0.99, 60.0, 50.0), 3, "a ceiling of 3 still binds above 2");
+    check_eq(draft_gear_tick(3, 9, 0.99, 60.0, 50.0), 4, "a ceiling above 8 is clamped to the window, and the gear climbs one step");
 
     // (e) The sampler: the same pick for every setting, only the confidence and the min-p gate move.
     {
@@ -107,7 +114,11 @@ int main() {
         check(decode.find("adapt_prop_ring_") == std::string::npos, "the per-pass ring is gone");
         check_has(decode, "mtp_draft_pick(", "the draft sampler is the drafter's own, not likeliest()");
         const std::string guesses = read_source("drafter/guesses.hpp");
-        check_has(guesses, "kGearCeil = 3", "depth 4 and up is refused at the gearbox");
+        check_has(guesses, "kGearCeil = 8", "the gearbox ceiling is the verify window's row cap");
+        const std::string session = read_source("runtime/cli/session.hpp");
+        check(session.find("if (use.t == 1)") == std::string::npos,
+              "a one-row round takes the window path, so keep() feeds the gear clock");
+        check_has(session, "engine.keep(right + 1);", "every round settles through keep()");
         const std::string args = read_source("runtime/cli/args.cpp");
         check_has(args, "--mtp-min-p", "the min-p flag is parsed");
         check_has(args, "--mtp-top-p", "the top-p flag is parsed");

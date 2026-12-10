@@ -27,8 +27,10 @@ using hyper::test::check_eq;
 using hyper::test::check_has;
 
 using hyper::kv_host::BlockRange;
+using hyper::kv_host::CheckpointState;
 using hyper::kv_host::ConversationView;
 using hyper::kv_host::ParkStore;
+using hyper::kv_host::PeekView;
 using hyper::kv_host::PlaneSpan;
 
 std::string temp_path(const char* tag) {
@@ -67,6 +69,19 @@ ConversationView make_view(int tokens, int planes, std::uint64_t bytes_per_token
                              seed + static_cast<std::uint32_t>(p));
         view.planes.push_back(std::move(span));
     }
+    return view;
+}
+
+// The QPS2 form of make_view: same rows, plus a checkpoint meta block (prompt 40, two marks).
+ConversationView make_qps2_view(int tokens, std::uint32_t seed) {
+    ConversationView view = make_view(tokens, 1, 128, seed);
+    view.meta.present = true;
+    view.meta.prompt = 40;
+    view.meta.state_bytes = 32;
+    view.meta.row_bytes = 128;
+    view.meta.idx_basis = 1;
+    view.meta.marks.push_back(CheckpointState{30, pattern(32, 11)});
+    view.meta.marks.push_back(CheckpointState{tokens, pattern(32, 12)});
     return view;
 }
 
@@ -250,6 +265,105 @@ void test_verify_page_catches_corruption() {
     std::filesystem::remove(path);
 }
 
+// Case 6: QPS2 carries the checkpoint meta -- tokens, planes and meta come back byte for byte;
+// peek() reports the meta head without the states; a QPS1 park still resumes generically but
+// probes with no meta (the session hook refuses it for restore by name -- rows alone cannot
+// resume); a bad digest, a truncated meta, a wrong version and a v2 drop_after are each refused
+// by name.
+void test_qps2_meta() {
+    ParkStore store;
+    std::string err;
+    const ConversationView view = make_qps2_view(100, 21);
+    const std::string path = temp_path("qps2");
+    check(store.park(path, view, err), "qps2: park lands");
+
+    ConversationView out;
+    out.identity = view.identity;
+    check(store.resume(path, out, err), "qps2: resume lands");
+    check(out.tokens == view.tokens, "qps2: tokens exact");
+    check(out.planes.size() == 1 && out.planes[0].bytes == view.planes[0].bytes, "qps2: plane bytes exact");
+    check(out.meta.present, "qps2: the meta is present");
+    check_eq(static_cast<long long>(out.meta.prompt), 40, "qps2: prompt exact");
+    check_eq(static_cast<long long>(out.meta.state_bytes), 32, "qps2: state_bytes exact");
+    check_eq(static_cast<long long>(out.meta.row_bytes), 128, "qps2: row_bytes exact");
+    check_eq(static_cast<long long>(out.meta.idx_basis), 1, "qps2: idx_basis exact");
+    check_eq(static_cast<long long>(out.meta.marks.size()), 2, "qps2: both marks are back");
+    if (out.meta.marks.size() == 2) {
+        check_eq(static_cast<long long>(out.meta.marks[0].pos), 30, "qps2: first mark pos exact");
+        check(out.meta.marks[0].bytes == view.meta.marks[0].bytes, "qps2: first mark state exact");
+        check_eq(static_cast<long long>(out.meta.marks[1].pos), 100, "qps2: end mark pos exact");
+        check(out.meta.marks[1].bytes == view.meta.marks[1].bytes, "qps2: end mark state exact");
+    }
+
+    PeekView pk;
+    check(store.peek(path, view.identity, pk, err), "qps2: peek lands");
+    check_eq(static_cast<long long>(pk.version), 2, "qps2: peek reports version 2");
+    check(pk.has_meta, "qps2: peek reports the meta");
+    check(pk.tokens == view.tokens, "qps2: peek tokens exact");
+    check(pk.mark_positions == std::vector<int64_t>{30, 100}, "qps2: peek mark positions exact");
+    check_eq(static_cast<long long>(pk.prompt), 40, "qps2: peek prompt exact");
+    check_eq(static_cast<long long>(pk.idx_basis), 1, "qps2: peek idx_basis exact");
+    check_eq(static_cast<long long>(pk.planes), 1, "qps2: peek plane count exact");
+    check_eq(static_cast<long long>(pk.bytes_per_token), 128, "qps2: peek plane shape exact");
+
+    ConversationView wrong;
+    wrong.identity = view.identity;
+    wrong.identity.arch = "otherarch";
+    check(!store.peek(path, wrong.identity, pk, err), "qps2: peek refuses a wrong identity");
+    check_has(err, "identity arch", "qps2: the peek refusal names the identity");
+
+    check(!store.drop_after(50, err), "qps2: drop_after on a v2 park is refused");
+    check_has(err, "checkpoint meta would be lost", "qps2: the drop_after refusal names the meta loss");
+
+    const std::string v1_path = temp_path("qps1");
+    const ConversationView plain = make_view(100, 1, 128, 22);
+    check(store.park(v1_path, plain, err), "qps1: park lands");
+    ConversationView plain_out;
+    plain_out.identity = plain.identity;
+    check(store.resume(v1_path, plain_out, err), "qps1: the generic resume still reads a v1 park");
+    check(!plain_out.meta.present, "qps1: no meta comes back from a v1 park");
+    check(store.peek(v1_path, plain.identity, pk, err), "qps1: peek lands on a v1 park");
+    check_eq(static_cast<long long>(pk.version), 1, "qps1: peek reports version 1");
+    check(!pk.has_meta, "qps1: peek reports no meta, so restore refuses it by name");
+
+    const std::string digest_path = temp_path("qps2digest");
+    check(store.park(digest_path, view, err), "qps2 digest: park lands");
+    // The logical blob ends inside the padded page: its last byte is the digest's last byte.
+    const long long size = static_cast<long long>(hyper::disk::kParkHeaderBytes) +
+                           static_cast<long long>(store.bytes());
+    check(corrupt_at(digest_path, size - 1), "qps2 digest: a digest byte can be changed on disk");
+    ConversationView damaged;
+    damaged.identity = view.identity;
+    check(!store.resume(digest_path, damaged, err), "qps2 digest: a changed digest is refused");
+    check_has(err, "digest", "qps2 digest: the refusal names the digest");
+
+    const std::string trunc_path = temp_path("qps2trunc");
+    check(store.park(trunc_path, view, err), "qps2 trunc: park lands");
+    // meta_len's low byte, at logical offset 48: lying about it breaks the exact total check.
+    check(corrupt_at(trunc_path, static_cast<long long>(hyper::disk::kParkHeaderBytes) + 48),
+          "qps2 trunc: the meta length can be changed on disk");
+    ConversationView short_out;
+    short_out.identity = view.identity;
+    check(!store.resume(trunc_path, short_out, err), "qps2 trunc: a lying meta length is refused");
+    check_has(err, "short", "qps2 trunc: the refusal names the short file");
+
+    const std::string ver_path = temp_path("qps2ver");
+    check(store.park(ver_path, view, err), "qps2 version: park lands");
+    check(corrupt_at(ver_path, static_cast<long long>(hyper::disk::kParkHeaderBytes) + 4),
+          "qps2 version: the version byte can be changed on disk");
+    ConversationView ver_out;
+    ver_out.identity = view.identity;
+    check(!store.resume(ver_path, ver_out, err), "qps2 version: a mismatched version is refused");
+    check_has(err, "bad header version", "qps2 version: the refusal names the version");
+    check(!store.peek(ver_path, view.identity, pk, err), "qps2 version: peek refuses it too");
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(v1_path);
+    std::filesystem::remove(digest_path);
+    std::filesystem::remove(trunc_path);
+    std::filesystem::remove(ver_path);
+}
+
 }  // namespace
 
 int main() {
@@ -258,5 +372,6 @@ int main() {
     test_truncation();
     test_failed_park_leaves_no_file();
     test_verify_page_catches_corruption();
+    test_qps2_meta();
     return hyper::test::report("kv_park_store_test");
 }

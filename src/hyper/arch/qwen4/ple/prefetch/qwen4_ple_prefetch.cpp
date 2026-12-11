@@ -37,6 +37,11 @@ struct MemRange {
 };
 #endif
 
+/// Tokens one pool worker claims from the token queue: a gather chunk spans eight slices at the
+/// shipped 512, the pool's own maximum width, and the claim granularity matches the page and warm
+/// queues' 64-entry slices.
+constexpr size_t kPleTokenSliceTokens = 64;
+
 #if defined(_WIN32)
 /// kernel32's PrefetchVirtualMemory (Windows 8+), looked up by name so a build against an older
 /// SDK still compiles.  One call queues the reads for a batch of pages, so the faults that follow
@@ -287,9 +292,12 @@ void PleTable::Impl::pf_worker() {
                 tokens = true;
                 a = pf_tok_next;
                 tok_start = a;
-                // One gather chunk a task, not a 64-token slice: a chunk is the unit the first gather
-                // asks for, so the pool's first task is the first chunk and its prefetch is one call.
-                b = std::min(pf_tokens.size(), a + (size_t) kPleChunkRows);
+                // One 64-token slice a task, claimed in prompt order under pf_m: the gather chunk
+                // (kPleChunkRows tokens) is up to eight slices, so the pool hashes, faults and warms
+                // distinct slices of the first chunk in parallel instead of one worker serially
+                // touching the whole chunk.  The two predecessors are copied below, so a slice hashes
+                // exactly as the same tokens did inside a chunk-sized block.
+                b = std::min(pf_tokens.size(), a + kPleTokenSliceTokens);
                 pf_tok_next = b;
                 ++pf_tok_outstanding;
                 // Two predecessors steer the first rows of the block; copy them too, under the lock, so
@@ -642,6 +650,9 @@ void PleTable::prefault_wait() {
 // finds the complete row.
 bool PleTable::Impl::warm_put(uint32_t row, const uint8_t* src) {
     if (nsets == 0) return false;
+    // Pool workers warm token slices concurrently: claim, copy and publish under pf_m, so two rows
+    // of one set cannot claim the same empty way.  Callers hold no lock: pf_worker warms outside pf_m.
+    std::lock_guard<std::mutex> lk(pf_m);
     const size_t set = set_of(row);
     const size_t base = set * kCacheWays;
     for (int w = 0; w < kCacheWays; ++w)

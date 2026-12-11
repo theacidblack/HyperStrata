@@ -421,6 +421,23 @@ std::atomic<long long> g_overlap_hit{0};
 std::atomic<long long> g_overlap_miss{0};
 std::atomic<long long> g_overlap_wait_us{0};
 
+// HYPER_MOE_TIME=1: the router doorbell poll's outcome over the request (doorbell fence audit 78d9fcdbd: a
+// route_wait/fence near the 65536-poll bound's wall time proves nothing until the giveup/fallback frequency
+// is known).  bell_fences counts fences that ran the bounded poll; of those, bell_ready served the fence from
+// the mapped block, bell_bound exhausted kSpinBound (closing read missed too) and took the event fallback,
+// and bell_giveup took that fallback on the device give-up word (the cut-1 early exit).  A pending fence the
+// block never engaged takes the fallback with no poll and is in none of them (router_fences still counts it).
+// bell_max_poll is the most loop iterations one fence ran (kSpinBound means the bound was reached, ready or
+// not).  Plain integers, incremented only under moe()'s timed gate at sites the fence already takes - no
+// atomics, no new syncs - and reset by the per-request print in residency.cpp, which declares them extern the
+// same way it does the overlap book above.  State::giveups still lumps bound and giveup together; this split
+// is the discriminator that lump cannot give.
+long long g_bell_fences = 0;
+long long g_bell_ready = 0;
+long long g_bell_bound = 0;
+long long g_bell_giveup = 0;
+long long g_bell_max_poll = 0;
+
 namespace {
 
 // HYPER_QWEN4_DEVICE_ROUTE: the compiled default of the device-side grouped lane.  A decode layer whose every
@@ -726,7 +743,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         if (doorbell_pending_ != 0) {
             const uint32_t want = doorbell_pending_;
             bool got = false;
+            bool polled = false;    // HYPER_MOE_TIME book: the bounded poll below ran (the block was engaged)
+            unsigned polls = 0;     // its iteration count, kept only under timed; the loop's i is the count
             if (doorbell::engaged(doorbell_, doorbell_block_, n)) {
+                polled = true;
                 // wait_ready()'s bounded poll, plus the device give-up word: publish_kernel writes giveup=1 and
                 // returns without writing ready (doorbell.cu), so a giveup seen here means this step will never
                 // publish and the rest of the bound is spin spent proving nothing.  Ready is still read first
@@ -734,6 +754,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // 16th, and the closing read matches wait_ready's.  Exiting here takes the same event fallback
                 // below, earlier: ev_'s own synchronise still orders the device buffers it copies from.
                 for (unsigned i = 0; i < doorbell::kSpinBound; ++i) {
+                    if (timed) polls = i + 1;
                     if (*doorbell_block_.h_ready == want) {
                         got = true;
                         break;
@@ -743,11 +764,25 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
                 if (!got) got = *doorbell_block_.h_ready == want;
             }
+            // HYPER_MOE_TIME: the bell book for this fence.  The give-up word is the classifier below: the host
+            // cleared it when the block was rung, so set here means the device gave up (the early exit, or the
+            // word landing as the bound ran out); clear with a poll that ran means the bound was exhausted.
+            if (timed && polled) {
+                ++g_bell_fences;
+                if ((long long) polls > g_bell_max_poll) g_bell_max_poll = (long long) polls;
+            }
             if (got && *doorbell_block_.h_giveup == 0) {
+                if (timed) ++g_bell_ready;
                 std::memcpy(h_rl_, doorbell_block_.h_rl, (size_t) n * n_expert_ * sizeof(float));
                 std::memcpy(h_x_, doorbell_block_.h_x, (size_t) n * n_embd_ * sizeof(float));
             } else {
                 ++doorbell_.giveups;   // the bounded wait missed, or the device gave up: take the event arm
+                if (timed) {
+                    if (*doorbell_block_.h_giveup != 0)
+                        ++g_bell_giveup;
+                    else if (polled)
+                        ++g_bell_bound;
+                }
                 ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
                 ev_done = true;   // ev_ stays complete until moe_router's next layer re-records it (decode.cpp)
                 ck(cudaMemcpy(h_rl_, rl_, (size_t) n * n_expert_ * sizeof(float), cudaMemcpyDeviceToHost), "router");

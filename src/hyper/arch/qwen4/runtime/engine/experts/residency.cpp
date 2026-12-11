@@ -84,6 +84,14 @@ extern std::atomic<long long> g_overlap_hit;
 extern std::atomic<long long> g_overlap_miss;
 extern std::atomic<long long> g_overlap_wait_us;
 
+// moe.cpp's doorbell poll book (HYPER_MOE_TIME=1), defined there beside the overlap book and reset by the
+// per-request line below: plain counters, taken and cleared here once a request.
+extern long long g_bell_fences;
+extern long long g_bell_ready;
+extern long long g_bell_bound;
+extern long long g_bell_giveup;
+extern long long g_bell_max_poll;
+
 namespace {
 
 // HYPER_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
@@ -707,13 +715,24 @@ void Engine::adapt_half() {
             const long long oh = g_overlap_hit.exchange(0, std::memory_order_relaxed);
             const long long om = g_overlap_miss.exchange(0, std::memory_order_relaxed);
             const double oms = (double) g_overlap_wait_us.exchange(0, std::memory_order_relaxed) / 1e3;
+            const long long bell_fences = g_bell_fences;
+            g_bell_fences = 0;
+            const long long bell_ready = g_bell_ready;
+            g_bell_ready = 0;
+            const long long bell_bound = g_bell_bound;
+            g_bell_bound = 0;
+            const long long bell_giveup = g_bell_giveup;
+            g_bell_giveup = 0;
+            const long long bell_max_poll = g_bell_max_poll;
+            g_bell_max_poll = 0;
             std::fprintf(stderr,
                          "hyper: decode moe: host %.0f ms, launch %.0f ms, cpu %.0f ms, %lld launch groups, "
                          "route_wait %.0f ms, %lld router fences, %lld card-routed layers, gpu_experts %lld, "
-                         "cpu_experts %lld, overlap_hit %lld, overlap_miss %lld, expose_wait %.1f ms\n",
+                         "cpu_experts %lld, overlap_hit %lld, overlap_miss %lld, expose_wait %.1f ms, "
+                         "bell_fences %lld, bell_ready %lld, bell_bound %lld, bell_giveup %lld, bell_max_poll %lld\n",
                          host, launch, cpu, (long long) groups, wait, (long long) fences, (long long) cards,
                          (long long) (stats_.gpu_experts - moe_gpu_seen_), (long long) (stats_.cpu_experts - moe_cpu_n_seen_),
-                         oh, om, oms);
+                         oh, om, oms, bell_fences, bell_ready, bell_bound, bell_giveup, bell_max_poll);
             moe_host_seen_ = stats_.moe_host_ms;
             moe_launch_seen_ = stats_.moe_launch_ms;
             moe_cpu_seen_ = stats_.cpu_ms;

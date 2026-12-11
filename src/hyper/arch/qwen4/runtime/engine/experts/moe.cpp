@@ -116,7 +116,8 @@ bool moe_overlap_miss_arm() {
     return on;
 }
 
-// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, off by default): a non-resident pick's copy is asked at pick
+// HYPER_QWEN4_ROUTER_CACHE is ON by default (owner order 2026-12-11; `0`/`off`/`no`/`false` disarm -
+// mirrored in experts.cpp's router_cache_armed()): a non-resident pick's copy is asked at pick
 // time - in moe()'s pre-pass right after the router fence, before this call's hits launch and before the
 // miss-promote ask at the call's end - into a router-cache lease (pool.cpp's router_cache_ask: short TTL in
 // written tokens, expired leases are the first victims, the split and floor refusals by name).  The follower
@@ -126,7 +127,16 @@ bool moe_overlap_miss_arm() {
 bool router_cache_arm() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (v == nullptr || v[0] == '\0') return true;
+        char low[8];
+        std::size_t n = 0;
+        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
+            const char c = v[n];
+            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
+        }
+        low[n] = '\0';
+        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
+                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
     }();
     return on;
 }
@@ -1153,6 +1163,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 if (!block_pass_) {
                     ++use_[(size_t) il * n_expert_ + e];
                     if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
+                    // HYPER_QWEN4_HEAT_EVICT=1: session heat at the use_ site - one increment per routed
+                    // touch, GPU hit and CPU serve alike (this loop precedes that split).  A spec capture
+                    // counts here exactly as use_ does; keep()'s policy replay does not count again.
+                    if (qwen4_heat_evict_arm() && (size_t) il * n_expert_ + e < heat_use_.size())
+                        ++heat_use_[(size_t) il * n_expert_ + e];
                     if (policy_) {
                         if (spec_capture_) {   // a guess's row: kept in a capture, observed only if keep() keeps it
                             const size_t si = ((size_t) il * (size_t) spec_rows_ + (size_t) (at + t)) * (size_t) n_used_ +

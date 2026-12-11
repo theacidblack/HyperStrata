@@ -40,6 +40,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <map>
@@ -314,6 +315,19 @@ int qwen4_draft_max_arm();
 /// pass); only 0/off/no disarm it, keeping today's acceptance-only gear byte for byte, while unset and empty stay
 /// on.  Read once per engine, in decode.cpp.
 bool qwen4_spec_cost_arm();
+
+/// HYPER_QWEN4_HEAT_EVICT=1 (exact `1` only, default off): victim choice in pool.cpp ranks residents by
+/// their session use count (`heat_use_`) - never-used first, then coldest - instead of rating alone.
+/// Read once for the process; every caller branch is the existing choice statement for statement when off,
+/// so the arm can be judged with or without HYPER_QWEN4_ROUTER_CACHE.  Inline here because the increment
+/// sites (moe.cpp, rows.cpp) and the victim sites (pool.cpp) are in different files over one Engine.
+inline bool qwen4_heat_evict_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_HEAT_EVICT");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 
 /// The draft controller's one decision, pure so a host test drives it with a short history and no engine.
 /// `proposed`/`accepted` are the last n passes' rows; a pass that proposed nothing is skipped here, as the
@@ -1973,6 +1987,14 @@ protected:
                                        ///< the mapping/read_file lane; granted asks only, see the lane comment there
     int64_t router_refused_split_ = 0, router_refused_floor_ = 0, router_refused_busy_ = 0;
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
+    // HYPER_QWEN4_HEAT_EVICT=1 session heat: per (layer, expert) plain use count for THIS process, zeroed at
+    // load beside use_ (load/alloc.cpp), incremented only on the engine thread at the use_/recent_ sites in
+    // moe.cpp and rows.cpp (the same serialisation use_ already relies on; no atomics).  Never seeded from
+    // the profile or the persisted heat map (heat_prior_), never written out - it dies with the process, so
+    // each session starts fresh.  The persisted experts/brain/heat_map.* file is refused here by name: its
+    // decayed, file-backed rows are the opposite lifetime.
+    std::vector<uint32_t> heat_use_;
+    bool heat_evict_preempt_told_ = false;  ///< pool.cpp router flood: the warm-victim preempt is logged once
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request
     int64_t fade_at_ = 0;            ///< written tokens since follow()'s last fade-driven re-rank
     int64_t partner_at_ = 0;         ///< written tokens since follow()'s last deep partner refresh

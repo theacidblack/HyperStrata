@@ -107,7 +107,7 @@ def main() -> int:
     s.has(ask, "router_until_[x] = answer_written_ + router_cache_ttl_tokens();",
           "the TTL lease is still set at the ask")
     arm = between(moe, "bool router_cache_arm() {", "\n}\n")
-    s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'", "the arm is still exact-1, off by default")
+    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;", "the arm is default ON (owner 2026-12-11), 0/off/no/false disarm")
     s.has(moe, "if (router_cache) {", "arm off: the pre-pass (and every lane counter) never runs")
     s.check("router_ram_copies_" not in moe and "router_nvme_copies_" not in moe,
             "moe.cpp never counts a lane: arm-off moe() is statement for statement today's")

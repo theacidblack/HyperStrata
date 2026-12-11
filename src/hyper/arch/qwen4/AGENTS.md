@@ -232,7 +232,8 @@ decode steps.
   unit, a CPU without AVX2+FMA, or a non-Q8_K dot type keeps ggml's
   `from_float` byte for byte.  Build and same-binary A/B are PENDING.
 
-- `HYPER_QWEN4_ROUTER_CACHE=1` (exact `1`, default off) also arms two follower host-read lanes
+- `HYPER_QWEN4_ROUTER_CACHE` is ON by default (owner order 2026-12-11: router cache is the engine's main
+  feature, tuned not gated; `0`/`off`/`no`/`false` disarm as the control) and also arms two follower host-read lanes
   (`runtime/engine/experts.cpp` `follow_loop_lanes()`/`lane_loop()`, `engine.hpp` lane members): a RAM lane
   (`Swap::from >= 0`) and an NVMe lane (mapping or `read_file()`), one pinned buffer a lane allocated in
   `start_swaps()`, read copies the follower dispatches by the ask's own source choice while the follower uploads

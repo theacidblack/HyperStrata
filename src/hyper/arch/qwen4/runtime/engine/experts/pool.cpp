@@ -379,20 +379,49 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
         double best = 0.0;
         int victim_exp = -1;
         double best_exp = 0.0;
+        // HYPER_QWEN4_HEAT_EVICT=1 (exact 1, default off): rank the same candidates by session use first -
+        // coldest (heat_use_) first, oldest (age_, the larger the older its slot) next, least rated last -
+        // inside each class (expired lease, then ordinary), so the lease-first law survives.  Arm off, or
+        // heat_use_ unsized, is the scan below statement for statement.
+        const bool heat_on = qwen4_heat_evict_arm() && !g.heat_use_.empty();
+        uint32_t heat_best = (std::numeric_limits<uint32_t>::max)(), heat_best_exp = (std::numeric_limits<uint32_t>::max)();
+        uint16_t age_best = 0, age_best_exp = 0;
         for (int o = 0; o < g.n_expert_; ++o) {
             const size_t xo = (size_t) il * ne + (size_t) o;
             if (L.slot[(size_t) o] == nullptr || g.coming_[xo] != 0) continue;
             if (used != nullptr && used[(size_t) o] != 0) continue;
             if (g.policy_ && (g.policy_->is_protected(xo) || g.policy_->imminent(xo))) continue;
             const double r = g.expert_rating(il, xo);
-            if (xo < g.router_mark_.size() && g.router_mark_[xo] != 0 &&
-                g.router_until_[xo] <= g.answer_written_ && (victim_exp < 0 || r < best_exp)) {
+            if (!heat_on) {
+                if (xo < g.router_mark_.size() && g.router_mark_[xo] != 0 &&
+                    g.router_until_[xo] <= g.answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                    victim_exp = o;
+                    best_exp = r;
+                }
+                if (victim < 0 || r < best) {
+                    victim = o;
+                    best = r;
+                }
+                continue;
+            }
+            const uint32_t h = xo < g.heat_use_.size() ? g.heat_use_[xo] : 0u;
+            const uint16_t a = xo < g.age_.size() ? g.age_[xo] : (uint16_t) 0;
+            const bool expired_lease = xo < g.router_mark_.size() && g.router_mark_[xo] != 0 &&
+                                       g.router_until_[xo] <= g.answer_written_;
+            if (expired_lease && (victim_exp < 0 || h < heat_best_exp ||
+                                  (h == heat_best_exp &&
+                                   (a > age_best_exp || (a == age_best_exp && r < best_exp))))) {
                 victim_exp = o;
                 best_exp = r;
+                heat_best_exp = h;
+                age_best_exp = a;
             }
-            if (victim < 0 || r < best) {
+            if (victim < 0 || h < heat_best ||
+                (h == heat_best && (a > age_best || (a == age_best && r < best)))) {
                 victim = o;
                 best = r;
+                heat_best = h;
+                age_best = a;
             }
         }
         if (victim_exp >= 0) {
@@ -404,6 +433,9 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
         if (victim_exp >= 0) {
             // An expired router lease: releasable by this pressure first, no admission margin - its TTL ran
             // out.  Its mark is left for router_cache_ask's sweep to clear (the slot is null from here on).
+        } else if (heat_on && heat_best == 0) {
+            // HYPER_QWEN4_HEAT_EVICT: never used this session, dies margin-free.  A brain preload is a
+            // prediction, not a flood, so a warm victim below keeps the swap_wins/classic margin.
         } else if (g.policy_) {
             const float b = (float) L.slot_bytes;
             if (!g.policy_->swap_wins(x, b, xo, b, g.best_il_.empty() ? 0.f : g.best_il_[(size_t) il], g.n_swap_))
@@ -540,29 +572,60 @@ bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
         ++router_refused_split_;
         return false;
     }
-    if (policy_ && !policy_->worth_swap(x)) {
+    // HYPER_QWEN4_HEAT_EVICT=1 flood rule, named: this ask is a routed pick's copy at pick time, so the
+    // worth_swap floor is skipped and the margin below never makes it wait for a slot.  Arm off keeps the
+    // gate statement for statement (and the ask works identically with the router arm off its own file).
+    const bool heat_on = qwen4_heat_evict_arm() && x < heat_use_.size();
+    if (heat_on) {
+        // flood never waits for a slot (see the margin below); no worth_swap refusal here
+    } else if (policy_ && !policy_->worth_swap(x)) {
         ++router_refused_floor_;
         return false;
     }
     // Victim order: an expired router lease of this layer first (least rated), else the least-rated resident
     // this call did not route - the miss-promote scan verbatim (protected/imminent/coming/used excluded).
+    // HYPER_QWEN4_HEAT_EVICT=1 ranks inside each class by session use (coldest first), age (oldest slot)
+    // next, rating last; arm off is the scan statement for statement.
     int victim = -1;
     double best = 0.0;
     int victim_exp = -1;
     double best_exp = 0.0;
+    uint32_t heat_best = (std::numeric_limits<uint32_t>::max)(), heat_best_exp = (std::numeric_limits<uint32_t>::max)();
+    uint16_t age_best = 0, age_best_exp = 0;
     for (int o = 0; o < n_expert_; ++o) {
         const size_t xo = (size_t) il * ne + (size_t) o;
         if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0) continue;
         if (used != nullptr && used[(size_t) o] != 0) continue;
         if (policy_ && (policy_->is_protected(xo) || policy_->imminent(xo))) continue;
         const double r = expert_rating(il, xo);
-        if (router_mark_[xo] != 0 && router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+        if (!heat_on) {
+            if (router_mark_[xo] != 0 && router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                victim_exp = o;
+                best_exp = r;
+            }
+            if (victim < 0 || r < best) {
+                victim = o;
+                best = r;
+            }
+            continue;
+        }
+        const uint32_t h = xo < heat_use_.size() ? heat_use_[xo] : 0u;
+        const uint16_t a = xo < age_.size() ? age_[xo] : (uint16_t) 0;
+        const bool expired_lease = router_mark_[xo] != 0 && router_until_[xo] <= answer_written_;
+        if (expired_lease && (victim_exp < 0 || h < heat_best_exp ||
+                              (h == heat_best_exp &&
+                               (a > age_best_exp || (a == age_best_exp && r < best_exp))))) {
             victim_exp = o;
             best_exp = r;
+            heat_best_exp = h;
+            age_best_exp = a;
         }
-        if (victim < 0 || r < best) {
+        if (victim < 0 || h < heat_best ||
+            (h == heat_best && (a > age_best || (a == age_best && r < best)))) {
             victim = o;
             best = r;
+            heat_best = h;
+            age_best = a;
         }
     }
     const bool expired_lease = victim_exp >= 0;
@@ -579,7 +642,17 @@ bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
         // The expert-cache floor, by name: a non-lease resident is given up only when this expert beats it by
         // the demand path's own admission (swap_wins, or the 1.25x/1.15x classic rule).  An expired lease
         // needs no margin - its TTL ran out, which is what makes the router cache the filler, not the floor.
-        if (policy_) {
+        // HYPER_QWEN4_HEAT_EVICT=1 named flood rule: this ask is at pick time for an expert this call routed
+        // to, so it never waits for a slot - a count==0 victim dies margin-free, and when every candidate is
+        // warm the coldest warm (heat_best) still dies, logged once.  Arm off keeps the floor below intact.
+        if (heat_on) {
+            if (heat_best > 0 && !heat_evict_preempt_told_) {
+                heat_evict_preempt_told_ = true;
+                std::fprintf(stderr,
+                             "hyper: qwen4: heat evict: router flood preempts coldest warm victim L%d e%d (session uses %u)\n",
+                             il, victim, heat_best);
+            }
+        } else if (policy_) {
             const float b = (float) L.slot_bytes;
             if (!policy_->swap_wins(x, b, xo, b, best_il_.empty() ? 0.f : best_il_[(size_t) il], n_swap_)) {
                 ++router_refused_floor_;
@@ -1081,6 +1154,38 @@ size_t Engine::pool_victim_band(int il, bool allow_evict) {
     }
     if (!allow_evict) return SIZE_MAX;   // inside a step: no owner moves
     PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+    // HYPER_QWEN4_HEAT_EVICT=1: inside this band, the coldest session heat first (a free slot reads 0),
+    // oldest pool_tick_ breaking ties, from the hand's own place; the exclusions are today's - this call's
+    // tick, a pin, a read in flight, a held slot.  No eligible trial slot falls through to the clock below,
+    // which keeps its prot pressure rule statement for statement.
+    if (qwen4_heat_evict_arm() && !heat_use_.empty() && hi > lo) {
+        const size_t band_n = hi - lo;
+        const size_t start = lo + z.hand % band_n;
+        size_t best_v = SIZE_MAX;
+        uint32_t best_heat = (std::numeric_limits<uint32_t>::max)();
+        uint64_t best_tick = (std::numeric_limits<uint64_t>::max)();
+        for (size_t k = 0; k < band_n; ++k) {
+            const size_t v = lo + (start - lo + k) % band_n;
+            if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)
+                continue;
+            if (pool_prot_[v]) continue;
+            const int64_t who = pool_who_[v];
+            const uint32_t h = who >= 0 && (size_t) who < heat_use_.size() ? heat_use_[(size_t) who] : 0u;
+            if (best_v == SIZE_MAX || h < best_heat || (h == best_heat && pool_tick_[v] < best_tick)) {
+                best_v = v;
+                best_heat = h;
+                best_tick = pool_tick_[v];
+                if (h == 0) {
+                    z.hand = v - z.first + 1;
+                    return v;   // never used this session: dies now, first in hand order
+                }
+            }
+        }
+        if (best_v != SIZE_MAX) {
+            z.hand = best_v - z.first + 1;
+            return best_v;
+        }
+    }
     for (size_t k = 0; k < 3 * (hi - lo); ++k) {
         const size_t v = lo + z.hand++ % (hi - lo);
         if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)
@@ -1490,6 +1595,37 @@ size_t Engine::pool_slot_of(int il, const uint8_t* p) const {
 // step on the thread that computes the CPU's experts.  SIZE_MAX: none after three rounds.
 size_t Engine::pool_victim(int il) {
     PoolSize& z = pool_sizes_[pool_size_of_[(size_t) il]];
+    // HYPER_QWEN4_HEAT_EVICT=1: the coldest session heat in this size first (a free slot reads 0), oldest
+    // pool_tick_ breaking ties, from the hand's own place; today's exclusions bind - this call's tick, a
+    // pin, a read in flight, a held slot.  A never-used slot returns at once in hand order.  No eligible
+    // trial slot falls through to the clock below, prot pressure rule unchanged.
+    if (qwen4_heat_evict_arm() && !heat_use_.empty() && z.n > 0) {
+        const size_t start = z.hand % z.n;
+        size_t best_v = SIZE_MAX;
+        uint32_t best_heat = (std::numeric_limits<uint32_t>::max)();
+        uint64_t best_tick = (std::numeric_limits<uint64_t>::max)();
+        for (size_t k = 0; k < z.n; ++k) {
+            const size_t v = z.first + (start + k) % z.n;
+            if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)
+                continue;
+            if (pool_prot_[v]) continue;
+            const int64_t who = pool_who_[v];
+            const uint32_t h = who >= 0 && (size_t) who < heat_use_.size() ? heat_use_[(size_t) who] : 0u;
+            if (best_v == SIZE_MAX || h < best_heat || (h == best_heat && pool_tick_[v] < best_tick)) {
+                best_v = v;
+                best_heat = h;
+                best_tick = pool_tick_[v];
+                if (h == 0) {
+                    z.hand = v - z.first + 1;
+                    return v;   // never used this session: dies now, first in hand order
+                }
+            }
+        }
+        if (best_v != SIZE_MAX) {
+            z.hand = best_v - z.first + 1;
+            return best_v;
+        }
+    }
     for (size_t k = 0; k < 3 * z.n; ++k) {
         const size_t v = z.first + z.hand++ % z.n;
         if (pool_tick_[v] >= pool_now_ || pool_pin_[v] || pool_state_[v].load(std::memory_order_acquire) == 1)

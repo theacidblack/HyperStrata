@@ -1062,6 +1062,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                          use_.data() + (size_t) il * n_expert_,
                          pool_ ? prompt_use_.data() + (size_t) il * n_expert_ : nullptr);
     }
+    // HYPER_QWEN4_HEAT_EVICT=1: session heat from this call's own counts, both counting legs (the GPU-fetched
+    // count_ copy above and count_routed_ids) - one add per routed id, exactly as use_ took it.  fold_read()
+    // must not add again: read_use_ folds into recent_/policy only, and this fold already counted the read.
+    if (qwen4_heat_evict_arm()) {
+        const size_t heat_base = (size_t) il * (size_t) n_expert_;
+        if (heat_base + (size_t) n_expert_ <= heat_use_.size()) {
+            uint32_t* heat_row = heat_use_.data() + heat_base;
+            for (int e = 0; e < n_expert_; ++e) heat_row[e] += (uint32_t) count_[(size_t) e];
+        }
+    }
     // Phase 2: a read's routed experts per layer, added to recent_ once at the read's end (fold_read()), never here.
     if (read_active_ && read_use_.size() >= (size_t) (il + 1) * n_expert_) {
         uint32_t* r = read_use_.data() + (size_t) il * n_expert_;

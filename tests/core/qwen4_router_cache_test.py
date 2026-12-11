@@ -59,8 +59,10 @@ def main() -> int:
     arm = between(moe, "bool router_cache_arm() {", "\n}\n")
     s.check(bool(arm), "the router_cache_arm reader is found")
     s.has(arm, 'std::getenv("HYPER_QWEN4_ROUTER_CACHE")', "the arm env is named")
-    s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'",
-          "only the exact word 1 arms it (unset/any other word is off)")
+    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;",
+          "default ON (owner 2026-12-11): unset/empty arms it")
+    s.has(arm, 'std::strcmp(low, "off") == 0',
+          "0/off/no/false (any case) disarm it: the control")
     s.has(moe_body, "const bool router_cache = router_cache_arm() && miss_promote && !recording_ && n >= 1 && n <= 16 &&",
           "the pre-pass gate: arm, miss-promote gates, recording refused, decode-sized calls only")
     s.has(moe_body, "if (router_cache) {", "arm off: the pre-pass block never runs")

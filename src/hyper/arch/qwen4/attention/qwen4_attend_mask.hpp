@@ -68,22 +68,28 @@ struct AttendMaskWalk {
         tail_first = tf;
         tail_last = tl;
         n_sel = 0;
+        // One pass counts the selection and checks it ascending.  The old form read sel[] twice here (a
+        // count loop, then an ascending loop), and init runs once per (row, head) warp.  Same count (the
+        // run until the first negative entry or the stride), same adjacent pairs compared, so dense and
+        // walk come out identical and next() emits in the same order.  The loop never breaks on a
+        // non-ascending pair: n_sel must still count the whole run, exactly as the count loop did.
+        // prev ends as the last counted entry whenever n_sel > 0, which the tail test used to load again.
+        bool ascending = true;
+        int32_t prev = 0;
         if (sel != nullptr && stride > 0) {
-            while (n_sel < stride && sel[n_sel] >= 0) ++n_sel;
+            while (n_sel < stride) {
+                const int32_t v = sel[n_sel];
+                if (v < 0) break;
+                if (n_sel > 0 && v <= prev) ascending = false;
+                prev = v;
+                ++n_sel;
+            }
         }
         dense = n_sel == 0;
         // The direct walk needs a strictly ascending selection and a trailing block that follows all of it.
         walk = false;
         if (!dense) {
-            bool ascending = true;
-            for (int i = 1; i < n_sel; ++i) {
-                if (sel[i] <= sel[i - 1]) {
-                    ascending = false;
-                    break;
-                }
-            }
-            const bool tail_after = tail_last < tail_first ||
-                                    tail_first > (int64_t) sel[n_sel - 1] * 4 + 3;
+            const bool tail_after = tail_last < tail_first || tail_first > (int64_t) prev * 4 + 3;
             walk = ascending && tail_after;
         }
         next_block = 0;

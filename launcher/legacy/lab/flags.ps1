@@ -77,7 +77,7 @@ $script:FlagRegistry = @(
     @{ Name = "--cpu-share"; Kind = "number"; Group = "PROMPT"; Arches = @(); Default = "auto"; Float = $true; Step = 0.05;
        Help = "share of those experts the CPU computes meanwhile (0 = none)" },
 
-    @{ Name = "--window"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Field = "window"; Step = 1;
+    @{ Name = "--window"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "4"; Field = "window"; Step = 1;
        Help = "the most tokens that go through the model at once" },
     @{ Name = "--lookup"; Kind = "number"; Group = "DECODE"; Arches = @(); Default = "8"; Step = 1;
        Help = "guess what followed a repeat of the last N or more tokens" },

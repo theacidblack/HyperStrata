@@ -129,6 +129,18 @@ bool router_cache_armed() {
     return on;
 }
 
+// HYPER_QWEN4_ROUTER_LANES=0: ask at pick time (router cache) but copy through today's single
+// follower instead of the two host-read lanes (bisect control added 2026-12-11: router-on output
+// degraded with lanes; this separates the ask from the lane follower).  Unset: lanes follow the
+// router arm as before.
+bool router_lanes_armed() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROUTER_LANES");
+        return router_cache_armed() && !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
 // Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
 // an expert's two in one tensor), and their downs.
 template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
@@ -313,7 +325,12 @@ void Engine::start_swaps() {
     // beside the rotating pins and only when the arm is on (engine.hpp lane members).  The buffers are freed by
     // the destructor's host_allocs_ sweep like swap_pin_; the events are destroyed by follow_loop_lanes() after
     // it joins the lanes, before the follower it runs on returns.
-    lanes_on_ = router_cache_armed();
+    if (router_cache_armed()) {
+        cudaEvent_t gev = nullptr;
+        ck(cudaEventCreateWithFlags(&gev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_swap_guard_ = gev;
+    }
+    lanes_on_ = router_lanes_armed();
     if (lanes_on_) {
         for (int lane = 0; lane < kFollowerLanes; ++lane) {
             lane_pin_[lane] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
@@ -574,7 +591,14 @@ void Engine::follow_loop() {
                 get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
-            err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+            // Router-cache slot-overwrite guard: pick-time asks hand the slot over while earlier queued
+            // compute-stream kernels may still read the victim.  Record on st_ now and make the copy
+            // stream wait it, so the H2D lands only after every kernel queued to this point has passed.
+            if (err == cudaSuccess && ev_swap_guard_) {
+                err = cudaEventRecord((cudaEvent_t) ev_swap_guard_, cs(st_));
+                if (err == cudaSuccess) err = cudaStreamWaitEvent(cp, (cudaEvent_t) ev_swap_guard_, 0);
+            }
+            if (err == cudaSuccess) err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
             // HYPER_EXPERT_CACHE=v2: the copy itself, counted here rather than at arrival, so the trace's
             // swap and byte numbers are copies that really happened.  Plain atomic adds, no timer.
             if (err == cudaSuccess && cache_gen_ >= 2) {
@@ -775,7 +799,12 @@ void Engine::follow_loop_lanes() {
             uint8_t* const h = lane_pin_[q.lane];
             const cudaStream_t cp = cs(swap_st_);
             const cudaEvent_t left = (cudaEvent_t) lane_ev_[q.lane];
-            cudaError_t err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+            cudaError_t err = cudaSuccess;
+            if (ev_swap_guard_) {   // slot-overwrite guard, as follow_loop (see there)
+                err = cudaEventRecord((cudaEvent_t) ev_swap_guard_, cs(st_));
+                if (err == cudaSuccess) err = cudaStreamWaitEvent(cp, (cudaEvent_t) ev_swap_guard_, 0);
+            }
+            if (err == cudaSuccess) err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
             if (err == cudaSuccess && cache_gen_ >= 2) {
                 if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
                 trace_copy_bytes_.fetch_add((std::uint64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);

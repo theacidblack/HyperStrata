@@ -874,7 +874,7 @@ void Engine::load(const Options& o) {
     // records whatever --window is (window_budget.hpp), so a longer window costs no more VRAM than four.  The
     // default is still four for a model whose every guess keeps a copy: that is a decode-speed choice now, not a
     // VRAM one.  A model without such layers pays nothing for a longer one.  The layers are counted by now.
-    if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
+    if (opt_.window == 0) opt_.window = 4;   // tuned 2026-12-11: explicit/auto 8-row windows measured corrupt output on the RTS prompt (word salad, drafts ~0); 4 is coherent. 8 stays available by explicit --window.
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless HYPER_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is

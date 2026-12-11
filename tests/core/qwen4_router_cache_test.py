@@ -68,6 +68,8 @@ def main() -> int:
           "every in-flight copy (router asks included) is waited and claimed inline - the host-serve exemption is gone (2026-12-11 fix)")
     s.lacks(moe_body, "router_pending",
             "the router_pending host-serve exemption stays deleted")
+    s.has(experts_cpp, "ev_swap_guard_", "slot-overwrite guard event exists (follower orders H2D after st_ work)")
+    s.has(experts_cpp, "cudaStreamWaitEvent(cp, (cudaEvent_t) ev_swap_guard_, 0)", "copy stream waits the guard before overwriting a slot")
     promo = between(moe_body, "if (n_promo > 0) {", "\n    if (timed) {")
     s.check(bool(promo), "the miss-promote block is found")
     s.has(promo, "promo_used[(size_t) o] != 0", "a slot this call routed is still never a promo victim")

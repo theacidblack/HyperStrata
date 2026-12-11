@@ -51,8 +51,9 @@ def main() -> int:
     arm = between(experts, "bool router_cache_armed() {", "\n}\n")
     s.has(arm, 'std::getenv("HYPER_QWEN4_ROUTER_CACHE")', "the lanes are gated by the existing router-cache arm")
     s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'", "exact `1` only, default OFF (reverted 2026-12-11)")
-    s.has(experts, "lanes_on_ = router_cache_armed();", "start_swaps reads the arm once")
-    alloc = between(experts, "lanes_on_ = router_cache_armed();", "// R04: the predicted-copy pool")
+    s.has(experts, "lanes_on_ = router_lanes_armed();", "start_swaps reads the arm once")
+    s.has(experts, "HYPER_QWEN4_ROUTER_LANES", "lanes-off bisect control env is named")
+    alloc = between(experts, "lanes_on_ = router_lanes_armed();", "// R04: the predicted-copy pool")
     s.has(alloc, "if (lanes_on_) {", "lane buffers are allocated only when the arm is on")
     s.has(alloc, 'lane_pin_[lane] = (uint8_t*) hmalloc(slot_max_, "pinned memory");',
           "one pinned buffer a lane, slot_max_ bytes, allocated once at pool init beside swap_pin_")

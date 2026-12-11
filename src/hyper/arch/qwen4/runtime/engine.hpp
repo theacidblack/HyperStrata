@@ -175,7 +175,7 @@ struct Options {
                                   ///< for an architecture that guesses with a model of its own, that model's file
     std::string dflash2_model;    ///< --dflash2-model: a separate DFlash2 GGUF sidecar file; opened only when
                                   ///< HYPER_QWEN4_DFLASH2=1 arms it, and the flag wins over the env var (below)
-    int tail_skip = 2;
+    int tail_skip = 0;   // tuned 2026-12-11: default 2 measured rotting output on the real prompt; 0 = exact
                                   ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< HYPER_ROUTE_TAIL_SKIP); 0: none is. Default 2 (2026-12-10 speed pass):
@@ -1578,6 +1578,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
+    void* ev_swap_guard_ = nullptr;               ///< HYPER_QWEN4_ROUTER_CACHE: follower records it on st_ and waits it on the copy stream before overwriting a slot (pick-time asks)
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     // HYPER_QWEN4_PROMPT_EVENT_SYNC=1 (runtime/prompt_event_sync.hpp): the prompt path's reuse guards that a
     // card-side wait can prove.  Created on first use and only while the arm is set (never a call), dropped by

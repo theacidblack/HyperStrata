@@ -219,7 +219,7 @@ function Apply-ModelCaps($m, $map) {
         # already carries stays: a blank means the flag was removed on purpose
         # (the engine refused it), and refilling it would loop.
         if (-not $map.Contains("--window")) {
-            $map["--window"] = "8"; $changed = $true
+            $map["--window"] = "4"; $changed = $true   # tuned 2026-12-11: 8-row window corrupt on RTS prompt
         }
         if (-not $map.Contains("--lookup")) {
             $map["--lookup"] = "8"; $changed = $true

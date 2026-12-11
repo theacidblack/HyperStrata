@@ -312,7 +312,7 @@ Engine::~Engine() {
     doorbell::destroy(doorbell_block_);
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1],
-                    ev_hr_, ev_prompt_, ev_split_})
+                    ev_hr_, ev_prompt_, ev_split_, ev_swap_guard_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);

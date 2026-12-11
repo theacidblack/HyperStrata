@@ -349,6 +349,20 @@ int Engine::sched_add(int id, hyper::net_load::TransferClass cls, unsigned long 
     // used 0.25, a copy exactly at its cap counted as 1.25 caps and was refused (a Guess one layer
     // ahead, cap 1, never issued; a Warm two layers ahead, cap 2, never issued).
     sched_.set_layer_ms(sched_layer_ms_);
+    // Measured feed: when the decode profile is armed, its last completed
+    // rows=1 frame's wall over the trunk layers is a real layer time.  EWMA it
+    // (bounded and blended in note_layer_sample()) into the one number the
+    // deadlines and the cap share, so they cannot drift into different units
+    // again.  No completed frame (profile off, or a prompt/multi-row frame)
+    // leaves sched_layer_ms_ at its env value or the Scheduler estimate.
+    // sched_add is reached only with the scheduler on, so the arm-off path
+    // reads no profile frame at all.
+    {
+        const hyper::qwen4::BatchTally& fr = hyper::qwen4::Profile::get().frame();
+        if (fr.wall_ms > 0.0 && fr.rows == 1 && n_layer_ > 0) {
+            sched_layer_ms_ = sched_.note_layer_sample(fr.wall_ms / (double) n_layer_);
+        }
+    }
     // add_checked() applies the class cap and the arrival rule, so a copy the window refuses is counted
     // instead of silently joining the list as the unconditional add() did (dropped 0, late 0).
     const hyper::net_load::AddResult r = sched_.add_checked(t, now);

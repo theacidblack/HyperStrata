@@ -26,6 +26,14 @@ What the source and the existing logs prove, and this slice pins:
      counted 1.25 caps and was refused (a Guess one layer ahead, cap 1; a Warm
      two layers ahead, cap 2).  `set_layer_ms()` now takes the engine's own
      number at the ask seam.
+  5. That shared number was still a stale estimate: the kill1 decode profile
+     (wall 32.247 ms a call, rows=1, over the 40 trunk blocks one frame spans)
+     prices a layer at 0.806 ms, about 3x the 0.25 the deadlines used, so the
+     absolute deadline a copy had to beat was a third of its real lead.  The
+     default is now that derived estimate (`kEstimatedLayerMs`, named
+     ESTIMATE, ungraphed profile so graphed will differ), and when the decode
+     profile is armed the ask seam EWMA-feeds its measured frame wall a layer
+     into the same number, bounded.  Caps 4/2/1 semantics unchanged.
 
 Defaults are untouched: the safety fraction stays 0.10 off the tuned arm, the
 brain stays off, the three caps stay 4/2/1 and the class priority is unchanged.
@@ -47,6 +55,7 @@ SCHED_CPP = (SRC / "runtime/net_load/schedule.cpp").read_text(encoding="utf-8")
 EXPERTS_CPP = (SRC / "runtime/engine/experts.cpp").read_text(encoding="utf-8")
 RESIDENCY_CPP = (SRC / "runtime/engine/experts/residency.cpp").read_text(encoding="utf-8")
 TUNED_HPP = (SRC / "experts/brain/brain_tuned.hpp").read_text(encoding="utf-8")
+ENGINE_HPP = (SRC / "runtime/engine.hpp").read_text(encoding="utf-8")
 
 
 def function_body(text: str, signature: str) -> str:
@@ -148,6 +157,56 @@ def main() -> int:
           "the safety fraction still comes from the tuned set, not a new default")
     s.has(TUNED_HPP, "double schedule_safety_fraction = 0.10;", "the off arm is still 0.10")
     s.has(TUNED_HPP, "v.schedule_safety_fraction = 0.05;", "the tuned arm is still 0.05")
+
+    # --- 8. The layer-ms value: a derived estimate, one number for deadline and cap.
+    # Arithmetic mirrors add_checked: lead_layers = (deadline - now) / layer_ms_.
+    s.has(SCHED_CPP, "const double lead_layers = (t.deadline_ms - now_ms) / layer_ms_;",
+          "the cap still divides the absolute lead by the one layer time")
+    old_ms, new_ms = 0.250, 0.806
+    s.check(abs(32.247 / 40 - new_ms) < 0.001,
+            "the estimate is the kill1 profile wall (32.247 ms/call) over its 40 trunk blocks")
+    lead_old, lead_new = 2.0 / old_ms, 2.0 / new_ms
+    s.check(lead_old > 4 >= lead_new,
+            "a 2.0 ms lead was 8 layers at the stale 0.25 (over the Mandatory cap 4) and is "
+            f"{lead_new:.2f} layers at 0.806 (inside it)")
+    s.check(0.5 / old_ms > 1 >= 0.5 / new_ms,
+            "a 0.5 ms lead was 2 layers at the stale 0.25 (over the Guess cap 1) and is "
+            f"{0.5 / new_ms:.2f} layers at 0.806 (inside it)")
+    s.has(SCHED_HPP, "static constexpr double kEstimatedLayerMs = 0.806;",
+          "the bounded default is the derived estimate, named as an estimate")
+    s.has(SCHED_HPP, "32.247", "the estimate cites the measured wall it derives from")
+    s.has(SCHED_HPP, "qwen4-kill1.engine.log", "the estimate cites the log it derives from")
+    s.has(SCHED_HPP, "double layer_ms_ = kEstimatedLayerMs;",
+          "a standalone Scheduler starts at the estimate, not the old 0.2")
+    s.lacks(SCHED_HPP, "double layer_ms_ = 0.2;", "the stale 0.2 scheduler default is gone")
+    s.has(ENGINE_HPP, "double sched_layer_ms_ = hyper::net_load::Scheduler::kEstimatedLayerMs;",
+          "the engine feed starts at the same estimate the deadlines are built from")
+    s.lacks(ENGINE_HPP, "double sched_layer_ms_ = 0.250;", "the stale 0.250 engine estimate is gone")
+    s.has(SCHED_HPP, "static constexpr double kLayerMsMin = 0.05;", "a measured sample has a floor")
+    s.has(SCHED_HPP, "static constexpr double kLayerMsMax = 5.0;", "a measured sample has a ceiling")
+
+    # --- 9. The measured feed: profile frame at the seam, EMA and clamp in the Scheduler.
+    s.has(SCHED_HPP, "double note_layer_sample(double sample_ms);",
+          "the Scheduler can take a measured layer time")
+    note_body = function_body(SCHED_CPP, "double Scheduler::note_layer_sample(double sample_ms)")
+    s.check(note_body != "", "note_layer_sample is a whole function")
+    s.has(note_body, "if (!(sample_ms > 0.0) || !std::isfinite(sample_ms)) return layer_ms_;",
+          "a non-positive or non-finite sample never moves the layer time")
+    s.has(note_body, "if (clamped < kLayerMsMin) clamped = kLayerMsMin;", "the sample is floored before use")
+    s.has(note_body, "if (clamped > kLayerMsMax) clamped = kLayerMsMax;", "the sample is capped before use")
+    s.has(note_body, "layer_ms_ = retune_alpha_ * clamped + (1.0 - retune_alpha_) * layer_ms_;",
+          "the layer time is an EWMA toward the measured sample")
+    s.has(EXPERTS_CPP, "hyper::qwen4::Profile::get().frame()",
+          "the seam reads the profile's last completed frame")
+    s.has(EXPERTS_CPP, "if (fr.wall_ms > 0.0 && fr.rows == 1 && n_layer_ > 0) {",
+          "only a completed rows=1 decode frame (wall over the trunk layers) feeds the scheduler")
+    s.has(EXPERTS_CPP, "sched_layer_ms_ = sched_.note_layer_sample(fr.wall_ms / (double) n_layer_);",
+          "the measured feed writes the one shared layer time back for the deadlines")
+    s.eq(EXPERTS_CPP.count("sched_.note_layer_sample("), 1, "there is one measured-feed site, at the ask seam")
+    feed_owner = function_body(EXPERTS_CPP, "int Engine::sched_add(")
+    s.check(feed_owner.find("sched_.set_layer_ms(sched_layer_ms_);") <
+            feed_owner.find("note_layer_sample("),
+            "the env/default baseline is set before the measured blend, so an unprofiled run keeps it exact")
 
     return s.report()
 

@@ -83,6 +83,15 @@ void Scheduler::set_layer_ms(double ms) {
     if (ms > 0.0) layer_ms_ = ms;
 }
 
+double Scheduler::note_layer_sample(double sample_ms) {
+    if (!(sample_ms > 0.0) || !std::isfinite(sample_ms)) return layer_ms_;
+    double clamped = sample_ms;
+    if (clamped < kLayerMsMin) clamped = kLayerMsMin;
+    if (clamped > kLayerMsMax) clamped = kLayerMsMax;
+    layer_ms_ = retune_alpha_ * clamped + (1.0 - retune_alpha_) * layer_ms_;
+    return layer_ms_;
+}
+
 void Scheduler::set_prefetch_bytes(unsigned long long bytes) {
     prefetch_bytes_ = bytes;
 }

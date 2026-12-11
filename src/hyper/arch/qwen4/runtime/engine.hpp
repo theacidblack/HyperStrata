@@ -1648,7 +1648,7 @@ protected:
     // bool is false, every site below takes the old path, and no Transfer is ever built.
     bool schedule_on_ = false;
     hyper::net_load::Scheduler sched_{hyper::net_load::Scheduler::kDefaultBytesPerMs};
-    double sched_layer_ms_ = 0.250;      ///< HYPER_SCHEDULE_LAYER_MS: one layer's time, ESTIMATE until measured
+    double sched_layer_ms_ = hyper::net_load::Scheduler::kEstimatedLayerMs;  ///< HYPER_SCHEDULE_LAYER_MS overrides at load; the profile feed EMA-updates it when armed; ESTIMATE until measured (schedule.hpp)
     int sched_layer_ = 0;                ///< the MoE layer a preload is issued for; the deadline's origin
     std::chrono::steady_clock::time_point sched_t0_{};   ///< set when the arm is read; no clock read while it is off
     // Run totals folded out of each planning window (schedule::Stats is per window).  late is a count, not a

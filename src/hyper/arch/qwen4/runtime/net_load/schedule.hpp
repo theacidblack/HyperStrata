@@ -99,6 +99,21 @@ public:
     /// modelled every expert copy as a thousand-token stall.  The engine overrides this with its
     /// measured rate the moment it has one (copy_ms_per_byte_, timed in load/alloc.cpp).
     static constexpr double kDefaultBytesPerMs = 12570000.0;
+    /// One layer's time, ESTIMATE until the measured feed below runs: the decode
+    /// profile's wall was 32.247 ms a call over rows=1 (hyper-lab
+    /// qwen4-kill1.engine.log:265 header, :284 sum line), and one profile frame
+    /// spans the 40 trunk blocks (model/block.cpp layer_head opens it at the
+    /// first layer, layer_tail closes it at the last), so 32.247 / 40 = 0.806 ms
+    /// a layer.  That frame ran ungraphed (the profile disarms capture), so the
+    /// graphed decode layer is expected shorter: a named estimate, bounded, and
+    /// tuned by HYPER_SCHEDULE_LAYER_MS.  The old 0.250 priced a copy's lead at
+    /// about a third of its real layers.
+    static constexpr double kEstimatedLayerMs = 0.806;
+    /// Bounds for a measured sample fed to note_layer_sample(): clamped into
+    /// [kLayerMsMin, kLayerMsMax], never trusted raw, so one poisoned frame (a
+    /// cold first call, a wide batch) cannot price every copy after it.
+    static constexpr double kLayerMsMin = 0.05;
+    static constexpr double kLayerMsMax = 5.0;
     /// Slots reserved in the constructor.  add() past this refuses rather than
     /// allocate inside a planning window.
     static constexpr int kCapacity = 4096;
@@ -138,7 +153,8 @@ public:
     /// layer time (ms); predict_ms() and predict_layers() read them from then on.
     void calibrate(const Link& link, double layer_ms);
 
-    /// The calibrated layer time, ms.  Default 0.2 ms until calibrate() runs.
+    /// The calibrated layer time, ms.  Default kEstimatedLayerMs until
+    /// calibrate(), set_layer_ms() or note_layer_sample() runs.
     double layer_ms() const;
 
     /// Set the layer time alone, in ms, leaving the link as it is.  A caller that
@@ -147,6 +163,13 @@ public:
     /// a 0.25 ms deadline read against a 0.2 ms layer counted 1.25 layers of lead.
     /// A value not positive is ignored.
     void set_layer_ms(double ms);
+
+    /// Feed one measured layer time, ms (a profile frame's wall over its trunk
+    /// layers): clamp it to [kLayerMsMin, kLayerMsMax], EWMA-blend layer_ms_
+    /// toward it with retune_alpha_, and return the new layer_ms_.  A sample
+    /// that is not positive and finite is ignored.  The engine feeds this only
+    /// from its scheduler seam, so with the scheduler off no sample is taken.
+    double note_layer_sample(double sample_ms);
 
     /// Reference size the prefetch distance is re-derived from.  Default one MiB,
     /// one routed expert block on this engine.
@@ -213,7 +236,7 @@ private:
 
     // Calibrated model, and the prefetch distance it drives.
     Link link_{};
-    double layer_ms_ = 0.2;                     // measured layer time until calibrated
+    double layer_ms_ = kEstimatedLayerMs;       // estimated layer time until calibrated or measured
     unsigned long long prefetch_bytes_ = 1ull << 20;  // one routed expert block
     double prefetch_layers_ = 0.0;              // EWMA, 0 until the first retune
     long long last_retune_tokens_ = -1;         // -1 = never retuned

@@ -32,13 +32,14 @@ def main() -> int:
     s = Suite("qwen4_moe_cpu_quota")
     moe = MOE.read_text(encoding="utf-8")
 
-    # --- the policy constant: 5% of a token's routed expert touches, always on (no arm).
+    # --- the policy constant: 5% of a token's routed expert touches. OFF by default since
+    # 2026-12-11 (owner rig A/B: quota + tail-skip 2 rotted output; tail-skip 0 coherent).
+    # Opt-in only via HYPER_QWEN4_CPU_QUOTA=1.
     s.has(moe, "constexpr double kCpuCompShare = 0.05;",
           "the CPU compensation share is one named constant at 5%")
-    s.lacks(moe, "HYPER_QWEN4_CPU_COMP", "the quota is policy, not an environment arm")
-    s.check("getenv" not in moe[moe.find("constexpr double kCpuCompShare"):
-                                moe.find("static thread_local CpuCompCredit")],
-            "the share is a compiled constant, never read from the environment")
+    s.has(moe, 'std::getenv("HYPER_QWEN4_CPU_QUOTA")', "the quota arm is HYPER_QWEN4_CPU_QUOTA")
+    s.has(moe, "if (!cpu_comp_on()) return 1 << 28;",
+          "quota off by default: the budget is unbounded and the caps keep every miss")
 
     # --- the credit: one routed touch is rows * n_used, the fraction carries, a forward resets it.
     s.has(moe, "kCpuCompShare * (double) n * (double) n_used",

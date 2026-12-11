@@ -186,8 +186,10 @@ constexpr int kSplitRows = 8;
 // queue (their miss was already recorded for the follower at its miss site, moe.cpp's promo_e) and, when no copy
 // arrives this call, to the weight-ranked tail-skip rule the layer already runs.  A routed touch is one token times
 // one of its n_used picks, so a decode token has 40 layers x 8 = 320 touches and lands about 16 of them here.
-// It is policy, not a tuning arm: no environment variable, no =0.  The share is deliberately well under a layer's
-// GPU time so a host product can never become the token's critical path (the join is moe_add()'s cpu_experts_join).
+// DISABLED BY DEFAULT since 2026-12-11 (owner rig A/B): with --tail-skip 2 the quota dropped enough routed
+// experts to rot output within 200 tokens, while tail-skip 0 stayed coherent. Opt-in only:
+// HYPER_QWEN4_CPU_QUOTA=1. The share is deliberately well under a layer's GPU time so a host product can never
+// become the token's critical path (the join is moe_add()'s cpu_experts_join).
 constexpr double kCpuCompShare = 0.05;
 
 // The quota's carry: `frac` is the sub-one credit that crosses layers so 5% accumulates instead of rounding to zero
@@ -203,7 +205,16 @@ static thread_local CpuCompCredit g_cpu_comp;
 // forward's layers ascend, so a first layer, il == 0, or an il that went backwards starts a new forward.  Only
 // the fraction (< 1) crosses a layer, so a late layer cannot bank a burst and the host can never spike above the
 // share on one token.
+bool cpu_comp_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_CPU_QUOTA");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 int cpu_comp_budget(int il, int n, int n_used) {
+    if (!cpu_comp_on()) return 1 << 28;   // quota off: the caps below keep every miss, as before this slice
     if (g_cpu_comp.last_il < 0 || il == 0 || il < g_cpu_comp.last_il) g_cpu_comp.frac = 0.0;
     g_cpu_comp.last_il = il;
     const double credit = g_cpu_comp.frac + kCpuCompShare * (double) n * (double) n_used;

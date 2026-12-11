@@ -722,18 +722,34 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // exact bytes copy2 would have left.  Either way the consumed word is raised so the device may reuse the
         // block.  See runtime/doorbell.hpp.
         bool served = false;
+        bool ev_done = false;   // the fallback below synchronised ev_ already: the poll after it would only re-ask
         if (doorbell_pending_ != 0) {
             const uint32_t want = doorbell_pending_;
             bool got = false;
-            if (doorbell::engaged(doorbell_, doorbell_block_, n))
-                got = doorbell::wait_ready(doorbell_block_.h_ready, want, doorbell::kSpinBound,
-                                           [] { hyper::platform::cpu_relax(); });
+            if (doorbell::engaged(doorbell_, doorbell_block_, n)) {
+                // wait_ready()'s bounded poll, plus the device give-up word: publish_kernel writes giveup=1 and
+                // returns without writing ready (doorbell.cu), so a giveup seen here means this step will never
+                // publish and the rest of the bound is spin spent proving nothing.  Ready is still read first
+                // every iteration (already published costs exactly wait_ready's first read), giveup only every
+                // 16th, and the closing read matches wait_ready's.  Exiting here takes the same event fallback
+                // below, earlier: ev_'s own synchronise still orders the device buffers it copies from.
+                for (unsigned i = 0; i < doorbell::kSpinBound; ++i) {
+                    if (*doorbell_block_.h_ready == want) {
+                        got = true;
+                        break;
+                    }
+                    if ((i & 15u) == 15u && *doorbell_block_.h_giveup != 0) break;
+                    hyper::platform::cpu_relax();
+                }
+                if (!got) got = *doorbell_block_.h_ready == want;
+            }
             if (got && *doorbell_block_.h_giveup == 0) {
                 std::memcpy(h_rl_, doorbell_block_.h_rl, (size_t) n * n_expert_ * sizeof(float));
                 std::memcpy(h_x_, doorbell_block_.h_x, (size_t) n * n_embd_ * sizeof(float));
             } else {
                 ++doorbell_.giveups;   // the bounded wait missed, or the device gave up: take the event arm
                 ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+                ev_done = true;   // ev_ stays complete until moe_router's next layer re-records it (decode.cpp)
                 ck(cudaMemcpy(h_rl_, rl_, (size_t) n * n_expert_ * sizeof(float), cudaMemcpyDeviceToHost), "router");
                 ck(cudaMemcpy(h_x_, xn_, (size_t) n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost), "router");
             }
@@ -746,7 +762,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // A read-ahead copy was queued after the publication on the same stream (moe_router): the ready
         // word does not order it, and pool_ahead() below reads h_ahead_ right after this fence, so the
         // fence waits ev_ as well on that path (2026-12-10: publication with read-ahead ungated).
-        if (!served || (prefetch_k_ > 0 && !block_pass_ && n <= 16)) {
+        if (!ev_done && (!served || (prefetch_k_ > 0 && !block_pass_ && n <= 16))) {
             if (router_spin) {
                 for (unsigned long spins = 0; cudaEventQuery((cudaEvent_t) ev_) == cudaErrorNotReady; ++spins) {
                     if (spins < 20000ul) {
@@ -1200,13 +1216,21 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 if (!g_pipe_sums.ev[slot]) {
                     ck(cudaEventCreateWithFlags(&g_pipe_sums.ev[slot], cudaEventDisableTiming), "cpu experts sum");
                 } else {
-                    const cudaError_t copied = cudaEventQuery((cudaEvent_t) g_pipe_sums.ev[slot]);
-                    if (copied == cudaErrorNotReady) {
-                        (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
-                        ck(cudaEventSynchronize((cudaEvent_t) g_pipe_sums.ev[slot]), "cpu experts sum");
-                    } else {
-                        ck(copied, "cpu experts sum");
+                    // Polled, not synchronised, as the router fence and the landed waits poll theirs: the same
+                    // event (this slot's last copy, recorded in moe_add) waited to the same completion before
+                    // the slot is written again.  A blocking wait costs a scheduler quantum on Windows when the
+                    // short copy is still in flight; a landed copy answers the first query at once either way.
+                    cudaError_t copied = cudaEventQuery((cudaEvent_t) g_pipe_sums.ev[slot]);
+                    for (unsigned long spins = 0; copied == cudaErrorNotReady; ++spins) {
+                        if (spins < 20000ul) {
+                            _mm_pause();
+                        } else {
+                            SwitchToThread();
+                        }
+                        copied = cudaEventQuery((cudaEvent_t) g_pipe_sums.ev[slot]);
                     }
+                    (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+                    ck(copied, "cpu experts sum");
                 }
                 g_pipe_sums.slot = slot;
                 out = cpu_pipe::pick(slot, h_cpu_, g_pipe_sums.second) + (size_t) at * e_row;
@@ -1492,15 +1516,19 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
             // The wait here is for reuse of h_split_, not for a result: the previous group's copies only have to
             // finish before this thread writes the buffer again, and by then they usually have.  The event is
-            // asked first and the thread blocks only when a copy is really still reading it; pool_ is null here,
-            // so the bytes come from the mapping, as stage()'s get() takes them.
-            const cudaError_t split_ready = cudaEventQuery((cudaEvent_t) ev_split_);
-            if (split_ready == cudaErrorNotReady) {
-                (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
-                ck(cudaEventSynchronize((cudaEvent_t) ev_split_), "split experts");
-            } else {
-                ck(split_ready, "split experts");
+            // polled, as the router fence polls ev_, and the thread waits only while a copy is really still
+            // reading it; pool_ is null here, so the bytes come from the mapping, as stage()'s get() takes them.
+            cudaError_t split_ready = cudaEventQuery((cudaEvent_t) ev_split_);
+            for (unsigned long spins = 0; split_ready == cudaErrorNotReady; ++spins) {
+                if (spins < 20000ul) {
+                    _mm_pause();
+                } else {
+                    SwitchToThread();
+                }
+                split_ready = cudaEventQuery((cudaEvent_t) ev_split_);
             }
+            (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+            ck(split_ready, "split experts");
             for (int j = 0; j < n_split; ++j) {
                 const CpuExpert& x = split_ex[j];
                 const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -1515,7 +1543,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             ck(cudaMemcpyAsync(split_stage_ + down_at, h_split_ + down_at, (size_t) n_split * L.d_bytes,
                                cudaMemcpyHostToDevice, cs(st_)), "split experts");
             ck(cudaEventRecord((cudaEvent_t) ev_split_, cs(st_)), "split experts");
-            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_split_, 0), "split experts");
+            // No cudaStreamWaitEvent on ev_split_ here: the copies above and every launch below are on cs(st_)
+            // (cs() is the identity cast, runtime.hpp), so stream order already runs them after the copies.  The
+            // recorded event is for the next group's host-side reuse guard above, not for this stream.
             kernels::MmvqSlots gate_up{}, up{}, down{};
             for (int j = 0; j < n_split; ++j) {
                 gate_up.w[j] = split_stage_ + (size_t) j * step;

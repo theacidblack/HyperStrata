@@ -54,12 +54,13 @@ def main() -> int:
     alloc = (SRC / "runtime/engine/load/alloc.cpp").read_text(encoding="utf-8")
     prompt = (SRC / "runtime/engine/prompt.cpp").read_text(encoding="utf-8")
 
-    # --- 1. the arm: exact `1` only, off by default, one reader for every site.
+    # --- 1. the arm: default ON (owner 2026-12-11, measured), one reader for every site.
     arm = between(engine_hpp, "inline bool qwen4_heat_evict_arm() {", "\n}\n")
     s.check(bool(arm), "the qwen4_heat_evict_arm reader is found")
     s.has(arm, 'std::getenv("HYPER_QWEN4_HEAT_EVICT")', "the arm env is named")
-    s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'",
-          "only the exact word 1 arms it (unset/any other word is off)")
+    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;",
+          "default ON: unset/empty arms it")
+    s.has(arm, 'std::strcmp(low, "off") == 0', "0/off/no/false disarm it: the control")
     for text, name in ((moe, "moe.cpp"), (rows, "rows.cpp"), (pool, "pool.cpp")):
         s.has(text, "qwen4_heat_evict_arm()", f"{name} reads the one arm")
 

@@ -232,6 +232,13 @@ decode steps.
   unit, a CPU without AVX2+FMA, or a non-Q8_K dot type keeps ggml's
   `from_float` byte for byte.  Build and same-binary A/B are PENDING.
 
+- `HYPER_QWEN4_HEAT_EVICT` is ON by default (owner order 2026-12-11; measured same-binary RTS A/B:
+  experts p50 18.338/14.139 ms off vs 11.884 ms on, CPU touches ~18% -> 6.7%; `0`/`off`/`no`/`false`
+  disarm): session heat map `heat_use_` zeroed at load, never persisted, incremented at the two existing
+  `use_` choke points (moe.cpp classification, rows.cpp prompt fold); pool victim ranking becomes
+  expired-lease, then `(heat asc, age desc, rating asc)` - never-used margin-free, flood ask preempts
+  coldest warm by name, brain ask keeps warm margins, all exclusions bind. Arm off (control) = today's
+  scans verbatim. Test `qwen4_heat_evict_test.py` (82 checks).
 - `HYPER_QWEN4_ROUTER_CACHE` is ON by default (owner order 2026-12-11: router cache is the engine's main
   feature, tuned not gated; `0`/`off`/`no`/`false` disarm as the control) and also arms two follower host-read lanes
   (`runtime/engine/experts.cpp` `follow_loop_lanes()`/`lane_loop()`, `engine.hpp` lane members): a RAM lane

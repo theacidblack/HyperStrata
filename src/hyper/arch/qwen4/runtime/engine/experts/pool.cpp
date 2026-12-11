@@ -142,6 +142,32 @@ constexpr double kBrainPromoteRatingGuard = 1.15;    // follow()'s kRatingGuard 
 // and its experts fall back to today's host-pool claim.
 constexpr int kBrainSwapReserve = 2;
 
+// HYPER_QWEN4_ROUTER_CACHE=1 (exact 1, default off): the router cache is the filler of free VRAM - a demand
+// copy asked at router pick time (moe.cpp) into a leased slot, held only for a short TTL in written tokens, then
+// the first victim any later ask takes.  The split is a MECHANISM with named constants and counters
+// (router_live_/router_asks_/router_hits_/router_refused_* in engine.hpp); the controller formula that moves
+// the split from hit counters is PENDING sim numbers (parallel worker), so the constants below are the whole
+// policy until then.  kRouterCacheSplit bounds live leases globally: a lease holds no new VRAM (the victim's
+// slot is reused, see router_cache_ask), so the bound caps churn, never allocation, and can never exceed the
+// card's free VRAM.  256 leases at this model's ~1.9 MiB slot is ~0.5 GiB of rotating filler - an ESTIMATE,
+// labelled PENDING until the owner A/B.
+constexpr int kRouterCacheSplit = 256;
+constexpr int64_t kRouterCacheTtlDefault = 64;   ///< written tokens a landed router lease holds before it is
+                                                 ///< the first victim; sane default, sim-tuned later
+
+// The TTL in written tokens, read once: HYPER_QWEN4_ROUTER_CACHE_TTL_TOKENS=<positive int>, else the default
+// above.  A non-positive or unparseable word keeps the default - the arm's own exact-1 gate is in moe.cpp.
+int64_t router_cache_ttl_tokens() {
+    static const int64_t ttl = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE_TTL_TOKENS");
+        if (v == nullptr) return kRouterCacheTtlDefault;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return end != v && parsed > 0 ? (int64_t) parsed : kRouterCacheTtlDefault;
+    }();
+    return ttl;
+}
+
 // Round 2 (2026-12-11): the first refusal of a card fill, one line a process.  A gate that refuses every
 // fill must not look like a silent no-op in a run; the one bool is off the token path after the first.
 void brain_slot_probe(int il) {
@@ -346,22 +372,39 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
         if (n_free <= kBrainSwapReserve) return false;   // the demand path's reservation
         // The least-rated resident this call will not route, never one the pass protects, never one its own
         // rhythm says is due again now, never one already handed over.  Same scan the demand ask runs.
+        // HYPER_QWEN4_ROUTER_CACHE: an expired router lease in this layer is taken before any of them - the
+        // filler of free VRAM is releasable by this pressure first, and taking it back needs no margin (the
+        // lease ran out).  The protected/imminent/used/coming exclusions above still bind it.
         int victim = -1;
         double best = 0.0;
+        int victim_exp = -1;
+        double best_exp = 0.0;
         for (int o = 0; o < g.n_expert_; ++o) {
             const size_t xo = (size_t) il * ne + (size_t) o;
             if (L.slot[(size_t) o] == nullptr || g.coming_[xo] != 0) continue;
             if (used != nullptr && used[(size_t) o] != 0) continue;
             if (g.policy_ && (g.policy_->is_protected(xo) || g.policy_->imminent(xo))) continue;
             const double r = g.expert_rating(il, xo);
+            if (xo < g.router_mark_.size() && g.router_mark_[xo] != 0 &&
+                g.router_until_[xo] <= g.answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                victim_exp = o;
+                best_exp = r;
+            }
             if (victim < 0 || r < best) {
                 victim = o;
                 best = r;
             }
         }
+        if (victim_exp >= 0) {
+            victim = victim_exp;
+            best = best_exp;
+        }
         if (victim < 0) return false;
         const size_t xo = (size_t) il * ne + (size_t) victim;
-        if (g.policy_) {
+        if (victim_exp >= 0) {
+            // An expired router lease: releasable by this pressure first, no admission margin - its TTL ran
+            // out.  Its mark is left for router_cache_ask's sweep to clear (the slot is null from here on).
+        } else if (g.policy_) {
             const float b = (float) L.slot_bytes;
             if (!g.policy_->swap_wins(x, b, xo, b, g.best_il_.empty() ? 0.f : g.best_il_[(size_t) il], g.n_swap_))
                 return false;
@@ -457,6 +500,153 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
         return true;
     }
 };
+
+// HYPER_QWEN4_ROUTER_CACHE=1: one demand copy asked at pick time, into a router-cache lease.  moe.cpp's
+// pre-pass (after the router fence, before any launch or wait of this call) calls this for every distinct
+// non-resident pick, so the follower's copy starts under this layer's card work instead of after it (the
+// miss-promote ask at the end of moe()).  It is the demand path's own economy, never a second allocator:
+// one free n_swap_ entry, one victim resident's slot reused (no VRAM is allocated, so the free-VRAM bound is
+// the swap table's), the follower's copy, claim_swap's arrival.  What is new is only the lease: the slot is
+// marked at the ask, holds after landing until its TTL in written tokens runs out, and an expired lease is
+// the first victim the next ask takes (here, in ask_vram above and in moe()'s promo scan).  Brain pressure
+// is not widened: the pass gate (brain_slot_gate.hpp) is untouched - this is a demand ask on the miss-promote
+// path's own authority, and its victim scan excludes every pick of this call (used), every coming_ expert,
+// and every protected/imminent resident, so no slot a queued launch of this call reads is handed over.
+bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
+    if (il < 0 || (size_t) il >= layers_.size() || e < 0 || e >= n_expert_) return false;
+    if (n_swap_ <= 0 || swap_ == nullptr) return false;
+    const size_t ne = (size_t) n_expert_;
+    const size_t x = (size_t) il * ne + (size_t) e;
+    if (x >= router_mark_.size() || x >= coming_.size()) return false;
+    Layer& L = layers_[(size_t) il];
+    if (L.slot[(size_t) e] != nullptr) return false;
+    std::lock_guard<std::mutex> l(swap_m_);
+    if (coming_[x] != 0 || in_flight_swap(il, e) != nullptr) return false;
+    // Sweep this layer's stale leases first: a mark whose expert holds no slot and is not on its way was
+    // victimized by a path this file does not own (follow(), the cache-size pass); the lease is gone, and
+    // the live count only ever overcounted until here.
+    for (int o = 0; o < n_expert_; ++o) {
+        const size_t xo = (size_t) il * ne + (size_t) o;
+        if (router_mark_[xo] != 0 && L.slot[(size_t) o] == nullptr && coming_[xo] == 0) {
+            router_mark_[xo] = 0;
+            router_until_[xo] = 0;
+            if (router_live_ > 0) --router_live_;
+        }
+    }
+    // The split bound, by name: the router cache never holds more than kRouterCacheSplit live leases, so the
+    // expert cache's floor (below) is never competed with by an unbounded filler.  The controller that moves
+    // this number from the hit counters is PENDING sim; the refusal is counted for it.
+    if (router_live_ >= kRouterCacheSplit) {
+        ++router_refused_split_;
+        return false;
+    }
+    if (policy_ && !policy_->worth_swap(x)) {
+        ++router_refused_floor_;
+        return false;
+    }
+    // Victim order: an expired router lease of this layer first (least rated), else the least-rated resident
+    // this call did not route - the miss-promote scan verbatim (protected/imminent/coming/used excluded).
+    int victim = -1;
+    double best = 0.0;
+    int victim_exp = -1;
+    double best_exp = 0.0;
+    for (int o = 0; o < n_expert_; ++o) {
+        const size_t xo = (size_t) il * ne + (size_t) o;
+        if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0) continue;
+        if (used != nullptr && used[(size_t) o] != 0) continue;
+        if (policy_ && (policy_->is_protected(xo) || policy_->imminent(xo))) continue;
+        const double r = expert_rating(il, xo);
+        if (router_mark_[xo] != 0 && router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+            victim_exp = o;
+            best_exp = r;
+        }
+        if (victim < 0 || r < best) {
+            victim = o;
+            best = r;
+        }
+    }
+    const bool expired_lease = victim_exp >= 0;
+    if (expired_lease) {
+        victim = victim_exp;
+        best = best_exp;
+    }
+    if (victim < 0) {
+        ++router_refused_floor_;
+        return false;
+    }
+    const size_t xo = (size_t) il * ne + (size_t) victim;
+    if (!expired_lease) {
+        // The expert-cache floor, by name: a non-lease resident is given up only when this expert beats it by
+        // the demand path's own admission (swap_wins, or the 1.25x/1.15x classic rule).  An expired lease
+        // needs no margin - its TTL ran out, which is what makes the router cache the filler, not the floor.
+        if (policy_) {
+            const float b = (float) L.slot_bytes;
+            if (!policy_->swap_wins(x, b, xo, b, best_il_.empty() ? 0.f : best_il_[(size_t) il], n_swap_)) {
+                ++router_refused_floor_;
+                return false;
+            }
+        } else {
+            double need = kBrainPromoteRatingMargin;
+            if ((size_t) il < used_thresh_.size() && used_raw(il, xo) > used_thresh_[(size_t) il])
+                need *= kBrainPromoteRatingGuard;
+            if (expert_rating(il, x) < need * best) {
+                ++router_refused_floor_;
+                return false;
+            }
+        }
+    }
+    Swap* s = nullptr;
+    for (int j = 0; j < n_swap_ && s == nullptr; ++j)
+        if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+    if (s == nullptr) {
+        ++router_refused_busy_;
+        return false;
+    }
+    // The handover, field for field the miss-promote ask's (moe.cpp): the victim leaves layers_[].slot now,
+    // the follower fills it, claim_swap sets it back.  ahead=false: a routed pick is demand, not a guess, so
+    // sched_plan_swaps() classes it Mandatory (net_load/schedule_glue.hpp class_of).
+    s->il = il;
+    s->e = e;
+    uint8_t*& given = L.slot[(size_t) victim];
+    s->slot = given;
+    given = nullptr;
+    s->adds = false;
+    staged_il_ = -1;   // the staging buffer holds what was not cached
+    coming_[x] = 1;
+    s->from = -1;
+    if (!pool_of_.empty()) {
+        const int32_t v = pool_of_[x];
+        if (v >= 0 && pool_state_[(size_t) v].load(std::memory_order_acquire) == 0) {
+            s->from = v;
+            ++pool_pin_[(size_t) v];
+        }
+    }
+    s->takes = -1;
+    s->gets = -1;
+    s->pin = -1;
+    s->ahead = false;
+    s->sched_start = -1.0;
+    s->mapped = !pool_ || (x < kept_.size() && kept_[x] != 0);
+    if (policy_) policy_->note_evicted(xo);
+    if (pool_ && s->from >= 0 && xo < kept_.size() && kept_[xo] == 0) s->gets = (int64_t) xo;
+    if (pool_ && x < kept_.size() && kept_[x] != 0) {
+        kept_[x] = 0;
+        kept_[xo] = 1;
+        s->takes = (int64_t) xo;
+    }
+    if (router_mark_[xo] != 0) {   // the victim's own lease, if any, ends with its slot
+        router_mark_[xo] = 0;
+        router_until_[xo] = 0;
+        if (router_live_ > 0) --router_live_;
+    }
+    s->at.store(Swap::kAsked);
+    router_mark_[x] = 1;
+    router_until_[x] = answer_written_ + router_cache_ttl_tokens();
+    ++router_live_;
+    ++router_asks_;
+    swap_cv_.notify_one();
+    return true;
+}
 
 // With the brain on (HYPER_BRAIN unset arms it, =0 disarms), one conductor decision point.  Called from moe() after the router event is waited on, when h_rl_
 // (this layer's scores) and h_ahead_ (the next MoE layer's scores) are both valid host data.  The tick is the

@@ -317,6 +317,9 @@ void Engine::start_swaps() {
     const size_t ne_all = (size_t) layers_.size() * (size_t) n_expert_;
     if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);   // keep the hot the profile seeded at load
     coming_.assign(ne_all, 0);
+    router_mark_.assign(ne_all, 0);   // HYPER_QWEN4_ROUTER_CACHE leases (engine.hpp); zero: no lease outstanding
+    router_until_.assign(ne_all, 0);
+    router_live_ = 0;
     age_.assign(ne_all, 0);
     init_policy();
     fade_at_ = 0;

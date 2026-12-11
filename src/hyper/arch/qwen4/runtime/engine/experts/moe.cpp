@@ -116,6 +116,21 @@ bool moe_overlap_miss_arm() {
     return on;
 }
 
+// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, off by default): a non-resident pick's copy is asked at pick
+// time - in moe()'s pre-pass right after the router fence, before this call's hits launch and before the
+// miss-promote ask at the call's end - into a router-cache lease (pool.cpp's router_cache_ask: short TTL in
+// written tokens, expired leases are the first victims, the split and floor refusals by name).  The follower
+// copies while this layer's hits and CPU misses run; with MOE_OVERLAP_MISS the claim waits behind them as
+// any in-flight copy does, without it the host serves this touch and the copy lands for the next.  Unset (or
+// any other word) asks nothing here: today's statement-for-statement path, promo ask included.
+bool router_cache_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // follow()'s admission margins, repeated because they live in decode.cpp's anonymous namespace and a promotion
 // made at the miss must reach the same decision follow() would reach one step later, or the two paths disagree.
 constexpr double kPromoteRatingMargin = 1.25;   // follow()'s kRatingMargin
@@ -979,6 +994,56 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     int promo_e[kCpuRows * kMaxUsed];
     int n_promo = 0;
     if (miss_promote) promo_used.assign((size_t) n_expert_, 0);
+    // HYPER_QWEN4_ROUTER_CACHE=1: ask for every distinct non-resident pick NOW, before a single hit launches
+    // or waits.  Legality, from source: no earlier site can read the picks.  In moe_router() the fused
+    // kernel writes them on st_ into the doorbell block and the unfused scores copy async (copy2) - the host
+    // reads either only after this call's fence() above has consumed the publication / waited ev_ (the fence
+    // at "route() reads h_rl_ from here on"); the card/mixed lanes never reach moe().  So the pre-pass sits
+    // here, after that fence, and reads the picks from the same three sources the classification loop below
+    // reads (fused doorbell words, device-route picks, route() over the scores - cache bias included), over
+    // the WHOLE call: the victim scan needs the complete routed set, because a slot this call reads must
+    // never be handed over, in any chunk.  Whole-call is why the arm is decode-sized only (n <= 16, the
+    // doorbell cap): a prompt batch keeps today's end-of-call promo ask and pays no second routing pass.
+    // The pre-pass observes nothing - no use_/recent_/policy counters move here; the loop below is their
+    // only writer, so arm-on classification counts exactly what arm-off counts.  Refusals by name, each
+    // keeping today's path: recording (a captured graph reads no new slot), freeze/speculative/read-active
+    // (the miss-promote gates, shared), no swap table.  A router copy this touch does not wait for inline:
+    // the classification below serves it on the host, or defers its claim behind the hits under
+    // MOE_OVERLAP_MISS, exactly as a predicted copy is served.
+    const bool router_cache = router_cache_arm() && miss_promote && !recording_ && n >= 1 && n <= 16 &&
+                              n_used_ > 0 && n_used_ <= kMaxUsed;
+    if (router_cache) {
+        std::vector<uint8_t> router_used((size_t) n_expert_, 0);
+        int router_cand[16 * kMaxUsed];
+        int n_router_cand = 0;
+        for (int t = 0; t < n; ++t) {
+            int ids[kMaxUsed];
+            float rw[kMaxUsed];
+            if (fused_picks) {
+                const size_t pk = (size_t) t * n_used_;
+                for (int k = 0; k < n_used_; ++k) ids[k] = doorbell_block_.h_idx[pk + (size_t) k];
+            } else if (device_picks) {
+                const size_t pk = (size_t) t * n_used_;
+                for (int k = 0; k < n_used_; ++k) ids[k] = g_dev_route.h_ids[pk + (size_t) k];
+            } else {
+                const float* scores = h_rl_ + (size_t) t * n_expert_;
+                route(il, opt_.cache_bias > 0.f ? biased(L, scores) : scores, tok_ ? tok_[t] : -1, ids, rw,
+                      route_tmp_.data());
+            }
+            for (int k = 0; k < n_used_; ++k) {
+                const int e = ids[k];
+                if (e < 0 || e >= n_expert_ || block_pass_) continue;
+                if (router_used[(size_t) e] != 0) continue;
+                router_used[(size_t) e] = 1;
+                if (L.slot[(size_t) e] == nullptr && n_router_cand < 16 * kMaxUsed)
+                    router_cand[n_router_cand++] = e;
+            }
+        }
+        bool router_asked_any = false;
+        for (int q = 0; q < n_router_cand; ++q)
+            if (router_cache_ask(il, router_cand[q], router_used.data())) router_asked_any = true;
+        if (router_asked_any) sched_plan_swaps();   // HYPER_SCHEDULE=1's window over these asks, as promo's
+    }
     // Owner order 2026-12-11: this call's CPU-compensation quota, in whole expert assignments.  The helper drips
     // 5% of a layer's routed touches in and carries only the sub-one fraction to the next layer.
     int cpu_quota = cpu_comp_budget(il, n, n_used_);
@@ -1122,11 +1187,24 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                             if (!seen) pend_claims[n_pend_claims++] = {ps, (int) e};
                             continue;
                         }
-                        wait_and_claim(*ps);
+                        // HYPER_QWEN4_ROUTER_CACHE: a copy this call's pre-pass asked for is not waited on
+                        // inline - the host serves this touch below, or the pending record above (taken
+                        // when MOE_OVERLAP_MISS is eligible) claims it behind the hits.  Any other in-flight
+                        // copy (a prediction) keeps today's wait statement.
+                        const size_t rx = (size_t) il * (size_t) n_expert_ + e;
+                        const bool router_pending =
+                            router_cache && rx < router_mark_.size() && router_mark_[rx] != 0;
+                        if (!router_pending) wait_and_claim(*ps);
                     }
                 }
                 if (const uint8_t* s = L.slot[e]) {
                     if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_hit();
+                    // HYPER_QWEN4_ROUTER_CACHE: a resident hit on a leased slot is the counter the split
+                    // controller reads (PENDING sim formula, pool.cpp).  The lease is not renewed here.
+                    if (router_cache) {
+                        const size_t hx = (size_t) il * (size_t) n_expert_ + e;
+                        if (hx < router_mark_.size() && router_mark_[hx] != 0) ++router_hits_;
+                    }
                     cached[n_cached++] = {s, we, at + t, (int) e};
                     continue;
                 }
@@ -1820,22 +1898,38 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // still fails worth_swap()/swap_wins() and is not copied.
                 if (policy_ && !policy_->worth_swap(x)) continue;
                 // The least rated resident this call did not route, never one the pass protects and never one its
-                // own rhythm says is due again now.
+                // own rhythm says is due again now.  HYPER_QWEN4_ROUTER_CACHE: an expired router lease (mark
+                // set, TTL out - pool.cpp) goes before every other resident here too; the exclusions above
+                // still bind it, and the arm off keeps no marks, so this scan is today's statement for it.
                 int victim = -1;
                 double best = 0.0;
+                int victim_exp = -1;
+                double best_exp = 0.0;
                 for (int o = 0; o < n_expert_; ++o) {
                     const size_t xo = (size_t) il * ne_p + (size_t) o;
                     if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0 || promo_used[(size_t) o] != 0) continue;
                     if (policy_ && (policy_->is_protected(xo) || policy_->imminent(xo))) continue;
                     const double r = expert_rating(il, xo);
+                    if (xo < router_mark_.size() && router_mark_[xo] != 0 &&
+                        router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                        victim_exp = o;
+                        best_exp = r;
+                    }
                     if (victim < 0 || r < best) {
                         victim = o;
                         best = r;
                     }
                 }
+                if (victim_exp >= 0) {
+                    victim = victim_exp;
+                    best = best_exp;
+                }
                 if (victim < 0) continue;
                 const size_t xo = (size_t) il * ne_p + (size_t) victim;
-                if (policy_) {
+                if (victim_exp >= 0) {
+                    // An expired router lease: releasable here first, no admission margin.  Its mark is
+                    // swept by the next router ask for this layer (pool.cpp).
+                } else if (policy_) {
                     const float b = (float) L.slot_bytes;
                     if (!policy_->swap_wins(x, b, xo, b, best_il_.empty() ? 0.f : best_il_[(size_t) il], n_swap_))
                         continue;

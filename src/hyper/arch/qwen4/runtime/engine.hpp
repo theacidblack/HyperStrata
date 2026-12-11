@@ -1837,6 +1837,11 @@ protected:
     /// The conductor's Preload actions enter here, so there is one loader for the stock top-k and the brain.
     enum class Claim { Claimed, Skipped, NoSlot };
     Claim pool_claim(int j, size_t e);
+    /// HYPER_QWEN4_ROUTER_CACHE=1: one demand ask for (il, e) at pick time (pool.cpp), through the same swap
+    /// economy the miss-promote ask uses - a free n_swap_ entry, the least-rated unprotected resident this call
+    /// did not route (an expired router lease first), the follower's copy.  `used` is that call's routed set for
+    /// the layer, or null.  True only when a copy was actually asked; every refusal is counted, never silent.
+    bool router_cache_ask(int il, int e, const uint8_t* used);
     /// One claim inside the layer's band; allow_evict is true only while the boundary drains its deferrals.
     Claim pool_claim_band(int j, size_t e, bool allow_evict);
     // HYPER_BRAIN (on by owner order, =0 disarms): one conductor decision point, from the lookahead moe_router()
@@ -1928,6 +1933,18 @@ protected:
     bool pred_context_ = false;      ///< the token-window memory feeds it
     bool pred_partner_ = false;      ///< refresh_partners() adds the follower terms on top of co-activation
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
+    // HYPER_QWEN4_ROUTER_CACHE=1 (exact 1, default off; pool.cpp's router_cache_ask): the router-cache lease
+    // marks, per (layer, expert) like coming_.  A mark is set at the ask, holds after the copy lands (claim_swap
+    // does not touch it), and expires at router_until_ (answer_written_ tokens); an expired lease is the first
+    // victim for the next demand or brain ask.  Sized at load beside coming_, so the arm off never allocates
+    // past it and no ask-time resize races a halves reader.  The counters are the sim controller's hooks
+    // (pool.cpp names the split/TTL constants; the controller formula is PENDING sim numbers).
+    std::vector<uint8_t> router_mark_;     ///< per (layer, expert): 1 = slot leased by the router cache
+    std::vector<int64_t> router_until_;    ///< per (layer, expert): written token at which the lease expires
+    int64_t router_live_ = 0;              ///< leases outstanding (asks minus router-side releases; stale marks
+                                           ///< are swept at the next ask for their layer, so it can only overcount)
+    int64_t router_asks_ = 0, router_hits_ = 0;
+    int64_t router_refused_split_ = 0, router_refused_floor_ = 0, router_refused_busy_ = 0;
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request
     int64_t fade_at_ = 0;            ///< written tokens since follow()'s last fade-driven re-rank

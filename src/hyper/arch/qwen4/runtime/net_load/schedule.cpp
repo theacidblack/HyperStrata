@@ -79,6 +79,10 @@ void Scheduler::calibrate(const Link& link, double layer_ms) {
 
 double Scheduler::layer_ms() const { return layer_ms_; }
 
+void Scheduler::set_layer_ms(double ms) {
+    if (ms > 0.0) layer_ms_ = ms;
+}
+
 void Scheduler::set_prefetch_bytes(unsigned long long bytes) {
     prefetch_bytes_ = bytes;
 }
@@ -124,6 +128,10 @@ void Scheduler::begin_window(double now_ms) {
         saved_stats_ = stats_;
         saved_issued_window_ = issued_window_;
         saved_dropped_late_window_ = dropped_late_window_;
+        saved_run_dropped_cap_ = run_dropped_cap_;
+        saved_run_dropped_late_ = run_dropped_late_;
+        saved_run_dropped_safety_ = run_dropped_safety_;
+        saved_run_dropped_full_ = run_dropped_full_;
         window_open_ = true;
     }
     window_now_ms_ = now_ms;
@@ -142,6 +150,10 @@ void Scheduler::abort() {
     stats_ = saved_stats_;
     issued_window_ = saved_issued_window_;
     dropped_late_window_ = saved_dropped_late_window_;
+    run_dropped_cap_ = saved_run_dropped_cap_;
+    run_dropped_late_ = saved_run_dropped_late_;
+    run_dropped_safety_ = saved_run_dropped_safety_;
+    run_dropped_full_ = saved_run_dropped_full_;
     window_open_ = false;
     saved_transfers_.clear();
     saved_order_.clear();
@@ -165,7 +177,12 @@ int Scheduler::size() const {
 }
 
 AddResult Scheduler::add_checked(const Transfer& t, double now_ms) {
-    if (static_cast<int>(transfers_.size()) >= kCapacity) return AddResult::DroppedFull;
+    if (static_cast<int>(transfers_.size()) >= kCapacity) {
+        ++stats_.dropped;
+        ++stats_.dropped_full;
+        ++run_dropped_full_;
+        return AddResult::DroppedFull;
+    }
 
     // A copy whose lead is further ahead than its class may plan is refused by the
     // cap before anything else.  The lead is in layers, the same unit as cap().
@@ -174,22 +191,42 @@ AddResult Scheduler::add_checked(const Transfer& t, double now_ms) {
         if (lead_layers > static_cast<double>(cap(t.cls))) {
             ++stats_.dropped;
             ++stats_.dropped_cap;
+            ++run_dropped_cap_;
             return AddResult::DroppedCap;
         }
     }
 
     // A copy that cannot finish before its deadline on the modelled lane is not
     // issued.  Start at the later of now and the address-ready time.
-    const double start = t.ready_ms > now_ms ? t.ready_ms : now_ms;
-    const double done = start + predict_ms(t.size, dir_for(t.cls));
-    if (done > t.deadline_ms) {
-        ++stats_.dropped;
-        ++dropped_late_window_;
-        return AddResult::DroppedLate;
+    //
+    // Only a deadline still AHEAD of now can be helped by leaving the byte out.  A
+    // deadline at or behind now is a copy that is already due: the lane cannot start
+    // it earlier than `start`, and refusing it changes nothing but the count.  That
+    // case is the demand ask for the layer being computed (deadline_of(now, 0) is
+    // now), and it was every miss of every layer: the whole window read as dropped
+    // while the follower copied it anyway, so the printed drop figure was an
+    // artefact of the admission rule, not lanes left unused.  It now joins the
+    // window and shows up as issued (and, for Mandatory, as exposed time), which is
+    // what actually happens to the token.
+    if (t.deadline_ms > now_ms) {
+        const double start = t.ready_ms > now_ms ? t.ready_ms : now_ms;
+        const double done = start + predict_ms(t.size, dir_for(t.cls));
+        if (done > t.deadline_ms) {
+            ++stats_.dropped;
+            ++stats_.dropped_late;
+            ++dropped_late_window_;
+            ++run_dropped_late_;
+            return AddResult::DroppedLate;
+        }
     }
 
     const int index = add(t);
-    if (index < 0) return AddResult::DroppedFull;
+    if (index < 0) {
+        ++stats_.dropped;
+        ++stats_.dropped_full;
+        ++run_dropped_full_;
+        return AddResult::DroppedFull;
+    }
     ++issued_window_;
     return AddResult::Issued;
 }
@@ -202,6 +239,11 @@ const Transfer& Scheduler::at(int index) const {
 const SchedulerStats& Scheduler::stats() const {
     return stats_;
 }
+
+long long Scheduler::run_dropped_cap() const { return run_dropped_cap_; }
+long long Scheduler::run_dropped_late() const { return run_dropped_late_; }
+long long Scheduler::run_dropped_safety() const { return run_dropped_safety_; }
+long long Scheduler::run_dropped_full() const { return run_dropped_full_; }
 
 void Scheduler::reset() {
     transfers_.clear();
@@ -282,6 +324,8 @@ double Scheduler::plan(double now_ms) {
                 t.start_ms = 0.0;
                 t.done_ms = 0.0;
                 ++stats_.dropped;
+                ++stats_.dropped_safety;
+                ++run_dropped_safety_;
                 continue;
             }
         }

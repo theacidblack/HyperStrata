@@ -854,8 +854,11 @@ void Engine::adapt_half() {
             // whether the arm is on or off.
             if (schedule_on_)
                 std::fprintf(stderr,
-                             "hyper: schedule: in %lld, drop %lld, late %lld, exposed %.3f ms, idle %.3f ms\n",
-                             sched_issued_, sched_dropped_, sched_late_, sched_exposed_ms_, sched_idle_ms_);
+                             "hyper: schedule: in %lld, drop %lld (cap %lld, late %lld, safety %lld, full %lld), "
+                             "late %lld, exposed %.3f ms, idle %.3f ms\n",
+                             sched_issued_, sched_dropped_, sched_.run_dropped_cap(), sched_.run_dropped_late(),
+                             sched_.run_dropped_safety(), sched_.run_dropped_full(), sched_late_, sched_exposed_ms_,
+                             sched_idle_ms_);
         }
         if (prefetch_on_) {
             std::lock_guard<std::mutex> l(swap_m_);
@@ -903,12 +906,16 @@ void Engine::trim() {
     if (net_detail_) std::fprintf(stderr, "%s\n", net_load::Report().detail(net_load_).c_str());
     // HYPER_SCHEDULE=1: the run's planning totals.  exposed is the one that costs the owner a token's time: a
     // Mandatory copy that finished past its deadline, which is the GPU waiting.  late is a count of copies
-    // that missed (a hit turned into a miss), dropped a count of predictions the planner refused to spend a
-    // byte on.  Arm off: no line, no string built.
+    // that missed (a hit turned into a miss).  dropped is split by the rule that refused each copy: cap (lead
+    // over its class's layers), late (a deadline still ahead cannot be met), safety (a Guess inside the
+    // reserve), full (no slot).  Arm off: no line, no string built.
     if (schedule_on_)
         std::fprintf(stderr,
-                     "hyper: schedule run: issued %lld, dropped %lld, late %lld, exposed %.3f ms, idle %.3f ms\n",
-                     sched_issued_, sched_dropped_, sched_late_, sched_exposed_ms_, sched_idle_ms_);
+                     "hyper: schedule run: issued %lld, dropped %lld (cap %lld, late %lld, safety %lld, full %lld), "
+                     "late %lld, exposed %.3f ms, idle %.3f ms\n",
+                     sched_issued_, sched_dropped_, sched_.run_dropped_cap(), sched_.run_dropped_late(),
+                     sched_.run_dropped_safety(), sched_.run_dropped_full(), sched_late_, sched_exposed_ms_,
+                     sched_idle_ms_);
     adapt_half();                 // every card, with its own stats: a split's cards each tune their own policy
     hint_.reset();                // a request boundary: the partner ring does not cross requests
     relock();   // first: under Linux the pages dropped below must not be locked

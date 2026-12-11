@@ -344,6 +344,11 @@ int Engine::sched_add(int id, hyper::net_load::TransferClass cls, unsigned long 
     // the inverse of ms a byte is bytes a ms.  schedule.hpp's built-in rate is only a fallback for a run
     // whose sample failed, so a plan is never modelled on a guessed lane while a measured one exists.
     if (copy_ms_per_byte_ > 0.0) sched_.set_bandwidth(1.0 / copy_ms_per_byte_);
+    // The cap reads layers of lead and the deadline was built from sched_layer_ms_, so the
+    // scheduler's own layer time is that same number: left at its 0.2 ms default while the deadlines
+    // used 0.25, a copy exactly at its cap counted as 1.25 caps and was refused (a Guess one layer
+    // ahead, cap 1, never issued; a Warm two layers ahead, cap 2, never issued).
+    sched_.set_layer_ms(sched_layer_ms_);
     // add_checked() applies the class cap and the arrival rule, so a copy the window refuses is counted
     // instead of silently joining the list as the unconditional add() did (dropped 0, late 0).
     const hyper::net_load::AddResult r = sched_.add_checked(t, now);

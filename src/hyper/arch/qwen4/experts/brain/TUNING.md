@@ -91,3 +91,27 @@ Derived aggregates are computed from the 41 `DEV req=` engine lines and the
   41 server temperature-0 warnings (srv:9), the malformed tool call at
   srv:48, the unknown-tool endings from srv:356, and the repeated reply
   at srv:612. None names a constant in the allowed paths.
+
+## Later evidence, 2026-12-11 (the drop split and the due-now rule)
+
+The safety-reserve row above was a guess about which rule produced the dropped
+count. The scheduler now splits it, and the existing logs already contradict the guess:
+
+- Every all-drop window (`issued 0, dropped 579` at f2dd-control4:90 and `0/2321` at
+  :99; `0/27`, `0/147`, `0/158` at f2dd-final2:107-141) has the shape only the
+  deadline rule can make. The cap cannot refuse every ask in a window: the window's
+  `base` is the smallest layer asked, so its nearest copy has zero layers of lead and
+  no class cap is below one. Capacity cannot either at 64 swap entries against 4096
+  slots.
+- The zero-lead demand ask is `deadline_of(now, 0)`, which is `now`; `add_checked()`
+  modelled completion as `now + duration`, always past `now`, so every miss of every
+  layer was refused as late while the follower copied it anyway.
+- Fixed in `runtime/net_load/schedule.cpp`: the deadline refusal now applies only
+  while the deadline is still ahead of `now`; a copy already due joins the window and
+  is counted issued (Mandatory as exposed). The cap also read layers in the
+  scheduler's 0.2 ms default while deadlines used the engine's 0.25 ms; the engine
+  now hands `set_layer_ms(sched_layer_ms_)` at the ask seam.
+- Both schedule lines print the split: `drop N (cap A, late B, safety C, full D)`.
+  The next owner run names the cause from the log; no tuned value here is claimed to
+  fix it. `qwen4_schedule_admission_test.py` pins the split and the rule.
+

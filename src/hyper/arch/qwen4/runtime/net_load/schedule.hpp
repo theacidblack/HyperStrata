@@ -13,8 +13,10 @@
 // Order is class first (Mandatory, then Warm, then Guess), earliest deadline first
 // within a class, ties by insertion order.  A guess that cannot finish before its
 // deadline, inside the safety reserve, is dropped and counted; a warm copy that
-// misses is still issued and counted late; a mandatory copy is always issued and its
-// overrun is counted exposed.
+// misses is still issued and counted late; a mandatory copy is always issued in the
+// plan and its overrun is counted exposed.  The window's one dropped figure is split
+// by cause (cap, deadline, safety, capacity) in SchedulerStats, and the Scheduler
+// keeps the same split as run totals for the engine's printed line.
 #ifndef HYPER_QWEN4_RUNTIME_NET_LOAD_SCHEDULE_HPP_
 #define HYPER_QWEN4_RUNTIME_NET_LOAD_SCHEDULE_HPP_
 
@@ -80,6 +82,9 @@ struct Transfer {
 struct SchedulerStats {
     int issued = 0, dropped = 0, late = 0;
     int dropped_cap = 0;          // refused for exceeding its class's layer cap
+    int dropped_late = 0;         // add_checked: could not reach a deadline still ahead of now
+    int dropped_safety = 0;       // plan(): a Guess refused by the safety reserve
+    int dropped_full = 0;         // add_checked: the reserved slots were exhausted
     double exposed_ms = 0.0;
     double idle_ms = 0.0;
     unsigned long long bytes = 0;
@@ -106,10 +111,13 @@ public:
     int add(const Transfer& t);
 
     /// Add with the two refusal rules applied, against now_ms.  A copy whose
-    /// predicted completion is past its deadline is DroppedLate; a copy whose lead
-    /// is more layers than its class cap is DroppedCap.  A refused copy never joins
-    /// the window and is counted in stats() (dropped, and dropped_cap when a cap
-    /// refused it).  Existing add() above stays the unconditional path.
+    /// predicted completion is past a deadline still ahead of now is DroppedLate; a
+    /// copy already due (deadline at or behind now) is not refused, because the lane
+    /// cannot start it earlier and refusing it only hides a demand copy.  A copy
+    /// whose lead is more layers than its class cap is DroppedCap.  A refused copy
+    /// never joins the window and is counted in stats() (dropped, plus its own cause:
+    /// dropped_cap, dropped_late or dropped_full).  Existing add() above stays the
+    /// unconditional path.
     AddResult add_checked(const Transfer& t, double now_ms);
 
     /// Layers of lead this class is allowed to plan ahead: experts 4, KV 2,
@@ -132,6 +140,13 @@ public:
 
     /// The calibrated layer time, ms.  Default 0.2 ms until calibrate() runs.
     double layer_ms() const;
+
+    /// Set the layer time alone, in ms, leaving the link as it is.  A caller that
+    /// builds its deadlines from a measured layer time must hand the same number
+    /// here, or the cap (layers of lead) and the deadline are in different units:
+    /// a 0.25 ms deadline read against a 0.2 ms layer counted 1.25 layers of lead.
+    /// A value not positive is ignored.
+    void set_layer_ms(double ms);
 
     /// Reference size the prefetch distance is re-derived from.  Default one MiB,
     /// one routed expert block on this engine.
@@ -177,6 +192,15 @@ public:
     int size() const;
     void reset();
 
+    /// Run totals for the four drop causes, accumulated across every window this
+    /// scheduler has planned and never cleared by reset() (reset clears one window's
+    /// stats).  The engine's run line reads these so one printed "dropped" number is
+    /// split into the rule that refused each copy: cap, deadline, safety, full.
+    long long run_dropped_cap() const;
+    long long run_dropped_late() const;
+    long long run_dropped_safety() const;
+    long long run_dropped_full() const;
+
 private:
     double duration_of(const Transfer& t) const;
     static Direction dir_for(TransferClass cls);
@@ -200,6 +224,14 @@ private:
     int issued_window_ = 0;
     int dropped_late_window_ = 0;
 
+    // Run totals by drop cause.  Cumulative for the life of the scheduler: reset()
+    // and plan() clear one window, never these, so the run line can split its one
+    // dropped figure without the engine keeping a second copy of the rule.
+    long long run_dropped_cap_ = 0;
+    long long run_dropped_late_ = 0;
+    long long run_dropped_safety_ = 0;
+    long long run_dropped_full_ = 0;
+
     // The transactional snapshot; only held while window_open_ is true.
     bool window_open_ = false;
     double window_now_ms_ = 0.0;
@@ -208,6 +240,10 @@ private:
     SchedulerStats saved_stats_{};
     int saved_issued_window_ = 0;
     int saved_dropped_late_window_ = 0;
+    long long saved_run_dropped_cap_ = 0;
+    long long saved_run_dropped_late_ = 0;
+    long long saved_run_dropped_safety_ = 0;
+    long long saved_run_dropped_full_ = 0;
 };
 
 }  // namespace hyper::net_load

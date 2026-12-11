@@ -1197,14 +1197,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                             if (!seen) pend_claims[n_pend_claims++] = {ps, (int) e};
                             continue;
                         }
-                        // HYPER_QWEN4_ROUTER_CACHE: a copy this call's pre-pass asked for is not waited on
-                        // inline - the host serves this touch below, or the pending record above (taken
-                        // when MOE_OVERLAP_MISS is eligible) claims it behind the hits.  Any other in-flight
-                        // copy (a prediction) keeps today's wait statement.
-                        const size_t rx = (size_t) il * (size_t) n_expert_ + e;
-                        const bool router_pending =
-                            router_cache && rx < router_mark_.size() && router_mark_[rx] != 0;
-                        if (!router_pending) wait_and_claim(*ps);
+                        // HYPER_QWEN4_ROUTER_CACHE (fixed 2026-12-11): a copy this call's pre-pass asked
+                        // for is waited on and claimed exactly like a predicted copy.  The earlier
+                        // exemption skipped the wait and host-served the touch on CPU while the follower
+                        // wrote the slot - slow (26 t/s) and degraded output on the rig.  The win that
+                        // remains is the ask itself: the copy starts at pick time, before classification,
+                        // instead of at the end-of-call miss-promote.  MOE_OVERLAP_MISS still defers the
+                        // claim behind the hits where eligible (the pending record above).
+                        wait_and_claim(*ps);
                     }
                 }
                 if (const uint8_t* s = L.slot[e]) {

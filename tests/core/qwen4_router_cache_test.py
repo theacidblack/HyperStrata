@@ -64,8 +64,10 @@ def main() -> int:
     s.has(moe_body, "const bool router_cache = router_cache_arm() && miss_promote && !recording_ && n >= 1 && n <= 16 &&",
           "the pre-pass gate: arm, miss-promote gates, recording refused, decode-sized calls only")
     s.has(moe_body, "if (router_cache) {", "arm off: the pre-pass block never runs")
-    s.has(moe_body, "if (!router_pending) wait_and_claim(*ps);",
-          "arm off (and every non-router in-flight copy) keeps today's inline wait statement")
+    s.has(moe_body, "wait_and_claim(*ps);",
+          "every in-flight copy (router asks included) is waited and claimed inline - the host-serve exemption is gone (2026-12-11 fix)")
+    s.lacks(moe_body, "router_pending",
+            "the router_pending host-serve exemption stays deleted")
     promo = between(moe_body, "if (n_promo > 0) {", "\n    if (timed) {")
     s.check(bool(promo), "the miss-promote block is found")
     s.has(promo, "promo_used[(size_t) o] != 0", "a slot this call routed is still never a promo victim")
@@ -93,7 +95,7 @@ def main() -> int:
                    "if (const uint8_t* s = L.slot[e]) {")
     s.has(pend, "pend_picks[n_pend_picks++] = {we, at + t, (int) e};",
           "MOE_OVERLAP_MISS's pending record still takes an in-flight pick (router copies included)")
-    s.has(pend, "router_mark_[rx] != 0", "the router-copy skip is keyed on the lease mark")
+    s.lacks(pend, "router_mark_[rx] != 0", "no router-copy skip is keyed on the lease mark (deleted 2026-12-11)")
 
     # --- 3. the lease mechanism in pool.cpp: split, TTL, floor, guards, no second allocator.
     ask = between(pool, "bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {",

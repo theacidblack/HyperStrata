@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -62,6 +63,90 @@ int blocks_touched(int stride, int lanes, int T, int bpr) {
     }
     int n = 0;
     for (int i = 0; i < bpr && i < 512; ++i) n += hit[i] ? 1 : 0;
+    return n;
+}
+
+// ---- the association law the wide twin must keep ------------------------------------------------
+//
+// A floating sum is an association tree, so "the same bits" means "the same tree": the same terms, per
+// lane in the same order, combined by the same reduction.  These helpers build that tree as text, so two
+// kernels whose trees differ in one step compare unequal.  The two kernels are:
+//
+//   block (narrow): `warps` warps a row; lane l of warp w starts at block (32w + l) / T and steps by F::BPI;
+//                   the row is  sum over w of partial[w]  (in warp order), then warp_sum over 32 lanes.
+//   warp (wide):    one warp a row (G = 1) or half a warp a row (G = 2); lane l starts at (l % L) / T and
+//                   steps by L / T = BPIW; then the same 32-lane warp tree (G = 1), or the shared 16-lane
+//                   half of it (G = 2).
+//
+// With L / T = BPIW = (32 / T) / G, warp w's lane l in the narrow kernel owns block (32w + l) / T =
+// l / T + w * BPIW, which is exactly the wide lane's w-th block.  The narrow tree's first step
+// (offset 32 / 2 = 16, i.e. lane l + lane l + 16) adds block l/T and block l/T + 1: for T = 16 that is
+// 2 * BPIW... it is BPIW, and 16 / T = BPIW for T = 16, so the half-warp tree is the 32-lane tree's own
+// first step.  That is why the wide twin is bitwise equal with no tolerance, and why a stride that skips
+// blocks is not.
+std::string leaf(int kbx, int t) { return "b" + std::to_string(kbx) + "t" + std::to_string(t); }
+
+std::string add(const std::string& a, const std::string& b) { return "(" + a + "+" + b + ")"; }
+
+// A lane's blocks in the order it accumulates them.  Its term set inside a block is its kqs rank in the
+// block, `lane % T`, which is the same function of the lane index in both kernels.
+std::string lane_blocks(int start, int stride, int bpr, int T, int lane) {
+    std::string e;
+    for (int kbx = start; stride > 0 && kbx < bpr && kbx < 4096; kbx += stride) {
+        const std::string l = leaf(kbx, lane % T);
+        e = e.empty() ? l : add(e, l);
+    }
+    return e.empty() ? std::string("0") : e;
+}
+
+// warp_sum over a contiguous window of `lanes` lanes: offsets lanes/2 .. 1, all lanes in place.
+std::string lane_tree(std::vector<std::string> v, int lanes) {
+    for (int off = lanes / 2; off > 0; off >>= 1) {
+        std::vector<std::string> next = v;
+        for (int l = 0; l < lanes; ++l) {
+            const int p = l ^ off;
+            next[l] = p < lanes ? add(v[l], v[p]) : v[l];
+        }
+        v.swap(next);
+    }
+    return v[0];
+}
+
+// The block kernel's row value: warps warps, each lane starting at tid / T, stepping by BPI, the per-lane
+// partials added warp by warp, then the 32-lane tree.
+std::string narrow_row(int T, int BPI, int bpr, int warps) {
+    std::vector<std::string> lane(32);
+    for (int l = 0; l < 32; ++l) {
+        std::string e;
+        for (int w = 0; w < warps; ++w) {
+            const std::string part = lane_blocks((32 * w + l) / T, BPI, bpr, T, l);
+            e = e.empty() ? part : add(e, part);
+        }
+        lane[l] = e.empty() ? std::string("0") : e;
+    }
+    return lane_tree(lane, 32);
+}
+
+// The warp kernel's row value for one group: L lanes, local lane l, its own coverage.
+std::string wide_row(int T, int BPIW, int bpr, int G) {
+    const int L = 32 / G;
+    std::vector<std::string> lane(static_cast<size_t>(L));
+    for (int l = 0; l < L; ++l) lane[l] = lane_blocks(l / T, BPIW, bpr, T, l);
+    return lane_tree(lane, L);
+}
+
+// Distinct blocks a tree names.
+int blocks_named(const std::string& tree, int bpr) {
+    bool seen[4096] = {};
+    for (size_t i = 0; i + 1 < tree.size(); ++i) {
+        if (tree[i] != 'b') continue;
+        int v = 0;
+        size_t j = i + 1;
+        for (; j < tree.size() && tree[j] >= '0' && tree[j] <= '9'; ++j) v = v * 10 + (tree[j] - '0');
+        if (v < bpr && v < 4096) seen[v] = true;
+    }
+    int n = 0;
+    for (int i = 0; i < bpr; ++i) n += seen[i] ? 1 : 0;
     return n;
 }
 
@@ -157,6 +242,68 @@ int main(int argc, char** argv) {
             check(blocks_touched(lanes2 / T, lanes2, T, bpr2) == bpr2, what);
             std::snprintf(what, sizeof(what), "G = 2, T = %d: the old F::BPI stride covers only half the row", T);
             check(blocks_touched(128 / T, lanes2, T, bpr2) == bpr2 / 2, what);
+        }
+    }
+
+    // 6. The association law: the wide twin's sum is the block kernel's sum, tree for tree (bitwise equal,
+    //    no tolerance).  The two card shapes first, then every T the arms can take.  A stride that skips a
+    //    block, or a warp_count that does not match the wide kernel's passes, changes the tree and fails.
+    struct Shape {
+        const char* name;
+        int DIV, T, BPI, bpr, n_out;
+    };
+    const Shape card[] = {
+        {"IQ4_XS gate/up (2048->1024)", 256, 8, 16, 2048 / 256, 1024},
+        {"Q5_K down (512->2048)", 256, 16, 8, 512 / 256, 2048},
+        {"Q4_K gate/up (2048->1024)", 256, 16, 8, 2048 / 256, 1024},
+    };
+    for (const Shape& sh : card) {
+        const int work = sh.bpr * sh.T;
+        const bool wide = work <= 4 * 32 && sh.DIV > 0;
+        check(wide, std::string(sh.name) + " takes the wide arm (work <= 4 * WARP)");
+        const int G = (2 * sh.T <= 32 && work <= 32) ? 2 : 1;
+        const int BPIW = (32 / G) / sh.T;
+        // The launcher's own warp count for the block kernel: need = ceil(bpr * T / WARP), capped at WARPS.
+        const int need = (sh.bpr * sh.T + 31) / 32;
+        const int warps = need < 1 ? 1 : (need < 4 ? need : 4);
+        const std::string n = narrow_row(sh.T, sh.BPI, sh.bpr, warps);
+        const std::string w = wide_row(sh.T, BPIW, sh.bpr, G);
+        char what[200];
+        std::snprintf(what, sizeof(what), "%s: G = %d, BPIW = %d, narrow warps = %d: the wide tree is the narrow tree",
+                      sh.name, G, BPIW, warps);
+        check(n == w, what);
+        std::snprintf(what, sizeof(what), "%s: every block of the row is in the sum (%d of %d)",
+                      sh.name, blocks_named(w, sh.bpr), sh.bpr);
+        check(blocks_named(w, sh.bpr) == sh.bpr, what);
+        // The control: the pre-fix stride (the whole block's coverage) drops blocks and breaks the tree.
+        if (BPIW < sh.BPI) {
+            const std::string old = wide_row(sh.T, sh.BPI, sh.bpr, G);
+            std::snprintf(what, sizeof(what), "%s: the pre-fix F::BPI stride changes the tree (revert fails here)",
+                          sh.name);
+            check(old != n, what);
+            std::snprintf(what, sizeof(what), "%s: the pre-fix stride reads only %d of %d blocks",
+                          sh.name, blocks_named(old, sh.bpr), sh.bpr);
+            check(blocks_named(old, sh.bpr) < sh.bpr, what);
+        }
+    }
+    // Every T a traits struct can carry, at the widest row each arm admits (G = 1: work up to 4 * WARP;
+    // G = 2: work up to WARP, the half-warp arm).
+    for (int T : {2, 4, 8, 16, 32}) {
+        for (int G : {1, 2}) {
+            if (G == 2 && 2 * T > 32) continue;  // the compile-time gate
+            const int bpr = (G == 2 ? 32 : 128) / T;
+            if (bpr < 1) continue;
+            const int L = 32 / G;
+            const int BPIW = L / T;
+            if (BPIW < 1) continue;
+            const int need = (bpr * T + 31) / 32;
+            const int warps = need < 1 ? 1 : (need < 4 ? need : 4);
+            const std::string n = narrow_row(T, 128 / T, bpr, warps);
+            const std::string w = wide_row(T, BPIW, bpr, G);
+            char what[200];
+            std::snprintf(what, sizeof(what), "T = %d, G = %d: BPIW = %d, %d blocks: same tree as %d narrow warps",
+                          T, G, BPIW, bpr, warps);
+            check(n == w, what);
         }
     }
 

@@ -1759,6 +1759,16 @@ __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
 // warp takes rows of its own instead - the same lanes' terms, the same three zero partials and the same warp_sum,
 // bit for bit, with a quarter of the blocks and no shared memory or barrier.  A recorded UD-Q3_K_M on an RX 7800 XT:
 // the down products were 32% of a decode's GPU time at ~75 GB/s.  Taken where native_mmvq_slots_wide() says so.
+//
+// WHY IT IS STILL BIT FOR BIT (proved, mmvq_slots_wide_stride_test part 6): a float sum is an association tree, and
+// this kernel keeps the block kernel's tree exactly.  The block kernel launches need = ceil(bpr * T / WARP) warps
+// (capped at WARPS), so lane l of warp w owns block (32w + l) / T = l / T + w * (32 / T) = l / T + w * BPIW, and it
+// adds those partials in warp order before the 32-lane warp_sum.  Here lane l owns l / T, l / T + BPIW, ... in the
+// same order, so its per-lane value is the block kernel's per-lane value, term for term.  The half-warp arm (G = 2,
+// 16 lanes) is the 32-lane tree's own first step: offset 16 pairs lane l with lane l + 16, whose block is l / T + BPIW
+// again (16 / T = BPIW for the T = 16 formats the arm admits), so a 16-lane tree over the folded two-block lane is
+// the same tree.  That is why switching this arm on cannot move one bit of the answer for the shapes below, and why a
+// stride that skips blocks is not a rounding difference but a wrong sum.
 template<typename F, int ROWS, typename S, int G = 1>
 // Occupancy floor (2026-12-10 audit): the block slots kernel asks (ROWS<=2 ? 4 : 1) blocks/SM; the warp
 // kernel the experts actually take asked for nothing, so register pressure alone decided occupancy -
@@ -1774,7 +1784,9 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     // WHOLE 128-thread block's coverage (WARPS * WARP / T), so a warp read only its first 32 / T blocks and jumped
     // past the rest: gate/up (IQ4_XS: 8 blocks, T = 8, BPI = 16) lost blocks 4..7 of every row.  That is the word
     // salad the wide path showed, not an occupancy effect.  The block kernel keeps F::BPI because its warps share
-    // the row through `partial`; here each group owns its rows and must walk every block itself.
+    // the row through `partial`; here each group owns its rows and must walk every block itself.  With the correct
+    // stride this group's lane walks exactly the blocks the block kernel's matching warp walks, in the same order,
+    // so the sum is the block kernel's bits (the law is written above this kernel and pinned by the stride test).
     constexpr int BPIW = L / F::T;
     static_assert(BPIW >= 1, "a group's lanes must host at least one block: the launch arms G = 2 only when 2 * T <= WARP");
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));

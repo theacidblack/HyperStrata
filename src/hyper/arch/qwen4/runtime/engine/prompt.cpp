@@ -144,6 +144,25 @@ private:
     std::exception_ptr err_;
 };
 
+// HYPER_QWEN4_READ_TRACE=1: one line at each boundary of a prompt read's setup, so a crash that leaves no line
+// after a shrink names the step it died in.  The 2026-12-11 crashes die between the last shrink and the first
+// layer with nothing printed in between (read_axes, read_ids' PLE queue, ple_early_issue, widen_stage, the slice
+// lend, the arena lend, stage_read_start and the first layer are all silent), so the next run must say which.
+// Off by default: one cached bool read a read and nothing a token.  It takes no branch the engine decides on, so
+// it changes no arithmetic; two same-binary runs still owe the proof that it costs nothing (AGENTS.md).
+bool read_trace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_READ_TRACE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+void read_trace(const char* at, int n, int n_calls, long long a = -1, long long b = -1) {
+    if (!read_trace_on()) return;
+    std::fprintf(stderr, "hyper: qwen4 read trace: %s n=%d calls=%d a=%lld b=%lld\n", at, n, n_calls, a, b);
+}
+
 }  // namespace
 
 // HYPER_QWEN4_PHASE_WARM (default on): a read short enough to be an incremental prompt keeps the
@@ -424,16 +443,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     const int n_calls = (int) calls_.size();
     OnCard here(device_, split_);
+    read_trace("enter", n, n_calls);
     cover(pos_ + n);
+    read_trace("cover", n, n_calls, (long long) pos_);
     begin_prefill_phase(n);   // --phase-swap: the cache gives the card back for a long prompt
+    read_trace("phase", n, n_calls, phase_shrunk_ ? 1 : 0, (long long) cached_);
     read_axes(pos_, n);   // a picture's rows: their rotary positions, once for the whole read
+    read_trace("axes", n, n_calls);
     read_ids(tokens, n);  // a streamed table's pages: queued once, for the span the batches will walk
+    read_trace("ids", n, n_calls);
     // HYPER_QWEN4_PLE_EARLY_ISSUE=1: the call's own rows start their read here, at the top of the prompt's
     // forward, before the embed and layer 0; the calls the read makes then find them in flight (a span past
     // the block's scratch declines, and read_ids() above has already queued it on the pool).  This is the
     // whole span, so `cover` is true and those calls do not hand the pool a second batch.  Unset, this is a
     // false and the issue stays at layer 0's head, byte for byte.
     (void) ple_early_issue(tokens, n, true);
+    read_trace("ple-issue", n, n_calls);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;
@@ -450,6 +475,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead ||
         !(reads_by_layer() && (carry_rows() == 0 || (!next_ && (!block_layer_ || !draft_))))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
+        read_trace("eval-path", n, n_calls);
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
         Behind behind;
@@ -487,6 +513,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         else std::fill(read_use_.begin(), read_use_.end(), 0u);
     }
     widen_stage();
+    read_trace("widen", n, n_calls, (long long) stage_bytes_, (long long) stage_wide_);
     // A grouped read of a looped model keeps one staging slice a physical layer, so its second and third applications
     // find its experts staged (stage_layer()/stage_layers()).  Slice 0 is the buffer widen_stage() grew; the rest are
     // mapped now, as many as the card has room for, and freed at the read's end.  A family with no keys allocates
@@ -552,6 +579,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     }
+    read_trace("slices", n, n_calls, (long long) stage_more_.size(), (long long) stage_lent);
     // HYPER_QWEN4_PROMPT_EVENT_SYNC: read once, ON by default; only the exact word "0" disarms it
     // (runtime/prompt_event_sync.hpp).  Each site below keeps today's call in its own else branch, so =0 is the
     // statement-identical control.
@@ -736,6 +764,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             g = (g + 1) / 2;
         }
         if (!stage_arena) g = 1;   // one call a group, in r_'s own part
+        read_trace("arena", n, n_calls, (long long) g, (long long) stage_lent_arena);
         groups = (n_calls + g - 1) / g;
         g = (n_calls + groups - 1) / groups;   // the even split again, after any halving
         stage_group_shrank = groups > (n_calls + g_free - 1) / g_free;   // the borrow must not end with more groups
@@ -755,11 +784,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }();
         try {
             int step = 0;
+            bool read_traced_layer = false;
             for (int c0 = 0; c0 < n_calls; c0 += g) {
                 const int c1 = std::min(n_calls, c0 + g);
                 const auto group_t0 = std::chrono::steady_clock::now();
                 // the group restarts the layers: queue the first layer's copy now, and join it at the first turn
                 if (read_lookahead_) stage_read_start(lo_, calls_[(size_t) c0].m);
+                read_trace("stage-start", n, n_calls, c0, read_lookahead_ ? 1 : 0);
                 for (int c = c0; c < c1; ++c) {   // the group's rows, token rows only
                     const Call& call = calls_[(size_t) c];
                     float* dst = stage_arena ? stage_arena + (size_t) (c - c0) * part : r0;
@@ -790,6 +821,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
                     ck(cudaMemcpyAsync(dst, hb, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
                 }
+                read_trace("embed", n, n_calls, c0, c1);
                 for (int k = 0, il = lo_; k < turns; ++k, il = next_layer(il)) {
                     visit_ = k;
                     if (turn && step > 0 && !(*turn)(step, steps)) {
@@ -806,8 +838,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     // the slice of the staging area this application of its physical layer uses
                     if (!stage_more_.empty()) {
                         const int key = stage_layer(il);
-                        stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
-                        stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
+                        const int slices = (int) stage_more_.size();
+                        // Bounded by both tables: an index that names a slice the list does not hold reads
+                        // stage_more_ past its end (2026-12-11).  While the read is healthy the two sizes are
+                        // stage_more_.size() + 1 and this changes nothing.
+                        stage_set_ = key >= 0 && key <= slices && key < (int) stage_set_il_.size() ? key : -1;
+                        stage_at_ = stage_set_ > 0 && stage_set_ <= slices ? stage_more_[(size_t) stage_set_ - 1]
+                                                                          : nullptr;
                     }
                     // Join this layer's copy (it ran under the layer before) and ask for the next layer's now,
                     // so its copy runs under this one.  A draft turn runs no layer of its own, so it is not queued.
@@ -823,6 +860,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         tok_ = tokens + call.at;
                         if (k < runs) {
                             read_turn_ = turn; read_turn_k_ = k; read_turn_of_ = turns;
+                            if (!read_traced_layer) {
+                                read_traced_layer = true;
+                                read_trace("layer-enter", n, n_calls, il, call.m);
+                            }
                             layer(il, call.m);
                             read_turn_ = nullptr;
                         } else {
@@ -962,8 +1003,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // has room, never a slice two overlapping layers would need at once
             if (!stage_more_.empty()) {
                 const int key = stage_layer(il);
-                stage_set_ = key >= 0 && key < (int) stage_set_il_.size() ? key : -1;
-                stage_at_ = stage_set_ > 0 ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
+                const int slices = (int) stage_more_.size();
+                stage_set_ = key >= 0 && key <= slices && key < (int) stage_set_il_.size() ? key : -1;
+                stage_at_ = stage_set_ > 0 && stage_set_ <= slices ? stage_more_[(size_t) stage_set_ - 1] : nullptr;
             }
             for (int c = 0; c < n_calls; ++c) {
                 const Call& call = calls_[(size_t) c];

@@ -188,7 +188,10 @@ void Engine::stage_join() {
 // The read's slices, in order: 0 is the buffer widen_stage() grew; 1.. are the extra slices read() mapped.
 uint8_t* Engine::stage_slot_base(int slot) const {
     if (slot <= 0) return stage_;
-    return stage_more_[(size_t) slot - 1];
+    // Bounded by the slice list itself, not by the events beside it (2026-12-11).  A caller that got past the
+    // queue guard always lands here with a real slice; this is the belt for a stale table, and a zero pointer is
+    // a copy into the single buffer, never a read of the vector's end.
+    return (size_t) slot <= stage_more_.size() ? stage_more_[(size_t) slot - 1] : stage_;
 }
 
 void Engine::stage_read_join() {
@@ -202,6 +205,22 @@ void Engine::stage_read_join() {
 // overlaps whatever the card is already doing on st_ and completes before the layer's own launch needs it.
 void Engine::stage_read_queue(int il, int slot, int n) {
     if (slot < 0 || slot >= (int) ev_slot_free_.size()) return;
+    // The slot names both an event and a slice, and the two tables are written at one place (read(), from
+    // stage_more_), so they agree while the read is healthy.  A slot that names an event but has no buffer would
+    // take stage_slot_base() past the end of stage_more_ and hand a raw pointer to stage(); the copy thread would
+    // then write through whatever the neighbouring allocation holds.  Refuse such a slot by name instead: the
+    // layer stages in the single buffer, which is the correct answer, never a wild pointer (2026-12-11).
+    if (slot > 0 && (size_t) slot > stage_more_.size()) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "hyper: qwen4: staging slice %d has no buffer (%zu slices); the layer stages in the "
+                         "single buffer\n",
+                         slot, stage_more_.size());
+        }
+        return;
+    }
     Layer& L = layers_[(size_t) il];
     if (!L.moe || !batched(L, n) || all_cached()) return;
     // The chunk's plan, when there is one, stands for plan_ahead(): the cache did not move since it

@@ -769,6 +769,7 @@ void usage() {
                  "                             selection window or no device position keeps today's kernels\n"
                  "  HYPER_MULTI_BLOCK_ARGMAX    on: =0 keeps the one-block greedy pick on the argmax_rows lanes\n"
                  "  HYPER_QWEN4_GDN_AB_UNROLL   on: runs adapted SMALL_UNR bit1 jj<8 @2048; =0 keeps today's runtime loop\n"
+"  HYPER_QWEN4_GDN_STEP_SPLIT  off: =1 runs the two-phase column-sliced GDN step (sliced step + head epilogue); unset keeps today's one-launch step\n"
                  "                             in the GDN a/b loop, arithmetic unchanged; =0 or unset keeps today's\n"
                  "                             runtime loop (A/B pending)\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),

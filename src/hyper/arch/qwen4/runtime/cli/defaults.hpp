@@ -31,6 +31,7 @@
 #include "experts/cpu_iq8.hpp"
 #include "experts/cpu_q5k.hpp"
 #include "experts/cpu_silu.hpp"
+#include "gdn/qwen4_gdn.hpp"
 #include "experts/brain/brain_stats.hpp"
 #include "experts/brain/conductor.hpp"
 #include "experts/brain/expert_predictor.hpp"
@@ -563,6 +564,7 @@ inline std::string default_hc_two_launch(const Args&) { return default_on_off(kE
 inline std::string default_hc_rpw1(const Args&) { return default_on_off(kEnvHcRpw1Default); }
 inline std::string default_hc_merge_inject(const Args&) { return default_on_off(kEnvHcMergeInjectDefault); }
 inline std::string default_multi_block_argmax(const Args&) { return default_on_off(kEnvMultiBlockArgmaxDefault); }
+inline std::string default_gdn_step_split(const Args&) { return default_on_off(hyper::qwen4::gdn_step_split_arm_on(nullptr)); }
 inline std::string default_gdn_ab_unroll(const Args&) {
     // kernels/verify/verify_kernels.hpp: gdn_ab_unroll_on() is the one place the arm's rule lives
     // (on by default, only "0" disarms, read once there); this build's answer is on.
@@ -706,7 +708,8 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"hc-merge-inject", default_hc_merge_inject, "environment arm: HYPER_QWEN4_HC_MERGE_INJECT writes the hyper-connection branch with b = 2*sigmoid(raw/4) formed from the read's raw gate rows, one launch with the next norm and its image; =0 keeps the stored b and hc_combine_norm_q8 (default on)"},
         {"gr-fast", default_gr_fast, "environment arm: HYPER_QWEN4_GR_FAST runs the MoE routed sum and the hyper-connection tail write a float4 a channel (GR_FAST); =0 keeps today's scalar kernels (default on)"},
         {"multi-block-argmax", default_multi_block_argmax, "environment arm: HYPER_MULTI_BLOCK_ARGMAX=0 keeps the one-block greedy pick on the argmax_rows lanes (default on)"},
-        {"gdn-ab-unroll", default_gdn_ab_unroll, "environment arm: HYPER_QWEN4_GDN_AB_UNROLL runs the adapted SMALL_UNR bit1 jj<8 @2048 unroll in the GDN a/b loop, arithmetic unchanged; =0 keeps today's runtime loop (default on)"},
+        {"gdn-step-split", default_gdn_step_split, "environment arm: HYPER_QWEN4_GDN_STEP_SPLIT=1 runs the fused GDN step as a column-sliced phase 1 plus a separate head epilogue (rows 1..8, preallocated scratch); unset or any other value keeps today's one-launch step (default off)"},
+{"gdn-ab-unroll", default_gdn_ab_unroll, "environment arm: HYPER_QWEN4_GDN_AB_UNROLL runs the adapted SMALL_UNR bit1 jj<8 @2048 unroll in the GDN a/b loop, arithmetic unchanged; =0 keeps today's runtime loop (default on)"},
         {"slots-warp", default_slots_warp, "environment arm: HYPER_SLOTS_WARP=1 runs the ROWS=2 wide occupancy slots kernel; unset keeps ROWS=1 (default off since 2026-12-11: wide path degraded output in a same-binary A/B)"},
         {"moe-persistent", default_moe_persistent, "environment arm: HYPER_QWEN4_MOE_PERSISTENT=1 runs a decode expert group in one persistent launch; unset keeps the slots sequence (default off since 2026-12-11: persistent launch degraded output in a same-binary A/B)"},
         {"expert-fetch", default_expert_fetch, "environment arm: HYPER_QWEN4_EXPERT_FETCH admits CPU-served experts to VRAM on the ordinary rules; =0 refuses cheap-to-serve experts (default on)"},

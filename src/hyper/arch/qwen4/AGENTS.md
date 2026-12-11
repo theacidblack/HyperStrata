@@ -159,6 +159,12 @@ decode steps.
   While the window is armed the engine runs its groups without graph capture,
   because an event inside a capture is illegal. Off by default; the default path
   reads one bool a call and nothing a stage.
+- `HYPER_QWEN4_GDN_STEP_SPLIT` (exact `1` only, off by default) runs the fused GDN step as a two-phase
+  column split: phase 1 keeps every warp-local reduction and lane map of the row-loop body over global
+  scratch, a separate head epilogue forms the output-RMS quarters in today's order (the one-launch split
+  that cannot form `os` was refused by name, `tests/core/qwen4_gdn_step_grid_test.py`). Rows 1..8 only;
+  capture-time or capacity scratch refusals fall back to today's launch by name. Device 0-ULP gate and
+  same-binary A/B are PENDING the owner build.
 - `HYPER_QWEN4_LIN_PATH=1` prints one `lin_raw` line a call naming which of the six
   decision classes the dense linear took, capped at 64 lines a process. Off is one cached
   bool read a call. It is an instrument, and an instrument is not free: two same-binary

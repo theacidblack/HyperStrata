@@ -32,6 +32,24 @@ bool gdn_one_row_on();
 /// the row loop, because its rows share one launch and the state the next row reads.
 inline bool gdn_use_one_row(int rows) { return rows == 1 && gdn_one_row_on(); }
 
+/// HYPER_QWEN4_GDN_STEP_SPLIT, the two-phase column split (default OFF).  Exact "1" only arms it: unset,
+/// "0", or any other value keeps today's one-launch step byte for byte.  Armed, a call of at most
+/// kGdnStepSplitMaxRows rows takes phase 1 (kGdnStepSplitSlices blocks of kGdnStepSplitThreads threads a
+/// head, each block owning 32 of the head's columns) followed by a separate head epilogue (one block a
+/// head).  Phase 1 keeps every warp-local reduction and lane-to-element map of the row-loop body and writes
+/// each column's output to preallocated global scratch; the epilogue forms each output-RMS quarter partial
+/// with one warp reading that scratch, so the head-wide sum keeps today's order.  The convolution tail is
+/// written only in the epilogue, after every phase-1 block has read `past`.  Larger calls, or a first use
+/// that would allocate inside graph capture, refuse the split by name in the .cu and keep today's launch.
+inline constexpr int kGdnStepSplitSlices = 4;
+inline constexpr int kGdnStepSplitThreads = 256;
+inline constexpr int kGdnStepSplitMaxRows = kGdnFusedMaxRows;
+inline bool gdn_step_split_arm_on(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+bool gdn_step_split_on();
+inline bool gdn_step_split_use(int rows) { return rows >= 1 && rows <= kGdnStepSplitMaxRows; }
+
 /// One GDN block's step for one token span, in one launch.  Arithmetic identical to:
 ///   conv4_silu(proj, past, conv_w, qkv, conv_dim, rows, stream, conv_snap, stride, snaps);
 ///   gdn_step(qkv, alpha, beta, dt, a, s, ones, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream,
@@ -46,15 +64,16 @@ inline bool gdn_use_one_row(int rows) { return rows == 1 && gdn_one_row_on(); }
 /// updated.  z: rows x (n_head * dim), the output gate's input.  o_norm: dim weights, the same for each head.
 /// out: rows x (n_head * dim).  dim must be 128.  conv_snap and state_snap: the conv and delta states as they are
 /// after a token with its bit in `snaps` set, `stride` floats apart, in token order; as gdn_step's snapshots, with
-/// each array's own base.  Null leaves no snapshots.
+/// each array's own base.  Null leaves no snapshots.  With HYPER_QWEN4_GDN_STEP_SPLIT=1 and rows within
+/// gdn_step_split_use(), the same numbers come from the two-phase split instead of either body below.
 void gdn_fused(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
                const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
                int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
                float* conv_snap = nullptr, float* state_snap = nullptr, size_t stride = 0, unsigned snaps = 0);
 
-/// The same step through the row-loop kernel alone, whatever HYPER_QWEN4_GDN_FUSED says.  This is the path
-/// gdn_use_one_row() replaces, exposed so a test can hold the two bodies to the same numbers over a sequence of
-/// steps.  Same contract as gdn_fused().
+/// The same step through the row-loop kernel alone, whatever HYPER_QWEN4_GDN_FUSED or
+/// HYPER_QWEN4_GDN_STEP_SPLIT says.  This is the path gdn_use_one_row() replaces, exposed so a test can hold
+/// the other bodies to the same numbers over a sequence of steps.  Same contract as gdn_fused().
 void gdn_fused_generic(const float* proj, float* past, const float* conv_w, const float* alpha, const float* beta,
                        const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out,
                        int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,

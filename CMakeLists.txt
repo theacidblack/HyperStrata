@@ -38,7 +38,13 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/build_stamp.hpp.in
 # be read back to the exact source line.  `$<CONFIG:Release>`, not CMAKE_BUILD_TYPE: that variable is empty under the
 # Visual Studio multi-config generator, which is the documented Windows path, so the old test never applied there.
 if(MSVC)
-  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>)
+  # Embedded (/Z7) debug info, not a shared PDB (/Zi): cacheable by sccache,
+  # no shared-PDB contention between parallel compiles, and the linker still
+  # writes the PDB beside the exe from the embedded records (/DEBUG below).
+  if(POLICY CMP0141)
+    cmake_policy(SET CMP0141 NEW)
+  endif()
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Release,RelWithDebInfo,Debug>:Embedded>")
   add_link_options($<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endif()
 
@@ -3059,19 +3065,24 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     # variables are the flat folder for them and the role folder for Qwen4.
     set(_qk_iq ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels)
     set(_qk_native ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels)
-    set(_qk_verify ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels)
+    # The PDL/verify TU the tests link beside native_mmvq.cu (launch_pdl calls pdl_scope/pdl_launch_ok):
+    # qwen35 keeps only the PDL probe (pdl_scope.cu, QW-9); the others still carry their verify set.
+    set(_qk_verify_file ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/verify_kernels.cu)
+    if(_qeng STREQUAL "qwen35")
+      set(_qk_verify_file ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/pdl_scope.cu)
+    endif()
     set(_qk_mmq ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels)
     if(_qeng STREQUAL "qwen4")
       set(_qk_iq ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/iq)
       set(_qk_native ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/native)
-      set(_qk_verify ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/verify)
+      set(_qk_verify_file ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/verify/verify_kernels.cu)
       set(_qk_mmq ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}/kernels/mmq)
     endif()
     add_executable(${_qeng}_quant_rows_test
       tests/engines/${_qeng}/kernels/quant_rows_test.cpp
       ${_qk_iq}/iq_kernels.cu
       ${_qk_native}/native_mmvq.cu
-      ${_qk_verify}/verify_kernels.cu)
+      ${_qk_verify_file})
     target_include_directories(${_qeng}_quant_rows_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/${_qeng}
@@ -3095,7 +3106,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
         add_executable(${_qeng}_${_t}
           ${_qts}/kernels/${_t}.cpp
           ${_qk_iq}/iq_kernels.cu ${_qk_native}/native_mmvq.cu
-          ${_qk_verify}/verify_kernels.cu ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
+          ${_qk_verify_file} ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
@@ -3112,7 +3123,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
         add_executable(${_qeng}_${_t}
           ${_qts}/kernels/${_t}.cu
           ${_qk_iq}/iq_kernels.cu ${_qk_native}/native_mmvq.cu
-          ${_qk_verify}/verify_kernels.cu ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
+          ${_qk_verify_file} ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
@@ -3129,7 +3140,7 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
         add_executable(${_qeng}_${_t}
           ${_qts}/kernels/${_t}.cpp
           ${_qk_iq}/iq_kernels.cu ${_qk_native}/native_mmvq.cu
-          ${_qk_verify}/verify_kernels.cu ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
+          ${_qk_verify_file} ${_qk_mmq}/mmq.cu ${_qk_mmq}/mmq_nvfp4.cu
           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/records/llama.cpp/glue/ggml_cuda_host.cu)
         target_include_directories(${_qeng}_${_t} PRIVATE
           ${CMAKE_CURRENT_SOURCE_DIR}/include ${_qs} ${_qs}/kernels
@@ -3191,6 +3202,21 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
     endif()
   endforeach()
 
+  # qwen35's --check-batch harness, moved out of the shipping binary (QW-17): a manual tool against a
+  # real model on a card, so it is built but not registered as a ctest.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/engines/qwen35/host/check_batch_test.cpp)
+    add_executable(qwen35_check_batch_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/engines/qwen35/host/check_batch_test.cpp)
+    target_include_directories(qwen35_check_batch_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/model
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/runtime
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/kernels)
+    target_link_libraries(qwen35_check_batch_test PRIVATE hyper_qwen35
+      ggml-cpu ggml-base ${_hyper_gpu_blas_target} ${_hyper_gpu_runtime_target} Threads::Threads)
+  endif()
+
   # qwen35's draft-only GGUF gate: host-only, header-only, no card.
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/engines/qwen35/host/draft_file_gate_test.cpp)
     add_executable(qwen35_draft_file_gate_test
@@ -3202,6 +3228,19 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
       ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/runtime)
     target_link_libraries(qwen35_draft_file_gate_test PRIVATE ggml-base)
     add_test(NAME qwen35_draft_file_gate_test COMMAND qwen35_draft_file_gate_test)
+  endif()
+
+  # qwen35's router-cache + heat-law port: host-only source-shape pins, no card.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/engines/qwen35/host/qwen35_router_cache_test.cpp)
+    add_executable(qwen35_router_cache_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/engines/qwen35/host/qwen35_router_cache_test.cpp)
+    target_include_directories(qwen35_router_cache_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/model
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen35/runtime)
+    target_link_libraries(qwen35_router_cache_test PRIVATE ggml-base)
+    add_test(NAME qwen35_router_cache_test COMMAND qwen35_router_cache_test)
   endif()
 
   # qwen4's optional nextn/MTP block: host-only, header-only, no card.  A trunk-only file must

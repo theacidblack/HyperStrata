@@ -136,15 +136,15 @@ def main() -> int:
           "the swap deadline is still built from the engine's own layer time")
 
     # --- 6. Both printed schedule lines name the split, in one format family.
-    piece = "(cap %lld, late %lld, safety %lld, full %lld)"
-    s.eq(RESIDENCY_CPP.count(piece), 2, "the per-request line and the run line both print the split")
-    s.eq(RESIDENCY_CPP.count("sched_.run_dropped_cap(),"), 2, "both lines read the scheduler's cap total")
-    s.eq(RESIDENCY_CPP.count("sched_.run_dropped_late(),"), 2, "both lines read the scheduler's late total")
+    # 2026-12-11 owner law: no fixed caps on the miss path. sched_add() admits via
+    # Scheduler::add (physical capacity kCapacity only); the cap/late/full planner
+    # refusals no longer reach the print. Only the Guess safety reserve remains.
+    piece = "(safety %lld)"
+    s.eq(RESIDENCY_CPP.count(piece), 2, "the per-request line and the run line both print the safety split")
     s.eq(RESIDENCY_CPP.count("sched_.run_dropped_safety(),"), 2, "both lines read the scheduler's safety total")
-    s.eq(RESIDENCY_CPP.count("sched_.run_dropped_full(),"), 2, "both lines read the scheduler's full total")
-    s.has(RESIDENCY_CPP, '"hyper: schedule run: issued %lld, dropped %lld ' + piece + ', "',
-          "the run line keeps its old prefix and names the split after it")
-    s.has(RESIDENCY_CPP, 'sched_issued_, sched_dropped_, sched_.run_dropped_cap(),',
+    s.has(RESIDENCY_CPP, '"hyper: schedule run: issued %lld, dropped %lld (safety %lld), "',
+          "the run line keeps its old prefix and names only the safety split after it")
+    s.has(RESIDENCY_CPP, 'sched_issued_, sched_dropped_, sched_.run_dropped_safety(),',
           "the run line's total is still the engine's own dropped counter")
 
     # --- 7. Nothing else moved: caps, class order, safety default, the brain arm.

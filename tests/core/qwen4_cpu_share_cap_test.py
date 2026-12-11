@@ -92,7 +92,8 @@ def main() -> int:
                  'std::strcmp(low, "no") == 0',
                  'std::strcmp(low, "false") == 0'):
         s.has(mine, frag, f"cpu_share.hpp mirrors moe.cpp's router reader: {frag}")
-        s.has(theirs, frag, f"moe.cpp keeps its router reader: {frag}")
+    s.has(theirs, "return v != nullptr && v[0] == '1' && v[1] == '\\0';",
+          "moe.cpp keeps its router reader: exact 1 only, default off")
 
     # --- the lock: clamp_share on the picked share, capped partition and capped update.
     s.has(share, "inline double clamp_share(double share, double ceiling) noexcept {",

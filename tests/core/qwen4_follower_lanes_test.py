@@ -89,8 +89,8 @@ def main() -> int:
     nvme_at = lane.find("get(h, L.exp_gate + e * L.gu_stride, gu);")
     s.check(0 <= unlock_at < ram_at, "the RAM lane releases swap_m_ before its source read")
     s.check(0 <= unlock_at < nvme_at, "the NVMe lane releases swap_m_ before its source read")
-    s.has(lane, "cudaEventSynchronize((cudaEvent_t) lane_ev_[lane])",
-          "a lane syncs only its own buffer's last upload before rewriting it")
+    s.has(lane, "wait_event_polite((cudaEvent_t) lane_ev_[lane])",
+          "a lane query-spins only its own buffer's last upload before rewriting it (sync calls illegal during capture)")
     s.has(lane, "if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);",
           "the NVMe lane keeps the follower's mapping-or-read_file branch")
     s.has(lane, "lane_state_[lane] = 2;", "a finished read publishes state 2 (awaiting its upload turn)")
@@ -128,7 +128,7 @@ def main() -> int:
     s.has(disp, "bool prefetch_copy = prefetch_on_ && pick->ahead;", "only a prefetch-pool copy stays off the lanes")
     s.has(disp, "if (prefetch_copy && fifo.empty()) {", "a prefetch copy is taken only once the fifo ahead uploaded")
     s.has(disp, "uint8_t* const h = prefetch_pin_[pin];", "the direct copy reads into its prefetch pin, as today")
-    s.has(disp, "cudaEventSynchronize(left)", "the direct copy still syncs its pin's last upload first")
+    s.has(disp, "wait_event_polite(left)", "the direct copy still waits its pin's last upload first (query-spin, capture-legal)")
     s.check("lane_pin_" not in between(disp, "if (pin >= 0) {", "if (prefetch_copy) {"),
             "the direct prefetch segment never touches a lane buffer")
 

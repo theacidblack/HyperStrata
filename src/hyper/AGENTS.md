@@ -121,6 +121,43 @@ back. A newer lab must be able to show an older binary's own truth, so the binar
 - A new arm ships in the same change: the parser, the `--help` line, the `--defaults` row, its
   test, and the launcher row that reads it.
 
+## Engine evolution and updates (owner order 2026-12-11)
+
+An engine installed today must still run in five years. A new release never nukes a user setup:
+the user updates in minutes and keeps running. The engine ships its own evolution record and
+the lab resolves old launchers against the new binary - the lab originates nothing.
+
+- Each arch carries `arch/<arch>/UPDATES.md`, shipped with the engine. One `## <version>` section
+  per release, newest first, one `- ` bullet a user-visible change: flag added, flag renamed,
+  flag removed, default changed, preset value changed. The lab reads this file from the engine
+  install and shows what changed per engine during install/update. No entry, no release.
+- Flag lifecycle, never silent breakage: a flag is deprecated (still parsed, `--help` says so)
+  for at least one release, then renamed (old name still parsed one more release, mapped loudly),
+  then removed. A removed flag is named in `UPDATES.md` and in the lab's rename/drop table before
+  the release that drops it. Env arms follow the same lifecycle by name.
+- A default may change between releases only with an `UPDATES.md` entry naming the old value, the
+  new value and why. The lab resets speed arms to the new binary's `--defaults` on update and says
+  so; user preferences (model, context, KV format, quant, vision, threads, sampling, port) are
+  never reset by an engine update.
+- Saved launchers resolve, never corrupt: on engine update the lab re-probes `--help` and
+  `--defaults` from the new binary, maps renames, drops unknown flags/env with one logged note
+  each, and keeps every preference listed above. An unprobeable engine changes nothing.
+- The preference line is fixed (owner order 2026-12-11), so no update ever makes the user redo
+  their setup by hand. USER VALUES (never changed, byte-for-byte): model file and tokenizer,
+  `--max-context`, threads/pin, runner count, vision flags, VRAM reserve, sampling, port,
+  display name, thinking preservation, RAM margin - and every tuning flag the user set
+  themselves (window, tail-skip, expert arms, speed env rows): a saved flag may be giving a
+  real boost on the user's rig, and silently changing it is fatal. Resolution on update does
+  exactly two things: ADD core preset flags the saved launcher does not carry, at the new
+  binary's `--defaults` value (logged by name); REMOVE flags/env the new engine no longer lists
+  (logged by name). No launcher at all gets the full standard preset from the engine. The lists
+  live in `runconfig.USER_PREFERENCE_FLAGS` / `ENGINE_OWNED_FLAGS` / `CORE_PRESET_FLAGS`; a new
+  core preset flag joins `CORE_PRESET_FLAGS` in the same change that adds it.
+- The precheck (`dev/launcher/newlab/tests/test_engine_compat_precheck.py`) runs in the fast lane:
+  every arch has `UPDATES.md`, every preset field has an engine `--defaults` row, and no lab preset
+  value disagrees with the engine's printed default where the engine prints one. A change that
+  breaks the precheck does not land.
+
 ## Tests
 
 12. Each arch keeps its own tests under `tests/engines/<arch>/`. A test that pins one arch's trait

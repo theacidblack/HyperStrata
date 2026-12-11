@@ -47,7 +47,7 @@ def main() -> int:
     s.check("ple_prefetch(tok, prev1, prev2)" in qwen4_cpp,
             "the guess reply hashes the window's own predecessors, not the position ring")
     body_at = qwen4_cpp.index("void Qwen4::ple_prefetch(")
-    body = qwen4_cpp[body_at : qwen4_cpp.index("}", body_at)]
+    body = qwen4_cpp[body_at : qwen4_cpp.index("\n}\n", body_at)]
     s.check("rows_for_context(tok, prev1, prev2, rows)" in body and "prefault_async(" in body,
             "the shared tail hashes the row and queues its pages on the pool")
     s.check("HYPER_PLE_PREFETCH_DECODE" in body,

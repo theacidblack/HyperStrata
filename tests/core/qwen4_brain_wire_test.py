@@ -27,10 +27,10 @@ A limit the earlier slice recorded is CLOSED here: a brain Preload no longer lan
 miss-promote uses (`ask_vram`), and a copy that has already arrived is claimed at the predicted
 layer's own tick, before its router reads the cache, so the promise "predicted means a GPU token"
 has a real path.  The admission rules are the demand path's (least-rated victim, not protected or
-imminent, not routed this call, `swap_wins` or the classic margins, one free entry of the `n_swap_`
-table) plus one explicit priority: a brain fill leaves `kBrainSwapReserve` free entries for the
-demand asks that come later in the same call, because a miss the CPU already paid for is worth more
-than a guess.  A refusal falls back to today's host-pool claim.
+imminent, not routed this call, `swap_wins` or the classic margins, one swap-table entry acquired
+grow-on-demand).  No entry reserve is kept for the demand asks that come later in the same call:
+the table is uncapped bookkeeping, so a brain fill cannot deny a demand ask an entry.  A refusal
+falls back to today's host-pool claim.
 
 Confirmation stays honest: `brain_fill_resident` marks an expert resident only when it sits in
 `layers_[].slot` (VRAM); a Ram or in-flight expert is 0, so a guess staged in RAM never counts as a
@@ -116,13 +116,13 @@ def main() -> int:
           "the host-pool claim is now the fallback, kept for a refused fill")
     s.has(pool_cpp, "if (c == Engine::Claim::NoSlot) return false;",
           "a refused host claim still stops the walk and stays queued, as before")
-    s.has(pool_cpp, "const bool card = e->n_swap_ > 0 && e->swap_ != nullptr && !e->freeze_experts_ && !e->spec_hold_ &&",
+    s.has(pool_cpp, "const bool card = e->n_swap_ > 0 && !e->swap_.empty() && !e->freeze_experts_ && !e->spec_hold_ &&",
           "the card path is off exactly where the demand ask is off (freeze, spec, read-active)")
-    # The admission rules are the demand path's, plus the demand-first reservation.
-    s.has(pool_cpp, "constexpr int kBrainSwapReserve = 2;",
-          "brain fills leave the demand miss-promote free swap entries (explicit priority)")
-    s.has(pool_cpp, "if (n_free <= kBrainSwapReserve) return false;",
-          "a brain fill never spends the reserved entries")
+    # The admission rules are the demand path's; no entry reservation remains (entries grow on demand).
+    s.lacks(pool_cpp, "kBrainSwapReserve",
+          "brain fills leave no entry reserve: the uncapped table cannot starve the demand ask")
+    s.has(pool_cpp, "Engine::Swap* s = g.swap_acquire_locked();",
+          "a brain fill acquires its entry grow-on-demand, never refused for shortage")
     s.has(pool_cpp, "if (g.coming_[x] != 0 || g.in_flight_swap(il, ex) != nullptr) return true;",
           "an expert already on its way is not asked for twice")
     s.has(pool_cpp, "if (g.policy_ && (g.policy_->is_protected(xo) || g.policy_->imminent(xo))) continue;",
@@ -133,8 +133,8 @@ def main() -> int:
           "admission is the policy's own swap_wins, priced at the real slot size")
     s.has(pool_cpp, "if (g.expert_rating(il, x) < need * best) return false;",
           "with no policy the classic 1.25x/1.15x margins decide, as follow() does")
-    s.has(pool_cpp, "if (g.swap_[(size_t) j].at.load() == Engine::Swap::kFree) s = &g.swap_[(size_t) j];",
-          "only a free entry of the n_swap_ table is taken: the slot budget is never exceeded")
+    s.lacks(pool_cpp, "if (g.swap_[(size_t) j].at.load() == Engine::Swap::kFree) s = &g.swap_[(size_t) j];",
+          "no scan-and-refuse for a free entry remains: acquisition grows the table")
     s.has(pool_cpp, "uint8_t*& given = g.layers_[(size_t) il].slot[(size_t) victim];",
           "the victim's slot changes hands exactly as the demand ask hands it over")
     s.has(pool_cpp, "s->at.store(Engine::Swap::kAsked);",

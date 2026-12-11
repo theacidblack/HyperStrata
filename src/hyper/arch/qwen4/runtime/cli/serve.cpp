@@ -800,6 +800,12 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
         }
 
         const hyper::Stats before = engine.stats();
+        // HYPER_QWEN4_ROUTER_CACHE=1: this request's own lane traffic, taken at the same boundary as the stats it
+        // joins below.  The accessor is false with the arm off: nothing here is read and the line is today's.
+        int64_t rc_a0 = 0, rc_h0 = 0, rc_ram0 = 0, rc_nv0 = 0, rc_ramb0 = 0, rc_nvb0 = 0;
+        int64_t rc_s0 = 0, rc_f0 = 0, rc_b0 = 0;
+        const bool rc_on = engine.router_cache_counters(rc_a0, rc_h0, rc_ram0, rc_nv0, rc_ramb0, rc_nvb0, rc_s0,
+                                                        rc_f0, rc_b0);
         const hyper::qwen4::PleTable* ple = hyper::qwen4::ple_live_table();
         const hyper::qwen4::PleTable::Stats ple_before =
             ple != nullptr ? ple->stats() : hyper::qwen4::PleTable::Stats{};
@@ -884,6 +890,20 @@ int serve(Session& ss, VisionEncoder* vision, const hyper::DevEnvInputs& env_in)
             std::fprintf(stderr, ", %lld fused fallbacks", mff);
         if (r.guessed > 0)   // MTP drafts: the ones guessed right of the total guesses made
             std::fprintf(stderr, ", drafts accepted %lld of %lld", (long long) r.guessed_right, (long long) r.guessed);
+        // HYPER_QWEN4_ROUTER_CACHE=1: the router cache's own accounting on the request line - the asks, the
+        // leased hits, both copy lanes' traffic in MiB, and every refusal by name.  Both lanes must demonstrably
+        // carry traffic under the arm; the numbers come from the engine's counters, never from config arithmetic.
+        if (rc_on) {
+            int64_t rc_a = 0, rc_h = 0, rc_ram = 0, rc_nv = 0, rc_ramb = 0, rc_nvb = 0, rc_s = 0, rc_f = 0, rc_b = 0;
+            (void) engine.router_cache_counters(rc_a, rc_h, rc_ram, rc_nv, rc_ramb, rc_nvb, rc_s, rc_f, rc_b);
+            std::fprintf(stderr,
+                         ", router cache asks %lld hits %lld, copies ram %lld (%.1f MiB) nvme %lld (%.1f MiB), "
+                         "refused split %lld floor %lld busy %lld",
+                         (long long) (rc_a - rc_a0), (long long) (rc_h - rc_h0), (long long) (rc_ram - rc_ram0),
+                         (double) (rc_ramb - rc_ramb0) / (1024.0 * 1024.0), (long long) (rc_nv - rc_nv0),
+                         (double) (rc_nvb - rc_nvb0) / (1024.0 * 1024.0), (long long) (rc_s - rc_s0),
+                         (long long) (rc_f - rc_f0), (long long) (rc_b - rc_b0));
+        }
         // The net-load fragment is appended after every existing field, never before: the three
         // tier totals in MiB and the top three classes by bytes.  Freshness note: this line is
         // emitted before engine.trim() below, so the census reflects the previous request (the

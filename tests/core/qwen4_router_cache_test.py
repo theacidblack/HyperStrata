@@ -78,7 +78,7 @@ def main() -> int:
     # --- 2. legality + order: fence first, ask at pick, before the classification wait and any launch.
     fence_at = moe_body.find("// route() reads h_rl_ from here on")
     ask_at = moe_body.find("router_cache_ask(il, router_cand[q], router_used.data())")
-    cls_at = moe_body.find("if (prefetch_on_ && !block_pass_ && !L.slot[e]) {")
+    cls_at = moe_body.find("if (prefetch_on_ && !block_pass_ && !recording_ && !L.slot[e]) {")
     launch_at = moe_body.find("const std::function<void()> launch = [&]")
     s.check(0 <= fence_at < ask_at, "the ask sits after the router fence (the first legal pick read)")
     s.check(ask_at < cls_at, "the ask fires before the point-of-use classification/wait")
@@ -117,7 +117,8 @@ def main() -> int:
     s.has(ask, "policy_->is_protected(xo) || policy_->imminent(xo)", "protected/imminent residents are never victims")
     s.has(ask, "used[(size_t) o] != 0", "a slot this call routed is never a router victim")
     s.has(ask, "coming_[x] != 0 || in_flight_swap(il, e) != nullptr", "already-on-its-way is refused, never doubled")
-    s.has(ask, "if (s == nullptr) {", "no free swap entry refuses (the n_swap_ bound)")
+    s.has(ask, "Swap* s = swap_acquire_locked();", "entry acquisition grows the table: no free entry never refuses")
+    s.lacks(ask, "if (s == nullptr) {", "no refusal-on-full path remains in the router ask")
     s.check("cudaMalloc" not in ask, "no VRAM is allocated: the victim's slot is reused (free-VRAM bound)")
     s.has(ask, "uint8_t*& given = L.slot[(size_t) victim];", "the handover is the demand ask's own (no second allocator)")
     s.has(ask, "s->ahead = false;", "a routed pick is demand (Mandatory), not a prediction")

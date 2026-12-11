@@ -201,8 +201,9 @@ int main() {
     // step records its one-call head only inside the S2 gate and runs it eager outside it, a snapshotted row
     // runs its head eager, and the routing learn copy follows the replayed card launch on the stream instead of
     // withholding the recording.
-    check(has(step, "const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && !opt_.dump;"),
-          "only opt_.graphs, a disarmed profile and no dump record at all");
+    check(has(step, "const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && "
+                    "!qwen4::Profile::get().wants(R) && !opt_.dump;"),
+          "only opt_.graphs, a disarmed profile (decode window or wants(R)) and no dump record at all");
     check(has(step, "if (batch_heads() && R > 1 && !s4b_cross) {"),
           "a batched step takes the one-call head branch: recorded under its gate, eager otherwise");
     check(has(step, "if (batched(L, R)) {") && has(step, "moe_rows(L, il, R);"),

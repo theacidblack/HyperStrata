@@ -118,8 +118,10 @@ struct Options {
     float cpu_share = -1;         ///< of the experts outside VRAM that such a call routes to, the share the CPU
                                   ///< computes while the others are copied: the ones the fewest tokens chose;
                                   ///< below 0: as the two took the time between them; 0: none
-    int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
-                                  ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
+    int expert_swaps = -1;        ///< --expert-swaps: minimum swap-table entries preallocated in start_swaps()
+                                  ///< (-1/unset: the derived floor, kSwapPins entries; 0: the seed entry only).
+                                  ///< Bookkeeping only: the table grows on demand past this floor and no ask
+                                  ///< ever refuses for entry shortage; 0 no longer freezes the cache
     int expert_policy = 0;        ///< --expert-policy classic: the fixed admission margin the record build ran;
                                   ///< 1 (adaptive): the residency margin follows the session's own
                                   ///< reuse rhythm and tiers (experts/expert_policy.hpp)
@@ -622,6 +624,13 @@ public:
     const hyper::net_load::Table& net_load_table() const { return net_load_; }
     /// HYPER_NETLOAD_DETAIL set at load: whether serve prints the detail block.
     bool net_load_detail() const { return net_detail_; }
+    /// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, default OFF; pool.cpp's router_cache_ask): this process's
+    /// router-cache counters, as (asks, hits, ram copies, nvme copies, ram bytes, nvme bytes, refused split,
+    /// refused floor, refused busy).  False when the arm is off, so a caller's request line stays byte for byte
+    /// today's; the lane split must be MEASURED (serve's per-request tail), never assumed.  The controller
+    /// formula that moves kRouterCacheSplit from these numbers is PENDING sim.
+    bool router_cache_counters(int64_t& asks, int64_t& hits, int64_t& ram, int64_t& nvme, int64_t& ram_bytes,
+                               int64_t& nvme_bytes, int64_t& rsplit, int64_t& rfloor, int64_t& rbusy) const;
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
@@ -1079,6 +1088,16 @@ protected:
     struct Swap;
     void claim_swap(Swap& s);
     Swap* in_flight_swap(int il, int e);
+    // Uncapped swap-table acquisition: takes a kFree entry (CAS to kReserved; the caller fills the
+    // fields, then publishes kAsked - the follower acts only on kAsked) or appends a new entry when
+    // none is free.  Entries are cheap host structs, so this cannot fail for count reasons and never
+    // returns nullptr for one; growth is under swap_m_ and each entry is its own heap object, so a
+    // Swap* held by the follower or a lane stays valid across growth.  claim_swap() returns the
+    // entry to the free list (kFree).  swap_acquire_locked() assumes swap_m_ held; swap_acquire()
+    // takes it.  swap_grow_to_locked() preallocates to a floor (start_swaps only).
+    Swap* swap_acquire_locked();
+    Swap* swap_acquire();
+    void swap_grow_to_locked(int n);
     void wait_and_claim(Swap& s);
     void prefetch_collect_stall();
     /// The half-life follows the workload, once a request (trim()): the answer's hit rate over the last requests, a
@@ -1332,6 +1351,18 @@ protected:
     bool seqtab_disarmed_ = false;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
     bool recorded_ = false;       ///< took_record()
+    /// A capture is open on st_ (graphs.cpp record() sets it around Begin/EndCapture, cleared only after
+    /// EndCapture returns): the cross-thread visible twin of recording_, whose plain bool only the capturing
+    /// thread reliably sees.  The swap follower records the slot-overwrite guard event on st_ only under
+    /// capture_m_ while this flag reads false (experts.cpp record_swap_guard): the flag alone is a TOCTOU -
+    /// a follower can load false, the engine thread then set it and begin the capture, and the follower's
+    /// record lands mid-capture.  capture_m_ closes that window: record() holds it only across the
+    /// set+BeginCapture instant and across each clear after EndCapture returns, never across capture work,
+    /// and the follower holds it across its check+record, so check-and-record is atomic against begin.  It
+    /// is a leaf lock: never held while taking swap_m_ or any other lock.  Under ThreadLocal capture a
+    /// stream-status query from another thread can report None mid-capture, so the query is not proof.
+    std::mutex capture_m_;
+    std::atomic<bool> capture_open_{false};
 
     // geometry
     int n_embd_ = 0, n_layer_ = 0, n_vocab_ = 0;
@@ -1578,7 +1609,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
-    void* ev_swap_guard_ = nullptr;               ///< HYPER_QWEN4_ROUTER_CACHE: follower records it on st_ and waits it on the copy stream before overwriting a slot (pick-time asks)
+    void* ev_swap_guard_ = nullptr;               ///< unconditional (start_swaps): follower records it on st_ and waits it on the copy stream before overwriting a slot (every ask site, arm-independent)
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     // HYPER_QWEN4_PROMPT_EVENT_SYNC=1 (runtime/prompt_event_sync.hpp): the prompt path's reuse guards that a
     // card-side wait can prove.  Created on first use and only while the arm is set (never a call), dropped by
@@ -1661,12 +1692,26 @@ protected:
         double rating = 0;   ///< expert_rating(), the admission order
         float dens = 0;      ///< the policy's value per byte of VRAM, 0 when no policy: its own victim order
     };
-    std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
-    int n_swap_ = 0, n_trade_ = 0;
+    // The experts on their way.  Uncapped bookkeeping (owner law 2026-12-11): one heap entry each,
+    // appended by swap_acquire_locked() when no kFree entry exists and never removed or moved, so
+    // pointers the follower and lanes hold survive growth; claim_swap() returns an entry to the
+    // free list.  --expert-swaps sizes only the preallocation floor in start_swaps(), never this.
+    std::vector<std::unique_ptr<Swap>> swap_;
+    std::atomic<int> n_swap_ = 0;   ///< entries allocated (== swap_.size()); grows under swap_m_
+    int n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
+    size_t swap_pin_bytes_ = 0;      ///< bytes the follower pins allocated in start_swaps() actually hold; a
+                                     ///< second load growing slot_max_ past this reallocs them after draining
     void* swap_st_ = nullptr;        ///< the stream of their uploads
     std::thread follower_;
-    static constexpr int kSwapPins = 2;
+    static constexpr int kFollowerLanes = 2;   ///< 0 = RAM lane, 1 = NVMe lane
+    // The arm-off follower's pinned buffers (follow_loop()), sized by derivation, never a bare count:
+    // one pin per host-read lane (RAM, NVMe) per in-flight copy the prefetch pool already allows
+    // (kPrefetchMaxEntries), so the follower's host read never waits on a buffer still draining its
+    // previous upload while a lane could be filling the next - in-flight depth is producers x pool
+    // depth, the same bound the prefetch pins carry.  Bytes are kSwapPins * slot_max_, allocated once
+    // in start_swaps() and freed by the destructor's host_allocs_ sweep.
+    static constexpr int kSwapPins = kFollowerLanes * hyper::core::kPrefetchMaxEntries;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
     void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
     // HYPER_QWEN4_ROUTER_CACHE=1 only (experts.cpp, read in start_swaps()): two host-read lanes feeding the
@@ -1678,7 +1723,6 @@ protected:
     // as it exits, so no lane outlives the pool (the destructor joins follower_ first, engine.cpp).  Copies
     // the prefetch pool serves (ahead, HYPER_EXPERT_PREFETCH) never enter a lane: the follower reads those
     // itself exactly as today.
-    static constexpr int kFollowerLanes = 2;   ///< 0 = RAM lane, 1 = NVMe lane
     bool lanes_on_ = false;                    ///< the router-cache arm, read once in start_swaps()
     std::thread lane_thr_[kFollowerLanes];
     uint8_t* lane_pin_[kFollowerLanes] = {};   ///< per lane: the pinned buffer its reads fill
@@ -1708,7 +1752,7 @@ protected:
     // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules
-    // (runtime/expert_prefetch.hpp).  Off by default: the two rotating buffers above are the path.
+    // (runtime/expert_prefetch.hpp).  Off by default: the rotating pins above (kSwapPins) are the path.
     bool prefetch_on_ = false;
     int prefetch_slots_ = 0;         ///< pool entries allocated in start_swaps()
     uint8_t* prefetch_pin_[hyper::core::kPrefetchMaxEntries] = {};
@@ -1956,14 +2000,12 @@ protected:
     bool spec_valid_ = false;        ///< a capture is waiting for keep()/keep_step()
     int spec_rows_ = 0;              ///< rows in the capture
     std::vector<int32_t> spec_ids_;  ///< [layer][row][place] -> expert, sized on first use
-    // HYPER_EXPERT_FLOOR: a sequence's own last routed experts, protected across that sequence's turns.  With
-    // several sequences sharing one expert cache, an expert a worker routed on its last pass is very likely the
-    // one it routes again, and the other workers' churn would evict it every token.  Remembering each sequence's
-    // set and re-marking it at the start of that sequence's next pass keeps it inside the policy's existing
-    // in-use rule (mark_pass/protect_), with no change to the policy's interface.  One vector a sequence, each
-    // bounded at one working set (n_used_ * n_moe_ experts), the oldest dropped first.  Off by default when only
-    // one sequence exists: nothing competes for the cache, so there is nothing to defend and no byte may move.
-    bool expert_floor_ = false;                  ///< HYPER_EXPERT_FLOOR; on by default with more than one sequence
+    // HYPER_EXPERT_FLOOR (removed by owner doctrine 2026-12-11): a sequence's last routed experts were
+    // protected across its turns.  No slot is protected between turns now - floor_init() forces
+    // expert_floor_ off and floor_note()/floor_remark() are no-ops (experts.cpp), so the members remain
+    // only as the inert surface their callers still name.  The sole guard left is in-flight: a copy
+    // landing on the slot, or the current token's compute until its event completes (ev_swap_guard_).
+    bool expert_floor_ = false;                  ///< HYPER_EXPERT_FLOOR; inert, always false (doctrine above)
     bool floor_ready_ = false;                   ///< the env above has been read once
     std::vector<std::vector<int>> floor_seen_;   ///< one a sequence: its recent routed experts, oldest first
     void floor_init();                           ///< read HYPER_EXPERT_FLOOR once and size floor_seen_
@@ -2013,15 +2055,22 @@ protected:
     int64_t router_ram_copies_ = 0, router_nvme_copies_ = 0;  ///< dual-source split at the ask (pool.cpp
                                        ///< router_cache_ask): ram = a ready pool slot copied from, nvme =
                                        ///< the mapping/read_file lane; granted asks only, see the lane comment there
+    int64_t router_ram_bytes_ = 0, router_nvme_bytes_ = 0;    ///< the same split in bytes (one slot's own
+                                       ///< L.slot_bytes a granted ask): serve prints MiB a lane per request
     int64_t router_refused_split_ = 0, router_refused_floor_ = 0, router_refused_busy_ = 0;
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
-    // HYPER_QWEN4_HEAT_EVICT=1 session heat: per (layer, expert) plain use count for THIS process, zeroed at
-    // load beside use_ (load/alloc.cpp), incremented only on the engine thread at the use_/recent_ sites in
-    // moe.cpp and rows.cpp (the same serialisation use_ already relies on; no atomics).  Never seeded from
-    // the profile or the persisted heat map (heat_prior_), never written out - it dies with the process, so
-    // each session starts fresh.  The persisted experts/brain/heat_map.* file is refused here by name: its
-    // decayed, file-backed rows are the opposite lifetime.
+    // HYPER_QWEN4_HEAT_EVICT=1 session heat (BRAIN): per (layer, expert) plain use count for THIS process,
+    // zeroed at load beside use_ (load/alloc.cpp), incremented only on the engine thread at the use_/recent_
+    // sites in moe.cpp and rows.cpp (the same serialisation use_ already relies on; no atomics).  Never seeded
+    // from the profile or the persisted heat map (heat_prior_): the live counter always starts at zero and the
+    // file only ORDERS the initial fill, so each session learns from zero.  `last_fire_` is the same array's
+    // stamp: per (layer, expert), the written-token clock at that expert's last routed pick, and the coldest
+    // rule's tie-break when two residents share a count (tools never rank an expert; pool.cpp's scans read the
+    // two together).  At unload the session counts FOLD INTO the persisted heat file (write_heat_map(), the one
+    // writer); nothing folds back into heat_use_, so a load never seeds it.
     std::vector<uint32_t> heat_use_;
+    std::vector<int64_t> last_fire_;   ///< per (layer, expert): written-token stamp of its last routed pick (0 = never)
+    int64_t heat_clock_ = 0;           ///< written tokens this session counted at the two heat sites: the stamp's clock
     bool heat_evict_preempt_told_ = false;  ///< pool.cpp router flood: the warm-victim preempt is logged once
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request
     int64_t fade_at_ = 0;            ///< written tokens since follow()'s last fade-driven re-rank

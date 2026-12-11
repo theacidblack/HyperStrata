@@ -126,12 +126,18 @@ struct MoeFusedPrompt {
     int32_t* d_ex = nullptr;     ///< 0, 1, 2, ...: the group's index in `d_ptr`
     const void** h_ptr = nullptr;  ///< pinned: where d_ptr is filled
     int32_t* h_start = nullptr;  ///< pinned: where d_start is filled
+    cudaEvent_t copied = nullptr;  ///< the last refill's copies have left h_ptr/h_start (waited before a refill)
     int cap = 0;
 };
 
 MoeFusedPrompt* moe_fused_prompt(int cap) {
     static thread_local MoeFusedPrompt t;
     if (cap > t.cap) {
+        if (t.copied) {
+            (void) cudaEventSynchronize(t.copied);
+            cudaEventDestroy(t.copied);
+            t.copied = nullptr;
+        }
         if (t.d_ptr) cudaFree(t.d_ptr);
         if (t.d_start) cudaFree(t.d_start);
         if (t.d_ex) cudaFree(t.d_ex);
@@ -140,11 +146,13 @@ MoeFusedPrompt* moe_fused_prompt(int cap) {
         MoeFusedPrompt n;
         const size_t c = (size_t) cap;
         void *p = nullptr, *st = nullptr, *ex = nullptr, *hp = nullptr, *hs = nullptr;
+        cudaEvent_t ev = nullptr;
         const bool ok = cudaMalloc(&p, c * sizeof(void*)) == cudaSuccess &&
                         cudaMalloc(&st, c * sizeof(int32_t)) == cudaSuccess &&
                         cudaMalloc(&ex, c * sizeof(int32_t)) == cudaSuccess &&
                         cudaHostAlloc(&hp, c * sizeof(void*), cudaHostAllocDefault) == cudaSuccess &&
-                        cudaHostAlloc(&hs, c * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess;
+                        cudaHostAlloc(&hs, c * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {
             (void) cudaGetLastError();
             if (p) cudaFree(p);
@@ -152,6 +160,7 @@ MoeFusedPrompt* moe_fused_prompt(int cap) {
             if (ex) cudaFree(ex);
             if (hp) cudaFreeHost(hp);
             if (hs) cudaFreeHost(hs);
+            if (ev) cudaEventDestroy(ev);
             return nullptr;   // every run falls back and says so
         }
         n.d_ptr = (void**) p;
@@ -159,6 +168,7 @@ MoeFusedPrompt* moe_fused_prompt(int cap) {
         n.d_ex = (int32_t*) ex;
         n.h_ptr = (const void**) hp;
         n.h_start = (int32_t*) hs;
+        n.copied = ev;
         n.cap = cap;
         for (int i = 0; i < cap; ++i) n.h_start[i] = i;
         (void) cudaMemcpy(n.d_ex, n.h_start, c * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -178,6 +188,7 @@ struct MoeFusedIqTable {
     int32_t* d_ex = nullptr;       ///< 0, 1, 2, ...: the group's index in `d_ptr`
     const void** h_ptr = nullptr;  ///< pinned: where d_ptr is filled
     int32_t* h_start = nullptr;    ///< pinned: where d_start is filled
+    cudaEvent_t copied = nullptr;  ///< the last refill's copies have left h_ptr/h_start (waited before a refill)
     int cap = 0;
 };
 
@@ -186,6 +197,11 @@ MoeFusedIqTable* moe_fused_iq_table(int slot, int cap) {
     if (slot < 0 || slot > 1) return nullptr;
     MoeFusedIqTable& s = t[slot];
     if (cap > s.cap) {
+        if (s.copied) {
+            (void) cudaEventSynchronize(s.copied);
+            cudaEventDestroy(s.copied);
+            s.copied = nullptr;
+        }
         if (s.d_ptr) cudaFree(s.d_ptr);
         if (s.d_start) cudaFree(s.d_start);
         if (s.d_ex) cudaFree(s.d_ex);
@@ -194,11 +210,13 @@ MoeFusedIqTable* moe_fused_iq_table(int slot, int cap) {
         MoeFusedIqTable n;
         const size_t c = (size_t) cap;
         void *p = nullptr, *st = nullptr, *ex = nullptr, *hp = nullptr, *hs = nullptr;
+        cudaEvent_t ev = nullptr;
         const bool ok = cudaMalloc(&p, c * sizeof(void*)) == cudaSuccess &&
                         cudaMalloc(&st, 2 * c * sizeof(int32_t)) == cudaSuccess &&
                         cudaMalloc(&ex, c * sizeof(int32_t)) == cudaSuccess &&
                         cudaHostAlloc(&hp, c * sizeof(void*), cudaHostAllocDefault) == cudaSuccess &&
-                        cudaHostAlloc(&hs, 2 * c * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess;
+                        cudaHostAlloc(&hs, 2 * c * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {
             (void) cudaGetLastError();
             if (p) cudaFree(p);
@@ -206,6 +224,7 @@ MoeFusedIqTable* moe_fused_iq_table(int slot, int cap) {
             if (ex) cudaFree(ex);
             if (hp) cudaFreeHost(hp);
             if (hs) cudaFreeHost(hs);
+            if (ev) cudaEventDestroy(ev);
             return nullptr;   // both sites fall back and the unfused statements run
         }
         n.d_ptr = (void**) p;
@@ -213,6 +232,7 @@ MoeFusedIqTable* moe_fused_iq_table(int slot, int cap) {
         n.d_ex = (int32_t*) ex;
         n.h_ptr = (const void**) hp;
         n.h_start = (int32_t*) hs;
+        n.copied = ev;
         n.cap = cap;
         std::vector<int32_t> idx(c);
         for (int i = 0; i < cap; ++i) idx[(size_t) i] = i;
@@ -1063,13 +1083,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                          pool_ ? prompt_use_.data() + (size_t) il * n_expert_ : nullptr);
     }
     // HYPER_QWEN4_HEAT_EVICT=1: session heat from this call's own counts, both counting legs (the GPU-fetched
-    // count_ copy above and count_routed_ids) - one add per routed id, exactly as use_ took it.  fold_read()
-    // must not add again: read_use_ folds into recent_/policy only, and this fold already counted the read.
+    // count_ copy above and count_routed_ids) - one add per routed id, exactly as use_ took it, plus the
+    // written-token stamp the coldest rule's tie-break reads.  fold_read() must not add again: read_use_ folds
+    // into recent_/policy only, and this fold already counted the read.  The stamp advances by this call's own
+    // token count, so it is a written-token clock, and an expert this call did not route keeps its old stamp
+    // (a zero count never refreshes it).
     if (qwen4_heat_evict_arm()) {
         const size_t heat_base = (size_t) il * (size_t) n_expert_;
-        if (heat_base + (size_t) n_expert_ <= heat_use_.size()) {
+        if (heat_base + (size_t) n_expert_ <= heat_use_.size() &&
+            heat_base + (size_t) n_expert_ <= last_fire_.size()) {
             uint32_t* heat_row = heat_use_.data() + heat_base;
-            for (int e = 0; e < n_expert_; ++e) heat_row[e] += (uint32_t) count_[(size_t) e];
+            int64_t* fire_row = last_fire_.data() + heat_base;
+            const int64_t fire_now = (heat_clock_ += n);
+            for (int e = 0; e < n_expert_; ++e) {
+                if (count_[(size_t) e] == 0) continue;
+                heat_row[e] += (uint32_t) count_[(size_t) e];
+                fire_row[e] = fire_now;
+            }
         }
     }
     // Phase 2: a read's routed experts per layer, added to recent_ once at the read's end (fold_read()), never here.
@@ -1576,6 +1606,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 for (size_t ri = 0; ri < runs_.size(); ++ri) {
                     const Run& r = runs_[ri];
                     const int base = cb[(size_t) r.c * cb_row + r.j];
+                    // The previous run's async copies may still be reading h_ptr/h_start: wait them out
+                    // before this refill overwrites the bytes under the DMA engine.
+                    if (mf->copied) ck(cudaEventSynchronize(mf->copied), "moe fused group table");
                     int at = 0, g = 0;
                     for (int i = 0; i < r.m; ++i) {
                         const int rows_i = count_[(size_t) chan_[(size_t) (r.j + i)]];
@@ -1593,6 +1626,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     ck(cudaMemcpyAsync(mf->d_start, mf->h_start, (size_t) (g + 1) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, cs(st_)),
                        "moe fused group table");
+                    if (mf->copied) ck(cudaEventRecord(mf->copied, cs(st_)), "moe fused group table");
                     MoeFusedArgs fa;
                     fa.gu_type = gt;
                     fa.d_type = dt;   // the layer's own down type: UD-Q4_K_M's IQ4_XS gate/up meets Q5_K here
@@ -1642,6 +1676,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 for (size_t ri = 0; ri < runs_.size(); ++ri) {
                     const Run& r = runs_[ri];
                     const int base = cb[(size_t) r.c * cb_row + r.j];
+                    // The previous run's async copies may still be reading h_ptr/h_start: wait them out
+                    // before this refill overwrites the bytes under the DMA engine.
+                    if (t->copied) ck(cudaEventSynchronize(t->copied), "moe fused iq group table");
                     int at = 0, g = 0;
                     for (int i = 0; i < r.m; ++i) {
                         const int rows_i = count_[(size_t) chan_[(size_t) (r.j + i)]];
@@ -1659,6 +1696,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     ck(cudaMemcpyAsync(t->d_start, t->h_start, (size_t) (g + 1) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, cs(st_)),
                        "moe fused iq group table");
+                    if (t->copied) ck(cudaEventRecord(t->copied, cs(st_)), "moe fused iq group table");
                     qwen4::MoeFusedIqArgs fa;
                     fa.gu_type = (uint32_t) L.gu_type;
                     fa.down_type = (uint32_t) L.d_type;
@@ -1768,6 +1806,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     iq_xq = true;
                 }
                 if (MoeFusedIqTable* t = moe_fused_iq_table(1, n_expert_ + 1)) {
+                    // The previous round's async copies may still be reading h_ptr/h_start: wait them out
+                    // before this refill overwrites the bytes under the DMA engine.
+                    if (t->copied) ck(cudaEventSynchronize(t->copied), "moe fused iq group table");
                     int used = 0;
                     for (int g = g0; g < g0 + m; ++g) {
                         const int rows_g = rows_of(g);
@@ -1785,6 +1826,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                         ck(cudaMemcpyAsync(t->d_start + 2 * g0, t->h_start + 2 * g0, (size_t) 2 * m * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, cs(st_)),
                            "moe fused iq group table");
+                        if (t->copied) ck(cudaEventRecord(t->copied, cs(st_)), "moe fused iq group table");
                         bool done = true;
                         for (int g = g0; g < g0 + m; ++g) {
                             if (rows_of(g) <= 0) continue;

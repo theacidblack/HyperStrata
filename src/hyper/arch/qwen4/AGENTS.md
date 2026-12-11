@@ -250,6 +250,14 @@ decode steps.
   waiter in lanes mode). The follower joins its lanes as it exits at the existing destructor stop. Arm off: no
   lane thread or buffer, today's single follower byte for byte. Build and same-binary A/B PENDING; test
   `qwen4_follower_lanes_test.py`.
+- Swap-table depth is uncapped (owner law 2026-12-11: no entry depth is a throttle): `swap_` entries
+  are cheap host structs acquired grow-on-demand (`swap_acquire()` / `swap_acquire_locked()` in
+  `runtime/engine/experts.cpp`: CAS `kFree -> kReserved`, publish `kAsked`, `claim_swap()` returns the
+  entry to the free list), so an ask refuses only for a physical reason at its own site (no victim slot,
+  a margin, recording), never for entry shortage.  `--expert-swaps N` is a preallocation floor only
+  (default `-1`: the derived `kSwapPins` entries; `0`: the seed entry - it no longer freezes the cache);
+  the table grows past every floor, and load refuses only a value below `-1`.  Build and same-binary
+  A/B are PENDING; test `qwen4_swap_table_test.py`.
 - `HYPER_QWEN4_CPU_SHARE_CAP` (`runtime/engine/experts/cpu_share.hpp`, owner order 2026-12-11: CPU share
   LOCKED SMALL) is a hard ceiling on the share `moe_rows()` picks for the CPU, adaptive buckets and a
   fixed `--cpu-share` alike: the picked share is clamped where it is read and the update's own ceiling

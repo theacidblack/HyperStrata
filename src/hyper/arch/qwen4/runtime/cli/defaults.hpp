@@ -92,7 +92,27 @@ inline std::string default_batch(const Args& a) { return std::to_string(a.o.batc
 inline std::string default_concurrency(const Args& a) { return std::to_string(a.o.batch + 1); }
 inline std::string default_kv_slab_mib(const Args& a) { return std::to_string(a.o.kv_slab_mib); }
 inline std::string default_kv_host_mib(const Args& a) { return std::to_string(a.o.kv_host_mib); }
-inline std::string default_window(const Args& a) { return std::to_string(a.o.window); }
+// load.cpp:878 computes an unset window as 4 (explicit 8 measured corrupt on the RTS prompt);
+// --defaults prints the effective preset value the lab lays over its row, never the raw 0 sentinel.
+inline std::string default_window(const Args& a) { return std::to_string(a.o.window == 0 ? 4 : a.o.window); }
+inline std::string default_tail_skip(const Args& a) { return std::to_string(a.o.tail_skip); }
+inline std::string default_expert_swaps(const Args& a) { return std::to_string(a.o.expert_swaps); }
+// Preset-core rows (2026-12-11 compat precheck): every field a lab preset
+// sets has a row here, read from the same Options/Args field the parser fills.
+inline std::string default_kv(const Args& a) { return kv_format_help(a.o.kv_format); }
+inline std::string default_kv_whole(const Args& a) { return a.o.kv_grow ? "off" : "on"; }
+inline std::string default_kv_rotate(const Args& a) { return a.o.kv_rotate ? "on" : "off"; }
+inline std::string default_prompt_batch(const Args& a) { return std::to_string(a.o.prompt_batch); }
+inline std::string default_mtp(const Args& a) { return a.mtp_on ? "on" : "off"; }
+inline std::string default_mtp_guesses(const Args& a) { return std::to_string(a.mtp_guesses); }
+inline std::string default_ngram(const Args& a) { return a.ngram_on ? "on" : "off"; }
+inline std::string default_ngram_guesses(const Args& a) { return std::to_string(a.ngram_guesses); }
+inline std::string default_ngram_match(const Args& a) { return std::to_string(a.ngram_match); }
+inline std::string default_ram_experts(const Args& a) { return std::to_string(a.o.ram_experts_mib); }
+inline std::string default_vram_reserve(const Args& a) { return std::to_string(a.o.vram_reserve_mib); }
+inline std::string default_phase_prefill(const Args& a) { return std::to_string(a.o.phase_prefill_mib); }
+inline std::string default_phase_decode(const Args& a) { return std::to_string(a.o.phase_decode_mib); }
+inline std::string default_stage_mib(const Args& a) { return std::to_string(a.o.expert_stage_mib); }
 inline std::string default_draft(const Args& a) { return a.o.draft ? "on" : "off"; }
 
 // The Qwen4 knobs are the unit's own defaults, not argv fields: read the same constants the loader seeds.
@@ -618,7 +638,23 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"concurrency", default_concurrency, "answers served at once, batch + 1"},
         {"kv-slab-mib", default_kv_slab_mib, "VRAM KV slab a runner gets with the host tier on (0: built-in 256, computed)"},
         {"kv-host-mib", default_kv_host_mib, "host KV tier, q4_0 KV in RAM with a hot VRAM slab (0: off, the default; 1: the tier's own size)"},
-        {"window", default_window, "tokens through the model in one pass with guesses (0: 8, computed)"},
+        {"window", default_window, "tokens through the model in one pass with guesses (unset: 4, computed in load.cpp; explicit 8 measured corrupt)"},
+        {"tail-skip", default_tail_skip, "routed picks dropped from the tail per token (default 0 = exact; 2 measured rotting output on the real prompt)"},
+        {"expert-swaps", default_expert_swaps, "swap-table preallocation floor only (default -1 = derived; the table grows uncapped past any floor)"},
+        {"kv", default_kv, "K and V cache format (default q4_0)"},
+        {"kv-whole", default_kv_whole, "whole-cache KV allocation instead of growable (default off = growable)"},
+        {"kv-rotate", default_kv_rotate, "rotating KV ring (default off)"},
+        {"prompt-batch", default_prompt_batch, "prompt tokens one eval takes (default 1024)"},
+        {"mtp", default_mtp, "MTP drafter on (default on)"},
+        {"mtp-guesses", default_mtp_guesses, "draft guesses a pass verifies (default 3)"},
+        {"ngram", default_ngram, "n-gram draft lookup on (default on)"},
+        {"ngram-guesses", default_ngram_guesses, "n-gram guesses a pass may take (default 7)"},
+        {"ngram-match", default_ngram_match, "n-gram match length that arms a guess (default 3)"},
+        {"ram-experts-mib", default_ram_experts, "RAM expert pool budget in MiB (-2: engine-sized adaptive)"},
+        {"vram-reserve-mib", default_vram_reserve, "VRAM left free after the expert cache fills (-1: by card size)"},
+        {"phase-prefill-mib", default_phase_prefill, "phase-swap prefill reserve in MiB (-1: engine default)"},
+        {"phase-decode-mib", default_phase_decode, "phase-swap decode reserve in MiB (-1: engine default)"},
+        {"expert-stage-mib", default_stage_mib, "adaptive-policy expert stage budget in MiB (0: never)"},
         {"draft", default_draft, "the file's block or a draft head guesses ahead"},
         {"ple-cache-mb", default_ple_cache_mb, "Qwen4: PLE row cache budget in MiB"},
         {"qsa-top", default_qsa_top, "Qwen4: QSA mask top complete blocks"},

@@ -57,9 +57,10 @@ def main() -> int:
           "window() takes the arm once, at entry")
     tail_at = decode.index("if (fused) {")
     tail = decode[tail_at:decode.index("ck(cudaStreamSynchronize(cs(st_)), \"window\");", tail_at)]
+    fused_seg = decode[tail_at:decode.index("} else {", tail_at)]
     s.has(tail, "fused_pick_rows(wlogits_, t, n_vocab_,", "the fused branch picks on the card")
     s.has(tail, "(size_t) t * sizeof(int32_t)", "only t ids cross the bus on the fused branch")
-    s.lacks(tail, "n_vocab_ * sizeof(float)", "no full-vocab copy on the fused branch")
+    s.lacks(fused_seg, "n_vocab_ * sizeof(float)", "no full-vocab copy on the fused branch")
     s.has(tail, '"logits"', "the host branch keeps its copy (the control arm)")
     s.has(engine_hpp, "bool fused_pick_ok() const { return !next_ && h_picks_ != nullptr; }",
           "a split card refuses the fused lane")

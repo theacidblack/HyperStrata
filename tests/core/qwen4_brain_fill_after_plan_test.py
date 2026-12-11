@@ -111,8 +111,8 @@ def main() -> int:
     s.check(victim_scan < detach, "the victim's slot still changes hands only after the guard")
     s.has(ask, "if (g.coming_[x] != 0 || g.in_flight_swap(il, ex) != nullptr) return true;",
           "an expert already on its way is still answered, not asked for twice")
-    s.has(ask, "if (n_free <= kBrainSwapReserve) return false;",
-          "the demand path's swap-entry reservation is unchanged")
+    s.lacks(ask, "kBrainSwapReserve", "no demand entry reservation remains: entries grow on demand")
+    s.has(ask, "Swap* s = g.swap_acquire_locked();", "the brain entry is acquired grow-on-demand")
     # The tick records which layer it is, so the guard reads the planner's own fact and no second one.
     s.has(pool_cpp, "port.cur_il = il;", "the port is told the tick's layer")
     s.eq(pool_cpp.count("port.cur_il = il;"), 1, "one install site for the tick's layer")

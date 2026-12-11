@@ -64,7 +64,7 @@ def main() -> int:
     s.has(arm, 'std::getenv("HYPER_QWEN4_MOE_OVERLAP_MISS")', "the arm env is named")
     s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'",
           "only the exact word 1 arms it (unset/any other word is off)")
-    cls = between(moe_body, "if (prefetch_on_ && !block_pass_ && !L.slot[e]) {",
+    cls = between(moe_body, "if (prefetch_on_ && !block_pass_ && !recording_ && !L.slot[e]) {",
                   "if (const uint8_t* s = L.slot[e]) {")
     s.check(bool(cls), "the in-flight classification block is found")
     s.has(cls, "if (overlap_miss && n_pend_picks < kCpuRows * kMaxUsed) {",

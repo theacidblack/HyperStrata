@@ -150,7 +150,8 @@ constexpr double kPromoteRatingGuard = 1.15;    // follow()'s kRatingGuard again
 
 // The second host sum a piped job may write.  Slot 0 is the engine's h_cpu_ row, slot 1 this buffer.  It is the
 // thread's, because an engine's layers run on one thread and a split card has a thread of its own; it lives as
-// long as the process, and hmalloc() registers it with the engine that made it.
+// long as the process.  A raw cudaHostAlloc is used on purpose (MixedBufs below): hmalloc() registers it with
+// the engine that made it and the destructor's sweep would free it under a later engine on this thread.
 struct CpuPipeSums {
     float* second = nullptr;   ///< slot 1's buffer; slot 0 is h_cpu_ itself
     size_t rows = 0;           ///< the rows it holds
@@ -193,7 +194,7 @@ static thread_local DeviceRouteBufs g_dev_route;
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
-    enum { kFree, kAsked, kSent };
+    enum { kFree, kAsked, kSent, kReserved };
     std::atomic<int> at{kFree};
     int il = 0, e = 0;
     uint8_t* slot = nullptr;       // where it goes in VRAM: the slot of the expert it replaces
@@ -987,12 +988,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     // eval's follow() decides, exactly as before.
     // A read keeps its slots still (a move inside its layer loop cost 3% of the reading speed, measured), and a
     // freeze or a speculative hold is an identity run: those three take today's next-eval ask.
+    // Capture legality (2026-12-11, heat-on crash): a recording also takes the next-eval ask.  The end-of-call
+    // promo grant below (heat scan included) mutates a slot, stores kAsked and wakes the follower; inside a
+    // capture that races the graph being recorded, and promo_used's assign would allocate under it.  The
+    // router pre-pass below already refuses recording by this same law; the promo now joins it.
     // HYPER_MOE_GUARD (2026-12-10): prevent crash when miss_promote state is invalid.
-    const bool miss_promote = miss_promote_arm() && n_swap_ > 0 && swap_ != nullptr && !block_pass_ &&
-                              !freeze_experts_ && !spec_hold_ && !read_active_;
-    if (miss_promote && (n_swap_ < 0 || swap_ == nullptr)) {
-        std::fprintf(stderr, "hyper: qwen4: moe: miss_promote guard n_swap_=%d, swap=%p\n", n_swap_, (void*)swap_.get());
-    }
+    const bool miss_promote = miss_promote_arm() && n_swap_ > 0 && !swap_.empty() && !block_pass_ &&
+                              !freeze_experts_ && !spec_hold_ && !read_active_ && !recording_;
     // This call's routed experts, so their slots are never the ones handed over: a slot no launch of this layer
     // reads can be overwritten under it by the follower without racing the card.  Sized only with the arm on.
     std::vector<uint8_t> promo_used;
@@ -1049,6 +1051,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (router_cache_ask(il, router_cand[q], router_used.data())) router_asked_any = true;
         if (router_asked_any) sched_plan_swaps();   // HYPER_SCHEDULE=1's window over these asks, as promo's
     }
+    // HYPER_QWEN4_HEAT_EVICT: the session stamp every pick of this call takes.  One advance a call, by the call's
+    // own token count, so the stamp is a written-token clock and not a pick counter: the picks of one call are one
+    // moment (a genuine tie the coldest rule settles by rating), and a later call always outranks an earlier one.
+    const int64_t heat_now = qwen4_heat_evict_arm() ? (heat_clock_ += n) : 0;
     // Owner order 2026-12-11: this call's CPU-compensation quota, in whole expert assignments.  The helper drips
     // 5% of a layer's routed touches in and carries only the sub-one fraction to the next layer.
     int cpu_quota = cpu_comp_budget(il, n, n_used_);
@@ -1156,9 +1162,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
                     // HYPER_QWEN4_HEAT_EVICT=1: session heat at the use_ site - one increment per routed
                     // touch, GPU hit and CPU serve alike (this loop precedes that split).  A spec capture
-                    // counts here exactly as use_ does; keep()'s policy replay does not count again.
-                    if (qwen4_heat_evict_arm() && (size_t) il * n_expert_ + e < heat_use_.size())
+                    // counts here exactly as use_ does; keep()'s policy replay does not count again.  The
+                    // stamp beside it is this call's heat_now: the coldest rule's tie-break reads the two.
+                    if (qwen4_heat_evict_arm() && (size_t) il * n_expert_ + e < heat_use_.size() &&
+                        (size_t) il * n_expert_ + e < last_fire_.size()) {
                         ++heat_use_[(size_t) il * n_expert_ + e];
+                        last_fire_[(size_t) il * n_expert_ + e] = heat_now;
+                    }
                     if (policy_) {
                         if (spec_capture_) {   // a guess's row: kept in a capture, observed only if keep() keeps it
                             const size_t si = ((size_t) il * (size_t) spec_rows_ + (size_t) (at + t)) * (size_t) n_used_ +
@@ -1187,7 +1197,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // recorded Swap* still names this expert's copy when it is waited on, and wait_and_claim's
                 // stream wait on its done event is enqueued before the pending group's launches read the
                 // slot - stream order, never a host read of the bytes.
-                if (prefetch_on_ && !block_pass_ && !L.slot[e]) {
+                if (prefetch_on_ && !block_pass_ && !recording_ && !L.slot[e]) {
                     if (Swap* ps = in_flight_swap(il, (int) e)) {
                         if (overlap_miss && n_pend_picks < kCpuRows * kMaxUsed) {
                             if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_hit();
@@ -1409,8 +1419,19 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             float* out = h_cpu_ + (size_t) at * e_row;
             if (kCpuPipeRead) {
                 if (g_pipe_sums.rows < (size_t) n) {
-                    if (g_pipe_sums.second) hfree(g_pipe_sums.second);
-                    g_pipe_sums.second = (float*) hmalloc((size_t) n * e_row * sizeof(float), "pinned memory");
+                    // Both slots may still be the source of an in-flight cudaMemcpyAsync from moe_add(): wait
+                    // both slot events before the old pinned buffer goes back, never free under a live DMA read.
+                    for (int b = 0; b < 2; ++b) {
+                        if (g_pipe_sums.ev[b])
+                            ck(cudaEventSynchronize((cudaEvent_t) g_pipe_sums.ev[b]), "cpu experts sum");
+                    }
+                    if (g_pipe_sums.second) {
+                        ck(cudaFreeHost(g_pipe_sums.second), "cpu experts sum");
+                        g_pipe_sums.second = nullptr;
+                    }
+                    ck(cudaHostAlloc((void**) &g_pipe_sums.second, (size_t) n * e_row * sizeof(float),
+                                     cudaHostAllocDefault),
+                       "cpu experts sum");
                     g_pipe_sums.rows = (size_t) n;
                 }
                 const int slot = cpu_pipe::next_slot(g_pipe_sums.slot);
@@ -1879,9 +1900,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     if (n_promo > 0) {
         // The miss was decided in the loop above; the slot changes hands here, after every row of this call has
         // been launched, so the answer of this call is the one it would have had either way.  A copy is asked for
-        // by taking a free entry of the existing table and the victim's slot: the slot budget is n_swap_, never
-        // more, and no VRAM is allocated.  Under swap_m_ so two engine threads (a halves window) and the follower
-        // cannot hand over the same slot twice.
+        // by acquiring a swap-table entry (growing the table when none is free - bookkeeping never bounds this
+        // ask) and the victim's slot: the physical budget is the victim slot, and no VRAM is allocated.
+        // Under swap_m_ so two engine threads (a halves window) and the follower cannot hand over the same
+        // slot twice.
         bool asked = false;
         {
             std::lock_guard<std::mutex> l(swap_m_);
@@ -1902,32 +1924,64 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // least-rated resident, so a streaming workload pays one slot's copy bandwidth per miss.
                 // That bandwidth is the brake's cost, never unbounded: victim = least-rated (promo_used keeps
                 // every expert this call routed, is_protected() and imminent() keep the protected and the
-                // due-again-now), worth_swap() may refuse the copy, swap_wins() (or the 1.25x/1.15x classic
-                // rule) may refuse the replacement, and only a kFree entry of the n_swap_ table is taken,
-                // with the ask stopping when none is free.  An expert that cannot justify a replacement
-                // still fails worth_swap()/swap_wins() and is not copied.
+                // due-again-now), worth_swap() may refuse the copy, and swap_wins() (or the 1.25x/1.15x
+                // classic rule) may refuse the replacement.  The bookkeeping entry is acquired grow-on-
+                // demand below, so it never refuses: an expert that cannot justify a replacement still
+                // fails worth_swap()/swap_wins() and is not copied.
                 if (policy_ && !policy_->worth_swap(x)) continue;
                 // The least rated resident this call did not route, never one the pass protects and never one its
                 // own rhythm says is due again now.  HYPER_QWEN4_ROUTER_CACHE: an expired router lease (mark
                 // set, TTL out - pool.cpp) goes before every other resident here too; the exclusions above
                 // still bind it, and the arm off keeps no marks, so this scan is today's statement for it.
+                // HYPER_QWEN4_HEAT_EVICT=1: the same coldest rule the pool.cpp ask scans run - session count
+                // ascending, then the older last fire, then the least rating - inside each class (an expired
+                // lease first, then the ordinary resident).  One law picks every VRAM victim this engine takes;
+                // this scan was the one ranking that still answered to rating alone.  Arm off: statement for
+                // statement the least-rated scan this site has always run.
                 int victim = -1;
                 double best = 0.0;
                 int victim_exp = -1;
                 double best_exp = 0.0;
+                const bool heat_on = qwen4_heat_evict_arm() && !heat_use_.empty();
+                uint32_t heat_best = (std::numeric_limits<uint32_t>::max)();
+                uint32_t heat_best_exp = (std::numeric_limits<uint32_t>::max)();
+                int64_t fire_best = (std::numeric_limits<int64_t>::max)();
+                int64_t fire_best_exp = (std::numeric_limits<int64_t>::max)();
                 for (int o = 0; o < n_expert_; ++o) {
                     const size_t xo = (size_t) il * ne_p + (size_t) o;
                     if (L.slot[(size_t) o] == nullptr || coming_[xo] != 0 || promo_used[(size_t) o] != 0) continue;
                     if (policy_ && (policy_->is_protected(xo) || policy_->imminent(xo))) continue;
                     const double r = expert_rating(il, xo);
-                    if (xo < router_mark_.size() && router_mark_[xo] != 0 &&
-                        router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                    if (!heat_on) {
+                        if (xo < router_mark_.size() && router_mark_[xo] != 0 &&
+                            router_until_[xo] <= answer_written_ && (victim_exp < 0 || r < best_exp)) {
+                            victim_exp = o;
+                            best_exp = r;
+                        }
+                        if (victim < 0 || r < best) {
+                            victim = o;
+                            best = r;
+                        }
+                        continue;
+                    }
+                    const uint32_t h = xo < heat_use_.size() ? heat_use_[xo] : 0u;
+                    const int64_t f = xo < last_fire_.size() ? last_fire_[xo] : 0;
+                    const bool expired_lease = xo < router_mark_.size() && router_mark_[xo] != 0 &&
+                                               router_until_[xo] <= answer_written_;
+                    if (expired_lease && (victim_exp < 0 || h < heat_best_exp ||
+                                          (h == heat_best_exp &&
+                                           (f < fire_best_exp || (f == fire_best_exp && r < best_exp))))) {
                         victim_exp = o;
                         best_exp = r;
+                        heat_best_exp = h;
+                        fire_best_exp = f;
                     }
-                    if (victim < 0 || r < best) {
+                    if (victim < 0 || h < heat_best ||
+                        (h == heat_best && (f < fire_best || (f == fire_best && r < best)))) {
                         victim = o;
                         best = r;
+                        heat_best = h;
+                        fire_best = f;
                     }
                 }
                 if (victim_exp >= 0) {
@@ -1939,6 +1993,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 if (victim_exp >= 0) {
                     // An expired router lease: releasable here first, no admission margin.  Its mark is
                     // swept by the next router ask for this layer (pool.cpp).
+                } else if (heat_on && heat_best == 0) {
+                    // HYPER_QWEN4_HEAT_EVICT: never used this session, dies margin-free (ask_vram's rule).
                 } else if (policy_) {
                     const float b = (float) L.slot_bytes;
                     if (!policy_->swap_wins(x, b, xo, b, best_il_.empty() ? 0.f : best_il_[(size_t) il], n_swap_))
@@ -1951,10 +2007,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                         need *= kPromoteRatingGuard;
                     if (expert_rating(il, x) < need * best) continue;
                 }
-                Swap* s = nullptr;
-                for (int j = 0; j < n_swap_ && s == nullptr; ++j)
-                    if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
-                if (s == nullptr) break;   // every entry is in flight: the ask waits, as the budget says
+                Swap* s = swap_acquire_locked();   // grows when none is free; swap_m_ held above
                 s->il = il;
                 s->e = e;
                 uint8_t*& given = L.slot[(size_t) victim];

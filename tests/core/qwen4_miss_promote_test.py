@@ -73,9 +73,9 @@ def main() -> int:
     s.has(block, "if (victim < 0) continue;", "no victim, no copy")
     s.has(block, "worth_swap", "worth_swap() still vetoes the copy")
     s.has(block, "swap_wins", "swap_wins() still decides the replacement")
-    s.has(block, "swap_[(size_t) j].at.load() == Swap::kFree",
-            "the copy takes a free entry of the existing swap table, not new VRAM")
-    s.has(block, "if (s == nullptr) break;", "the ask stops when the slot budget is spent")
+    s.has(block, "Swap* s = swap_acquire_locked();",
+            "the copy takes a swap-table entry (growing when none is free), not new VRAM")
+    s.lacks(block, "if (s == nullptr) break;", "the ask never stops for entry shortage: acquisition grows the table")
     s.has(block, "n_swap_", "the budget is the engine's n_swap_")
     s.has(block, "Swap::kAsked", "the ask is the follower's own state, kAsked")
     s.has(block, "coming_[x] = 1", "an asked expert is marked in flight once")

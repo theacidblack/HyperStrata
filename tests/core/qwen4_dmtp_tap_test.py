@@ -74,12 +74,12 @@ def main() -> int:
 
     # --- 5. the refusal by name, once, naming the missing config and the design.
     tap_body_at = qwen4_cpp.index("void Qwen4::dmtp_tap(int il, int n) {")
-    tap_body = qwen4_cpp[tap_body_at:qwen4_cpp.index("\n// One arena.", tap_body_at)]
+    tap_body = qwen4_cpp[tap_body_at:qwen4_cpp.index("\n// The DFlash2 tap", tap_body_at)]
     s.has(tap_body, "dmtp_targets_ <= 0 || dmtp_tap_ == nullptr || dmtp_slot_.empty()",
           "the gate is arm && a list read at load; with no list it is closed")
     s.has(tap_body, "target_layer_ids list, so the tap is refused and nothing is captured",
           "the refusal names the missing target_layer_ids config")
-    s.has(tap_body, "RAW/ref/qwen4-upstream-2026-12-10/dmtp-tap-slice2-design.md section 1",
+    s.has(tap_body, "qwen4-upstream/dmtp-tap-slice2-design.md section 1",
           "the refusal names the design it follows")
     s.eq(tap_body.count("fprintf(stderr"), 1, "one stderr line, on the refusal only")
     s.has(tap_body, "static const bool told = [] {", "the line is said once, not a layer a token")

@@ -62,7 +62,7 @@ def main() -> int:
     s.lacks(serve, 'getenv("HYPER_QWEN4_SPEC_COST")', "the serve loop opens no second arm reader")
 
     # --- 2. the round's observation call sites, in the single-sequence step.
-    s.has(session, "const bool cost_chain = engine.spec_cost() && ask && !spec_fixed;",
+    s.has(session, "const bool cost_chain = engine.spec_cost() && ask && !spec_fixed && !gated_subset;",
           "the chain decision reads the one arm")
     s.has(session, "const double round_ms = count(use.t, right + 1);",
           "the round is timed by the clock the gear already reads")
@@ -73,7 +73,7 @@ def main() -> int:
     block = (
         "            if (engine.spec_cost()) {\n"
         "                engine.spec_cost_round(use.t, round_ms, engine.pos());\n"
-        "                if (!use.lookup) engine.spec_cost_probs(guesses.probs(), guesses.prob_n(), right);\n"
+        "                if (!use.lookup && !gated_subset) engine.spec_cost_probs(guesses.probs(), guesses.prob_n(), right);\n"
         "            }"
     )
     s.has(session, block, "the round's observation is inside the one arm check, so off runs no observation")
@@ -131,7 +131,7 @@ def main() -> int:
     s.has(sibling, 'std::getenv("HYPER_QWEN4_SPEC_COST")', "the sibling still pins the one arm rule")
     s.has(sibling, "engine.spec_cost_round(use.t, round_ms, engine.pos());",
           "the sibling still pins the round observation site")
-    s.has(sibling, "if (!use.lookup) engine.spec_cost_probs(guesses.probs(), guesses.prob_n(), right);",
+    s.has(sibling, "if (!use.lookup && !gated_subset) engine.spec_cost_probs(guesses.probs(), guesses.prob_n(), right);",
           "the sibling still pins the probability observation site")
 
     return s.report()

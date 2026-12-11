@@ -57,7 +57,7 @@ def main() -> int:
 
     # -- every path uses the one shared transform, never a second one.
     for name, text in (("cache.cu", cache), ("pool.cu", pool), ("score.cu", score)):
-        s.check('#include "kernels/fwht.hpp"' in text, f"{name} uses the engine's one Hadamard")
+        s.check('#include "kernels/misc/fwht.hpp"' in text, f"{name} uses the engine's one Hadamard")
         s.check("hyper::fwht_head_" in text, f"{name} calls the shared Hadamard, not a copy")
 
     # -- cache.cu: the raw key is rotated before its f16 / q4_0 / q8_0 pack, in shared memory.

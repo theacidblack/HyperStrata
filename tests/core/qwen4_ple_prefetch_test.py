@@ -46,8 +46,8 @@ def main() -> int:
             "the same-binary control arm exists and is opt-in")
 
     # The decode loop calls it once the token is chosen and before the guessers run.
-    body_at = main_cpp.index("while (std::strcmp(r.finish, \"nonfinite\") != 0 && show(t))")
-    body = main_cpp[body_at : main_cpp.index("if (use.t == 1)", body_at)]
+    body_at = main_cpp.index("while (std::strcmp(r.finish, \"nonfinite\") != 0 && show(t) && context_guard())")
+    body = main_cpp[body_at : main_cpp.index("if (use.t > cap) use.t = cap;", body_at)]
     call = body.find("engine.prefetch_token(t)")
     draft = body.find("engine.draft(from, n_d, &p)")
     s.check(call >= 0, "the decode loop calls prefetch_token() with the chosen token")

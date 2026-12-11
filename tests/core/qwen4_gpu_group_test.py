@@ -347,7 +347,7 @@ def main() -> int:
     s.has(fetch, '    ck(cudaStreamSynchronize(cs(stream)), "gpu group hist");',
           "the fetch takes the one stream wait the fence shrinks to (design section 3)")
     for stmt, why in (
-        ("cudaMemcpy(sh->h_count.data(), sh->d_count, (size_t) n_expert * sizeof(int32_t), cudaMemcpyDeviceToHost)",
+        ("cudaMemcpy(sh->h_count.data(), sh->d_count, (size_t) n_expert * sizeof(int32_t),\n                      cudaMemcpyDeviceToHost)",
          "the counts come back (NE ints)"),
         ("cudaMemcpy(&sh->h_err, sh->d_err, sizeof(int32_t), cudaMemcpyDeviceToHost)", "the err word comes back"),
         ("cudaMemcpy(sh->h_scalars.data(), sh->d_scalars, sh->h_scalars.size() * sizeof(int32_t),",

@@ -2,27 +2,30 @@
 
 Owner doctrine (2026-12-11): the expert cache is a fast dumb system - a slot freed for a flood copy takes
 the expert used least WITHIN THIS SESSION.  Heat is a per-(layer, expert) plain use count, auto-created at
-load (like the expert profile's shape, but never seeded from it and never persisted), counted during the
-session, and dead with the process: experts never used die first, margin-free; an expert used 1700 times
-lives.  The router flood must never stop because no slot is free - in the router ask the coldest warm
-victim still dies when every candidate is warm (named rule, logged once).
+load (like the expert profile's shape, but never seeded from it), counted during the session, and dead with
+the process: experts never used die first, margin-free; an expert used 1700 times lives.  Beside the count
+sits its last-fire stamp: coldest = lowest count, an equal count goes to the older last fire, and nothing
+else ranks an expert (expert-flow plan, 2026-12-11).  The router flood must never stop because no slot is
+free - in the router ask the coldest warm victim still dies when every candidate is warm (named rule,
+logged once).
 
 Reuse refused by name: experts/brain/heat_map.* is the persisted, decayed, file-backed brain heat (the
-opposite lifetime, and load-time seeding is a different behaviour this arm must not touch), and the
-adaptive policy's decayed tracks are a margin-era ranking that is absent in the classic cache.  This arm's
-counts are a plain array in engine.hpp beside age_/coming_, incremented at the two existing use_ choke
-points - moe() (few-token calls: GPU hits and CPU serves in one classification loop) and moe_rows()
-(prompt batches, from the call's own count_ row, both counting legs) - never in the router pre-pass
-(which observes nothing; the classification loop counts the touch), never again in fold_read() or
-keep()'s policy replay (both would double-count).
+opposite lifetime, and load-time seeding is a different behaviour this arm must not touch; the session
+counts FOLD INTO that file at unload, one way only), and the adaptive policy's decayed tracks are a
+margin-era ranking that is absent in the classic cache.  This arm's counts are a plain array in engine.hpp
+beside age_/coming_, incremented at the two existing use_ choke points - moe() (few-token calls: GPU hits
+and CPU serves in one classification loop) and moe_rows() (prompt batches, from the call's own count_ row,
+both counting legs) - never in the router pre-pass (which observes nothing; the classification loop counts
+the touch), never again in fold_read() or keep()'s policy replay (both would double-count).
 
 Victim paths changed (all in pool.cpp): router_cache_ask (flood: worth + margin skipped, logged once),
 BrainCopyPort::ask_vram (brain preload: margin-free only for count==0 or an expired lease, warm keeps
 swap_wins/classic), and the RAM pool (pool_victim and pool_victim_band: coldest trial slot, today's
-tick/pin/read/held exclusions, existing clock as fallback).  The moe() miss-promote scan is NOT changed.
-Arm off (default): every path below is today's choice statement for statement, and it composes with
-HYPER_QWEN4_ROUTER_CACHE either way.  Source-shape only: no card, no model, no build.  Fails on revert of
-the arm, the array, a choke point, a ranking leg, an exclusion or the no-persistence pin.
+tick/pin/read/held exclusions, existing clock as fallback).  The moe() miss-promote scan ranks by the same
+law (it was the last site that answered to rating alone).  Arm off (default): every path below is today's
+choice statement for statement, and it composes with HYPER_QWEN4_ROUTER_CACHE either way.  Source-shape
+only: no card, no model, no build.  Fails on revert of the arm, the array, a choke point, a ranking leg, an
+exclusion, the fold-back or the no-seed pin.
 """
 from __future__ import annotations
 
@@ -63,18 +66,19 @@ def main() -> int:
     for text, name in ((moe, "moe.cpp"), (rows, "rows.cpp"), (pool, "pool.cpp")):
         s.has(text, "qwen4_heat_evict_arm()", f"{name} reads the one arm")
 
-    # --- 2. the array: plain counts beside age_, zeroed at load, never seeded, never persisted.
+    # --- 2. the array: plain counts beside age_, zeroed at load, never seeded, folded out only at unload.
     s.has(engine_hpp, "std::vector<uint32_t> heat_use_;", "the session heat array is engine state")
+    s.has(engine_hpp, "std::vector<int64_t> last_fire_;", "the last-fire stamp is engine state beside the count")
     s.has(engine_hpp, "heat_evict_preempt_told_ = false;", "the flood preempt log-once flag is named")
-    s.has(engine_hpp, "Never seeded from", "the array refuses the profile/heat-map seed by name")
-    s.has(engine_hpp, "never written out", "the array refuses persistence by name")
+    s.has(engine_hpp, "Never seeded", "the array refuses the profile/heat-map seed by name")
+    s.has(engine_hpp, "FOLD INTO the persisted heat file", "the array names the one-way unload fold-back")
     use_at = alloc.find("use_.assign(layers_.size() * n_expert_, 0);")
     heat_at = alloc.find("heat_use_.assign(layers_.size() * n_expert_, 0);")
     s.check(0 <= use_at < heat_at, "heat counts are created beside use_ at load, zeroed")
     s.has(alloc, "HYPER_QWEN4_HEAT_EVICT: session heat, zero at load", "the load sizing names the arm")
     s.lacks(alloc, "heat_use_[", "load writes no count value (nothing seeded into an element)")
 
-    # the only files that name heat_use_ are the five in scope; no file path can persist it.
+    # the only files that name heat_use_ are the six in scope; one writer may fold it out, none seeds it in.
     holders = set()
     for path in sorted(SRC.rglob("*")):
         if path.suffix not in (".cpp", ".hpp", ".h"):
@@ -84,12 +88,17 @@ def main() -> int:
     s.eq(holders, {
         "runtime/engine.hpp",
         "runtime/engine/load/alloc.cpp",
+        "runtime/engine/load/profile.cpp",
         "runtime/engine/experts/moe.cpp",
         "runtime/engine/experts/rows.cpp",
         "runtime/engine/experts/pool.cpp",
-    }, "heat_use_ lives only in engine.hpp, its load sizing, two choke points and pool.cpp victims")
+    }, "heat_use_ lives only in engine.hpp, its load sizing, two choke points, pool.cpp victims and the one writer")
     profile = (SRC / "runtime/engine/load/profile.cpp").read_text(encoding="utf-8")
-    s.lacks(profile, "heat_use_", "save_profile/profile_sum never read the session heat (no persistence)")
+    save = between(profile, "void Engine::save_profile() const {", "void Engine::write_live_heat() const {")
+    s.check(bool(save), "save_profile() is found")
+    s.lacks(save, "heat_use_", "save_profile's own hash never reads the session heat (no seeding anywhere)")
+    s.has(profile, "hyper::expert_brain::fold_session(m, heat_use_.data(), layers_.size(),",
+          "write_heat_map() folds the session counts into the persisted map through the heat module's own law")
     heat_map = (SRC / "experts/brain/heat_map.cpp").read_text(encoding="utf-8")
     s.lacks(heat_map, "heat_use_", "the persisted brain heat map is a separate, refused structure")
 
@@ -116,7 +125,7 @@ def main() -> int:
     s.lacks(ask, "++heat_use_", "the router pre-pass ask observes no use (classification counts it)")
     s.lacks(ask, "heat_use_[x] +=", "the router ask never adds to the incoming expert's heat")
 
-    # --- 4. victim ranking, VRAM asks: coldest, then oldest slot, then least rated; exclusions bind.
+    # --- 4. victim ranking, VRAM asks: coldest count, then the older last fire, then least rated.
     for seg_name, seg in (
         ("ask_vram", between(pool, "bool ask_vram(int il, int ex, const uint8_t* used, unsigned long long* bytes) {",
                              "bool apply(const hyper::net_load::Move& m,")),
@@ -124,8 +133,9 @@ def main() -> int:
     ):
         s.check(bool(seg), f"{seg_name} is found")
         s.has(seg, "h < heat_best", f"{seg_name}: lowest session count wins")
-        s.has(seg, "a > age_best", f"{seg_name}: the older slot breaks a count tie")
-        s.has(seg, "r < best", f"{seg_name}: the least rated breaks an age tie")
+        s.has(seg, "f < fire_best_exp", f"{seg_name}: the older last fire breaks a count tie")
+        s.has(seg, "last_fire_[", f"{seg_name}: the tie-break reads the stamp, not a slot age")
+        s.has(seg, "(f == fire_best && r < best)", f"{seg_name}: the least rated breaks a last-fire tie")
         s.has(seg, "router_until_[xo] <= answer_written_" if seg_name == "router_cache_ask"
               else "router_until_[xo] <= g.answer_written_", f"{seg_name}: expired lease class kept")
         s.has(seg, "is_protected(xo)", f"{seg_name}: protected residents are never victims")
@@ -152,7 +162,8 @@ def main() -> int:
     s.has(ask, "router flood preempts coldest warm victim", "router ask: the preempt line names itself")
     s.has(ask, "policy_->swap_wins(x, b, xo, b,", "router ask: swap_wins survives on the arm-off path")
     s.has(ask, "++router_refused_floor_;", "router ask: arm-off floor refusals stay counted")
-    s.has(ask, "++router_refused_busy_;", "router ask: a busy swap table still refuses by name")
+    s.has(ask, "Swap* s = swap_acquire_locked();", "router ask: the entry is acquired grow-on-demand, never refused for shortage")
+    s.lacks(ask, "++router_refused_busy_;", "router ask: a busy/full swap table never refuses by name (entries grow)")
     s.has(ask, "if (router_live_ >= kRouterCacheSplit) {", "router ask: the split bound still refuses")
     s.eq(pool.count("brain_slot_mutation_allowed("), 3,
          "three brain gate sites, one rule: the heat flood adds no fourth (demand path, not brain)")
@@ -169,7 +180,8 @@ def main() -> int:
         s.check(bool(seg), f"{fname} is found")
         s.has(seg, "qwen4_heat_evict_arm() && !heat_use_.empty()", f"{fname}: the heat scan is arm-gated")
         s.has(seg, "h < best_heat", f"{fname}: lowest session heat in the slot class wins")
-        s.has(seg, "pool_tick_[v] < best_tick", f"{fname}: the oldest tick breaks a heat tie")
+        s.has(seg, "f < best_fire", f"{fname}: the older last fire breaks a heat tie")
+        s.has(seg, "last_fire_[(size_t) who]", f"{fname}: the stamp is the resident's, read through pool_who_")
         s.has(seg, "if (pool_prot_[v]) continue;", f"{fname}: held slots are excluded (pressure rule below)")
         s.has(seg, "pool_tick_[v] >= pool_now_", f"{fname}: this call's tick is excluded")
         s.has(seg, "pool_pin_[v]", f"{fname}: a pinned slot is excluded")
@@ -182,10 +194,14 @@ def main() -> int:
     s.has(band, "if (!allow_evict) return SIZE_MAX;", "pool_victim_band: inside a step no owner moves, heat or not")
     s.has(band, "const size_t band_n = hi - lo;", "pool_victim_band: the heat scan stays inside the band")
 
-    # --- 6. arm off = today's choice: moe()'s promo scan is untouched by this slice.
+    # --- 6. one law: the moe() miss-promote scan ranks by the same heat rule; arm off keeps today's victim.
     promo = between(moe, "if (n_promo > 0) {", "\n    if (timed) {")
     s.check(bool(promo), "the miss-promote block is found")
-    s.lacks(promo, "heat_use_", "the promo scan keeps today's least-rated victim (pool.cpp paths only)")
+    s.has(promo, "const bool heat_on = qwen4_heat_evict_arm() && !heat_use_.empty();",
+          "the promo scan is keyed on the same arm (off: least-rated victim, statement for statement)")
+    s.has(promo, "h < heat_best", "the promo scan takes the coldest session count")
+    s.has(promo, "f < fire_best", "the promo scan breaks a count tie by the older last fire")
+    s.has(promo, "if (!heat_on) {", "arm off: the promo scan's least-rated order is kept verbatim")
     s.has(promo, "victim_exp", "the promo scan keeps its expired-lease preference")
 
     # --- 7. no other engine learns the arm.

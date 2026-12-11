@@ -132,6 +132,26 @@ void stage_read_trace(const char* at, int il, int next_il, int slot, int slices,
                  il, next_il, slot, slices, pool, joined, queued);
 }
 
+// Record on the compute stream st_ without ever landing mid-capture (2026-12-11 capture hardening, the
+// record_swap_guard discipline of experts.cpp): an EventRecord on st_ while the engine thread holds a
+// ThreadLocal capture open invalidates that capture (901 at the next launch), from any thread. The cheap
+// flag spin runs outside capture_m_ first; check-and-record is then atomic against BeginCapture under the
+// lock, and record() holds capture_m_ only across set+begin and each clear, never across capture work, so
+// the spin ends. The sole callers (stage_events_make, stage_ring_ensure) are read setup on the engine
+// thread, outside record(), so the spin only ever waits out a capture already in progress elsewhere.
+// Closed capture: records exactly as the direct calls did, plus one flag load and one lock.
+cudaError_t record_stream_polite(cudaStream_t st, const std::atomic<bool>& capture_open, std::mutex& capture_m,
+                                 cudaEvent_t ev) {
+    while (capture_open.load(std::memory_order_acquire)) std::this_thread::yield();
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> cap(capture_m);
+            if (!capture_open.load(std::memory_order_acquire)) return cudaEventRecord(ev, st);
+        }
+        while (capture_open.load(std::memory_order_acquire)) std::this_thread::yield();
+    }
+}
+
 }  // namespace
 
 
@@ -327,8 +347,10 @@ void Engine::stage_events_make(int slots) {
         ck(cudaEventCreateWithFlags((cudaEvent_t*) &ev_slot_free_[(size_t) s], cudaEventDisableTiming),
            "expert staging");
         // a slice never used yet is free, and waiting on a recorded event costs nothing
-        ck(cudaEventRecord((cudaEvent_t) ev_slot_[(size_t) s], cs(st_)), "expert staging");
-        ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[(size_t) s], cs(st_)), "expert staging");
+        ck(record_stream_polite(cs(st_), capture_open_, capture_m_, (cudaEvent_t) ev_slot_[(size_t) s]),
+           "expert staging");
+        ck(record_stream_polite(cs(st_), capture_open_, capture_m_, (cudaEvent_t) ev_slot_free_[(size_t) s]),
+           "expert staging");
     }
 }
 
@@ -431,7 +453,8 @@ bool Engine::stage_ring_ensure() {
              cudaEventCreateWithFlags(&d->free_event[(size_t) s], cudaEventDisableTiming) == cudaSuccess;
         if (!ok) break;
         // a slot never used yet is free; a recorded free event costs nothing to wait on
-        ck(cudaEventRecord(d->free_event[(size_t) s], d->compute), "the staging ring");
+        ck(record_stream_polite(d->compute, capture_open_, capture_m_, d->free_event[(size_t) s]),
+           "the staging ring");
     }
     if (!ok) {
         stage_ring_free();
@@ -522,7 +545,19 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         // on: the wait is paid only when the copy is really still writing the buffer that is about to be refilled.
         if (stage_round_wait((int) cudaEventQuery(left)) == StageWait::kBlock) {
             (void) cudaGetLastError();   // cudaErrorNotReady from a query is not an error
-            ck(cudaEventSynchronize(left), "expert staging");
+            if (capture_open_.load(std::memory_order_acquire)) {
+                // Polite wait (2026-12-11 capture hardening): cudaEventSynchronize is illegal from any
+                // thread while a ThreadLocal capture is open (901 invalidates the graph; experts.cpp's
+                // wait_event_polite takes the same query-spin for the follower's pin waits). stage() is
+                // reachable from the staging threads, so while a capture is open this leg query-spins:
+                // cudaEventQuery is a non-blocking status read, legal during capture and foreign threads.
+                cudaError_t q = cudaErrorNotReady;
+                while ((q = cudaEventQuery(left)) == cudaErrorNotReady) std::this_thread::yield();
+                (void) cudaGetLastError();
+                ck(q, "expert staging");
+            } else {
+                ck(cudaEventSynchronize(left), "expert staging");
+            }
         }
         // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
         // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.

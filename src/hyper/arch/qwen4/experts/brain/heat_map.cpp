@@ -508,6 +508,68 @@ int merge(Map& dst, const Map& src, unsigned long long rows, double half_life_ro
     return added;
 }
 
+int fold_session(Map& m, const std::uint32_t* counts, std::size_t layers, std::size_t n_expert,
+                 unsigned long long rows, unsigned long long clock, double heat_per_use,
+                 double half_life_rows, bool count_visits) {
+    if (counts == nullptr || n_expert == 0) return 0;
+    if (layers > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        n_expert > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return 0;  // an Entry names its pair in an int; a wider map is not this format
+    // The same half-life the reader and the merge use: a map folded late starts from what it would have been had
+    // nobody used it since, then this session's counts add on top.
+    decay(m, rows, half_life_rows);
+
+    std::unordered_map<unsigned long long, std::size_t> at;
+    at.reserve(m.entries.size() * 2 + 8);
+    for (std::size_t i = 0; i < m.entries.size(); ++i) at[merge_key(m.entries[i])] = i;
+
+    double per_use = heat_per_use;
+    if (!(per_use > 0.0) || !std::isfinite(per_use)) per_use = 0.0;  // a refused rate adds no heat, only visits
+    const double top = static_cast<double>(std::numeric_limits<float>::max());
+    const unsigned long long visits_top = std::numeric_limits<unsigned int>::max();
+    int added = 0;
+    for (std::size_t il = 0; il < layers; ++il) {
+        for (std::size_t e = 0; e < n_expert; ++e) {
+            const std::uint32_t count = counts[il * n_expert + e];
+            if (count == 0) continue;
+            const unsigned long long key =
+                (static_cast<unsigned long long>(static_cast<unsigned int>(il)) << 32) |
+                static_cast<unsigned int>(e);
+            auto it = at.find(key);
+            if (it == at.end()) {
+                Entry row;
+                row.layer = static_cast<int>(il);
+                row.expert = static_cast<int>(e);
+                const double h = static_cast<double>(count) * per_use;
+                row.heat = h > top ? std::numeric_limits<float>::max() : static_cast<float>(h);
+                row.visits = count_visits
+                                 ? static_cast<unsigned int>(std::min<unsigned long long>(count, visits_top))
+                                 : 0u;
+                row.last_seen = clock;
+                row.tier = static_cast<unsigned char>(Tier::Out);
+                at[key] = m.entries.size();
+                m.entries.push_back(row);
+                ++added;
+                continue;
+            }
+            Entry& d = m.entries[it->second];
+            const double h = static_cast<double>(d.heat) + static_cast<double>(count) * per_use;
+            d.heat = h > top ? std::numeric_limits<float>::max() : static_cast<float>(h);
+            if (!(d.heat > 0.f)) d.heat = 0.f;  // a refused rate on a zero row stays a plain zero
+            if (count_visits) {
+                const unsigned long long visits = static_cast<unsigned long long>(d.visits) + count;
+                d.visits = static_cast<unsigned int>(visits > visits_top ? visits_top : visits);
+            }
+            if (clock > d.last_seen) d.last_seen = clock;
+        }
+    }
+    std::sort(m.entries.begin(), m.entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    return added;
+}
+
 bool save(const std::string& path, const Map& m) {
     std::string text;
     if (!encode(m, text)) {

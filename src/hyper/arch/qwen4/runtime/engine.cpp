@@ -82,7 +82,7 @@ static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the sh
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
-    enum { kFree, kAsked, kSent };
+    enum { kFree, kAsked, kSent, kReserved };
     std::atomic<int> at{kFree};
     int il = 0, e = 0;
     uint8_t* slot = nullptr;       // where it goes in VRAM: the slot of the expert it replaces
@@ -319,7 +319,7 @@ Engine::~Engine() {
     for (void* e : ev_row_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (int j = 0; j < n_swap_; ++j)
-        if (swap_[(size_t) j].done) cudaEventDestroy(swap_[(size_t) j].done);
+        if (swap_[(size_t) j]->done) cudaEventDestroy(swap_[(size_t) j]->done);
     // R04: the pool's streams and events.  The pinned buffers were hmalloc()'d and go with host_allocs_ above.
     for (int k = 0; k < prefetch_slots_; ++k) {
         if (prefetch_ev_[k]) cudaEventDestroy((cudaEvent_t) prefetch_ev_[k]);
@@ -369,10 +369,14 @@ void* Engine::hmalloc(size_t bytes, const char* what) {
     return p;
 }
 
-// What hmalloc() gave, given back.  Null is nothing.
+// What hmalloc() gave, given back.  Null is nothing.  A pointer this engine never registered (a
+// process-lifetime raw allocation, or one another engine's sweep already took) is not ours to free:
+// erase(end()) would be undefined behaviour, so a missing pointer frees nothing.
 void Engine::hfree(void* p) {
     if (!p) return;
-    host_allocs_.erase(std::find(host_allocs_.begin(), host_allocs_.end(), p));
+    auto it = std::find(host_allocs_.begin(), host_allocs_.end(), p);
+    if (it == host_allocs_.end()) return;
+    host_allocs_.erase(it);
     ck(cudaFreeHost(p), "freeing pinned memory");
 }
 

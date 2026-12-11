@@ -437,6 +437,21 @@ void Engine::write_heat_map() const {
             m.entries.push_back(row);
         }
     }
+    // The session's own routed-pick counts fold in here, the file's one writer (HYPER_QWEN4_HEAT_EVICT=1 counts
+    // at moe.cpp's classification and rows.cpp's count_ fold).  rows = 0: the rows above are this session's live
+    // view, already decayed inside the policy, so the fold adds the raw counts and decays nothing twice; a fold
+    // into an older map is what fold_session()'s rows argument is for.  clock is the written-token position, the
+    // stamp a folded row earns.  count_visits = false: heat_use_ counts the same routed picks as use_, and each
+    // row above already wrote prior_ + use_ as its visits, so adding them here would count one touch twice and
+    // the next load's prior_ would inherit the doubling.  Heat is the score, not a counter, and it is the field
+    // this fold exists to carry.  With the heat arm off every count is zero, so this adds no row and no byte.
+    const std::size_t ne_all = layers_.size() * static_cast<std::size_t>(n_expert_);
+    if (ne_all != 0 && heat_use_.size() == ne_all) {
+        const unsigned long long stamp = clock > 0 ? static_cast<unsigned long long>(clock) : 0ull;
+        hyper::expert_brain::fold_session(m, heat_use_.data(), layers_.size(),
+                                          static_cast<std::size_t>(n_expert_), 0, stamp, 1.0,
+                                          hyper::expert_brain::Map::kHalfLifeRows, false);
+    }
     hyper::expert_brain::trim(m);   // the schema's cap, highest heat kept, then (layer, expert) order
     std::string text;
     if (!hyper::expert_brain::encode(m, text)) {

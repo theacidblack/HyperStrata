@@ -78,12 +78,12 @@ def main() -> int:
     sync_at = draft.index('cudaStreamSynchronize(cs(st_)), "draft"')
     s.check(guard_at < sync_at < step_at, "the guarded drain is still before the step")
 
-    # --- the second drain is untouched: the guess must be on the host before likeliest() returns to the caller.
-    like_at = draft.index("likeliest(logits_, draft_rows(), h_guess_, st_);")
+    # --- the second drain is untouched: the guess must be on the host before mtp_draft_pick() returns to the caller.
+    like_at = draft.index("qwen4::mtp_draft_pick(logits_, draft_rows(),")
     second = draft.index('cudaStreamSynchronize(cs(st_)), "draft"', like_at)
     s.check(like_at < second, "the drain after likeliest() is still there: it makes the guess visible")
     s.check(draft.count('cudaStreamSynchronize(cs(st_)), "draft"') == 2,
-            "a guess has exactly two drain sites: the guarded one and the one after likeliest()")
+            "a guess has exactly two drain sites: the guarded one and the one after mtp_draft_pick()")
 
     # --- the extra arm: skip the drain only when the next guess reads no row the previous draft wrote.
     drain = (SRC / "drafter/draft_drain.hpp").read_text(encoding="utf-8")
@@ -91,7 +91,7 @@ def main() -> int:
     s.has(drain, 'std::getenv("HYPER_QWEN4_DRAFT_DRAIN_SKIP")', "the extra arm reads its env once at construction")
     s.has(drain, "bool draft_drain_skippable_chain(", "the extra rule is one pure function")
     s.has(drain, "prev_rows_read_next_guess)", "the rule takes whether the next guess reads the previous draft's rows")
-    db_at = drain.index("draft_drain_skippable_chain(")
+    db_at = drain.index("inline bool draft_drain_skippable_chain(")
     dbody = drain[db_at : drain.index("\n}", db_at)]
     ri = dbody.find("if (read_in_flight) return false;")
     sy = dbody.find("if (sync_armed)")

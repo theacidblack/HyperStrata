@@ -96,7 +96,7 @@ def main() -> int:
     s.has(guard, "if (wanted > (unsigned long long) free_ram)",
           "beyond the RAM budget the run is refused")
     s.has(guard, "\"the host KV tier: \"", "the refusal names the host KV tier")
-    s.has(guard, "\"bytes of RAM are free after a 2048 MiB margin; the largest context that fits at \"",
+    s.has(guard, "\" bytes of RAM are free after a 2048 MiB margin; the largest context that fits at \"",
           "the refusal names the measured shortfall and the fit context")
 
     # --- the source arithmetic behind 6336 bytes a token (q4_0, reference shape).

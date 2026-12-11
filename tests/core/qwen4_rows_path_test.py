@@ -114,9 +114,10 @@ def main() -> int:
 
     # --- 5. no computation, allocation or launch moved: the note sits beside its own launch, inside the
     #        same guards and the same loop.
-    s.eq(rows.count('if (run_fused[ri]) continue;\n            const Run& r = runs_[ri];\n'
-                    '            rows_path_note("cached", r.m, rc, r.most);'), 1,
-         "the cached down keeps the fused-run skip, the run binding, then the note")
+    s.eq(rows.count('if (run_fused[ri]) continue;\n            const Run& r = runs_[ri];'), 1,
+         "the cached down keeps the fused-run skip, then the run binding")
+    s.eq(rows.count('if (!rd_done) {\n                rows_path_note("cached", r.m, rc, r.most);'), 1,
+         "and its note rides the !rd_done fallback, before the launch")
     s.eq(rows.count('d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));\n'
                     '                rows_path_note("staged", m, rows, top);'), 1,
          "the staged down keeps its class bounds, then the note")

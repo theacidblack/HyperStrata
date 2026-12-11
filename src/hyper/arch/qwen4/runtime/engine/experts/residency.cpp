@@ -92,6 +92,12 @@ extern long long g_bell_bound;
 extern long long g_bell_giveup;
 extern long long g_bell_max_poll;
 
+// experts.cpp's lane transport book (HYPER_QWEN4_ROUTER_CACHE lanes): the bytes and the copy time each lane adds
+// at its copy site in lane_loop(), taken and cleared by the request line below, exactly as the overlap book above
+// is.  One definition, in experts.cpp; declared here at namespace scope, never inside the anonymous namespace.
+extern std::atomic<unsigned long long> g_lane_copy_bytes[2];   // [0] RAM lane (pool_ slot), [1] NVMe lane
+extern std::atomic<unsigned long long> g_lane_copy_nanos[2];   // steady_clock ns that lane spent copying
+
 namespace {
 
 // HYPER_MOE_TIME=1: a decode step's host time inside moe(), split into the launch lane and the rest, printed once a
@@ -819,6 +825,26 @@ void Engine::adapt_half() {
                 brain_ticks_ = brain_preloads_ = brain_evicts_ = 0;
             }
         }
+        // HYPER_QWEN4_ROUTER_CACHE + HYPER_POLICY_STATS: what each host-read lane really copied this request, from
+        // the counters its copy site adds in experts.cpp - never from the ask counts.  An ask that is refused,
+        // full or deduped moves no byte, so a granted-ask count is not a lane's traffic; the bytes and the copy
+        // time are.  MiB/s is one lane's own bytes over that lane's own copy time: the two lanes copy at the same
+        // time by design, so the two rates are read side by side and are never added.  Printed with the policy
+        // line, which is the arm that counts them; the lanes arm off, nothing here is read.
+        if (policy_stats && lanes_on_) {
+            const auto mib_per_s = [](unsigned long long bytes, unsigned long long nanos) {
+                return nanos == 0 ? 0.0 : (double) bytes / 1048576.0 / ((double) nanos / 1e9);
+            };
+            const unsigned long long ram_b = g_lane_copy_bytes[0].exchange(0, std::memory_order_relaxed);
+            const unsigned long long ram_ns = g_lane_copy_nanos[0].exchange(0, std::memory_order_relaxed);
+            const unsigned long long nvme_b = g_lane_copy_bytes[1].exchange(0, std::memory_order_relaxed);
+            const unsigned long long nvme_ns = g_lane_copy_nanos[1].exchange(0, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                         "hyper: lanes card %d: ram %.1f MiB at %.1f MiB/s, nvme %.1f MiB at %.1f MiB/s "
+                         "(copied, not asked)\n",
+                         lo_, (double) ram_b / 1048576.0, mib_per_s(ram_b, ram_ns), (double) nvme_b / 1048576.0,
+                         mib_per_s(nvme_b, nvme_ns));
+        }
         // HYPER_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
         // when the flag is set and the mode is v2; the hot path paid a few integer adds and nothing else.
         static const bool trace = [] {
@@ -873,11 +899,10 @@ void Engine::adapt_half() {
             // whether the arm is on or off.
             if (schedule_on_)
                 std::fprintf(stderr,
-                             "hyper: schedule: in %lld, drop %lld (cap %lld, late %lld, safety %lld, full %lld), "
+                             "hyper: schedule: in %lld, drop %lld (safety %lld), "
                              "late %lld, exposed %.3f ms, idle %.3f ms\n",
-                             sched_issued_, sched_dropped_, sched_.run_dropped_cap(), sched_.run_dropped_late(),
-                             sched_.run_dropped_safety(), sched_.run_dropped_full(), sched_late_, sched_exposed_ms_,
-                             sched_idle_ms_);
+                             sched_issued_, sched_dropped_, sched_.run_dropped_safety(), sched_late_,
+                             sched_exposed_ms_, sched_idle_ms_);
         }
         if (prefetch_on_) {
             std::lock_guard<std::mutex> l(swap_m_);
@@ -925,15 +950,16 @@ void Engine::trim() {
     if (net_detail_) std::fprintf(stderr, "%s\n", net_load::Report().detail(net_load_).c_str());
     // HYPER_SCHEDULE=1: the run's planning totals.  exposed is the one that costs the owner a token's time: a
     // Mandatory copy that finished past its deadline, which is the GPU waiting.  late is a count of copies
-    // that missed (a hit turned into a miss).  dropped is split by the rule that refused each copy: cap (lead
-    // over its class's layers), late (a deadline still ahead cannot be met), safety (a Guess inside the
-    // reserve), full (no slot).  Arm off: no line, no string built.
+    // that missed (a hit turned into a miss).  dropped counts the refusals that remain: safety (a Guess the
+    // plan's reserve left out, split out here) and an ask the window's reserved slots had no room for
+    // (counted where sched_add refuses it, bounded by Scheduler::kCapacity physical slots).  No ask is
+    // refused for a layer-lead count: admission is a slot or the lane queue, never a fixed cap.
+    // Arm off: no line, no string built.
     if (schedule_on_)
         std::fprintf(stderr,
-                     "hyper: schedule run: issued %lld, dropped %lld (cap %lld, late %lld, safety %lld, full %lld), "
+                     "hyper: schedule run: issued %lld, dropped %lld (safety %lld), "
                      "late %lld, exposed %.3f ms, idle %.3f ms\n",
-                     sched_issued_, sched_dropped_, sched_.run_dropped_cap(), sched_.run_dropped_late(),
-                     sched_.run_dropped_safety(), sched_.run_dropped_full(), sched_late_, sched_exposed_ms_,
+                     sched_issued_, sched_dropped_, sched_.run_dropped_safety(), sched_late_, sched_exposed_ms_,
                      sched_idle_ms_);
     adapt_half();                 // every card, with its own stats: a split's cards each tune their own policy
     hint_.reset();                // a request boundary: the partner ring does not cross requests

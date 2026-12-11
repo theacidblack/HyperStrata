@@ -203,7 +203,7 @@ def main() -> int:
     #         all four routed MoE sites, site 1 included and unchanged; sites 2-4 keep today's
     #         act + quantize pair byte for byte as the unset/GELU/non-32 fallback.
     moe = (SRC / "runtime/engine/experts/moe.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
-    s.eq(moe.count("kernels::experts_act_q8_1("), 4,
+    s.eq(moe.count("experts_act_q8_1("), 4,
          "the fused act + Q8_1 call is at every routed MoE site: 1 eager, 2 cached, 3 split, 4 card-pre")
     gate = "const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;"
     s.eq(moe.count(gate), 4,
@@ -218,7 +218,7 @@ def main() -> int:
     ):
         s.eq(moe.count(act), n, f"{why}: the fallback act call survives byte for byte")
         s.eq(moe.count(quant), n, f"{why}: the fallback quantize call survives byte for byte")
-    s.eq(moe.count("kernels::experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);"), 2,
+    s.eq(moe.count("experts_act_q8_1(g_, nullptr, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], es, false, st_);"), 2,
          "site 1's eager fused call is unchanged (site 4 carries the same line)")
 
     return s.report()

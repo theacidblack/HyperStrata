@@ -104,7 +104,7 @@ def main() -> int:
     s.has(qwen4_cpp, "if (!blocks_[il].gdn) layers_[il].fixed = false;",
           "an attention layer still refuses the recording with the host tier on")
 
-    arm_at = graphs.index("if (batch_heads() && R > 1) {")
+    arm_at = graphs.index("if (batch_heads() && R > 1 && !s4b_cross) {")
     # The arm's own else is written at the arm's indentation: since S2 the one-call head holds an inner
     # if/else (recorded vs eager) first, so the search is anchored to the arm's column, not any "} else {".
     row_head_at = graphs.index("\n        } else {", arm_at)

@@ -226,7 +226,7 @@ void Engine::adapt_request_end() {
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
-    enum { kFree, kAsked, kSent };
+    enum { kFree, kAsked, kSent, kReserved };
     std::atomic<int> at{kFree};
     int il = 0, e = 0;
     uint8_t* slot = nullptr;       // where it goes in VRAM: the slot of the expert it replaces
@@ -286,10 +286,9 @@ std::vector<float>& ahead_before_scratch() {
     return v;
 }
 
-// The last swap entries are the demand touch-promote's.  This mirrors pool.cpp's kBrainSwapReserve: a prediction
-// asked ahead of the pass is not more urgent than the copy the pass's own miss asks for, so it stops at the same
-// line and never starves the demand path.
-constexpr int kAheadSwapReserve = 2;
+// No entry reserve guards the demand path any more: the swap table is uncapped bookkeeping
+// (swap_acquire_locked() grows it), so a prediction asked ahead of the pass cannot deny the pass's
+// own miss asks an entry.  What remains ahead of the pass is its probation byte budget, below.
 
 // The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
 // and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
@@ -350,7 +349,7 @@ void Engine::follow(int written) {
     const size_t ne = (size_t) n_expert_;
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
-        Swap& s = swap_[(size_t) j];
+        Swap& s = *swap_[(size_t) j];
         if (s.at.load() == Swap::kSent) {
             const cudaError_t arrived = cudaEventQuery(s.done);
             if (arrived == cudaErrorNotReady) continue;
@@ -418,39 +417,43 @@ void Engine::follow(int written) {
         s.from = v;
         ++pool_pin_[(size_t) v];
     };
-    // The empty slots grow_cache() left to the uploads go first.
+    // The empty slots grow_cache() left to the uploads go first.  Every refill is asked for:
+    // acquisition grows the table when no entry is free, so an empty slot never waits for depth.
     bool asked = false;
     if (!refill_.empty()) quiet();   // the first asks this call publishes: the follower may copy at once
-    for (int j = 0; j < n_swap_ && !refill_.empty(); ++j) {
-        Swap& s = swap_[(size_t) j];
-        if (s.at.load() != Swap::kFree) continue;
+    while (!refill_.empty()) {
+        Swap* sp = swap_acquire();
         const Refill r = refill_.back();
         refill_.pop_back();
-        s.il = r.il;
-        s.e = r.e;
-        s.slot = r.slot;
-        s.adds = true;
-        from_pool(s);
-        s.mapped = !pool_ || kept_[(size_t) s.il * ne + (size_t) s.e];
-        s.takes = -1;
-        s.ahead = false;   // a refill of an empty slot is not a prediction
-        s.at.store(Swap::kAsked);
+        sp->il = r.il;
+        sp->e = r.e;
+        sp->slot = r.slot;
+        sp->adds = true;
+        from_pool(*sp);
+        sp->mapped = !pool_ || kept_[(size_t) sp->il * ne + (size_t) sp->e];
+        sp->takes = -1;
+        sp->ahead = false;   // a refill of an empty slot is not a prediction
+        sp->at.store(Swap::kAsked);
         asked = true;
-        --n_free;
     }
-    if (n_free == 0) {
-        if (asked) {
-            sched_plan_swaps();   // HYPER_SCHEDULE=1: one window, before the notify that publishes the asks
-            { std::lock_guard<std::mutex> l(swap_m_); }
-            swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
-        }
-        return;
+    if (asked) {   // the refills consumed (or grew past) the free entries counted above: recount for the lists
+        n_free = 0;
+        for (int j = 0; j < n_swap_; ++j) n_free += swap_[(size_t) j]->at.load() == Swap::kFree;
+        sched_plan_swaps();   // HYPER_SCHEDULE=1: publish the refills now, as before, then the pairs below
+        { std::lock_guard<std::mutex> l(swap_m_); }
+        swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
     }
+    if (swap_.empty()) return;   // the follower never started (no cached experts at load): no pair scan
+    // No early return when the table is full.  The pair lists below are sized by the free-entry count
+    // (at least one, so a saturated table still sizes one pair) as this call's work pacing, and taking
+    // a pair acquires - growing the table when none is free - so a chosen pair never refuses for
+    // entry shortage; pairs not taken wait on their margins and the next token, not on a depth.
 
     // One pass over the experts lists, for each slot size, the ones that may come in, the most used first, and
-    // the cached ones that may go, the least used first: as many of each as uploads are free, which is all the
-    // pairs below can take.  A pass for every upload was 0.6 ms of a recorded window.
-    const size_t most = (size_t) n_free;
+    // the cached ones that may go, the least used first: as many of each as the free-entry count sizes
+    // (at least one; taking a pair grows the table), which bounds the pairs below this call can take.
+    // A pass for every upload was 0.6 ms of a recorded window.
+    const size_t most = (size_t) std::max(n_free, 1);
     in_.assign((size_t) n_trade_ * most, Pick{});
     out_.assign((size_t) n_trade_ * most, Pick{});
     // p to its place in a list, whose last one drops out; equals stay in the order they came
@@ -503,9 +506,9 @@ void Engine::follow(int written) {
     // An upload goes to the size whose next pair gains most.  A cached expert that has given its slot is no
     // candidate to come in: it was used no more than the cached ones left.
     trade_at_.assign((size_t) n_trade_, 0);
-    const int cap = rerank ? std::min(n_free, kReRankMax) : n_free;
+    const int cap = rerank ? std::min(std::max(n_free, 1), kReRankMax) : std::max(n_free, 1);
     int taken = 0;
-    for (; n_free > 0 && taken < cap; --n_free) {
+    for (; taken < cap;) {
         int best = -1;
         double gain = 0.0;
         bool best_probation = false;
@@ -559,9 +562,7 @@ void Engine::follow(int written) {
         if (best_probation)   // it went in on a prediction: probation, not evidence
             policy_->note_staged((size_t) in.il * ne + (size_t) in.e,
                                  (float) layers_[(size_t) in.il].slot_bytes);
-        Swap* s = nullptr;
-        for (int j = 0; j < n_swap_ && !s; ++j)
-            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+        Swap* s = swap_acquire();   // grows the table when none is free: a chosen pair never refuses for depth
         uint8_t*& given = layers_[(size_t) out.il].slot[(size_t) out.e];
         s->il = in.il;
         s->e = in.e;
@@ -954,9 +955,10 @@ void Engine::window(const int32_t* tokens, int t) {
             // predictions above enter the probation channel; the follower starts them beside this verify window,
             // and an expert the window routes is found in flight and claimed at its point of use (moe()).
             // The admission is the promo/follow economy: the probation byte budget first, then the ordinary
-            // victim + swap_wins rule, and only a free swap entry beyond the demand reserve is taken.  The engine
-            // thread issues the ask and touches no CUDA; the follower copies.  A freeze asks nothing, so a frozen
-            // answer still sees a cache that never changes.  Arm off, none of this is reached.
+            // victim + swap_wins rule.  The entry itself is acquired grow-on-demand below, so no demand
+            // reserve is kept for it.  The engine thread issues the ask and touches no CUDA; the follower
+            // copies.  A freeze asks nothing, so a frozen answer still sees a cache that never changes.
+            // Arm off, none of this is reached.
             //
             // A rejected draft's prediction fades by the existing rule; the copy, already paid for at admission,
             // simply lands as an ordinary cache entry.  Nothing here teaches a table: keep() is still the only
@@ -966,10 +968,8 @@ void Engine::window(const int32_t* tokens, int t) {
                 {
                     std::lock_guard<std::mutex> l(swap_m_);
                     const size_t ne = (size_t) n_expert_;
-                    int n_free = 0;
-                    for (int j = 0; j < n_swap_; ++j) n_free += swap_[(size_t) j].at.load() == Swap::kFree;
                     // i ascends layer-major (layer * n_expert_ + expert), the order the whole way runs its layers.
-                    for (size_t x = 0; x < np && n_free > kAheadSwapReserve; ++x) {
+                    for (size_t x = 0; x < np; ++x) {
                         if (!(before[x] <= 0.f) || !(policy_->predicted(x) > 0.f)) continue;
                         const int il = (int) (x / ne), ex = (int) (x % ne);
                         if (il < 0 || il >= (int) layers_.size()) continue;
@@ -1013,10 +1013,7 @@ void Engine::window(const int32_t* tokens, int t) {
                             if (policy_->warmth(xo, layer_best) > 0.f) continue;
                             probation = true;
                         }
-                        Swap* s = nullptr;
-                        for (int j = 0; j < n_swap_ && s == nullptr; ++j)
-                            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
-                        if (s == nullptr) break;
+                        Swap* s = swap_acquire_locked();   // grows when none is free; swap_m_ held above
                         if (probation) policy_->note_staged(x, b);
                         s->il = il;
                         s->e = ex;
@@ -1049,7 +1046,6 @@ void Engine::window(const int32_t* tokens, int t) {
                         }
                         s->at.store(Swap::kAsked);
                         asked = true;
-                        --n_free;
                     }
                     if (asked) swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
                 }

@@ -106,10 +106,10 @@ def main() -> int:
           "the row is registered in the one table")
     s.has(main, '"  HYPER_QWEN4_PROMPT_EVENT_SYNC on: =0 drains the prompt path\'s staging stream and rows',
           "--help prints the arm with its compiled default")
-    s.has(main, "on an event ordered against st_ instead of draining each beside the",
+    s.has(main, "stream as whole-stream waits; unset lands them on an event ordered",
           "--help says what it does")
-    s.has((SRC / "AGENTS.md").read_text(encoding="utf-8"), "HYPER_QWEN4_PROMPT_EVENT_SYNC=1",
-          "the engine's rule sheet names the arm and that it is off")
+    s.has((SRC / "AGENTS.md").read_text(encoding="utf-8"), "`HYPER_QWEN4_PROMPT_EVENT_SYNC` (`runtime/prompt_event_sync.hpp`) is on by default",
+          "the engine's rule sheet names the arm and that it is on by default")
 
     return s.report()
 

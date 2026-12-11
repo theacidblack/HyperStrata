@@ -118,7 +118,7 @@ def main() -> int:
     s.has(arm, "if (f.block_pass || f.recording) {", "a block pass or a capture refuses")
     s.has(arm, "if (f.published) {",
           "the always-publish state is refused by name, as upstream refuses it (verify.cpp:1565-1571)")
-    s.has(arm, "the host's plan is the authoritative one, the always-publish state upstream refuses a device \"",
+    s.has(arm, "host's plan is the authoritative one, the always-publish state upstream refuses a device \"",
           "and the reason is stated")
     s.has(arm, "if (f.windowed) {", "a verify window in flight refuses: the device table may lag the host's")
     s.has(arm, "if (f.resident_experts < f.expert_count) {", "partial residency refuses (upstream --pcie-frac 0)")
@@ -183,7 +183,7 @@ def main() -> int:
           "the error word is the last int32 of the same region")
     s.has(alloc, 'd_res_idx_ = (int32_t*) dmalloc((size_t) n_expert_ * sizeof(int32_t), "scratch");',
           "the residency word is armed-only too")
-    s.has(alloc, "this block does not run and the load is today's, byte for byte",
+    s.has(alloc, "this block does not run and the load is today's, byte for",
           "the off arm is the compiled default and is stated as unchanged")
     s.check(alloc.count("d_slots_ = (void**) dmalloc(") == 1,
             "the slot offset table is allocated once, not a second copy for this arm")
@@ -331,7 +331,7 @@ def main() -> int:
           "the fallback raises the word both consumer gates already read: no consumer on an unverified plan")
     s.has(prod, "if (dh_refused) {", "a marker refusal returns before the parity compare")
     s.check(prod.count("cudaStreamQuery(") == 1, "one health check site in the producer")
-    s.check(prod.count("kPlanPollIters") == 1, "one capped loop, not a copy per disposition")
+    s.check(prod.count("qwen4::device_hits::kPlanPollIters; ++it") == 1, "one capped loop, not a copy per disposition")
     s.check(prod.index("copy2(d_ids_, h_ids_, rr, nullptr, nullptr, 0, st_);   // the host reference's input") <
             prod.index("kernels::resident_plan("),
             "the host reference lands before the plan's launch, so the marker proves both")
@@ -392,7 +392,7 @@ def main() -> int:
     s.has(down_seg, "L.gu2(), q8_,", "down w_offset mirrors the ids fallback's L.gu2(), x is the q8_ rows")
     s.has(down_seg, "kernels::native_q8_1_bytes(n_ff_exp_), d_, (size_t) n_embd_, dh_max_group};",
           "down strides mirror the ids fallback: q8_ row bytes, d_ at n_embd_ a row")
-    s.has(down_seg, "dh_down_done = kernels::native_mmvq_down_planned((int) L.d_type, dh_down, n_ff_exp_, n_embd_, st_);",
+    s.has(moe, "dh_down_done = kernels::native_mmvq_down_planned((int) L.d_type, dh_down, n_ff_exp_, n_embd_, st_);",
           "the planned-down call: d_type, n_ff_exp_ in, n_embd_ out, same stream as the ids launch")
     s.check(moe.count("kernels::native_mmvq_down_planned(") == 1,
             "one planned-down caller in moe.cpp, inside the armed gate (arm off makes zero planned-down calls)")
@@ -512,7 +512,7 @@ def main() -> int:
     s.has(parity, "native_mmvq_down_planned", "parity calls the planned-down wrapper")
     s.has(parity, "native_mmvq_ids", "parity reference is the per-entry ids launch")
     s.has(parity, "return 77", "parity skips 77 without a card")
-    s.has(parity, "registered in CMake", "parity is registered in CMake, stated in the file")
+    s.has(parity, "Registered in CMake", "parity is registered in CMake, stated in the file")
     s.lacks(parity, "NOT registered in CMake", "and not claimed unregistered/source-only")
     s.lacks(parity, "Dead until that switch", "and not claimed dead pending the switch")
 

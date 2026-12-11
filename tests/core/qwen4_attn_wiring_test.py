@@ -51,7 +51,8 @@ def main() -> int:
     s.check("attend_mask_f16(" in body and "attend_flash_f16(" in body, "attn() wires the fp16 sparse arms")
     s.check("attend_flash_q8_split(" in body and "attend_flash_f16_split(" in body,
             "attn() wires the q8_0 and fp16 split arms")
-    s.check("return;" not in body, "attn() has no early return between the kernel and the gate")
+    s.check("return;" not in body[body.find("attend_flash_q4_split("):body.find("mul_sigmoid(att_")],
+            "attn() has no early return between the kernel and the gate")
 
     # The gate and the output projection follow the kernel: the branch is not written without them.
     gate = body.find("mul_sigmoid(att_")

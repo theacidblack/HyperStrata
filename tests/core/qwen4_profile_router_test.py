@@ -103,8 +103,8 @@ def main() -> int:
                  "               combined ? hc_xh_ : nullptr);",
           "the FfnHc hc_mix launch is unchanged")
     s.has(moe, "void Engine::moe_router(const Layer& L, int n) {", "moe_router's body is untouched")
-    s.has(moe, "    router_scores(L, n);", "the router's score launch sequence is unchanged")
-    s.has(moe, "    if (!published && !device_routed) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);",
+    s.has(moe, "    if (!fused_done) router_scores(L, n);", "the router's score launch sequence is unchanged")
+    s.has(moe, "    if (!fused_done && !published && !device_routed) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);",
           "the router's D2H copy line is unchanged")
     s.has(tail_seg, "qwen4::hc_combine(r_, fo_, hc_b_ffn_, shape_.hc, n_embd_, n, st_);",
           "the tail's write-back launch is unchanged")

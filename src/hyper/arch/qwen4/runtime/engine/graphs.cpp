@@ -226,18 +226,48 @@ int Engine::room_key(int n) const {
 template <class F>
 void* Engine::record(F&& work) {
     cudaGraph_t g = nullptr;
-    ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    // capture_open_ (engine.hpp) is set before the capture begins and cleared only after EndCapture returns,
+    // so a follower thread can never mistake the window between BeginCapture and EndCapture for a free stream
+    // (its ThreadLocal status query can read None throughout).  A failed begin clears it again before throwing.
+    // capture_m_ is held only across the set+BeginCapture instant below and across each clear after
+    // EndCapture returns - never across work(), whose moe() takes swap_m_ inside the capture - so the
+    // follower's check+record under the same lock is atomic against begin, and capture_m_ stays a leaf
+    // lock in every lock order.  The flag alone was a TOCTOU (901 at the first decode launch, 2026-12-11).
+    {
+        std::lock_guard<std::mutex> cap(capture_m_);
+        capture_open_.store(true, std::memory_order_release);
+        try {
+            ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+        } catch (...) {
+            capture_open_.store(false, std::memory_order_release);
+            throw;
+        }
+    }
     recording_ = recorded_ = true;
     try {
         work();
     } catch (...) {
         recording_ = false;
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
+        {
+            std::lock_guard<std::mutex> cap(capture_m_);
+            capture_open_.store(false, std::memory_order_release);
+        }
         cudaGetLastError();   // a capture the failure broke does not end cleanly: the work's exception says why
         throw;
     }
     recording_ = false;
-    ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
+    {   // diagnostic: an unchecked illegal call during work() leaves its code here (901 names capture trouble)
+        const cudaError_t we = cudaGetLastError();
+        if (we != cudaSuccess && we != cudaErrorNotReady)
+            std::fprintf(stderr, "hyper: capture work left error %d %s\n", (int) we, cudaGetErrorString(we));
+    }
+    const cudaError_t end_err = cudaStreamEndCapture(cs(st_), &g);
+    {
+        std::lock_guard<std::mutex> cap(capture_m_);
+        capture_open_.store(false, std::memory_order_release);   // the stream is free again, whatever EndCapture said
+    }
+    ck(end_err, "cudaStreamEndCapture");
     cudaGraphExec_t exec = nullptr;
     const cudaError_t made = cudaGraphInstantiateWithFlags(&exec, g, 0);
     cudaGraphDestroy(g);
@@ -280,7 +310,8 @@ bool Engine::capture_head(float* h, int rows) {
     if (recording_) return refuse("a capture is already recording");
     if (!opt_.graphs) return refuse("graphs are off");
     if (opt_.dump) return refuse("dump is on");
-    if (qwen4::Profile::get().decode_armed()) return refuse("the decode profile is armed");
+    if (qwen4::Profile::get().decode_armed() || qwen4::Profile::get().wants(rows))
+        return refuse("a profile is armed for this call");
     if (head_ != nullptr && (head_h_ != h || head_r_ != r_))
         return refuse("a head buffer moved since the capture");
     if (head_ == nullptr) {
@@ -703,10 +734,13 @@ void Engine::run(const int32_t* tokens, int n) {
     // What a launch needs of the position it reads at at_; an attention over the rows so far is recorded again
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
-    // A decode profile records events on this stream, and an event inside a capture is illegal, so while its
-    // window is armed the groups run straight instead of being recorded.  Off, this is one bool read a call and
-    // the capture decision is the one it always was.
-    const bool prof_decode = qwen4::Profile::get().decode_armed();
+    // A profile records events on this stream (and creates them), and an event inside a capture is illegal,
+    // so while the profile is live for this call the groups run straight instead of being recorded.
+    // decode_armed() is the decode window; wants(n) adds the every-call modes (HYPER_QWEN4_PROFILE=all/2,
+    // where wants(n) is true for every n) that decode_armed() alone missed - a profiled call captured with
+    // its Dev scopes inside invalidated the graph.  Off, wants(n) is false and this is the one bool read a
+    // call it always was: the capture decision is unchanged byte for byte.
+    const bool prof_decode = qwen4::Profile::get().decode_armed() || qwen4::Profile::get().wants(n);
     bool replay = opt_.graphs && !prof_decode && n <= opt_.window && (windowed_ || block_pass_ || n == 1) && !opt_.dump;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
@@ -1115,9 +1149,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = hyper::core::window_replay_slots(opt_.window, opt_.batch), rec = (size_t) R - 1;
-    // A decode profile's events cannot be recorded inside a capture: step()'s groups run straight while the
-    // profile's window is armed.  Off, this is the same bool the engine always read.
-    const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && !opt_.dump;
+    // A profile's events cannot be recorded inside a capture: step()'s groups run straight while the
+    // profile is live for this step - decode_armed() for the decode window, wants(R) for the every-call
+    // modes (all/2: wants is true for every row count) that decode_armed() alone missed.  Off, wants(R) is
+    // false and this is the same bool the engine always read.
+    const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && !qwen4::Profile::get().wants(R) && !opt_.dump;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -1534,9 +1570,10 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     if (want_logits || draft_) {
-        // The tail group is recorded as a graph; an armed decode profile keeps every capture off this stream so
-        // the window's events are legal.  Off, the decision is unchanged.
-        const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && n == 1 && want_logits && !opt_.dump;
+        // The tail group is recorded as a graph; a profile live for this call (decode_armed(), or wants(n)
+        // in the every-call all/2 modes) keeps every capture off this stream so its events are legal.
+        // Off, wants(n) is false and the decision is unchanged.
+        const bool replay = opt_.graphs && !qwen4::Profile::get().decode_armed() && !qwen4::Profile::get().wants(n) && n == 1 && want_logits && !opt_.dump;
         const int m = draft_ ? n : 1;
         float* h = draft_ ? hn_ + n_embd_ : xn_;
         const auto tail = [&] {

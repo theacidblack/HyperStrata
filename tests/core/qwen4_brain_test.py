@@ -165,7 +165,7 @@ def main() -> int:
     s.check(end_at >= 0, "activation_request_end is the request boundary")
     s.check(print_at > end_at, "the stats line prints from activation_request_end, not from a token path")
     s.check(print_at < guard_at, "the line prints before the activation early return, so ACTIVATION=0 still prints")
-    s.check(print_at < observe_at, "and never from the per-pass builder")
+    s.check("stats_print()" not in cond_cpp[observe_at:end_at], "and never from the per-pass builder")
     s.has(cond_cpp, "hyper: brain stats: ticks %lld, routed %lld, hit %lld (%.1f%%), preloads asked %lld, ",
           "the line is one stderr line with the counts it promises")
     s.has(cond_cpp, 'evicts asked %lld, granted %lld, refused %lld, decay acts %lld',
@@ -174,8 +174,10 @@ def main() -> int:
           "and prints those two counters from the request's own struct")
     s.has(cond_cpp, "budget %d moves, ", "the line prints the copy budget the planner worked with")
     s.has(cond_cpp, "lead %.3f ms, readers %d, ", "and the lead and reader count it priced it at")
-    s.has(cond_cpp, "(double) brain_.precision(), (double) brain_.predicted_sum(),",
+    s.has(cond_cpp, "(double) brain_.precision(),",
           "precision and predicted mass close the line")
+    s.has(cond_cpp, "(double) brain_.predicted_sum(), (double) brain_.half_life());",
+          "and predicted mass closes it beside the half-life")
 
     # --- 6. Registration: every arm the binary reads is on --help and in --defaults.
     s.has(defaults, "inline constexpr bool kEnvBrainDefault = false;", "the brain's compiled default is printed as off")

@@ -76,7 +76,7 @@ def main() -> int:
     s.has(decode, "        quiet();   // the scan above is host work; the stream must be quiet before this store frees the slot",
           "a chosen swap's kAsked store is waited, after the scan")
     refill_quiet = decode.index("if (!refill_.empty()) quiet();")
-    refill_store = decode.index("s.at.store(Swap::kAsked);")
+    refill_store = decode.index("sp->at.store(Swap::kAsked);")
     s.check(refill_quiet < refill_store, "the refill quiet() precedes the first kAsked store in follow()")
     taken_quiet = decode.index("quiet();   // the scan above is host work")
     taken_store = decode.index("s->at.store(Swap::kAsked);")

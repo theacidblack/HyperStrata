@@ -18,7 +18,8 @@ data would stop the capture at wlogits_ instead.
 
 Refusals, each by name with one line a process, all fall back to today's eager head in window():
 rows != 1 (the per-token graph takes one row), a capture already recording, graphs off, dump on,
-the decode profile armed (an event inside a capture is illegal), a head buffer (h or r_) moved
+a profile armed for this call (decode window, or wants(rows) in the every-call all/2 modes - an event
+inside a capture is illegal), a head buffer (h or r_) moved
 since the capture, and a failed capture (which also poisons the lane for the process).
 
 Source-shape test, no card and no model.  It fails when the arm stops being exact-1/off, when the
@@ -95,8 +96,11 @@ def main() -> int:
     s.has(body, 'return refuse("a capture is already recording");', "a nested capture refuses by name")
     s.has(body, 'return refuse("graphs are off");', "graphs off refuses by name")
     s.has(body, 'return refuse("dump is on");', "dump on refuses by name")
-    s.has(body, 'return refuse("the decode profile is armed");',
-          "the decode profile refuses by name: an event inside a capture is illegal")
+    s.has(body, "qwen4::Profile::get().decode_armed() || qwen4::Profile::get().wants(rows)",
+          "a profile live for this call refuses: the decode window (decode_armed) or the every-call "
+          "all/2 modes (wants(rows)) - an event inside a capture is illegal")
+    s.has(body, 'return refuse("a profile is armed for this call");',
+          "the profile refusal names the live-for-this-call gate")
     s.has(body, 'return refuse("a head buffer moved since the capture");',
           "a moved h or r_ refuses by name: the graph baked the old pointers")
     s.has(body, '"hyper: qwen4 head capture refused (%s); the eager head runs\\n"',

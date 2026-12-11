@@ -152,8 +152,8 @@ def main() -> int:
           "the policy moves the half-life only while the brain is off")
     s.has(resid, "conductor_->half_life()", "residency reads the brain's half-life when it is armed")
     s.lacks(resid, "nudge_half_life", "the hit-target nudge writer stays deleted")
-    s.has(load_cpp, "const bool arm = !(v != nullptr && v[0] == '0' && v[1] == '\\0');",
-          "brain stays default-on and only the exact word 0 disarms it")
+    s.has(load_cpp, "const bool arm = v != nullptr && v[0] == '1' && v[1] == '\\0';",
+          "brain stays default-off and only the exact word 1 arms it")
     s.has(conn, "int Conductor::decay_round(const Tick& t, Action* out, int cap, const Action* existing, "
                 "int n_existing) const {",
           "decay_round's signature is untouched")

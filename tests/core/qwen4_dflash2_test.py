@@ -78,7 +78,7 @@ def main() -> int:
           "the block is still asked through Guesses::begin")
     s.has(session, "const bool want = guesses.wants(n_d);", "guesses.wants still gates the chain before a guess")
     s.has(session, "d[n_d] = engine.draft(from, n_d, &p);", "each guess still comes from Engine::draft (block 40)")
-    s.has(session, "const bool taken = guesses.takes(n_d, p, ms_since(asked_at));",
+    s.has(session, "const bool taken = guesses.takes(n_d, (gated_subset && p > 0.f) ? 1.0f : p, ms_since(asked_at));",
           "guesses.takes still prices the guess's probability")
     s.eq(session.count("engine.draft("), 1, "exactly one draft call site: no fake DFlash2 producer was added")
     s.lacks(session, "dflash2_draft", "no fake drafter entry point exists in the session")

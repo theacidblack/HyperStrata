@@ -82,7 +82,7 @@ static_assert(kMaxUsed == kQwen4MaxUsed, "runtime.hpp kMaxUsed must equal the sh
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
-    enum { kFree, kAsked, kSent };
+    enum { kFree, kAsked, kSent, kReserved };
     std::atomic<int> at{kFree};
     int il = 0, e = 0;
     uint8_t* slot = nullptr;       // where it goes in VRAM: the slot of the expert it replaces
@@ -608,7 +608,7 @@ void Engine::resize_card_cache(int mib) {
         return !swap_error_.empty();
     };
     for (int j = 0; j < n_swap_; ++j)   // one that is asked for is the follower's, now or in a moment
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
+        while (swap_[(size_t) j]->at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
     if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
     // R04: every prefetch copy has landed (settle above) before the slots move; the entries and their keys go with
@@ -619,9 +619,9 @@ void Engine::resize_card_cache(int mib) {
             std::lock_guard<std::mutex> l(swap_m_);
             prefetch_book_.release_all();
         }
-        for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].pin = -1;
+        for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j]->pin = -1;
     }
-    for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
+    for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j]->at.store(Swap::kFree);
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     refill_.clear();
@@ -787,7 +787,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
             int moved = 0;
             if (prompt_arm && n_swap_ > 0) {
                 int free_slots = 0;
-                for (int j = 0; j < n_swap_; ++j) free_slots += swap_[(size_t) j].at.load() == Swap::kFree;
+                for (int j = 0; j < n_swap_; ++j) free_slots += swap_[(size_t) j]->at.load() == Swap::kFree;
                 const int pair_cap = std::min(free_slots, kPromptSwapMax);
                 // LOW RESIDENCY (LEVER-cache-policy.md): below a quarter residency the re-rank pace is damped to 32
                 // pairs, 16 below an eighth and 0 at zero slots, the reference engine's rule; at or above a quarter
@@ -878,10 +878,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
                         if (best < 0) break;
                         const size_t k = (size_t) best * (size_t) most + trade_at_[(size_t) best]++;
                         const Pick from = in_[k], give = out_[k];
-                        Swap* s = nullptr;
-                        for (int j = 0; j < n_swap_ && !s; ++j)
-                            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
-                        if (!s) break;   // no free upload slot: the rest wait for follow()
+                        Swap* s = swap_acquire();   // grows when none is free; the pair budget above is pacing, not depth
                         uint8_t*& given = layers_[(size_t) give.il].slot[(size_t) give.e];
                         s->il = from.il;
                         s->e = from.e;

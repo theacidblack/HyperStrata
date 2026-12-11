@@ -136,7 +136,7 @@ def main() -> int:
 
     s.eq(main.count("HYPER_QWEN4_GDN_AB_UNROLL"), 1, "--help names the arm exactly once")
     help_at = main.find("HYPER_QWEN4_GDN_AB_UNROLL")
-    help_block = main[help_at:help_at + 400] if help_at >= 0 else ""
+    help_block = main[help_at:help_at + 500] if help_at >= 0 else ""
     s.has(help_block, "on: runs adapted SMALL_UNR bit1 jj<8 @2048",
           "the help block states the on default and the adapted unroll")
     s.has(help_block, "adapted SMALL_UNR bit1 jj<8 @2048",

@@ -66,15 +66,17 @@ def main() -> int:
     s.check("ram_copies" not in swap and "nvme_copies" not in swap,
             "no lane field was added to Swap (the ODR struct is untouched)")
 
-    # --- 2. lane counters: granted asks only, after the choice, after every refusal.
-    s.has(ask, "if (s->from >= 0) ++router_ram_copies_; else ++router_nvme_copies_;",
+    # --- 2. lane counters: granted asks only, after the choice, after every refusal; bytes beside copies.
+    s.has(ask, "if (s->from >= 0) {\n        ++router_ram_copies_;",
           "each granted ask counts exactly one lane, by the from it just set")
+    s.has(ask, "router_ram_bytes_ += (int64_t) L.slot_bytes;", "the RAM lane counts the bytes it copies")
+    s.has(ask, "router_nvme_bytes_ += (int64_t) L.slot_bytes;", "the NVMe lane counts the bytes it copies")
     s.eq(pool.count("++router_ram_copies_;"), 1, "the RAM-lane counter has one count site (the router ask)")
     s.eq(pool.count("++router_nvme_copies_;"), 1, "the NVMe-lane counter has one count site (the router ask)")
     from_at = ask.find("s->from = v;")
     count_at = ask.find("++router_ram_copies_;")
-    busy_at = ask.rfind("++router_refused_busy_;")
-    s.check(0 <= busy_at < count_at, "the lane counters sit after the last refusal (granted asks only)")
+    busy_at = ask.rfind("++router_refused_floor_;")
+    s.check(0 <= busy_at < count_at, "the lane counters sit after the last refusal (granted asks only; no busy/entry refusal remains)")
     s.check(0 <= from_at < count_at, "the lane is counted from the choice just made, never predicted")
     s.has(engine_hpp, "int64_t router_ram_copies_ = 0, router_nvme_copies_ = 0;",
           "the lane counters are engine state beside router_asks_/router_hits_")
@@ -94,8 +96,8 @@ def main() -> int:
     s.has(fol, "if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);",
           "the NVMe lane reads the mapping when warm, else read_file() from the files")
     s.has(fol, "(b + 1) % kSwapPins", "the pinned buffers rotate: one copy reads while the other uploads")
-    s.has(fol, "cudaEventSynchronize(left)", "a reused buffer waits only its own last upload")
-    s.has(engine_hpp, "static constexpr int kSwapPins = 2;", "the follower has two rotating pinned buffers")
+    s.has(fol, "wait_event_polite(left)", "a reused buffer waits only its own last upload")
+    s.has(engine_hpp, "kSwapPins = kFollowerLanes * hyper::core::kPrefetchMaxEntries", "the follower's pinned buffers are derived: lanes x prefetch pool depth (owner law: no fixed counts)")
     s.has(fol, "if (prefetch_on_ && s->ahead) {",
           "the per-entry prefetch pool stays an ahead-only accelerator, untouched by this arm")
     s.has(ask, "s->ahead = false;", "a router pick is demand (Mandatory), so it never takes a prefetch entry")

@@ -873,6 +873,7 @@ void Engine::alloc() {
     }
     use_.assign(layers_.size() * n_expert_, 0);
     heat_use_.assign(layers_.size() * n_expert_, 0);  // HYPER_QWEN4_HEAT_EVICT: session heat, zero at load
+    last_fire_.assign(layers_.size() * n_expert_, 0); // its stamp: one per (layer, expert), zero at load
     // What save_profile() would write now: an unchanged session (load and quit) writes nothing.
     profile_hash_ = profile_sum();
 }

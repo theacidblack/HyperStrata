@@ -50,7 +50,7 @@ def main() -> int:
     s.has(session, "if (dmtp_ask) {", "the seam is a dispatch on the arm")
     s.has(session, "No producer exists yet: armed or not, the loop below is the draft.",
           "the seam states it produces nothing yet")
-    s.has(session, "RAW/ref/qwen4-upstream-2026-12-10/dmtp-vs-ours.md", "the seam names its census")
+    s.has(session, "qwen4-upstream/dmtp-vs-ours.md", "the seam names its census")
     s.has(session, "model/loader.cpp:391", "blocker 1: no separate-file drafter loader")
     s.has(session, "model/block.cpp:561", "blocker 2: today's one tap is mtp_h_")
     s.has(session, "model/mtp.cpp:100", "blocker 3: today's forward drafts one row a guess")
@@ -64,7 +64,7 @@ def main() -> int:
           "the block is still asked through Guesses::begin")
     s.has(session, "const bool want = guesses.wants(n_d);", "guesses.wants still gates the chain before a guess")
     s.has(session, "d[n_d] = engine.draft(from, n_d, &p);", "each guess still comes from Engine::draft (block 40)")
-    s.has(session, "const bool taken = guesses.takes(n_d, p, ms_since(asked_at));",
+    s.has(session, "const bool taken = guesses.takes(n_d, (gated_subset && p > 0.f) ? 1.0f : p, ms_since(asked_at));",
           "guesses.takes still prices the guess's probability")
     s.eq(session.count("engine.draft("), 1, "exactly one draft call site: no fake DMTP producer was added")
     s.lacks(session, "dmtp_draft", "no fake drafter entry point exists in the session")

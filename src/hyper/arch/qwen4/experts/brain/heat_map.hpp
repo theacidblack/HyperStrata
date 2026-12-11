@@ -13,6 +13,7 @@
 #define HYPER_QWEN4_EXPERTS_BRAIN_HEAT_MAP_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -113,6 +114,17 @@ void decay(Map& m, unsigned long long rows, double half_life_rows = Map::kHalfLi
 /// (layer, expert): the hotter heat wins, and an equal heat goes to the row with more visits; visits add, the
 /// later last_seen wins, and the winner's tier survives.  The result is sorted by (layer, expert).
 int merge(Map& dst, const Map& src, unsigned long long rows, double half_life_rows = Map::kHalfLifeRows);
+
+/// Fold one session's routed-use counts into a map: every entry decays by `rows` first, exactly as load() and
+/// merge() decay by the rows seen since a file was written, then each (layer, expert) whose count is non-zero
+/// gains `count * heat_per_use` heat (clamped back to a finite float), `count` visits (saturating at the unsigned
+/// int range; `count_visits = false` leaves visits alone for a caller that already counted the same picks) and the
+/// later of its last_seen and `clock` (the written-token clock).  A counted pair with no row is created at tier
+/// Out.  A pair outside `layers` x `n_expert` is ignored, a null `counts` adds nothing, and a zero count adds
+/// nothing.  The map is left sorted by (layer, expert).  Returns how many rows the fold added.
+int fold_session(Map& m, const std::uint32_t* counts, std::size_t layers, std::size_t n_expert,
+                 unsigned long long rows, unsigned long long clock, double heat_per_use = 1.0,
+                 double half_life_rows = Map::kHalfLifeRows, bool count_visits = true);
 
 /// Write the map atomically: `<path>.tmp`, flush and close, then rename over the target.  Never throws; a
 /// failure prints one line to stderr, removes the temp file and returns false.

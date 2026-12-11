@@ -347,6 +347,10 @@ void Engine::shrink_cache(size_t bytes) {
     staged_il_ = -1;
     if (layer_complete_)   // a given-up slot may have been a layer's last: the whole set is reread, not assumed
         for (int il = 0; il < (int) layer_whole_.size(); ++il) layer_whole_[(size_t) il] = layer_is_whole(il) ? 1 : 0;
+    // The card's slot table (d_slots_, filled from h_slots_) still holds the pointers this cut just moved or
+    // nulled.  Drop the host mirror so the next card call re-uploads a row rather than trusting a stale one: the
+    // mixed lane's `same` test is per element, but a captured graph reads the table without that test.
+    if (!h_slots_.empty()) h_slots_.clear();
     relock();   // the cut moved experts out of their slots: unlock the arrivals, lock the new outside ones
 }
 

@@ -1381,6 +1381,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             j += m;
         }
+        // A phase-swap shrink nulls a slot the cache gives up.  chan_ and runs_ are built in this same call, so a
+        // null here means a slot went away under the plan (a stale slot table or a trade this call did not take).
+        // The decode path compacts such entries out (moe.cpp, 2026-12-10); a prompt run cannot drop an expert's
+        // rows without a wrong answer, and handing the null to MMQ was the 0xC0000005 of 2026-12-11.  Refuse by
+        // name instead: the request stops with the layer and expert, never a silent zero.
+        for (const Run& r : runs_)
+            for (int j = r.j; j < r.j + r.m; ++j)
+                if (slot_of(j) == nullptr)
+                    throw std::runtime_error("qwen4: layer " + std::to_string(il) + " expert " +
+                                             std::to_string(chan_[(size_t) j]) +
+                                             " has no slot during the prompt run");
         // ---- F2 rows-down switch (HYPER_QWEN4_ROWS_DOWN=1, F3-S4 taken leg only) ----------------------------
         // The words are host-built from the plan this call already has; only the destination places come from the
         // device (one D2D copy a launch, d_place), so the taken leg adds no D2H.  A launch the plan cannot describe

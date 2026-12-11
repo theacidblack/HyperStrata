@@ -719,6 +719,12 @@ if(HYPER_BUILD_TESTS)
   target_include_directories(qwen4_prefill_stats_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   add_test(NAME qwen4_prefill_stats_test COMMAND qwen4_prefill_stats_test)
 
+  # the join map of a layer's CPU expert products: moe_add() joins before the H2D copy and the axpy into fo_,
+  # the card lane starts its CPU set behind the landed copy alone with no stream drain, moe() posts early
+  # before the split lane and the launches, and layer_tail() consumes fo_ so the join cannot move past it
+  hyper_add_suite_test(cpu_join_map_test tests/engines/qwen4/host/cpu_join_map_test.cpp)
+  target_include_directories(cpu_join_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+
   # the prefill staging ring: slot g % STAGE, no reuse of an unsignalled slot, lookahead 2, a late group waits on
   # the GPU and never on the host, an unpinned source goes through the pinned bounce, arm off replays the old order
   add_executable(qwen4_stage_ring_test tests/engines/qwen4/host/stage_ring_test.cpp)

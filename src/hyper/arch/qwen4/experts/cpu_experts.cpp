@@ -682,6 +682,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         float* s = one.data();
         static thread_local std::vector<float> block;   // eight output values of every use, Q5_K down only
         if (native_q5k) block.resize((size_t) n * 8);
+        static thread_local std::vector<const int8_t*> macts;   // one run's h rows, Q5_K multi-activation only
+        static thread_local std::vector<float> mout;            // its [use][row] products before the scatter
         const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
         for (int r = r0; r < r1; ++r) {
             if (native_q5k) {
@@ -693,6 +695,26 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int u = 0; u < n_run; ++u) {
                     const int i0 = runp[u], i1 = runp[u + 1];
                     const uint8_t* down = experts[byp[i0]].down + (size_t) r * d_row;
+                    // Multi-activation down (audit bc38a312b finding 2): a run of more than one use shares the
+                    // expert, so q5k_down_multi_avx2 decodes each weight row once for the whole run instead of
+                    // once a use.  A one-use run keeps the loop below byte for byte; a false return (a build or
+                    // CPU without the kernel, or a refused shape) falls through to that same loop.
+                    if (i1 - i0 > 1) {
+                        const int nt_run = i1 - i0;
+                        macts.resize((size_t) nt_run);
+                        mout.resize((size_t) nt_run * (size_t) nr);
+                        for (int q = 0; q < nt_run; ++q)
+                            macts[(size_t) q] =
+                                (const int8_t*) (hqp + (size_t) byp[i0 + q] * h_bytes);
+                        if (cpu_q5k::q5k_down_multi_avx2(down, macts.data(), n_ff, nr, nt_run, mout.data())) {
+                            for (int q = 0; q < nt_run; ++q) {
+                                float* dst = s8 + (size_t) byp[i0 + q] * 8;
+                                for (int dr = 0; dr < nr; ++dr)
+                                    dst[dr] = mout[(size_t) q * (size_t) nr + (size_t) dr];
+                            }
+                            continue;
+                        }
+                    }
                     for (int i = i0; i < i1; ++i) {
                         const int j = byp[i];
                         float* dst = s8 + (size_t) j * 8;
@@ -1001,6 +1023,8 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                          float* acc = one.data();
                          static thread_local std::vector<float> block;   // eight output values of every use, Q5_K down only
                          if (native_q5k) block.resize((size_t) n * 8);
+                         static thread_local std::vector<const int8_t*> macts;   // one run's h rows, Q5_K multi only
+                         static thread_local std::vector<float> mout;            // its [use][row] products, pre-scatter
                          const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
                          for (int r = r0; r < r1; ++r) {
                              if (native_q5k) {
@@ -1012,6 +1036,25 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                                      const int i0 = s->run[(size_t) u], i1 = s->run[(size_t) u + 1];
                                      const uint8_t* down = s->experts[(size_t) s->by[(size_t) i0]].down +
                                                            (size_t) r * d_row;
+                                     // see cpu_experts(): multi-activation down for a run of more than one use,
+                                     // the one-use loop below byte for byte otherwise and on a false return.
+                                     if (i1 - i0 > 1) {
+                                         const int nt_run = i1 - i0;
+                                         macts.resize((size_t) nt_run);
+                                         mout.resize((size_t) nt_run * (size_t) nr);
+                                         for (int q = 0; q < nt_run; ++q)
+                                             macts[(size_t) q] = (const int8_t*) (hqp +
+                                                 (size_t) s->by[(size_t) (i0 + q)] * h_bytes);
+                                         if (cpu_q5k::q5k_down_multi_avx2(down, macts.data(), n_ff, nr, nt_run,
+                                                                          mout.data())) {
+                                             for (int q = 0; q < nt_run; ++q) {
+                                                 float* dst = s8 + (size_t) s->by[(size_t) (i0 + q)] * 8;
+                                                 for (int dr = 0; dr < nr; ++dr)
+                                                     dst[dr] = mout[(size_t) q * (size_t) nr + (size_t) dr];
+                                             }
+                                             continue;
+                                         }
+                                     }
                                      for (int i = i0; i < i1; ++i) {
                                          const int j = s->by[(size_t) i];
                                          float* dst = s8 + (size_t) j * 8;

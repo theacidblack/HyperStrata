@@ -32,13 +32,13 @@ inline constexpr int kQK = 256;
 inline constexpr int kQ5KBlockBytes = 176;
 inline constexpr int kQ8KBlockBytes = 292;
 
-/// The arm word, pure: unset or empty keeps the compiled default (off); 0/off/no is off; any other word is on.
+/// The arm word, pure: unset or empty keeps the compiled default (on); 0/off/no is off; any other word is on.
 inline bool parse_armed(const char* value) noexcept {
     if (value == nullptr || value[0] == '\0') return kEnvCpuQ5kDefault;   // one constant, never a literal
     return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
 }
 
-/// HYPER_QWEN4_CPU_Q5K_AVX2: armed by any word other than 0/off/no.  Read once for the process; default off.
+/// HYPER_QWEN4_CPU_Q5K_AVX2: armed by any word other than 0/off/no.  Read once for the process; default on.
 bool enabled() noexcept;
 
 /// True when the 8-row SIMD path is in this build and the CPU has AVX2.  False keeps ggml-cpu's vec_dot.
@@ -49,6 +49,20 @@ bool supported(int type) noexcept;
 /// Weight rows are taken eight at a time.  Returns false, writing nothing, when n_in is not a whole number of
 /// 256-value blocks, a pointer is null, or this build/CPU has no AVX2 path, so the caller keeps ggml's vec_dot.
 bool q5k_rows_avx2(const uint8_t* w, const int8_t* xq8, int n_in, int n_rows, float* out) noexcept;
+
+/// The transposed down form: one Q5_K weight tile decoded once and applied to n_act Q8_K activations (audit
+/// bc38a312b finding 2: a run sharing one expert re-decoded the same down rows for every use).  The weight rows
+/// are taken two at a time and the activations eight at a time; each (row, activation) pair walks blocks and
+/// sub-blocks in the same order and applies the same two FMAs per sub-block as q5k_rows_avx2 for that pair, so
+/// its result is that kernel's result for the pair, bit for bit (pinned in cpu_q5k_test).
+/// out[a * n_rows + r] = dot(w_row r, acts[a]) for a in [0, n_act), r in [0, n_rows): w is n_rows contiguous
+/// Q5_K rows of n_in values, acts[a] one Q8_K row of n_in values.  Gated by the same arm as q5k_rows_avx2
+/// (HYPER_QWEN4_CPU_Q5K_AVX2, ON by default in this file's convention, kEnvCpuQ5kDefault): no new arm.
+/// Returns false, writing nothing, when n_in is not a whole number of 256-value blocks, w/acts/out or any
+/// acts[a] is null, n_rows or n_act is not positive, or this build/CPU has no AVX2 path, so the caller keeps
+/// its per-activation loop (itself falling back to ggml's vec_dot row by row).
+bool q5k_down_multi_avx2(const uint8_t* w, const int8_t* const* acts, int n_in, int n_rows, int n_act,
+                         float* out) noexcept;
 
 }  // namespace cpu_q5k
 }  // namespace hyper

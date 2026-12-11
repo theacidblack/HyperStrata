@@ -126,6 +126,95 @@ void rows_avx2_dispatch(const uint8_t* w, size_t row_bytes, int nblocks, int nt,
     }
 }
 
+// The transposed tile: NR weight rows (at most 2) decoded once a sub-block and applied to NA activations
+// (at most 8).  The per-pair walk is rows_avx2's own: blocks ascending, sub-blocks s = 2*j+half ascending, and
+// per sub-block the same fmadd then fnmadd on the same integer sums and the same dy*d*sc / dy*dmin*mn scalars
+// (dy is now the activation's own block scale, formed the same way).  Interleaving the other pairs between two
+// updates of one accumulator cannot change that accumulator -- each pair owns its lanes -- so a pair's result
+// is rows_avx2's result for the pair, bit for bit; cpu_q5k_test pins exactly that.  The 32-byte qh load is
+// hoisted out of the sub-block loop (rows_avx2 reloads it 8x a block): the same bytes a block give the same
+// shifted high bits a sub-block, so the hoist is free and changes no value.
+template <int NR, int NA>
+void down_multi_tile(const uint8_t* w, size_t row_bytes, int nblocks, const int8_t* const* acts, float* out,
+                     int out_stride) {
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i m10 = _mm256_set1_epi8(0x10);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 accf[NR][NA];
+    for (int r = 0; r < NR; ++r)
+        for (int a = 0; a < NA; ++a) accf[r][a] = _mm256_setzero_ps();
+
+    for (int i = 0; i < nblocks; ++i) {
+        float drow[NR], dminrow[NR];   // fp32 super-block scales, a weight row at a time
+        uint8_t sc8[NR][8], mn8[NR][8];
+        __m256i qhb[NR];               // the block's 32 high-bit bytes, loaded once a row (see above)
+        for (int r = 0; r < NR; ++r) {
+            const BlockQ5K* b = (const BlockQ5K*) (w + (size_t) r * row_bytes + (size_t) i * kQ5KBlockBytes);
+            drow[r] = ggml_fp16_to_fp32(b->d);
+            dminrow[r] = ggml_fp16_to_fp32(b->dmin);
+            for (int s = 0; s < 8; ++s) scale_min_k5(s, b->scales, sc8[r][s], mn8[r][s]);
+            qhb[r] = _mm256_loadu_si256((const __m256i*) b->qh);
+        }
+        float dy[NA];   // the activation block scales: dw/dwm below fold each dy in as rows_avx2 does
+        for (int a = 0; a < NA; ++a) dy[a] = ((const BlockQ8K*) acts[a] + i)->d;
+
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const int s = 2 * j + half;
+                __m256i q5[NR];   // this sub-block's decoded weight values, once for every activation
+                for (int r = 0; r < NR; ++r) {
+                    const BlockQ5K* b =
+                        (const BlockQ5K*) (w + (size_t) r * row_bytes + (size_t) i * kQ5KBlockBytes);
+                    const __m256i qb = _mm256_loadu_si256((const __m256i*) (b->qs + 32 * j));
+                    const __m256i lo = _mm256_and_si256(qb, m4);
+                    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m4);
+                    __m256i hb = _mm256_and_si256(_mm256_srl_epi16(qhb[r], _mm_set1_epi16((short) s)), one8);
+                    hb = _mm256_and_si256(_mm256_slli_epi16(hb, 4), m10);
+                    q5[r] = _mm256_or_si256(half ? hi : lo, hb);
+                }
+                for (int a = 0; a < NA; ++a) {
+                    const BlockQ8K* yb = (const BlockQ8K*) acts[a] + i;
+                    const __m256i q8 = _mm256_loadu_si256((const __m256i*) (yb->qs + 32 * s));
+                    const __m256i sumq = _mm256_madd_epi16(_mm256_maddubs_epi16(one8, q8), ones16);
+                    for (int r = 0; r < NR; ++r) {
+                        const __m256 dxv = _mm256_set1_ps((dy[a] * drow[r]) * (float) sc8[r][s]);
+                        const __m256 dmv = _mm256_set1_ps((dy[a] * dminrow[r]) * (float) mn8[r][s]);
+                        const __m256i sumi = _mm256_madd_epi16(_mm256_maddubs_epi16(q5[r], q8), ones16);
+                        accf[r][a] = _mm256_fmadd_ps(dxv, _mm256_cvtepi32_ps(sumi), accf[r][a]);
+                        accf[r][a] = _mm256_fnmadd_ps(dmv, _mm256_cvtepi32_ps(sumq), accf[r][a]);
+                    }
+                }
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int a = 0; a < NA; ++a) out[(size_t) a * (size_t) out_stride + (size_t) r] = hsum8(accf[r][a]);
+}
+
+template <int NR>
+void down_multi_dispatch_na(const uint8_t* w, size_t row_bytes, int nblocks, const int8_t* const* acts,
+                            float* out, int out_stride, int na) {
+    switch (na) {
+        case 1: down_multi_tile<NR, 1>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 2: down_multi_tile<NR, 2>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 3: down_multi_tile<NR, 3>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 4: down_multi_tile<NR, 4>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 5: down_multi_tile<NR, 5>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 6: down_multi_tile<NR, 6>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        case 7: down_multi_tile<NR, 7>(w, row_bytes, nblocks, acts, out, out_stride); break;
+        default: down_multi_tile<NR, 8>(w, row_bytes, nblocks, acts, out, out_stride); break;
+    }
+}
+
+void down_multi_dispatch(const uint8_t* w, size_t row_bytes, int nblocks, const int8_t* const* acts, float* out,
+                         int out_stride, int nr, int na) {
+    if (nr == 1)
+        down_multi_dispatch_na<1>(w, row_bytes, nblocks, acts, out, out_stride, na);
+    else
+        down_multi_dispatch_na<2>(w, row_bytes, nblocks, acts, out, out_stride, na);
+}
+
 #endif  // HYPER_Q5K8_AVX2
 
 }  // namespace
@@ -158,6 +247,31 @@ bool q5k_rows_avx2(const uint8_t* w, const int8_t* xq8, int n_in, int n_rows, fl
     for (int r0 = 0; r0 < n_rows; r0 += 8) {
         const int nt = std::min(8, n_rows - r0);
         rows_avx2_dispatch(w + (size_t) r0 * row_bytes, row_bytes, nblocks, nt, y, out + r0);
+    }
+    return true;
+#else
+    return false;   // this build has no /arch:AVX2 translation unit: ggml-cpu's vec_dot stays
+#endif
+}
+
+bool q5k_down_multi_avx2(const uint8_t* w, const int8_t* const* acts, int n_in, int n_rows, int n_act,
+                         float* out) noexcept {
+    if (w == nullptr || acts == nullptr || out == nullptr || n_in <= 0 || n_rows <= 0 || n_act <= 0 ||
+        (n_in % kQK) != 0)
+        return false;
+    for (int a = 0; a < n_act; ++a)
+        if (acts[a] == nullptr) return false;   // before any write: a refusal writes nothing
+#ifdef HYPER_Q5K8_AVX2
+    if (!supported(kTypeQ5K)) return false;
+    const int nblocks = n_in / kQK;
+    const size_t row_bytes = (size_t) nblocks * kQ5KBlockBytes;
+    for (int a0 = 0; a0 < n_act; a0 += 8) {
+        const int na = std::min(8, n_act - a0);
+        for (int r0 = 0; r0 < n_rows; r0 += 2) {
+            const int nr = std::min(2, n_rows - r0);
+            down_multi_dispatch(w + (size_t) r0 * row_bytes, row_bytes, nblocks, acts + a0,
+                                out + (size_t) a0 * (size_t) n_rows + (size_t) r0, n_rows, nr, na);
+        }
     }
     return true;
 #else

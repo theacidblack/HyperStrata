@@ -6,9 +6,13 @@
 //      the same, so the only difference is the order of the float additions; relative L2 <= 1e-5.  bsums are
 //      zeroed: the kernel recomputes the activation sums, so it must not read them.
 //   2. Refusals: n_in 384 (not whole 256-value blocks) and n_rows 0 return false and write nothing.
-//   3. Arm: HYPER_QWEN4_CPU_Q5K_AVX2 is off unset, on at 1, off at 0, and its compiled default is off.
+//   3. Arm: HYPER_QWEN4_CPU_Q5K_AVX2 is on unset and at 1, off at 0/off/no; its compiled default is on.
+//   4. Multi-activation down (audit bc38a312b finding 2): q5k_down_multi_avx2 against the same scalar
+//      reference per (row, activation) pair at n_act 1, 2, 3, 4, 5, 8 and 9, and bit for bit against
+//      q5k_rows_avx2 run on that pair alone (the same dot walk per pair).  Its refusals write nothing.
 //
-// If q5k_rows_avx2 is reverted to return false, the parity calls fail here (the sentinel output never moves).
+// If q5k_rows_avx2 (or q5k_down_multi_avx2) is reverted to return false, the parity calls fail here (the
+// sentinel output never moves).
 // Host only: no card, no model.  If the build has no AVX2 translation unit (no /arch:AVX2) or the CPU has no
 // AVX2, the kernel reports unsupported and the test prints a skip line and exits 0 after the arm and refusal
 // checks - the call site keeps ggml-cpu's vec_dot in that build.
@@ -159,6 +163,21 @@ int main() {
         check(!q5k_rows_avx2(nullptr, (const int8_t*) act, 512, 4, out), "null weights refuse");
         check(out[0] == -99.f, "a refusal writes nothing");
     }
+    {
+        uint8_t w[64] = {};
+        uint8_t act[64] = {};
+        const int8_t* acts_ok[2] = {(const int8_t*) act, (const int8_t*) act};
+        const int8_t* acts_null[2] = {(const int8_t*) act, nullptr};
+        float out[4] = {-99.f, -99.f, -99.f, -99.f};
+        check(!q5k_down_multi_avx2(w, acts_ok, 384, 4, 2, out), "multi n_in 384 refuses");
+        check(!q5k_down_multi_avx2(w, acts_ok, 512, 0, 2, out), "multi n_rows 0 refuses");
+        check(!q5k_down_multi_avx2(w, acts_ok, 512, 4, 0, out), "multi n_act 0 refuses");
+        check(!q5k_down_multi_avx2(w, acts_null, 512, 4, 2, out), "multi null acts[1] refuses");
+        check(!q5k_down_multi_avx2(nullptr, acts_ok, 512, 4, 2, out), "multi null weights refuse");
+        check(!q5k_down_multi_avx2(w, nullptr, 512, 4, 2, out), "multi null acts refuse");
+        check(!q5k_down_multi_avx2(w, acts_ok, 512, 4, 2, nullptr), "multi null out refuses");
+        check(out[0] == -99.f && out[3] == -99.f, "a multi refusal writes nothing");
+    }
 
     if (!supported(kTypeQ5K)) {
         std::printf("qwen4_cpu_q5k_test: skip parity, no AVX2 8-row kernel in this build/CPU (ggml vec_dot stays)\n");
@@ -188,6 +207,52 @@ int main() {
         const double rel = rel_l2(got, ref);
         std::printf("  n_in=%d rows=%d: rel L2 %.3e  %s\n", sh.n_in, sh.n_rows, rel, rel <= 1e-5 ? "ok" : "FAIL");
         if (!(rel <= 1e-5)) ++failures;
+    }
+
+    // ---- multi-activation parity: one weight tile against many activations ----
+    {
+        const struct {
+            int n_in, n_rows, n_act;
+        } mshapes[] = {{512, 3, 2}, {2048, 8, 4}, {512, 8, 8}, {2048, 2, 3}, {512, 9, 5}, {512, 1, 1}, {2048, 4, 9}};
+        for (const auto& sh : mshapes) {
+            const int nblocks = sh.n_in / 256;
+            const size_t row_bytes = (size_t) nblocks * kBlockBytes;
+            const size_t act_bytes = (size_t) nblocks * kActBytes;
+            std::vector<uint8_t> w(row_bytes * (size_t) sh.n_rows);
+            for (int r = 0; r < sh.n_rows; ++r) fill_row(w.data() + (size_t) r * row_bytes, nblocks, seed);
+            std::vector<uint8_t> acts_store(act_bytes * (size_t) sh.n_act);
+            std::vector<const int8_t*> aptrs((size_t) sh.n_act);
+            for (int a = 0; a < sh.n_act; ++a) {
+                uint8_t* p = acts_store.data() + (size_t) a * act_bytes;
+                fill_act(p, nblocks, seed);
+                aptrs[(size_t) a] = (const int8_t*) p;
+            }
+            std::vector<float> gotm((size_t) sh.n_act * (size_t) sh.n_rows, -9999.f);
+            std::vector<float> refm((size_t) sh.n_act * (size_t) sh.n_rows, 0.f);
+            const bool okm =
+                q5k_down_multi_avx2(w.data(), aptrs.data(), sh.n_in, sh.n_rows, sh.n_act, gotm.data());
+            check(okm, "the multi kernel runs on a qualified shape");
+            for (int a = 0; a < sh.n_act; ++a)
+                for (int r = 0; r < sh.n_rows; ++r)
+                    refm[(size_t) a * (size_t) sh.n_rows + (size_t) r] = ref_dot(
+                        w.data() + (size_t) r * row_bytes, acts_store.data() + (size_t) a * act_bytes, sh.n_in);
+            const double relm = rel_l2(gotm, refm);
+            std::printf("  multi n_in=%d rows=%d acts=%d: rel L2 %.3e  %s\n", sh.n_in, sh.n_rows, sh.n_act, relm,
+                        relm <= 1e-5 ? "ok" : "FAIL");
+            if (!(relm <= 1e-5)) ++failures;
+            // Bit for bit against the one-activation kernel on the same pair: the multi tile interleaves
+            // pairs but each pair's block/sub-block walk and FMA order are rows_avx2's own.
+            bool exact = true;
+            std::vector<float> one((size_t) sh.n_rows, -9999.f);
+            for (int a = 0; a < sh.n_act && exact; ++a) {
+                if (!q5k_rows_avx2(w.data(), aptrs[(size_t) a], sh.n_in, sh.n_rows, one.data())) exact = false;
+                for (int r = 0; r < sh.n_rows; ++r) {
+                    const float gm = gotm[(size_t) a * (size_t) sh.n_rows + (size_t) r];
+                    if (std::memcmp(&gm, &one[(size_t) r], sizeof(float)) != 0) exact = false;
+                }
+            }
+            check(exact, "multi equals the one-activation kernel bit for bit, pair by pair");
+        }
     }
 
     std::printf("qwen4_cpu_q5k_test: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

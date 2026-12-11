@@ -29,6 +29,10 @@ KEEP_LIMIT = 3
 CMAKE_FILE = "CMakeLists.txt"
 MARKER_NAME = ".hyper-engine.json"
 POINTER_NAME = "current.json"
+UPDATES_NAME = "UPDATES.md"
+
+#: Lab family names whose engine folder carries a different name.
+_ARCH_FOLDER_ALIASES = {"qwen36": "qwen35"}
 
 _VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 _PROJECT_RE = re.compile(r"project\s*\(([^)]*)\)", re.IGNORECASE)
@@ -104,6 +108,184 @@ def read_source_version(path: Any) -> EngineVersion:
     raise UpdateError(f"{config.name} has no project(hyper VERSION ...) line")
 
 
+# ---------------------------------------------------------------------------
+# Per-engine UPDATES.md: the changes each engine ships with its install.
+# ---------------------------------------------------------------------------
+
+def parse_updates_text(text: Any) -> list[dict[str, Any]]:
+    """Parse one UPDATES.md body: ``## <version>`` headings, ``- `` bullets.
+
+    Newest first, as written. Bullets before the first heading (the file's
+    own preamble) and empty bullets carry no version and are skipped.
+    """
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("## "):
+            current = {"version": line[3:].strip(), "items": []}
+            entries.append(current)
+        elif line.startswith("- ") and current is not None:
+            item = line[2:].strip()
+            if item:
+                current["items"].append(item)
+    return entries
+
+
+def _inferred_dev_root() -> Path | None:
+    """The dev root this file lives under, when the layout says so."""
+    try:
+        candidate = Path(__file__).resolve().parents[4]
+    except (IndexError, OSError):
+        return None
+    if (candidate / "src" / "hyper" / "arch").is_dir():
+        return candidate
+    return None
+
+
+def _arch_candidates(root: Path, arch: str) -> list[Path]:
+    names = [arch]
+    alias = _ARCH_FOLDER_ALIASES.get(arch)
+    if alias and alias not in names:
+        names.append(alias)
+    base = root / "src" / "hyper" / "arch"
+    return [base / name / UPDATES_NAME for name in names]
+
+
+def find_updates_file(
+    engine_dir_or_arch: Any = None,
+    *,
+    dev_root: Any = None,
+    exe_dir: Any = None,
+    arch: Any = None,
+) -> Path | None:
+    """Locate the UPDATES.md for one engine, or None when there is none.
+
+    ``engine_dir_or_arch`` may be an arch name (``qwen4``), an engine folder,
+    or the engine binary itself. Search order: the folder or binary's own
+    neighbourhood first (``<exe_dir>/../UPDATES.md``, then
+    ``<exe_dir>/UPDATES.md``), then ``<dev_root>/src/hyper/arch/<arch>/``
+    for a known dev root (explicit, then inferred from this file), then an
+    explicit ``exe_dir``. A lab-like object (``dev_root``/``engine_file``
+    attributes) is accepted too, with ``arch`` naming the engine.
+    """
+    arch_name = str(arch or "").strip()
+    exe_folder = Path(str(exe_dir)).expanduser() if str(exe_dir or "") else None
+    root = Path(str(dev_root)).expanduser() if str(dev_root or "") else None
+    target = engine_dir_or_arch
+    if target is not None and not isinstance(target, (str, os.PathLike)):
+        if root is None and str(getattr(target, "dev_root", "") or ""):
+            root = Path(str(getattr(target, "dev_root")))
+        if exe_folder is None and str(getattr(target, "engine_file", "") or ""):
+            exe_folder = Path(str(getattr(target, "engine_file"))).parent
+        target = arch_name or None
+    candidates: list[Path] = []
+
+    def add(*paths: Path) -> None:
+        for path in paths:
+            if path not in candidates:
+                candidates.append(path)
+
+    if target is not None and str(target):
+        path = Path(str(target)).expanduser()
+        if path.is_file():
+            add(path.parent.parent / UPDATES_NAME, path.parent / UPDATES_NAME)
+        elif path.is_dir():
+            add(path / UPDATES_NAME, path.parent / UPDATES_NAME)
+            if not arch_name:
+                arch_name = path.name
+        elif path.suffix:
+            # A binary path that is not on disk yet: same neighbourhoods.
+            add(path.parent.parent / UPDATES_NAME, path.parent / UPDATES_NAME)
+        elif not arch_name:
+            arch_name = path.name
+    # A known dev root is the record: a missing file there is empty changes,
+    # never a fall-through to the tree this module was imported from.
+    roots: list[Path] = []
+    for candidate_root in (root, None if root is not None else _inferred_dev_root()):
+        if candidate_root is not None and candidate_root not in roots:
+            roots.append(candidate_root)
+    if arch_name:
+        for known in roots:
+            add(*_arch_candidates(known, arch_name))
+    if exe_folder is not None:
+        add(exe_folder.parent / UPDATES_NAME, exe_folder / UPDATES_NAME)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def engine_changes(
+    engine_dir_or_arch: Any = None,
+    *,
+    dev_root: Any = None,
+    exe_dir: Any = None,
+    arch: Any = None,
+) -> list[dict[str, Any]]:
+    """The shipped changes for one engine: ``[{"version", "items"}, ...]``.
+
+    Accepts an arch name, an engine folder, the engine binary, or a lab-like
+    object. A missing or unreadable UPDATES.md is empty changes, never an
+    error.
+    """
+    path = find_updates_file(
+        engine_dir_or_arch, dev_root=dev_root, exe_dir=exe_dir, arch=arch
+    )
+    if path is None:
+        return []
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    return parse_updates_text(text)
+
+
+def _copied(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"version": entry["version"], "items": list(entry["items"])}
+        for entry in entries
+    ]
+
+
+def changes_since(
+    engine: Any,
+    seen_version: Any,
+    *,
+    dev_root: Any = None,
+    exe_dir: Any = None,
+    arch: Any = None,
+) -> list[dict[str, Any]]:
+    """Entries newer than ``seen_version``: everything above it, newest first.
+
+    An empty seen version (nothing seen yet) and a seen version the file no
+    longer names return every entry.
+    """
+    entries = engine_changes(engine, dev_root=dev_root, exe_dir=exe_dir, arch=arch)
+    seen = str(seen_version or "").strip()
+    if not seen:
+        return _copied(entries)
+    for index, entry in enumerate(entries):
+        if entry["version"] == seen:
+            return _copied(entries[:index])
+    return _copied(entries)
+
+
+def change_notes(changes: Any) -> list[str]:
+    """One ``"<version>: <item>"`` line per bullet, for a notes list."""
+    out: list[str] = []
+    for entry in changes or []:
+        if not isinstance(entry, dict):
+            continue
+        version = str(entry.get("version") or "")
+        for item in entry.get("items") or []:
+            out.append(f"{version}: {item}")
+    return out
+
+
 @dataclass(frozen=True)
 class EngineEntry:
     """One kept engine: version, lane, folder, build date and pointer state."""
@@ -131,10 +313,15 @@ class EngineEntry:
 
 @dataclass(frozen=True)
 class InstallResult:
-    """The entry that became current, and the oldest entries that were removed."""
+    """The entry that became current, the oldest entries removed, the changes.
+
+    ``changes`` is what the installed engine's UPDATES.md says, newest
+    first; empty when it ships none.
+    """
 
     entry: EngineEntry
     removed: tuple[EngineEntry, ...] = ()
+    changes: tuple[dict[str, Any], ...] = ()
 
     def message(self) -> str:
         line = f"installed {self.entry.version} {self.entry.lane}"
@@ -143,6 +330,9 @@ class InstallResult:
                 f"{item.version} {item.lane}" for item in self.removed
             )
             line += f"; removed the oldest: {names}"
+        notes = change_notes(self.changes)
+        if notes:
+            line += "; changes: " + "; ".join(notes)
         return line
 
 
@@ -338,7 +528,8 @@ class EngineStore:
             current=True,
         )
         removed = self.prune()
-        return InstallResult(entry, tuple(removed))
+        changes = engine_changes(target) or engine_changes(origin)
+        return InstallResult(entry, tuple(removed), tuple(changes))
 
     def prune(self) -> list[EngineEntry]:
         """Remove the oldest entries beyond three; never the current one."""
@@ -375,7 +566,13 @@ __all__ = [
     "MARKER_NAME",
     "POINTER_NAME",
     "SCHEMA",
+    "UPDATES_NAME",
     "UpdateError",
+    "change_notes",
+    "changes_since",
+    "engine_changes",
+    "find_updates_file",
+    "parse_updates_text",
     "read_source_version",
     "release_is_newer",
 ]

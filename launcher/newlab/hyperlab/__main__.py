@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 
 from . import brand, terminal, termtheme
-from .app import PAGE_NAMES, HyperLab
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,6 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.check:
+        from .app import PAGE_NAMES
+
         for name in PAGE_NAMES:
             print(name)
         return 0
@@ -30,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return selfcheck.run()
     terminal.prepare(brand.TITLE)
+    from .app import HyperLab
     # Keep the UI thread on the reserved low cores while the engine has the rest.
     from .services import cpu_affinity
 

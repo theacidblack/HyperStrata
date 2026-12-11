@@ -14,7 +14,8 @@ class Panel(Vertical):
     Panel {
         background: transparent;
         border: none;
-        padding: 0;
+        border-top: solid $surface-line-dim;
+        padding: 0 1;
         height: auto;
         width: 1fr;
     }

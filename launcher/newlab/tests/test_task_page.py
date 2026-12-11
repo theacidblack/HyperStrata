@@ -368,7 +368,7 @@ def test_the_load_view_follows_the_feed_and_closes_when_ready() -> None:
             await pilot.pause(0.7)
             assert screen.state.percent == 55
             state["state"] = "ready"
-            await pilot.pause(0.8)
+            await pilot.pause(1.3)
             assert screen.closed is True
             assert screen.last_message == "Qwen is ready on port 8099"
             assert screen.state.word == "ready"

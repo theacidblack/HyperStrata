@@ -668,6 +668,78 @@ def extract_zip(lab: Any, archive: str | Path) -> tuple[Path | None, str]:
     return dest, ""
 
 
+def engine_changes(
+    engine_dir_or_arch: Any = None,
+    *,
+    dev_root: Any = None,
+    exe_dir: Any = None,
+    arch: Any = None,
+) -> list[dict[str, Any]]:
+    """One engine's shipped changes, from its UPDATES.md.
+
+    Accepts an arch name, an engine folder, the engine binary, or a lab.
+    Delegates to :mod:`hyperlab.services.update`, which owns the parse.
+    """
+    return update.engine_changes(
+        engine_dir_or_arch, dev_root=dev_root, exe_dir=exe_dir, arch=arch
+    )
+
+
+def changes_since(
+    engine: Any,
+    seen_version: Any,
+    *,
+    dev_root: Any = None,
+    exe_dir: Any = None,
+    arch: Any = None,
+) -> list[dict[str, Any]]:
+    """The engine's entries newer than ``seen_version`` (everything above it)."""
+    return update.changes_since(
+        engine, seen_version, dev_root=dev_root, exe_dir=exe_dir, arch=arch
+    )
+
+
+def parse_updates_text(text: Any) -> list[dict[str, Any]]:
+    """Parse one UPDATES.md body; see :func:`hyperlab.services.update`."""
+    return update.parse_updates_text(text)
+
+
+def install_change_notes(
+    lab: Any,
+    origin: Any = None,
+    install: Any = None,
+) -> list[str]:
+    """``"<arch> <version>: <item>"`` lines for every engine an install ships.
+
+    The dev tree's ``src/hyper/arch/<arch>/UPDATES.md`` files are the record
+    when the lab knows its dev root; otherwise the neighbourhood of the
+    chosen file or the installed binary is read. Empty when no engine
+    ships a changes file.
+    """
+    notes: list[str] = []
+    dev_root = str(getattr(lab, "dev_root", "") or "")
+    if dev_root:
+        arch_root = Path(dev_root) / "src" / "hyper" / "arch"
+        if arch_root.is_dir():
+            try:
+                folders = sorted(
+                    item for item in arch_root.iterdir() if item.is_dir()
+                )
+            except OSError:
+                folders = []
+            for folder in folders:
+                for note in update.change_notes(update.engine_changes(folder)):
+                    notes.append(f"{folder.name} {note}")
+    if notes:
+        return notes
+    for candidate in (origin, install):
+        if candidate:
+            found = update.change_notes(update.engine_changes(candidate))
+            if found:
+                return found
+    return []
+
+
 def _write_install_note(
     lab: Any,
     source: Path,
@@ -675,6 +747,7 @@ def _write_install_note(
     identity: dict[str, Any],
     info: VersionInfo,
     backup: Path | None,
+    change_notes: Iterable[str] = (),
 ) -> None:
     folder = Path(str(getattr(lab, "lab_home", "") or ""))
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -689,6 +762,8 @@ def _write_install_note(
         folder.mkdir(parents=True, exist_ok=True)
         with (folder / "engine-install.txt").open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
+            for note in change_notes:
+                handle.write(f"  changes: {note}\n")
     except OSError:
         pass
 
@@ -736,10 +811,13 @@ def install_engine(
         return False, f"the engine was not installed: {_one_line(exc)}", None
     info = probe_version(install)
     add_row(lab, install, "this-pc", info.arch, info.version)
-    _write_install_note(lab, origin, install, identity, info, backup)
+    notes = install_change_notes(lab, origin, install)
+    _write_install_note(lab, origin, install, identity, info, backup, notes)
     message = f"installed {origin.name} ({info.version or 'no version'})"
     if backup is not None:
         message += f"; the previous engine is in {backup.name}"
+    if notes:
+        message += "; changes: " + "; ".join(notes)
     return True, message, backup
 
 
@@ -900,17 +978,21 @@ __all__ = [
     "add_row",
     "backup_engine",
     "backup_rows",
+    "changes_since",
     "clamp_keep",
+    "engine_changes",
     "delete_engine",
     "engines_file",
     "extract_zip",
     "file_identity",
     "find_target",
     "get_keep",
+    "install_change_notes",
     "install_engine",
     "list_engines",
     "load_state",
     "normalize_row",
+    "parse_updates_text",
     "probe_version",
     "prune",
     "restore_backup",

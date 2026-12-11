@@ -144,8 +144,8 @@ FLAG_REGISTRY: tuple[Flag, ...] = (
     _f("--cpu-threads", "text", "CPU", default="off", src="settings", src_mode="threads",
        help="keep the process on these logical processors: 0-11"),
 
-    _f("--expert-swaps", "number", "EXPERTS", default="64", field="swaps", step=8,
-       help="experts on their way into VRAM while an answer is written"),
+    _f("--expert-swaps", "number", "EXPERTS", default="", field="swaps", step=8,
+       help="experts on their way into VRAM while an answer is written (blank = engine default: every resident slot)"),
     _f("--ram-experts-mib", "number", "EXPERTS", default="auto", field="ram_experts", step=256,
        help="RAM held for the experts outside VRAM (auto = the most used)"),
     _f("--lock-experts", "switch", "EXPERTS", default="off",

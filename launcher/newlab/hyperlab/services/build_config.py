@@ -46,7 +46,7 @@ class BuildSettings:
 
 
 def defaults(cores: int = 0) -> BuildSettings:
-    jobs = max(2, cores - 1) if cores else 2
+    jobs = cores if cores else 2
     return BuildSettings(jobs=str(jobs))
 
 

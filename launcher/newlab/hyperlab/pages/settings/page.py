@@ -25,7 +25,7 @@ from textual.widgets import Static
 
 from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog
+from hyperlab.components import Dialog, PageHeader
 from hyperlab.pages.base import LabPage
 from hyperlab.services import build_config, bundle, cpu_topology, engines, zip_update
 from hyperlab.services import lab_migrate
@@ -273,9 +273,8 @@ class SettingsPage(LabPage):
         return str(platform.launcher_path(lab.dev_root))
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="page-head"):
-            yield Static("Settings", classes="title")
-            yield Static("", id="settings-note", classes="subtitle", markup=False)
+        yield PageHeader("settings")
+        yield Static("", id="settings-note", classes="subtitle", markup=False)
         self.strip = CategoryStrip(CATEGORIES, self.category, id="settings-categories")
         yield self.strip
         yield Static("", id="settings-filter", classes="settings-filter", markup=False)
@@ -307,7 +306,12 @@ class SettingsPage(LabPage):
         if self.strip is not None:
             self.strip.set_current(self.category)
         self.apply_filter()
+        self.call_after_refresh(self._ensure_selection)
         self.call_after_refresh(self._sync_filter_line)
+
+    def on_show(self, event) -> None:  # noqa: ANN001 - Textual event
+        """A page that becomes visible gets a row under the cursor."""
+        self.call_after_refresh(self._ensure_selection)
 
     def reload(self) -> None:
         super().reload()
@@ -321,6 +325,7 @@ class SettingsPage(LabPage):
         except Exception:  # noqa: BLE001 - a list that cannot paint is not a failure
             pass
         self.apply_filter()
+        self._ensure_selection()
         try:
             self.query_one("#settings-note", Static).update(self.last_message)
         except Exception:  # noqa: BLE001 - not mounted yet
@@ -532,6 +537,16 @@ class SettingsPage(LabPage):
             except Exception:  # noqa: BLE001 - before the first mount
                 continue
         return out
+
+    def _ensure_selection(self) -> None:
+        """A mounted settings page always has a row under the cursor."""
+        if self.selected_row and self.row_visible(self.selected_row):
+            return
+        visible = self.rows()
+        if visible:
+            self.select_row(visible[0])
+        else:
+            self.selected_row = ""
 
     @staticmethod
     def row_id(row: KvRow) -> str:
@@ -1485,6 +1500,8 @@ class SettingsPage(LabPage):
         into a row (the paths editor) from the tab row.  The next Enter
         changes the selected row.
         """
+        if str(getattr(self.app, "current_page", "")) != "settings":
+            return
         level = str(getattr(self.app, "focus_level", "page"))
         if level != "page":
             self.open_page()

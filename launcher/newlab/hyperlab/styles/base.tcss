@@ -83,6 +83,20 @@ Screen * {
     padding-left: $space-2;
 }
 
+/* Above 160 columns the report becomes a reading column instead of a line
+   stretched across the whole desk.  Narrow windows keep every cell. */
+Screen.-wide #page-host .page,
+Screen.-ultra #page-host .page {
+    align-horizontal: center;
+}
+
+Screen.-wide .report,
+Screen.-ultra .report,
+Screen.-wide #arch-scroll,
+Screen.-ultra #arch-scroll {
+    width: 150;
+}
+
 .report .kv .label {
     width: 12;
     margin-right: $space-2;
@@ -492,4 +506,103 @@ Screen.-short .optional-caption {
 #engine-actions #row-build-run .label {
     text-style: bold;
     color: $on-surface;
+}
+
+/* --- console surfaces -------------------------------------------------- */
+/* The page is one framed console, not a loose column.  Borders are glyphs, so
+   the terminal background still shows through and every theme keeps its own
+   field colour. */
+.page {
+    padding: 0 1;
+}
+
+.report {
+    padding-left: 0;
+}
+
+#tab-bar {
+    background: $surface-raise;
+}
+
+#header-rule {
+    color: $surface-line;
+}
+
+.section .kv .label,
+.section .kv-row .label {
+    color: $on-surface-variant;
+    text-style: bold;
+}
+
+.section .kv .value,
+.section .kv-row .value {
+    color: $on-surface;
+}
+
+DataTable {
+    /* The table is a list, not a window: one rule over the header, no box. */
+    border: none;
+    border-top: solid $surface-line-dim;
+    background: transparent;
+}
+
+DataTable > .datatable--header {
+    background: $surface-raise;
+    color: $primary;
+    text-style: bold;
+}
+
+DataTable > .datatable--cursor {
+    background: $surface-raise-2;
+    color: $on-surface;
+    text-style: bold;
+}
+
+DataTable:focus > .datatable--cursor {
+    background: $surface-raise-2;
+    color: $primary;
+    text-style: bold;
+}
+
+/* Keep the deliberate transparent row language for the text list pages. */
+.sel-row.cursor-row,
+.sel-row.cursor-row:hover {
+    background: transparent;
+}
+
+/* Compact: the masthead keeps the title and drops the purpose line.  Short:
+   the frame goes edge-to-edge and sections lose their top gap, so a 24-row
+   terminal still gets real content. */
+Screen.-compact PageHeader .masthead-pitch,
+Screen.-compact PageHeader .masthead-detail {
+    display: none;
+}
+
+Screen.-compact PageHeader {
+    border-bottom: none;
+    margin-bottom: 0;
+}
+
+Screen.-short PageHeader {
+    border-bottom: none;
+    margin-bottom: 0;
+}
+
+Screen.-short .page {
+    padding: 0 1;
+    border: none;
+}
+
+Screen.-short Section {
+    margin-top: 0;
+}
+
+Screen.-short Panel,
+Screen.-short Card {
+    border: none;
+    padding: 0;
+}
+
+Screen.-compact .section {
+    padding: 0;
 }

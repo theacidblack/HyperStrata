@@ -175,7 +175,7 @@ def test_the_stack_is_drawn_before_the_file_facts(tmp_path: Path) -> None:
     lines = [line.strip() for line in page.panel.build_text(120).plain.splitlines()]
 
     def first(name: str) -> int:
-        return next(i for i, line in enumerate(lines) if line == name)
+        return next(i for i, line in enumerate(lines) if line.startswith(name))
 
     assert first("STACK") < first("MODEL") < first("FILE") < first("LAUNCHER")
     # The list head names the range and, on a wide enough report, the keys
@@ -232,7 +232,7 @@ def test_the_top_says_what_this_pc_and_this_build_can_run(tmp_path: Path) -> Non
 
     text = page.panel.build_text(120).plain
     lines = [line.strip() for line in text.splitlines()]
-    head = lines.index("STACK")
+    head = next(i for i, line in enumerate(lines) if line.startswith("STACK"))
     for label in ("this pc", "this build", "this lane"):
         position = next(i for i, line in enumerate(lines) if line.startswith(label))
         assert position < head, label
@@ -596,7 +596,7 @@ def test_a_section_head_is_followed_directly_by_its_first_row(
     page.reload()
     lines = page.panel.build_text(120).plain.splitlines()
     for head in ("STACK", "MODEL", "FILE", "LAUNCHER"):
-        index = lines.index(f"  {head}")
+        index = next(i for i, line in enumerate(lines) if line.startswith(f"  {head}"))
         assert lines[index + 1].strip(), (head, lines[index + 1])
         assert index == 0 or not lines[index - 1].strip(), head
 

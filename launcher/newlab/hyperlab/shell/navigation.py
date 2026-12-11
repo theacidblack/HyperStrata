@@ -451,7 +451,7 @@ class NavigationMixin:
             self._release_engage()
             self._apply_level("nav")
 
-    def _activate_page_enter(self) -> None:
+    def _activate_page_enter(self, *, force: bool = False) -> None:
         """Run the shown page's own Enter action while keeping focus on it."""
         page = self._page_widget()
         if page is None:
@@ -461,7 +461,11 @@ class NavigationMixin:
              if item.key == "enter" and item.action),
             None,
         )
-        if row is None or not getattr(row, "eager", False):
+        if row is None:
+            if force:
+                self._open_page_actions()
+            return
+        if not getattr(row, "eager", False) and not force:
             return
         action = getattr(page, f"action_{row.action}", None)
         if not callable(action):
@@ -624,7 +628,8 @@ class NavigationMixin:
             # still the key that only enters the page to browse.
             self._open_selected(engage=True, act=True)
             return
-        self._open_page_actions()
+        # On an open page Enter is that page's own verb, never a menu.
+        self._activate_page_enter(force=True)
 
     def action_cursor_up(self) -> None:
         if self.focus_level == "nav":

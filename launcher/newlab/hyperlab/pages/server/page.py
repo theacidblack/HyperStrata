@@ -9,7 +9,7 @@ request as a record: time, kind, prompt tokens, prefill rate, output tokens,
 decode rate, total time, cache reuse and drafts.  A slow answer says SLOW; a
 failure says FAILED with its reason.
 
-A launch opens the Server page straight on its own server log tail: those
+A ready launch opens the Server page straight on its own server log tail: those
 lines are what a launch is watched for, so no key is pressed to reach them.
 The request records are one key away (Esc); the log browser list is ``l`` and
 Enter reopens the run log.  This page never shows the engine or build log.
@@ -39,7 +39,7 @@ from textual.widgets import Static
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog
+from hyperlab.components import Dialog, PageHeader
 from hyperlab.pages.base import LabPage
 from hyperlab.pages.logs.page import LogsPage
 from hyperlab.pages.logs.tail import LogFollower
@@ -119,10 +119,35 @@ class ServerPage(LabPage):
     }
     ServerPage #server-files {
         display: none;
+        padding: 0 1;
     }
     ServerPage #server-files-view {
         height: 1fr;
         width: 1fr;
+    }
+    ServerPage #server-term-bar,
+    ServerPage #server-term-prompt {
+        height: 1;
+        width: 1fr;
+        min-width: 0;
+        overflow-x: hidden;
+    }
+    ServerPage #server-term-bar {
+        color: $text;
+    }
+    ServerPage #server-term-prompt {
+        color: $on-surface-variant;
+    }
+    ServerPage #server-files-view #logs-view {
+        height: 1fr;
+        width: 1fr;
+        border: round $accent;
+        background: $surface;
+        padding: 0 1;
+    }
+    ServerPage #server-files-view #log-file-line,
+    ServerPage #server-files-view #log-status {
+        display: none;
     }
     ServerPage #server-state,
     ServerPage #server-foreign-note,
@@ -173,7 +198,13 @@ class ServerPage(LabPage):
         width: 1fr;
     }
     """
-    BINDINGS = keymap.page_bindings("server")
+    BINDINGS = [
+        *keymap.page_bindings("server"),
+        # An open log is a page sub-level: Esc must close it before any app
+        # binding can turn the key into a tab move.  The binding is disabled
+        # by check_action when no viewer is open, so normal Esc still climbs.
+        Binding("escape", "close_log", "Back", show=False, priority=True),
+    ]
 
     def __init__(
         self,
@@ -203,7 +234,16 @@ class ServerPage(LabPage):
             failed_ids=self._failed_ids,
             id="server-files-view",
         )
-        self.view = "live"
+        self.files_page.show_masthead = False
+        # The Server tab is the run's log surface.  While a model is alive it
+        # shows that run's server log; while stopped it shows every log.
+        self.view = "files"
+        self.masthead = PageHeader("server")
+        self._force_live = False
+        self._pinned_list = False
+        self._was_alive = False
+        self._last_state = ""
+        self._run_log_sig = ""
         self.sampler = sampler
         self._clock = clock
         self.last_message = ""
@@ -256,6 +296,7 @@ class ServerPage(LabPage):
         return set()
 
     def compose(self) -> ComposeResult:
+        yield self.masthead
         with Vertical(id="server-body"):
             with Vertical(id="server-live"):
                 # What am I serving, where, and is it healthy?
@@ -275,12 +316,18 @@ class ServerPage(LabPage):
                 yield self.stream
             with Vertical(id="server-files"):
                 yield Static("", id="server-logging")
+                yield Static("", id="server-term-bar")
                 yield self.files_page
+                yield Static("", id="server-term-prompt")
 
     # --- view ----------------------------------------------------------
     def on_mount(self) -> None:
-        self.view = "live"
+        self.view = "files"
         self._apply_view()
+        self._quiet_hosted_logs()
+        self.show_files()
+        # The initial landing is automatic: a live run still opens its log.
+        self._pinned_list = False
 
     def _run_log_path(self) -> Path | None:
         """The live run's server log, only once the file itself exists."""
@@ -301,24 +348,160 @@ class ServerPage(LabPage):
         self._quiet_hosted_logs()
         try:
             self.files_page.open_file(log)
+            self._run_log_sig = str(log)
         except Exception:  # noqa: BLE001 - the viewer may not be mounted yet
             try:
                 self.files_page.show_run(log)
+                self._run_log_sig = str(log)
             except Exception:  # noqa: BLE001 - a missing list is not fatal
                 pass
 
     def land_on_run_log(self) -> bool:
-        """Land on the server log tail; False when the run has no log yet.
+        """Land on the one server surface.
 
-        The caller falls back to the load overlay until the engine writes its
-        first line.
+        If the run's log exists, open it.  If it has not been created yet,
+        show the log list and let the next tick open the run log the moment it
+        appears.  Never send the user back to a hidden live feed and never ask
+        for Enter.
         """
-        if self._run_log_path() is None:
-            return False
         self.view = "files"
+        self._pinned_list = False
         self._apply_view()
+        self._quiet_hosted_logs()
+        if self._run_log_path() is None:
+            self.files_page.open_viewer = False
+            self.files_page.reload()
+            return True
         self._open_tail()
         return True
+
+    def _paint_terminal(self, snap, alive: bool) -> None:  # noqa: ANN001 - service snapshot
+        """The log viewed as a terminal: one command bar, one prompt line.
+
+        The hosted viewer carries the lines; this frame gives them a screen.
+        The bar names the file and the run state, and the prompt repeats the
+        keys that work here, so the log never reads as a text dump.
+        """
+        try:
+            bar = self.query_one("#server-term-bar", Static)
+            prompt = self.query_one("#server-term-prompt", Static)
+        except Exception:  # noqa: BLE001 - first frame precedes compose
+            return
+        viewing = bool(getattr(self.files_page, "open_viewer", False))
+        bar.display = viewing
+        prompt.display = viewing
+        try:
+            body = self.query_one("#server-files-view #logs-view")
+            body.border_title = "SERVER LOG"
+            body.border_subtitle = "live tail" if alive else "archive"
+        except Exception:  # noqa: BLE001 - the viewer may not be composed yet
+            pass
+        if not viewing:
+            return
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        entry = None
+        try:
+            entry = self.follower.current_file()
+        except Exception:  # noqa: BLE001 - a list read never stops the frame
+            entry = None
+        path = Path(entry.path) if entry is not None else None
+        name = path.name if path is not None else "no file"
+        stem = Path(name).stem if path is not None else ""
+        size = entry.size_text() if entry is not None else ""
+        state = str(getattr(snap, "state", "") or "")
+        if alive:
+            word, role = "LIVE", "ok"
+        elif state == "failed":
+            word, role = "FAILED", "bad"
+        elif state == "stopped":
+            word, role = "ARCHIVE", "dim"
+        else:
+            word, role = "IDLE", "dim"
+        head = Text()
+        head.append("● ", style=palette.colour(theme, role))
+        head.append("server://", style=palette.colour(theme, "accent"))
+        head.append(stem, style=palette.colour(theme, "text"))
+        head.append("  ", style=palette.colour(theme, "dim"))
+        head.append(name, style=palette.colour(theme, "text-soft"))
+        if size:
+            head.append("  " + size, style=palette.colour(theme, "dim"))
+        right = Text()
+        right.append(word, style=palette.colour(theme, role))
+        right.append(" ●", style=palette.colour(theme, role))
+        try:
+            width = int(self.query_one("#server-term-bar", Static).size.width)
+        except Exception:  # noqa: BLE001 - no layout yet
+            width = 0
+        if width > 0:
+            gap = max(1, width - len(head.plain) - len(right.plain))
+            head.append(" " * gap, style=palette.colour(theme, "dim"))
+        head.append_text(right)
+        bar.update(head)
+
+        view = getattr(getattr(self.files_page, "panel", None), "view", None)
+        following = bool(getattr(view, "follow", False) and not getattr(view, "rows_back", 0))
+        total = len(getattr(view, "lines", []) or [])
+        foot = Text()
+        foot.append("❯ ", style=palette.colour(theme, "accent"))
+        foot.append(
+            "following the end" if following else "paused · f resumes",
+            style=palette.colour(theme, "ok" if following else "warn"),
+        )
+        if total:
+            foot.append(f"   {total:,} lines", style=palette.colour(theme, "dim"))
+        foot.append(
+            "   w/s scroll   f follow   / search   W wrap",
+            style=palette.colour(theme, "dim"),
+        )
+        prompt.update(foot)
+
+    def _sync_log_surface(self, snap, alive: bool) -> None:  # noqa: ANN001 - service snapshot
+        """One rule for the Server tab.
+
+        Alive: the run's server log is the surface, opened automatically even
+        if the file appeared a tick late.  Offload/stop: return to the list of
+        every log.  A file the user opened while stopped stays open until the
+        next transition.
+        """
+        state = str(getattr(snap, "state", "") or "")
+        unloading = state == "unloading" and self._last_state != "unloading"
+        stopped = self._was_alive and not alive
+        if self._force_live and not (stopped or unloading):
+            self._last_state = state
+            return
+        if self._force_live:
+            self._force_live = False
+        if self._pinned_list:
+            if alive and state != "unloading":
+                self._was_alive = True
+                self._last_state = state
+                return
+            self._pinned_list = False
+        if alive and state != "unloading":
+            log = self._run_log_path()
+            if log is not None:
+                sig = str(log)
+                if self.view != "files":
+                    self.view = "files"
+                    self._apply_view()
+                current = getattr(self.files_page.follower, "path", None)
+                if not self.files_page.open_viewer or str(current or "") != sig:
+                    try:
+                        self.files_page.open_file(log)
+                    except Exception:  # noqa: BLE001 - a first frame may race compose
+                        pass
+                self._run_log_sig = sig
+            elif self.files_page.open_viewer and self._run_log_sig:
+                self.files_page.open_viewer = False
+                self.files_page.reload()
+                self._run_log_sig = ""
+            self._was_alive = True
+        else:
+            if (stopped or unloading) and self.files_page.open_viewer:
+                self.files_page.open_viewer = False
+                self.files_page.reload()
+            self._was_alive = False
+        self._last_state = state
 
     def _apply_view(self) -> None:
         """Show exactly one view: the request records or the log view."""
@@ -351,6 +534,8 @@ class ServerPage(LabPage):
 
     def show_files(self) -> bool:
         """Open the Files view inside this page, not another tab."""
+        self._force_live = False
+        self._pinned_list = True
         self.view = "files"
         self.files_page.open_viewer = False
         self._apply_view()
@@ -360,7 +545,9 @@ class ServerPage(LabPage):
         return True
 
     def show_live(self) -> bool:
-        """Return to the request records."""
+        """Return to the request records until the user leaves them."""
+        self._force_live = True
+        self._pinned_list = False
         self.view = "live"
         self._apply_view()
         self.reload()
@@ -369,6 +556,10 @@ class ServerPage(LabPage):
 
     def toggle_view(self) -> bool:
         return self.show_live() if self.view == "files" else self.show_files()
+
+    def action_toggle_view(self) -> None:
+        """V: swap the run log for the request records, and back."""
+        self.toggle_view()
 
     # --- status --------------------------------------------------------
     @property
@@ -686,6 +877,32 @@ class ServerPage(LabPage):
             return self._facts_cache
         return RunFacts(path=path)
 
+    def _logging_brief(self, width: int = 80) -> str:
+        """The two log names, or just their switches when the width is tight.
+
+        The full paths wrapped at 80x24 and pushed the log itself down.  A
+        wide window keeps the names; a narrow one keeps the one fact a reader
+        needs there: which logs this run writes.
+        """
+        raw = str(self.service.logging_text())
+        if not raw.startswith("logging:"):
+            return raw
+        names: list[str] = []
+        labels: list[str] = []
+        for item in raw.split(":", 1)[1].split(";"):
+            item = item.strip()
+            if not item:
+                continue
+            label, _, path = item.partition(" ")
+            labels.append(label)
+            names.append(f"{label} {Path(path).name}" if path else label)
+        if not names:
+            return "logging is off"
+        full = "logging  " + "  ·  ".join(names)
+        if len(full) <= width:
+            return full
+        return "logging  " + "  ·  ".join(labels)
+
     def reload(self, paint_only: bool = False) -> None:
         snap = self.service.snapshot()
         alive = snap.pid is not None
@@ -732,6 +949,13 @@ class ServerPage(LabPage):
         foreign_line.update(shown_note)
         foreign_line.display = bool(shown_note)
         rows = self.stream.cached_rows()
+        requests = self.stream.summary().requests
+        if alive:
+            self.masthead.set_detail(f"LIVE · {requests:,} REQ")
+        elif self._was_alive:
+            self.masthead.set_detail("STOPPED · ALL LOGS")
+        else:
+            self.masthead.set_detail("IDLE · ALL LOGS")
         has_log = bool(lines)
         has_surface = bool(rows) or has_log
         busy_strip = None
@@ -847,12 +1071,11 @@ class ServerPage(LabPage):
                     "Choose a model on Launchers, or press S to start the selected one; "
                     "its requests appear here."
                 )
-                # No model, no log: hide the stream and any open log view so
-                # the page is empty, not a leftover file.  Set the view fields
-                # directly: a nested reload here would recurse.
-                if self.view == "files":
-                    self.view = "live"
-                    self._apply_view()
+                # Nothing is running: the one Server surface is the log list,
+                # never a leftover file and never the request feed.
+                self.view = "files"
+                self._apply_view()
+                self.files_page.open_viewer = False
                 self.stream.display = False
             elif not failed and busy_strip is None:
                 # A stopped run keeps its stream, and the empty state keeps a
@@ -867,10 +1090,16 @@ class ServerPage(LabPage):
                 serving.update(self._serving(snap, alive, facts))
             self.stream.display = has_surface and not show_empty
         try:
-            logging_line.update(self.service.logging_text())
+            try:
+                room = int(logging_line.size.width) or int(self.size.width) or 80
+            except Exception:  # noqa: BLE001 - before the first layout
+                room = 80
+            logging_line.update(self._logging_brief(max(20, room)))
         except Exception:  # noqa: BLE001 - a fake service may not carry the switches
             logging_line.update("logging is off")
         self._paint_busy(snap, alive, busy_strip, lines)
+        self._sync_log_surface(snap, alive)
+        self._paint_terminal(snap, alive)
         if snap.state == "unloading" and not alive:
             self._probe_unload()
         if self.view == "files":
@@ -1123,14 +1352,14 @@ class ServerPage(LabPage):
         """Esc leaves the log: the viewer returns straight to the records."""
         if self.view == "files":
             if self.files_page.open_viewer:
-                # The run log is the default launch view, so one Esc puts the
-                # request records back on screen (they are one key away).
-                self.show_live()
+                # One Esc leaves a log for the list of every log; the request
+                # feed is not the default surface any more.
+                self.show_files()
                 return True
             if self.files_page.back():
                 return True
-            self.show_live()
-            return True
+            # Already on the list: let the shell climb to the tab row.
+            return False
         return False
 
     def remove_selected(self) -> bool:
@@ -1146,7 +1375,11 @@ class ServerPage(LabPage):
         request's three numbers, or the honest sentence that there is none.
         """
         if self.view == "files":
-            return self.files_page.selection_hint()
+            # The run's own tail is the live surface, not a file being read:
+            # its hint is the run's state and request numbers, never
+            # "reading ...log".
+            if not (self.files_page.open_viewer and self._run_log_sig):
+                return self.files_page.selection_hint()
         try:
             snap = self.service.snapshot()
         except Exception:  # noqa: BLE001 - a fake service has no snapshot
@@ -1155,10 +1388,16 @@ class ServerPage(LabPage):
         state = str(getattr(snap, "state", "") or "").lower()
         model = str(getattr(snap, "model", "") or "the model")
         if alive or self.stream.rows():
-            word = state_word(str(getattr(snap, "phase", "") or state))
+            # The service's state is the run's word; a log phase is only a
+            # fallback.  A ready run therefore never reads as "reading ...log".
+            source = state if state in ("ready", "loading", "answered", "failed") else (
+                str(getattr(snap, "phase", "") or state)
+            )
+            word = state_word(source)
             summary = self.stream.summary()
             newest = newest_summary(self.stream.rows())
-            parts = [f"serving {word}" if alive else "stopped"]
+            live = alive or state in ("ready", "loading", "prefill", "answering")
+            parts = [f"serving {word}" if live else "stopped"]
             if summary.requests:
                 parts.append(
                     f"{summary.requests:,} requests"
@@ -1184,11 +1423,14 @@ class ServerPage(LabPage):
             key = str(event.key)
             if self._files_key(key):
                 event.stop()
-            elif self._own_key(key):
-                # The Files view owns the screen.  A Server-page key it did not
-                # use (S start, R restart, o endpoint) must not fire
-                # underneath it and act on the model.
+            elif self._own_key(key) and key not in ("S", "R", "o"):
+                # The Files view owns the screen, but start, restart and the
+                # endpoint stay available on the log surface.
                 event.stop()
+            return
+        if event.key == "f" and self.view == "live":
+            event.stop()
+            self.action_follow_feed()
             return
         if event.key == "W":
             event.stop()
@@ -1203,7 +1445,14 @@ class ServerPage(LabPage):
         """
         page = self.files_page
         if key in ("escape", "backspace"):
-            self.back()
+            return self.back()
+        if key == "enter":
+            action = getattr(page, "action_open", None)
+            if callable(action):
+                action()
+            opened = getattr(page.follower, "path", None)
+            if opened is not None:
+                self.last_message = f"opened {Path(opened).name}"
             return True
         for row in keymap.screen_keys("logs"):
             if row.key != key or not row.action:
@@ -1218,6 +1467,42 @@ class ServerPage(LabPage):
     def _own_key(self, key: str) -> bool:
         """True when the Server page itself binds ``key``."""
         return any(row.key == key for row in keymap.screen_keys("server"))
+
+    # Only the keys the hosted Logs page also uses yield to it.  Start (S),
+    # restart (R) and endpoint (o) keep working from the log surface.
+    _LOG_SURFACE_ACTIONS = frozenset(
+        {
+            "open_run_log",
+            "open_logs",
+            "refresh",
+            "wrap",
+        }
+    )
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """The hosted Logs surface owns every key while it is on screen.
+
+        This lets ``enter`` open the selected log from the list, ``l`` step to
+        the next file, and ``f``/``W``/``r`` mean what the Logs page says they
+        mean.  Global keys (``x`` stop, tab movement) still work.
+        """
+        if action == "close_log":
+            return bool(
+                self.view == "files"
+                and getattr(self.files_page, "open_viewer", False)
+            )
+        if self.view == "files" and action in self._LOG_SURFACE_ACTIONS:
+            return False
+        return True
+
+    def action_close_log(self) -> None:
+        """Esc closes the open log, then the shell owns the next Esc."""
+        if self.back():
+            return
+        try:
+            self.app.action_back()
+        except Exception:  # noqa: BLE001 - the app owns the fallback
+            pass
 
     def _toggle_wrap(self) -> None:
         if self.view == "files":
@@ -1304,7 +1589,7 @@ class ServerPage(LabPage):
         if self.view == "files":
             self.files_page.action_follow()
             return
-        if not self.stream.display:
+        if not self.stream.display or not self.stream.rows():
             message = "no run to follow yet; start a model with S"
             self.last_message = message
             self._show(message)
@@ -1417,11 +1702,11 @@ class ServerPage(LabPage):
             else:
                 lab = getattr(self.service, "lab", None)
                 where = str(getattr(lab, "logs_dir", "the lab's logs folder"))
-            message = f"the run log appears at {where} once the model starts"
+            message = f"all logs are shown; the run log appears at {where}"
             self.last_message = message
-            self.reload()
-            self._show(message, error=True)
-            return ActionResult(False, message)
+            self.show_files()
+            self._show(message)
+            return ActionResult(True, message)
         self.show_files()
         try:
             self.files_page.open_file(log)

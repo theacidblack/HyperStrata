@@ -454,10 +454,18 @@ def test_load_and_unload_screens_follow_the_server_state(tmp_path: Path) -> None
             app.server.state = "loading"
             app._sync_server_screen()
             await pilot.pause()
-            # The old lab landed a launch on the Server tab ...
-            assert app.current_page == "server"
-            # ... and a load now has its own view.
+            # A load now keeps the launcher tab and shows its own view;
+            # the Server log is never dumped during the load.
+            assert app.current_page == "launchers"
             assert app.active_screen_key() == "load"
+
+            # Ready is the handoff: the shell lands on the Server log.
+            app.server.state = "ready"
+            app._load_dismissed = "ready"
+            app._sync_server_screen()
+            await pilot.pause()
+            assert app.current_page == "server"
+            assert app.active_screen_key() != "load"
 
             # Unloading gets its own animated view, pushed once.
             app.server.state = "unloading"
@@ -472,7 +480,7 @@ def test_load_and_unload_screens_follow_the_server_state(tmp_path: Path) -> None
             await pilot.pause()
             assert type(app.screen).__name__ == "Screen"
             app._update_chrome()
-            assert str(app.query_one("#run-bar").render().plain) == "stopped"
+            assert str(app.query_one("#run-bar").render().plain).startswith("stopped")
 
     run(check())
 

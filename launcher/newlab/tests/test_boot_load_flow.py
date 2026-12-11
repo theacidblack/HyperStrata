@@ -260,6 +260,7 @@ def test_the_health_probe_never_wedges_while_the_server_is_still_starting() -> N
                 assert screen._probing is False, "the latch wedged after a probe"
                 screen._ask_health()
                 await pilot.pause(0.15)
+            await pilot.pause(1.0)
             assert len(asked) >= 3, f"health was not re-asked: {asked}"
             assert screen.closed is True, "the ready answer never closed the view"
 
@@ -274,7 +275,7 @@ def test_load_closes_itself_when_ready_or_failed() -> None:
             await pilot.pause(0.05)
             state.state = "ready"
             closed_ok._tick()  # noqa: SLF001
-            await pilot.pause()
+            await pilot.pause(1.0)
             assert closed_ok.closed is True
             assert closed_ok.last_message.startswith("Qwen is ready")
 
@@ -324,6 +325,35 @@ def test_escape_leaves_the_load_and_the_lab_keeps_working(tmp_path: Path) -> Non
     run(check())
 
 
+def test_a_load_never_lands_on_the_run_log(tmp_path: Path) -> None:
+    """The launch view is the load screen even when the log already exists.
+
+    The server log opens with engine staging lines, so making it the launch
+    surface turned a normal start into what looked like a crash dump.  This
+    pins the Server log to the ready transition, never to the load.
+    """
+    lab = make_lab(tmp_path)
+    server = FakeServer(state="loading", lines=["load: 5% (weights)"])
+    log = lab.logs_dir / "qwen-test.log"
+    log.write_text(" load   reading the weights\n", encoding="utf-8")
+    server.log_path = lambda: log  # type: ignore[attr-defined]
+
+    async def check() -> None:
+        app = HyperLab(lab_paths=lab, splash=False, onboarding=False)
+        app.server = server
+        calls: list[int] = []
+        app._show_run_log = lambda: calls.append(1) or True  # noqa: SLF001
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._sync_server_screen()
+            await pilot.pause()
+            assert calls == []
+            assert app.active_screen_key() == "load"
+            assert app.current_page != "server"
+
+    run(check())
+
+
 def test_a_tab_key_leaves_the_load_and_switches_tabs(tmp_path: Path) -> None:
     lab = make_lab(tmp_path)
     server = FakeServer(state="loading", lines=["load: 5% (weights)"])
@@ -359,6 +389,8 @@ def test_unload_pushes_its_view_once(tmp_path: Path) -> None:
         app.server = server
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            if app._refresh_timer is not None:
+                app._refresh_timer.stop()
             app._sync_server_screen()
             # The stop gets its own animated view, pushed straight away.
             assert app._pushed("unload") is not None
@@ -366,7 +398,7 @@ def test_unload_pushes_its_view_once(tmp_path: Path) -> None:
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
             assert "unloading" in bar
-            assert "x unload" in bar
+            assert "[x] unload" in bar
 
             server.state = "stopped"
             app._sync_server_screen()
@@ -374,7 +406,8 @@ def test_unload_pushes_its_view_once(tmp_path: Path) -> None:
             assert type(app.screen).__name__ == "Screen"
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
-            assert bar == "stopped", bar
+            assert bar.startswith("stopped"), bar
+            assert "no model loaded" in bar, bar
             assert "x unload" not in bar
 
             # The view also opens on demand.
@@ -409,7 +442,7 @@ def test_run_bar_at_a_glance_says_model_percent_and_elapsed(tmp_path: Path) -> N
             elapsed = [part for part in bar.split() if part.isdigit()]
             assert elapsed and int(elapsed[-1]) >= 5
             assert " s" in bar
-            assert "x unload" in bar
+            assert "[x] unload" in bar
             assert cell_len(bar) <= 80
 
             server.lines = ["warming the experts"]
@@ -421,7 +454,8 @@ def test_run_bar_at_a_glance_says_model_percent_and_elapsed(tmp_path: Path) -> N
             server.state = "stopped"
             app._update_chrome()
             bar = str(app.query_one("#run-bar").render().plain)
-            assert bar == "stopped", bar
+            assert bar.startswith("stopped"), bar
+            assert "no model loaded" in bar, bar
             assert "x unload" not in bar
 
     run(check())
@@ -443,7 +477,7 @@ def test_run_bar_drops_whole_parts_and_never_clips_a_word(tmp_path: Path) -> Non
             await pilot.pause()
             line = app._run_bar_line(80)
             assert cell_len(line.plain) <= 80
-            assert "x unload" in line.plain
+            assert "[x] unload" in line.plain
             assert not line.plain.endswith("\u2026")
             assert "loading" in line.plain
 

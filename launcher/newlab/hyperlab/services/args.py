@@ -324,7 +324,7 @@ def new_model_flags(arch: str, template: dict[str, Any] | None = None) -> dict[s
         "--kv-whole": "off",
         "--kv-rotate": "on",
         "--threads": "auto",
-        "--expert-swaps": "64",
+        "--expert-swaps": "",
         "--ram-experts-mib": "",
         "--lock-experts": "off",
         "--no-gpu-experts": "off",

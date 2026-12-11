@@ -22,7 +22,7 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from hyperlab import catalog, platform
-from hyperlab.services import heat_profile
+from hyperlab.services import archs, heat_profile
 from hyperlab.services.live import LiveReading, rate_text, spark
 from hyperlab.services.sensors import CpuInfo, GpuInfo, HeatSnapshot
 from hyperlab.tokens import palette
@@ -161,6 +161,9 @@ class LivePanel(Vertical):
 
     def _facts(self, model: dict, room: int) -> list[Text]:
         lines: list[Text] = []
+        engine = _engine_word(model)
+        if engine:
+            lines.append(self._line("engine", engine, room))
         name = file_name(model)
         if name:
             lines.append(self._line("file", name, room))
@@ -342,6 +345,16 @@ class LivePanel(Vertical):
 
     def on_resize(self, event) -> None:  # noqa: ANN001 - Textual event
         self.refresh_view()
+
+
+def _engine_word(model: dict) -> str:
+    """The engine this launcher belongs to, as the family table names it."""
+    family = str(model.get("family") or "").strip()
+    arch = str(model.get("arch") or "").strip()
+    found = archs.arch_row(family) or archs.arch_row(arch)
+    if found is not None:
+        return found.name
+    return family or arch
 
 
 def _bar_line(label: str, percent: float | None, body: str, track: str) -> Text:

@@ -174,7 +174,7 @@ def load_models(path: LabPaths | None = None) -> tuple[list[ModelInfo], str]:
     lab = path or paths()
     state = catalog_store.load_catalog(lab)
     models: list[ModelInfo] = []
-    for row in sorted(state.rows, key=lambda item: str(item.get("id") or "").lower()):
+    for row in state.rows:
         name = str(row.get("name") or row.get("title") or row.get("id") or "")
         gguf = str(row.get("gguf") or "")
         models.append(

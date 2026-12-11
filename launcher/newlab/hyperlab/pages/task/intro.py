@@ -105,6 +105,33 @@ def fit_middle(text: str, width: int) -> str:
     return "".join(head) + "\u2026" + "".join(reversed(tail))
 
 
+def rail(width: int, tick: int) -> str:
+    """One calm edge: two corner traces walking toward each other."""
+    width = max(6, int(width))
+    left = ("\u25e2", "\u259a", "\u25e3", "\u259e")[int(tick) % 4]
+    right = ("\u25e3", "\u259e", "\u25e2", "\u259a")[int(tick) % 4]
+    inner = max(2, width - 2)
+    step = int(tick) % max(1, inner)
+    cells = ["\u2500"] * inner
+    cells[step] = "\u25c6"
+    cells[inner - 1 - step] = "\u25c7"
+    return left + "".join(cells) + right
+
+
+def roll_text(text: str, width: int, tick: int) -> str:
+    """A long status rolls slowly; a short one is returned untouched."""
+    text = str(text)
+    if width <= 0:
+        return ""
+    if cell_len(text) <= width:
+        return text
+    gap = "   \u00b7   "
+    tape = text + gap
+    offset = (int(tick) // 4) % max(1, cell_len(tape))
+    twice = tape + tape
+    return twice[offset : offset + width]
+
+
 def percent_bar(percent: int, width: int) -> str:
     value = max(0, min(100, int(percent)))
     width = max(_BAR_MIN, int(width))
@@ -159,7 +186,7 @@ def hero_text(
     """The top block: mark, one big line, the current detail and the indicator."""
     usable = _window(width)
     heading = f"{word.capitalize()}  {fit_middle(title, max(4, usable - len(word) - 2))}"
-    caption = fit_end(detail, usable)
+    caption = roll_text(detail, usable, tick) if cell_len(detail) > usable else detail
     bar_width = max(_BAR_MIN, min(usable - 1, usable // 2))
 
     if compact:
@@ -168,6 +195,7 @@ def hero_text(
         art = block_rows(brand.PRODUCT)
 
     body: list[Text] = []
+    body.append(Text(rail(usable, tick), style=role("dim")))
     for row in art:
         body.append(Text(row, style=f"bold {role('accent')}"))
     body.append(Text(""))
@@ -175,6 +203,7 @@ def hero_text(
     body.append(Text(caption, style=role("muted")))
     body.append(Text(""))
     body.append(_indicator(percent, tick, bar_width, elapsed, role))
+    body.append(Text(rail(usable, tick + 3), style=role("dim")))
 
     top = max(0, (max(1, height) - len(body)) // 2)
     canvas = Text()

@@ -536,6 +536,7 @@ def test_a_state_word_appears_only_when_the_file_needs_attention(
             await pilot.pause(0.4)
             page = pilot.app.query_one("#page-models")
             table = page.query_one("#models-table")
+            # Rows sort by engine group (qwen36 before llama): gone, alien.
             first = table.get_row_at(0)
             second = table.get_row_at(1)
             assert str(first[4]).strip() == "missing"
@@ -1020,4 +1021,19 @@ def test_no_badge_and_no_legend_on_the_list(tmp_path: Path) -> None:
             assert "draft MTP" in summary
 
     run(check())
+
+
+def test_the_catalog_orders_models_by_their_own_engine() -> None:
+    """Every list reads one order: engine group first, then model name."""
+    from hyperlab.services import catalog_store
+
+    rows = [
+        {"id": "q4", "name": "Qwen4 Coder", "family": "qwen4", "arch": "qwen4exp"},
+        {"id": "fl", "name": "Flint Large", "family": "flint", "arch": "flint"},
+        {"id": "q36", "name": "Qwen3.6 A", "family": "qwen36", "arch": "qwen35moe"},
+        {"id": "q36b", "name": "Cyber-Tiel", "arch": "qwen35moe"},
+        {"id": "in2", "name": "Inkling Two", "family": "inkling2", "arch": "inkling2"},
+    ]
+    ordered = catalog_store.sort_rows(rows)
+    assert [row["id"] for row in ordered] == ["q36b", "q36", "fl", "in2", "q4"]
 

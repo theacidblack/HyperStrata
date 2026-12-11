@@ -628,9 +628,35 @@ def _detect_has_ninja() -> bool:
 
 def _detect_ninja_path() -> str:
     try:
-        return shutil.which("ninja") or ""
+        found = shutil.which("ninja")
     except Exception:  # noqa: BLE001
-        return ""
+        found = None
+    if found:
+        return found
+    # A lab process started from the .bat does not always inherit the
+    # interactive shell's PATH, which used to hide an installed ninja and
+    # silently demote every tuned build to the serial-in-project VS path.
+    # Probe the two places Windows installs put it before giving up.
+    try:
+        candidates = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+            / "chocolatey" / "bin" / "ninja.exe",
+        ]
+        vs_root = Path(
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        ) / "Microsoft Visual Studio" / "2022"
+        if vs_root.is_dir():
+            candidates += sorted(
+                vs_root.glob(
+                    "*/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
+                )
+            )
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    except Exception:  # noqa: BLE001 - no ninja is a valid probe answer
+        pass
+    return ""
 
 
 # sccache wraps nvcc as well as cl.exe, so it caches the CUDA translation units
@@ -660,6 +686,20 @@ def _detect_compiler_cache() -> str:
             found = None
         if found:
             return found
+    # Same stale-PATH trap as ninja: a winget-installed sccache lands in the
+    # WinGet Links folder and on the user PATH, which a lab process started
+    # from an older shell may not have inherited yet.
+    try:
+        links = (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links"
+        )
+        for program in CACHE_PROGRAMS:
+            for name in (f"{program}.exe", program):
+                candidate = links / name
+                if candidate.is_file():
+                    return str(candidate)
+    except Exception:  # noqa: BLE001 - no cache is a valid probe answer
+        pass
     return ""
 
 
@@ -1179,6 +1219,16 @@ def _build_command(
     if generator == "ninja" and pick is not None:
         command.append(f"-DCMAKE_CUDA_COMPILER={pick.nvcc}")
         command.append("-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler")
+    if generator == "ninja":
+        # lld-link stitches the final exe/lib noticeably faster than the
+        # MSVC linker, and the link is the one serial step parallelism
+        # cannot shrink.  Detection-gated like the compiler cache.
+        try:
+            linker = shutil.which("lld-link")
+        except Exception:  # noqa: BLE001
+            linker = None
+        if linker:
+            command.append(f"-DCMAKE_LINKER={linker}")
     if src_cache:
         command.append(f"-DFETCHCONTENT_SOURCE_DIR_HYPER_LLAMACPP={src_cache}")
     # A compiler cache is detection-gated: when sccache or ccache is on PATH,

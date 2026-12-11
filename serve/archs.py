@@ -217,10 +217,6 @@ MODEL_CARD_SAMPLING = {
     # for either existing tokens in the prompt. Thinking uses temp 1.0 (card default for reasoning mode).
     "qwen36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
-    "qwen36-cyber-tiel": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
-              "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
-    "qwen36-tiel36": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
-               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}},
     # Flint always reasons and has no thinking switch; Unsloth and Recursive give one set: 1.0 / 0.95 / 20.
     # The thinking set carries the 1.5 presence penalty (anti-repetition while reasoning); the instruct set is unchanged.
     "flint": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},

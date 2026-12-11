@@ -123,6 +123,11 @@ def _head_sha(dev_root) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def head_serial(lab) -> str:
+    """The commit the next binary names, for the build hero."""
+    return _head_sha(getattr(lab, "dev_root", ""))
+
+
 def _stamp_current(lab, current: plan.Plan) -> bool:
     """True when the folder's stamp header already names HEAD and today (UTC).
 
@@ -327,6 +332,18 @@ def environment(
     # the Build screen waited minutes after the compiler was done.  One build
     # per lab run does not need node reuse.
     env["MSBUILDDISABLENODEREUSE"] = "1"
+
+    # Parallelism inside one project, not only across projects: without the
+    # multi-tool task each .vcxproj compiles its sources through one batched
+    # cl.exe call, so most cores idle however high /m is set.  MTT launches
+    # one cl per source, capped across all projects at the PC's job count.
+    if current.generator == "vs":
+        env["UseMultiToolTask"] = "true"
+        env["EnforceProcessCountAcrossBuilds"] = "true"
+        env["CL_MPCount"] = pc_jobs(host)
+        lines.append(
+            f"[env] MSBuild multi-tool task on, {env['CL_MPCount']} parallel compiles."
+        )
 
     return EnvResult(env, tuple(lines))
 
@@ -566,6 +583,11 @@ def _install_into_store(
             f"{item.version} {item.lane}" for item in result.removed
         )
         say(f"[install] the store removed the oldest kept engine(s): {names}")
+    change_lines = update.change_notes(result.changes) or (
+        engines.install_change_notes(lab, target, target)
+    )
+    for line in change_lines:
+        say(f"[install] change: {line}")
 
 
 def install_built_engine(
@@ -651,8 +673,13 @@ def install_built_engine(
 # Tuned build (screens/build.ps1: Request-TunedBuild)
 # --------------------------------------------------------------------------
 def pc_jobs(host: plan.Host) -> str:
+    """Every logical core, auto-resolved from the host probe.
+
+    A build is the one moment the PC has nothing else to do; holding a core
+    back bought nothing and cost a sixteenth of every compile.
+    """
     cores = host.cores or 0
-    return str(max(2, cores - 1)) if cores else "2"
+    return str(cores) if cores else "2"
 
 
 def tuned_generator(host: plan.Host) -> str:
@@ -788,7 +815,7 @@ def _vision_stage(
     build = ["cmake", "--build", str(folder), "--target", "hyper-vision"]
     if vision_generator == "vs":
         build += ["--config", "Release"]
-    build += ["--parallel", str(settings.jobs or max(2, (os.cpu_count() or 4) - 1))]
+    build += ["--parallel", str(settings.jobs or (os.cpu_count() or 4))]
     code = runner.run(build, on_line, cwd=str(root), env=dict(env))
     if _stopped(runner):
         return False

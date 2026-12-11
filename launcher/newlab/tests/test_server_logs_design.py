@@ -390,6 +390,7 @@ def test_the_server_page_shows_the_masthead_the_serving_block_and_the_stream(
     async def check() -> None:
         async with mount_server(page, (160, 48)) as pilot:
             await pilot.pause(0.3)
+            page.show_live()
             page.reload()
             await pilot.pause()
             plain = str(page.query_one("#server-state").render())

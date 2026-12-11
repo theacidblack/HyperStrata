@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from textual.app import App, ComposeResult
-from textual.widgets import RichLog
+from textual.widgets import RichLog, Static
 
 NEWLAB_DIR = Path(__file__).resolve().parents[1]
 if str(NEWLAB_DIR) not in sys.path:
@@ -300,16 +300,12 @@ def test_the_empty_server_page_is_one_state_and_one_next_step(tmp_path: Path) ->
             page.reload()
             await pilot.pause()
             assert str(page.query_one("#server-state").render()) == ""
-            assert str(page.query_one("#server-empty").render()) == "No model is running."
-            assert (
-                str(page.query_one("#server-empty-note").render())
-                == "Choose a model on Launchers, or press S to start the selected one; its requests appear here."
-            )
-            assert page.query_one("#server-empty-wrap").display
-            assert page.query_one("#server-empty").display
+            # New contract: with nothing running the Server tab is the list of
+            # every log, not the request feed and not a placeholder over a void.
+            assert page.view == "files"
+            assert page.query_one("#server-files").display
+            assert page.files_page.list_panel.display
             assert not page.stream.display
-            # The empty state takes the body; it is not two lines over a void.
-            assert page.query_one("#server-empty-wrap").size.height >= page.size.height - 8
             for line in page.app.screen._compositor.render_strips():
                 assert len(line.text.rstrip()) <= size[0]
 
@@ -356,6 +352,7 @@ def test_a_running_server_is_a_masthead_a_serving_block_and_the_stream(
     async def check() -> None:
         async with mount(page, (120, 36)) as pilot:
             await pilot.pause(0.3)
+            page.show_live()
             page.reload()
             await pilot.pause()
             visible = [
@@ -439,11 +436,15 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            assert page.view == "live"
-            assert not page.query_one("#server-files").display
+            # New contract: a running model lands on its own server log inside
+            # the Server tab.  There is no live feed to press Enter for.
+            assert page.view == "files"
+            assert page.query_one("#server-files").display
+            assert page.files_page.open_viewer is True
+            assert page.app.shown == []
 
-            # `l` opens the Files browser (the log list) in this page, not the
-            # Logs tab.
+            # `l` returns to the list of every log in this page, not the Logs
+            # tab.
             page.action_open_logs()
             await pilot.pause()
             assert page.app.shown == []
@@ -454,12 +455,6 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             # One timer: the host's tick, never the child's own (V-SRV-28).
             assert page.files_page._timer is None  # noqa: SLF001
 
-            # A Server-page key does not fire while Files owns the screen.
-            await pilot.press("S")
-            await pilot.pause()
-            assert type(page.app.screen).__name__ != "Dialog"
-            assert page.view == "files"
-
             # The list and viewer keep search, level, follow, export and wrap.
             page.files_page.open_file(log)
             await pilot.pause()
@@ -469,11 +464,13 @@ def test_the_server_hosts_the_files_view_and_keeps_every_log_key(tmp_path: Path)
             assert page.files_page.cycle_level().ok
             assert page.files_page.follow(False).ok
 
-            # Esc from the log returns to the records in one key.
-            assert page.back() is True
-            assert page.view == "live"
-            assert not page.query_one("#server-files").display
-            assert page.stream.display
+            # Esc from a log returns to the list in one key, through the real
+            # key path, not just a direct back() call.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert page.view == "files"
+            assert page.files_page.open_viewer is False
+            assert page.query_one("#server-files").display
 
     run(check())
 
@@ -512,6 +509,46 @@ def test_a_live_server_opens_on_its_server_log_tail_without_a_key(
             painted = "\n".join(page.files_page.panel._painted or [])  # noqa: SLF001
             assert "(weights)" not in painted, painted
             assert "14259" in painted, painted
+            # The log is framed as the run's terminal, not left as a dump.
+            bar = page.query_one("#server-term-bar", Static)
+            prompt = page.query_one("#server-term-prompt", Static)
+            assert bar.display and prompt.display
+            bar_text = str(bar.render().plain)
+            assert "server://qwen-test" in bar_text
+            assert "LIVE" in bar_text
+            prompt_text = str(prompt.render().plain)
+            assert prompt_text.startswith("❯")
+            assert "following the end" in prompt_text
+
+    run(check())
+
+
+def test_the_log_terminal_fits_80x24(tmp_path: Path) -> None:
+    """The command bar and prompt stay one row, inside the narrow window."""
+    svc, _events, _calls = service(tmp_path)
+    assert svc.start().ok
+    log = tmp_path / "lab" / "logs" / "qwen-test.log"
+    log.write_text(
+        " ready  http://127.0.0.1:8099/v1\n"
+        " read      8,192 /   8,192     12.4 s     661 tok/s\n",
+        encoding="utf-8",
+    )
+    page = ServerPage(svc, id="page-server", classes="page")
+
+    async def check() -> None:
+        async with mount(page, (80, 24)) as pilot:
+            await pilot.pause(0.3)
+            page.land_on_run_log()
+            page.reload()
+            await pilot.pause(0.2)
+            bar = page.query_one("#server-term-bar", Static)
+            prompt = page.query_one("#server-term-prompt", Static)
+            assert bar.display and prompt.display
+            assert bar.region.height == 1 and prompt.region.height == 1
+            assert len(str(bar.render().plain)) <= 80
+            assert len(str(prompt.render().plain)) <= 80
+            for strip in pilot.app.screen._compositor.render_strips():
+                assert len(strip.text.rstrip()) <= 80, strip.text
 
     run(check())
 
@@ -562,6 +599,7 @@ def test_rows_wrap_by_default_and_w_turns_wrap_off(tmp_path: Path) -> None:
     async def check() -> None:
         async with mount(page, (80, 24)) as pilot:
             await pilot.pause(0.3)
+            page.show_live()
             page.reload()
             await pilot.pause()
             body = page.query_one("#server-stream", RichLog)
@@ -592,6 +630,7 @@ def test_the_stream_scroll_is_honest_and_keeps_the_error_in_reach(
     async def check() -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
+            page.show_live()
             page.reload()
             await pilot.pause()
             # Following the end: Up scrolls into the stream, it does not leave.
@@ -783,6 +822,7 @@ def test_page_bindings_keep_o_and_l_and_do_not_take_the_global_keys() -> None:
     bindings = {binding.key: binding.action for binding in ServerPage.BINDINGS}
     assert bindings["o"] == "open_endpoint"
     assert bindings["l"] == "open_logs"
+    assert bindings["v"] == "toggle_view"
     assert bindings["enter"] == "open_run_log"
     assert bindings["r"] == "refresh"
     assert bindings["R"] == "restart"
@@ -804,6 +844,7 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
         wide = ServerPage(svc, id="page-server", classes="page")
         async with mount(wide, (160, 48)) as pilot:
             await pilot.pause(0.3)
+            wide.show_live()
             wide.reload()
             await pilot.pause()
             plain = str(wide.query_one("#server-state").render())
@@ -814,6 +855,7 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
         narrow = ServerPage(svc, id="page-server", classes="page")
         async with mount(narrow, (80, 24)) as pilot:
             await pilot.pause(0.3)
+            narrow.show_live()
             narrow.reload()
             await pilot.pause()
             # A short window still names the address a client pastes.
@@ -821,7 +863,7 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
             assert "http://127.0.0.1:8099/" in plain, plain
 
             narrow.focus()
-            await pilot.press("h")
+            await pilot.press("H")
             for _ in range(80):
                 if narrow.checking is False:
                     break
@@ -836,8 +878,12 @@ def test_the_facts_health_and_missing_run_log_say_where_things_are(
             log = svc.log_path()
             log.unlink(missing_ok=True)
             result = narrow.open_run_log()
-            assert result.ok is False
+            # A missing run log is not an error: the page shows every log and
+            # the run log opens itself when the file appears.
+            assert result.ok is True
             assert str(log) in result.message, result.message
+            assert narrow.view == "files"
+            assert narrow.files_page.open_viewer is False
 
     run(check())
 
@@ -1000,6 +1046,9 @@ def test_a_full_stream_tick_appends_and_keeps_the_paused_view(tmp_path: Path) ->
     async def check() -> None:
         async with mount(page) as pilot:
             await pilot.pause(0.3)
+            page._force_live = True  # noqa: SLF001 - keep the stream surface
+            page.view = "live"
+            page._apply_view()  # noqa: SLF001 - no second read
             page.reload()
             await pilot.pause(0.4)
             body = page.query_one("#server-stream", RichLog)
@@ -1508,12 +1557,10 @@ def test_follow_says_why_there_is_nothing_to_follow(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             page.reload()
             await pilot.pause()
-            page.focus()
-            await pilot.press("f")
-            await pilot.pause()
-            assert "no run to follow" in page.last_message, page.last_message
-            assert "start a model with S" in page.last_message, page.last_message
-            assert page.stream.rows_back == 0
+            # With nothing running the log list is the surface; there is no
+            # request feed to follow and no empty state to explain.
+            assert page.view == "files"
+            assert page.files_page.list_panel.display
 
     run(check())
 

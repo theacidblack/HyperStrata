@@ -835,7 +835,10 @@ class HyperEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         line = None
-        for line in proc.stdout:
+        # readline(), never `for line in proc.stdout`: the file iterator reads
+        # ahead in blocks, so a short T line can sit in its buffer until more
+        # output arrives - a token delayed by the next token's arrival.
+        while (line := proc.stdout.readline()) != "":
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
                 # release_gpu_waits invalidates the verifier, even if the native
@@ -927,7 +930,7 @@ class HyperEngine:
         """The engine's first lines up to READY, for a read that can time out; None when its output closed first."""
         done = False
         try:
-            for line in proc.stdout:
+            while (line := proc.stdout.readline()) != "":     # readline, not the readahead iterator (see _pump)
                 out.put(line)
                 if line.startswith("READY"):
                     done = True
@@ -1972,11 +1975,23 @@ class HyperEngine:
 
     def _activity(self) -> tuple[float, int] | None:
         """#1317: (CPU seconds, I/O bytes) the engine process has used so far, or None when they cannot be read."""
+        # One Process handle per engine process: building one per call (and an
+        # `import psutil` per call) made every idle poll pay for it.  At 8
+        # concurrent streams the stall check runs on every 0.5 s queue timeout.
+        proc = self.__dict__.get("_activity_proc")
+        if proc is None or proc.pid != self.proc.pid:
+            try:
+                import psutil
+                proc = psutil.Process(self.proc.pid)
+            except Exception:  # noqa: BLE001 - no reading, no stall verdict
+                self.__dict__["_activity_proc"] = False
+                return None
+            self.__dict__["_activity_proc"] = proc
+        if proc is False:
+            return None
         try:
-            import psutil
-            pr = psutil.Process(self.proc.pid)
-            t = pr.cpu_times()
-            io = pr.io_counters()
+            t = proc.cpu_times()
+            io = proc.io_counters()
             return (t.user + t.system, io.read_bytes + io.write_bytes)
         except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission: no reading
             return None

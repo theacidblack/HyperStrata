@@ -109,6 +109,186 @@ def probe_engine_options(engine: str | Path) -> frozenset[str] | None:
     return result
 
 
+#: Flag renames an engine update declares: old token -> new token.  An empty
+#: table means no rename is declared; a saved config resolves by drop+log.
+FLAG_RENAMES: dict[str, str] = {}
+
+#: What an engine update may reset, and what it must never touch (owner
+#: order 2026-12-11).  A saved launcher resolves against the new binary in
+#: three classes:
+#:
+#: * USER PREFERENCES - preserved byte-for-byte, always: the model file and
+#:   its tokenizer, ``--max-context``, ``--threads``/``--cpu-threads``,
+#:   runner count (``--parallel``/``--concurrency``/``--batch``), vision
+#:   (``--mmproj``/``--images``), VRAM reserve, sampling, port, display
+#:   name, thinking preservation.  The user set these for their machine;
+#:   no engine release may second-guess them.
+#: * USER TUNING - kept exactly as saved, even when the new engine's
+#:   default differs: window, tail-skip, expert swaps/stage/policy, prompt
+#:   batch, KV slab, phase swap, and the speed-arm env rows below.  The
+#:   user may know what they are doing; a flag they set may be giving a
+#:   real boost on their rig, and silently changing it would be fatal.
+#:   Engine defaults for these reach a launcher only two ways: a NEW
+#:   launcher (the shipped standard preset) or a flag the saved launcher
+#:   does not carry at all (added at the engine default, logged).
+#: * Everything else the new engine lists is kept as saved; everything it
+#:   does not list is dropped and logged by name.
+USER_PREFERENCE_FLAGS = frozenset({
+    "--model", "--max-context", "--threads", "--cpu-threads",
+    "--parallel", "--concurrency", "--batch", "--mmproj", "--images",
+    "--image-pad", "--vram-reserve-mib", "--expert-profile",
+})
+ENGINE_OWNED_FLAGS = frozenset({
+    "--window", "--tail-skip", "--expert-swaps", "--prompt-batch",
+    "--kv-slab-mib", "--phase-swap", "--expert-policy", "--expert-admit",
+    "--expert-stage-mib", "--expert-stage-min-share", "--expert-half-min",
+    "--expert-half-max", "--expert-half-step", "--expert-adapt-every",
+    "--expert-admit-margin", "--expert-margin", "--expert-hit-target",
+})
+#: Env arms that are engine tuning.  Named here so the shipped preset and
+#: the missing-flag fill below share one list; a SAVED value is still kept
+#: exactly (user tuning, above).  A user margin (HYPER_RAM_MARGIN_MIB) is a
+#: preference and stays.
+ENGINE_OWNED_ENV_PREFIXES = ("HYPER_QWEN4_", "HYPER_EXPERT_", "HYPER_SCHEDULE")
+ENGINE_OWNED_ENV_EXACT = frozenset({"HYPER_BRAIN", "HYPER_AUTOTUNE_EXPERTS"})
+
+
+def _env_is_engine_owned(name: str) -> bool:
+    return name in ENGINE_OWNED_ENV_EXACT or name.startswith(
+        ENGINE_OWNED_ENV_PREFIXES
+    )
+
+
+#: Core preset flags a saved launcher gains at the new engine's default
+#: when it does not carry them at all.  Only these: the shipped preset's
+#: load-bearing knobs.  Everything else the engine defaults simply applies
+#: by absence, exactly as a hand run with no flag would behave.
+CORE_PRESET_FLAGS = (
+    "--window", "--tail-skip", "--expert-swaps",
+    "--prompt-batch", "--kv", "--kv-rotate",
+)
+
+_DEFAULTS_CACHE: dict[tuple[str, int, int], dict[str, str] | None] = {}
+
+
+def probe_engine_defaults(
+    engine: str | Path, arch: str = ""
+) -> dict[str, str] | None:
+    """The preset defaults one engine binary prints for ``--defaults``.
+
+    The engine is the source of truth for its preset: one ``name=value`` row
+    a line (meaning after ``#``).  One binary carries four engines, so an
+    ``arch`` asks that engine specifically (``--arch <name> --defaults``);
+    without one the binary answers for itself.  Cached by path, size, mtime
+    and arch like the help probe.  None when it cannot run or prints no rows.
+    """
+    target = Path(str(engine or ""))
+    try:
+        base_key = _engine_key(target)
+    except OSError:
+        return None
+    key = (*base_key, arch)
+    if key in _DEFAULTS_CACHE:
+        return _DEFAULTS_CACHE[key]
+    result: dict[str, str] | None = None
+    argv = [str(target), "--defaults"]
+    if arch:
+        argv = [str(target), "--arch", arch, "--defaults"]
+    try:
+        done = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+        text = (done.stdout or "") + "\n" + (done.stderr or "")
+        rows: dict[str, str] = {}
+        for line in text.splitlines():
+            token = line.split("#", 1)[0].strip()
+            if "=" in token:
+                name, _, value = token.partition("=")
+                name = name.strip()
+                if name:
+                    rows[name] = value.strip()
+        result = rows or None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        result = None
+    if result is None and arch:
+        # A single-arch binary may not understand --arch; ask it plainly.
+        result = probe_engine_defaults(target)
+    _DEFAULTS_CACHE[key] = result
+    return result
+
+
+def engine_preset_defaults(engine: str | Path, arch: str = "") -> dict[str, str]:
+    """The engine's own preset defaults, or {} when it does not answer."""
+    return probe_engine_defaults(engine, arch) or {}
+
+
+def resolve_saved_config(
+    config: dict[str, Any], engine: str | Path | None = None
+) -> tuple[dict[str, Any], list[str]]:
+    """Re-resolve one saved run config against its engine's current flags.
+
+    An old launcher saved under a previous engine binary must never start
+    corrupt under the new one: argv flags the new ``--help`` does not list
+    are dropped (or renamed through :data:`FLAG_RENAMES`) with one note
+    each, and env names the new engine does not list are dropped the same
+    way.  Everything else -- model, context, KV, threads, sampling, port --
+    is the user's saved preference and passes through untouched.  With no
+    probe answer the config is returned unchanged (never guess a drop).
+    """
+    resolved = dict(config)
+    notes: list[str] = []
+    target = Path(str(engine or resolved.get("exe") or ""))
+    allowed = probe_engine_options(target) if str(target) else None
+    if allowed is None:
+        return resolved, notes
+    defaults = probe_engine_defaults(target) or {}
+    args_in = resolved.get("args")
+    if isinstance(args_in, list) and args_in:
+        renamed = [
+            FLAG_RENAMES.get(str(token), str(token)) for token in args_in
+        ]
+        for old, new in zip(args_in, renamed):
+            if str(old) != new:
+                notes.append(f"renamed {old} to {new} by the new engine")
+        # Safest resolution (owner order 2026-12-11): never change a flag
+        # the user set - it may be giving them a real boost.  Only drop
+        # flags the new engine no longer lists, and add core preset flags
+        # the saved launcher does not carry at all, at the new default.
+        filtered = _filter_engine_args(renamed, allowed, notes)
+        present = {str(t) for t in filtered if str(t).startswith("--")}
+        for flag in CORE_PRESET_FLAGS:
+            row = flag.lstrip("-")
+            if flag not in present and flag in allowed and row in defaults:
+                filtered += [flag, defaults[row]]
+                notes.append(f"added {flag} {defaults[row]} (new engine default)")
+        resolved["args"] = filtered
+    env_in = resolved.get("env")
+    if isinstance(env_in, dict) and env_in:
+        kept_env: dict[str, str] = {}
+        for name, value in env_in.items():
+            # A saved env value is user tuning: kept exactly, owned or not.
+            if str(name) in allowed:
+                kept_env[str(name)] = str(value)
+            else:
+                notes.append(
+                    f"dropped env {name}: this engine does not list it"
+                )
+        if kept_env:
+            resolved["env"] = kept_env
+        else:
+            resolved.pop("env", None)
+    if notes:
+        resolved["engine_notes"] = [
+            *resolved.get("engine_notes", []),
+            *notes,
+        ]
+    return resolved, notes
+
+
 def engine_supports(engine: str | Path, flag: str) -> bool | None:
     """True/False for one flag, None when the help probe could not run."""
     options = probe_engine_options(engine)
@@ -536,6 +716,10 @@ def build_run_config(
     if dropped:
         cfg["engine_notes"] = list(dropped)
         cfg["engine_probed"] = allowed is not None
+        # The caller's notes are what the UI shows at start: surface every
+        # resolution (dropped/added flag) there, not only in the file.
+        if notes is not None:
+            notes.extend(dropped)
     if build_facts:
         for key, value in build_facts.items():
             if value not in (None, ""):
@@ -613,6 +797,10 @@ def build_run_config(
     if dropped:
         cfg["engine_notes"] = list(dropped)
         cfg["engine_probed"] = allowed is not None
+        # The caller's notes are what the UI shows at start: surface every
+        # resolution (dropped/added flag) there, not only in the file.
+        if notes is not None:
+            notes.extend(dropped)
     if notes is not None:
         notes.extend(dropped)
     return cfg

@@ -14,6 +14,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Static
 
 from hyperlab import catalog, keymap
+from hyperlab.components import PageHeader
 from hyperlab.pages.base import LabPage
 from .facts import Architecture, build_architecture
 from .panels.facts.panel import ArchFactsPanel
@@ -56,8 +57,7 @@ class ArchitecturePage(LabPage):
         self._text_cache: tuple[int, object] | None = None
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="page-head"):
-            yield Static("Architecture", classes="title")
+        yield PageHeader("architecture")
         with VerticalScroll(id="arch-scroll"):
             yield self.panel
 

@@ -16,15 +16,16 @@ from textual.widgets import Static
 from hyperlab import brand
 from hyperlab.tokens import spacing, palette
 
-TICK_SECONDS = 0.08
-LOAD_SECONDS = 1.0
-HOLD_SECONDS = 0.20
+TICK_SECONDS = 0.05
+LOAD_SECONDS = 2.20
+HOLD_SECONDS = 0.40
 AUTO_SECONDS = LOAD_SECONDS + HOLD_SECONDS
 
-# One spinner, four frames, 120 ms a frame.  It says "working", not "40%".
+# One spinner, four frames, fast enough to read as motion rather than a blink.
 SPINNER = "|/-\\"
-SPINNER_SECONDS = 0.12
-REVEAL_SECONDS = 0.08
+SPINNER_SECONDS = 0.10
+# The mark reveals in about a quarter second, then the card keeps breathing.
+REVEAL_SECONDS = 0.04
 
 # Kept for callers that still ask for the old rows; the card no longer prints
 # them.  The boot card has exactly three elements.
@@ -118,7 +119,7 @@ class BootScreen(Screen[None]):
         # cells, so nothing jumps when a row appears.
         block = max(logo_width, cell_len(version))
         left = max(0, (width - block) // 2)
-        top = max(1, (height - (len(logo) + 3 + spacing.SPACE_1)) // 2)
+        top = max(1, (height - (len(logo) + 5 + spacing.SPACE_1)) // 2)
         pad = " " * left
 
         shown = min(len(logo), 1 + int(self.elapsed / REVEAL_SECONDS))
@@ -131,9 +132,15 @@ class BootScreen(Screen[None]):
         lines.append(Text(""))
         if self.elapsed < AUTO_SECONDS:
             frame = int(self.elapsed / SPINNER_SECONDS) % len(SPINNER)
+            if self.elapsed >= LOAD_SECONDS * 0.72:
+                word = "opening the lab"
+            elif self.elapsed >= LOAD_SECONDS * 0.30:
+                word = "warming the screen"
+            else:
+                word = "starting"
             lines.append(
                 Text(
-                    pad + SPINNER[frame] + "  starting",
+                    pad + SPINNER[frame] + "  " + word,
                     style=muted,
                 )
             )

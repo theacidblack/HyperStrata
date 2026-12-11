@@ -58,6 +58,27 @@ def shown_run_file(lab, snap) -> Path | None:
     return newest_run_config(lab)
 
 
+def resolved_run_config(lab, run: Path | None):
+    """A saved run config auto-resolved against the lab's current engine.
+
+    Returns ``(config, notes)``: unknown flags/env dropped, declared
+    renames mapped, missing core flags added at engine defaults - every
+    change named in notes, user values otherwise untouched.  An engine
+    that cannot answer leaves the config unchanged (empty notes).
+    """
+    if run is None:
+        return {}, []
+    config = runconfig.load_run_config(run)
+    if not config:
+        return config, []
+    try:
+        engine = runconfig.resolve_engine(lab)
+    except Exception:  # noqa: BLE001 - resolution never blocks a shown run
+        return config, []
+    resolved, notes = runconfig.resolve_saved_config(config, engine)
+    return resolved, notes
+
+
 def foreign_note(lab, run: Path | None) -> str:
     """One sentence when the shown run config was written on another PC.
 
@@ -86,6 +107,7 @@ __all__ = [
     "foreign_note",
     "is_run_config",
     "newest_run_config",
+    "resolved_run_config",
     "run_log_path",
     "shown_run_file",
 ]

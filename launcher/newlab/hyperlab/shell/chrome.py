@@ -32,8 +32,13 @@ class ChromeMixin:
         self._schedule_layout()
 
     def on_ready(self) -> None:
-        """The DOM is up: make the hidden tab index mirror the real bar."""
-        self._sync_nav_index()
+        """The DOM is up: make the hidden tab index mirror the real bar.
+
+        With the boot card up, the pages are mounted behind it; importing them
+        here would put the page build back in front of the first frame.
+        """
+        if getattr(self, "_pages_ready", False):
+            self._sync_nav_index()
 
     def _sync_nav_index(self) -> None:
         """One ``#nav-<key>`` row per page, shown only while the tab is in the bar.
@@ -129,12 +134,17 @@ class ChromeMixin:
         muted = self._role("muted")
         dim = self._role("dim")
         version = self.version_text()
+        accent = self._role("accent")
         line = Text()
-        line.append(brand.PRODUCT, style=f"bold {text_col}")
+        line.append(brand.PRODUCT, style=f"bold {accent}")
         if width >= breakpoints.WIDTH_CLASSES[1].min_columns:
             if cell_len(line.plain) + 3 + cell_len(version) <= width:
                 line.append("  /  ", style=dim)
                 line.append(version, style=muted)
+        if width >= breakpoints.WIDTH_CLASSES[1].min_columns:
+            tag = "   \u00b7  LAB"
+            if cell_len(line.plain) + cell_len(tag) <= width:
+                line.append(tag, style=dim)
         return line
 
     def version_text(self) -> str:
@@ -228,6 +238,7 @@ class ChromeMixin:
     def _tab_bar(self, width: int) -> Text:
         accent = self._role("accent")
         muted = self._role("muted")
+        dim = self._role("dim")
         current = self.selected_tab if self.focus_level == "nav" else self.current_page
         main = self._tab_names()
         settings = "Settings" if "settings" in self.visible_pages() else ""
@@ -255,13 +266,17 @@ class ChromeMixin:
         regions = []
         for index, part in enumerate(parts):
             if index:
-                body.append_text(sep)
+                body.append("│", style=dim)
+            if keys[index] == current:
+                body.append("▌", style=active_style)
             start = cell_len(body.plain)
             body.append_text(part)
             regions.append((start, start + cell_len(part.plain), keys[index]))
         gap = width - cell_len(body.plain) - cell_len(right.plain)
         if gap >= 2:
             body.append(" " * gap)
+            if current == "settings" and right.plain:
+                body.append("▌", style=active_style)
             start = cell_len(body.plain)
             body.append_text(right)
             if right.plain:
@@ -452,15 +467,25 @@ class ChromeMixin:
         muted = self._role("muted")
         dim = self._role("dim")
         text_col = self._role("text")
+        if kind == "off":
+            # A bare "stopped" read like an orphaned status floating under the
+            # tabs.  The line now says what is true and what the next key does.
+            line = Text("stopped", style=muted)
+            tail = "   \u00b7   no model loaded   \u00b7   S starts one"
+            if cell_len(line.plain) + cell_len(tail) <= width:
+                line.append(tail, style=dim)
+            return line
         # A state is a word, never a letter: `o` in the bar read as the page
         # key `o` (refresh/open) and taught the wrong key.
         line = Text()
+        if kind != "off":
+            line.append("● ", style=f"bold {self._role(colour)}")
         line.append(word, style=f"bold {self._role(colour)}")
         gap = " " * spacing.SPACE_3
 
         # With nothing loaded there is nothing to unload, so the key is not
         # offered; a ded state word already says the engine is off.
-        suffix = Text(gap + "x unload", style=muted) if kind != "off" else Text()
+        suffix = Text(gap + "[x] unload", style=muted) if kind != "off" else Text()
         optional: list[tuple[str, str]] = []
         if model:
             optional.append((gap + model, f"bold {text_col}"))
@@ -555,7 +580,7 @@ class ChromeMixin:
             for position, (key, what) in enumerate(row):
                 if position:
                     line.append("   ", style=muted)
-                line.append(key, style=f"bold {text_col}")
+                line.append(key, style=f"bold {self._role('accent')} underline")
                 line.append(" " + what, style=muted)
         if pages > 1:
             marker = f"   {page + 1}/{pages}"
@@ -721,12 +746,19 @@ class ChromeMixin:
         changes the key, so the same words are still repainted in the new
         colours.
         """
+        if not getattr(self, "_pages_ready", False):
+            # The boot card owns the first frame; asking for the tab names
+            # here would import every page before that frame is painted.
+            return
         width = max(1, int(self.size.width or 80))
         try:
             self._paint_chrome("#header-line", self._header_line(width))
             self._paint_chrome("#tab-bar", self._tab_bar(width))
             self._paint_chrome("#run-bar", self._run_bar_line(width))
-            self._paint_chrome("#header-rule", Text("-" * width))
+            self._paint_chrome(
+                "#header-rule",
+                Text("═" * width, style=self._role("dim")),
+            )
             self._paint_chrome("#hint-bar", self._hint_line(width))
             self._paint_selection_hint()
         except Exception:  # noqa: BLE001 - the frame may precede the widgets

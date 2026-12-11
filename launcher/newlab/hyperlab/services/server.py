@@ -30,6 +30,7 @@ from typing import Any, Callable, Protocol
 from .. import catalog, plan, platform
 from ..actions import ActionResult
 from . import catalog_store, gates, lane_advice, models, runconfig, runtime_state
+from .log_store import BoundedLogWriter, prune_log_folder
 
 HEALTH_BUDGET_S = 1.5
 LIVE_STATUS_TTL_S = 0.9       # how long a /status reading is reused: the page ticks once a second
@@ -335,12 +336,15 @@ class SubprocessProcess:
         headless: bool = False,
     ) -> None:
         self._log = None
+        self._writer: BoundedLogWriter | None = None
+        self._pump: threading.Thread | None = None
         kwargs: dict[str, Any] = {"cwd": cwd}
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log = log_path.open("ab")
-            kwargs["stdout"] = self._log
+            self._writer = BoundedLogWriter(log_path)
+            kwargs["stdout"] = subprocess.PIPE
             kwargs["stderr"] = subprocess.STDOUT
+            kwargs["bufsize"] = 0
         else:
             # No log file was asked for: the child's words are not the page.
             # The Server page reads files, so the streams are simply dropped.
@@ -356,10 +360,45 @@ class SubprocessProcess:
         try:
             self._popen = subprocess.Popen(argv, **kwargs)
         except Exception:
-            if self._log is not None:
-                self._log.close()
+            if self._writer is not None:
+                self._writer.close()
             raise
         self.pid = int(self._popen.pid)
+        if self._writer is not None:
+            self._pump = threading.Thread(
+                target=self._pump_log, name="hyperlab-server-log", daemon=True
+            )
+            self._pump.start()
+
+    def _pump_log(self) -> None:
+        """Move the child's stdout into the bounded writer until EOF."""
+        stream = getattr(self._popen, "stdout", None)
+        writer = self._writer
+        if stream is None or writer is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                writer.write(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            writer.flush()
+            try:
+                stream.close()
+            except OSError:
+                pass
+            writer.close()
+
+    def _close_log(self) -> None:
+        if self._pump is not None:
+            self._pump.join(timeout=2.0)
+            self._pump = None
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
 
     def poll(self) -> int | None:
         return self._popen.poll()
@@ -371,16 +410,12 @@ class SubprocessProcess:
         try:
             return self._popen.wait(timeout=timeout)
         finally:
-            if self._log is not None and self._popen.poll() is not None:
-                self._log.close()
+            if self._popen.poll() is not None:
+                self._close_log()
 
     def kill(self) -> None:
         platform.end_process_tree(self._popen, force=True)
-        if self._log is not None:
-            try:
-                self._log.close()
-            except OSError:
-                pass
+        self._close_log()
 
 
 class AdoptedProcess:
@@ -724,6 +759,13 @@ def prune_run_logs(
                     handle.write(f"log: deleted the oldest run pair ({stem})\n")
             except OSError:
                 pass
+    # Count is not enough: one busy run can write a large engine log.  Keep the
+    # whole folder inside a byte budget as well, protecting this run's pair.
+    protected: list[Path] = []
+    if current_log is not None:
+        protected.append(Path(current_log))
+        protected.extend(_run_pair(folder, Path(current_log).stem))
+    removed.extend(prune_log_folder(folder, current=tuple(protected)))
     return removed
 
 
@@ -1310,7 +1352,9 @@ class ServerService:
             return self._cancelled()
         self.task_stage = "server"
         server_log, engine_log = log_switches(self.lab)
-        write_server = server_log or engine_log
+        # The two switches are independent: an agent-facing engine log must
+        # not silently start a user-facing server log as well.
+        write_server = server_log
         run_file = self._write_run_config(
             model, model_id, tokenizer, engine_log=engine_log
         )

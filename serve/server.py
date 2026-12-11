@@ -52,7 +52,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -226,7 +226,7 @@ def closed_with(text: str, think_end: str) -> str:
 # low-effort instruction in place of the xhigh one.  Both off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
-from serve.loops import (LOOP_CHECK_EVERY, LOOP_COVERAGE, LOOP_HISTORY_WORDS, LOOP_TAIL_CHARS,  # noqa: E402
+from serve.loops import (LOOP_CHECK_EVERY, LOOP_COVERAGE, LOOP_HISTORY_CHARS, LOOP_HISTORY_WORDS, LOOP_TAIL_CHARS,  # noqa: E402
                          LOOP_TAIL_PERIOD, LOOP_CYCLE_PERIOD, LOOP_CYCLE_REPEATS, LOOP_CYCLE_MIN,
                          LOOP_CYCLE_LEAST, LOOP_CYCLE_CHECK, LOOP_RECOVERY_LIMIT, repeated_cycle,
                          reasoning_repeat_coverage)
@@ -2874,15 +2874,18 @@ class Service:
             Path(path).unlink(missing_ok=True)
 
     def _note(self, n, evs, st=None, rate=None):
+        # One clock read per token: at 8 concurrent streams this lock + clock
+        # is the hottest shared path in the server.
+        now = time.time()
         with self.status_lock:
             s = self.status if st is None else st
             s["generated"] = n
             if s.get("first_token") is None:
-                s["first_token"] = time.time()
+                s["first_token"] = now
                 # The read finished: the next read's rate starts from nothing.
                 s.pop("_read_pos", None)
                 s.pop("_read_t", None)
-            (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
+            (self.rate if rate is None else rate).append((now, n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
@@ -2892,7 +2895,8 @@ class Service:
                     s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                if ev.text:
+                    s["tail"] = ((s.get("tail") or "") + ev.text)[-600:]
 
     def _progress(self, last_print, every: float | None = None, st=None):
         """One designed line every `every` seconds while a request runs.
@@ -3109,7 +3113,8 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
-        raw_ids = []                                    # every generated id (HYPER_DEBUG: dump raw model text)
+        raw_ids = []                                    # generated ids for loop recovery / HYPER_DEBUG
+        _raw_keep = bool(self.reasoning_loop_recovery) or bool(os.environ.get("HYPER_DEBUG"))
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         if emb:                                         # hyper finds the images' rows by their token
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -3231,9 +3236,11 @@ class Service:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
-                                    raw_ids.append(t)
+                                    if _raw_keep:
+                                        raw_ids.append(t)
                                     break
-                                raw_ids.append(t)
+                                if _raw_keep:
+                                    raw_ids.append(t)
                                 seg.append(t)
                                 thinking_n += parser.state in ("reasoning", "rcall")
                                 run_len = run_len + 1 if t == run_tok else 1
@@ -3256,8 +3263,12 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
+                                    if self.reasoning_loop_recovery and ev.kind == "reasoning" and ev.text:
+                                        # Bounded tail only: the coverage check reads the last
+                                        # LOOP_HISTORY_WORDS words, so keeping the whole reply
+                                        # made every token copy it again (quadratic on a long
+                                        # thinking reply - 64K tokens cost 0.7 s of copying).
+                                        reasoning_text = (reasoning_text + ev.text)[-LOOP_HISTORY_CHARS:]
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -3385,7 +3396,8 @@ class Service:
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
                                     n += 1
-                                    raw_ids.append(t)
+                                    if _raw_keep:
+                                        raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
@@ -3419,7 +3431,8 @@ class Service:
                                   flush=True)
                         for t in extra:
                             n += 1
-                            raw_ids.append(t)
+                            if _raw_keep:
+                                raw_ids.append(t)
                             thinking_n += parser.state in ("reasoning", "rcall")
                             evs = cut(parser.feed(detok.push(t)))
                             self._note(n, evs, st, rate)
@@ -4228,7 +4241,8 @@ def make_handler(svc: Service):
             self._cors()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _bytes(self, code, body: bytes, ctype: str, headers=None):
             """A raw-body answer (a file, HTML, prometheus text): the one place the header order lives."""
@@ -4238,7 +4252,8 @@ def make_handler(svc: Service):
                 self.send_header(k, str(v))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _authorized(self) -> bool:
             if not svc.api_key:
@@ -4252,6 +4267,14 @@ def make_handler(svc: Service):
             self._json(401, error_body(api, 401, "missing or wrong API key",
                                        kind="authentication_error" if api == "openai" else None))
             return False
+
+        def do_HEAD(self):
+            # Health and model probes commonly use HEAD.  It follows the GET route
+            # table, but _json/_bytes above suppress the body for this command.
+            if self.path.split("?")[0].rstrip("/") not in ("/health", "/api/health", "/v1/models", "/models", "/props", "/slots"):
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            self.do_GET()
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
@@ -4364,6 +4387,14 @@ def make_handler(svc: Service):
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     self._json(200, {"object": "list", "data": svc.v1_models()})
+            elif path.startswith("/v1/models/"):
+                if self._authorized():
+                    model_id = unquote(path[len("/v1/models/"):])
+                    found = next((m for m in svc.v1_models() if m.get("id") == model_id), None)
+                    if found is None:
+                        self._json(404, {"error": {"message": f"model {model_id!r} not found", "type": "invalid_request_error", "code": "model_not_found"}})
+                    else:
+                        self._json(200, found)
             elif path == "/props":
                 if self._authorized():
                     self._props()

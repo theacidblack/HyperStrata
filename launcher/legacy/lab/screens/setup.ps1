@@ -466,9 +466,9 @@ function Show-ScanCheck {
         # The canonical launcher per arch: the flags a created row must carry,
         # so a user builds on the shipped tuning instead of a bare default.
         $canon = @{
-            "qwen35moe" = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "8"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
-            "flint"     = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "0"; "--tail-skip" = "2"; "--expert-swaps" = "64" }
-            "inkling2"  = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "64"; "--attn-requant" = "q5_0"; "--loop-bf16" = "on" }
+            "qwen35moe" = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "8"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = "" }
+            "flint"     = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "0"; "--tail-skip" = "2"; "--expert-swaps" = "" }
+            "inkling2"  = @{ "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-rotate" = "on"; "--prompt-batch" = "1024"; "--window" = "1"; "--lookup" = "2"; "--tail-skip" = "2"; "--expert-swaps" = ""; "--attn-requant" = "q5_0"; "--loop-bf16" = "on" }
         }
         $drift = @()
         foreach ($r in @($script:Cat.models)) {

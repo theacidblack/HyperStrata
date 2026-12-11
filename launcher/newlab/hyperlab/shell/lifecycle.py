@@ -92,6 +92,11 @@ class LifecycleMixin:
 
     def _open_onboarding(self) -> None:
         headless = bool(self.is_headless)
+        # An injected lab home is already a decision: a test, an embedded run
+        # or a portable launcher owns its paths, so the first-run card must
+        # never replace them with the machine default.
+        if getattr(self, "_lab_paths_given", False) and not self._onboarding_forced:
+            return
         try:
             if self.onboarding_wanted and should_show(self.lab_paths):
                 if not headless or self._onboarding_forced:
@@ -250,24 +255,12 @@ class LifecycleMixin:
         if state in ("loading", "starting"):
             self._dismiss_pushed("unload")
             self._unload_shown = False
-            # A launch lands on the Server tab's server log tail: the run log
-            # is the one thing a person watches during a load, and it is shown
-            # straight away, with no Enter or l press.  The load overlay is
-            # only the fallback for a start that has written no log yet.
-            if (
-                state != self._pushed_phase
-                and self.current_page == "launchers"
-                and self.active_screen_key() == "launchers"
-            ):
-                self.land_on_page("server")
+            # A load gets the load view, never the run log.  The log begins
+            # with engine staging lines, and showing them as the launch view
+            # made the model start look like a crash dump.  The Server log is
+            # opened after the run is ready.
             if not self._load_dismissed:
-                # Prefer the run log: it is the one view a load needs.  When a
-                # log exists, land on its tail and engage the page so keys land
-                # on it.
-                if self._show_run_log():
-                    self._apply_level("page")
-                else:
-                    self._open_load_screen()
+                self._open_load_screen()
         elif state == "unloading":
             # One unload view, pushed once: a user who leaves it keeps the
             # run bar's word instead of being trapped in a view that returns.
@@ -280,7 +273,19 @@ class LifecycleMixin:
             self._unload_shown = False
             # Reset the "left it" mark only when this load is over; a launch
             # still preparing must not reopen a view the user already left.
-            if state in ("ready", "failed") or self._pushed_phase in (
+            # A load that finished on its own hands the user to the run's log:
+            # the Server tab is the live surface, and it opens on that run's
+            # own server log.  A view the user left stays left.
+            if (
+                state == "ready"
+                and self._load_dismissed == "ready"
+                and self.current_page == "launchers"
+            ):
+                self._load_dismissed = ""
+                self._dismiss_pushed("load")
+                self.land_on_page("server")
+                self._show_run_log()
+            elif state in ("ready", "failed") or self._pushed_phase in (
                 "loading",
                 "starting",
                 "unloading",
@@ -322,9 +327,15 @@ class LifecycleMixin:
         )
         self._update_hint()
 
-    def _load_closed(self, _result: Any = None) -> None:
-        """The load view is gone: keep it gone until this load ends."""
-        self._load_dismissed = "load"
+    def _load_closed(self, result: Any = None) -> None:
+        """The load view is gone: keep it gone until this load ends.
+
+        A readiness sentence means the screen closed itself, so the shell may
+        hand the user to the Server log.  Any other exit is the user leaving,
+        and no later tick reopens a view they chose to close.
+        """
+        text = str(result or "")
+        self._load_dismissed = "ready" if " is ready" in text else "load"
 
     def open_unload_view(self) -> None:
         """Show the unload view on demand; a stop also opens it by itself."""
@@ -437,6 +448,22 @@ class LifecycleMixin:
         message = str(getattr(result, "message", "") or "stopped")
         self.show_toast(message)
         self._sync_server_screen()
+        # A finished offload must not leave the Server log looking alive.  The
+        # log is the live surface of a running model; once the port and the
+        # engine are gone the launcher list is the honest place to stand.
+        try:
+            state = str(getattr(self.server.snapshot(), "state", "") or "").lower()
+        except Exception:  # noqa: BLE001 - an unreadable state is not a reason to stay
+            state = "stopped"
+        if state not in (
+            "loading",
+            "starting",
+            "prefill",
+            "answering",
+            "ready",
+            "unloading",
+        ) and self.current_page in ("server", "logs"):
+            self.land_on_page("launchers")
         self._reload_page(self.current_page)
         self._update_chip()
 

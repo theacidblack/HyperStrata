@@ -114,6 +114,7 @@ class HyperLab(
         # default background, so the window really is transparent and the host
         # editor theme shows through.  A hex role is still emitted as hex.
         super().__init__(ansi_color=True)
+        self._lab_paths_given = lab_paths is not None
         self.lab_paths = lab_paths or catalog.paths()
         self.current_page = "engine"
         # The gearbox: 'nav' means the tab row owns the keys; 'page' means the
@@ -166,28 +167,33 @@ class HyperLab(
             self.register_theme(theme)
         self.theme = self._theme_name
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Let an open page own Enter; the shell only owns it on the tab row.
+
+        The app-level Enter binding exists for the tab row.  At page level the
+        page's own Enter verb must win (edit, run, open), never a hidden page's
+        action and never a menu.
+        """
+        if action == "nav_open" and str(getattr(self, "focus_level", "nav")) != "nav":
+            return False
+        return True
+
     def compose(self) -> ComposeResult:
-        pages = self._pages()
+        # The pages are mounted after the first frame (see :meth:`_mount_pages`).
+        # Importing and composing six pages is what used to happen before the
+        # boot card could appear, and that wait was the black screen.
+        self._pages_ready = False
         with Vertical(id="root"):
             yield Static("", id="header-line")
             yield Static("", id="tab-bar")
             yield RunBar("", id="run-bar")
             yield Static("", id="header-rule")
-            yield ContentSwitcher(
-                *[
-                    cls(id=f"page-{key}", classes="page")
-                    for key, cls in pages.items()
-                ],
-                id="page-host",
-                initial="page-engine",
-            )
+            yield ContentSwitcher(id="page-host")
             yield Toast(id="toast-line")
             yield Static("", id="hint-row")
             yield Static("", id="hint-bar")
             with Vertical(id="tab-index"):
                 for key, _glyph, name, _module, _cls, _optional in (*_PAGE_ORDER, _SETTINGS):
-                    if key not in pages:
-                        continue
                     item = Static(name, id=f"nav-{key}")
                     if key == "logs" and not self.run_logs:
                         item.display = False
@@ -205,14 +211,54 @@ class HyperLab(
                 self.query_one(hidden).display = False
             except Exception:  # noqa: BLE001 - an optional widget may be absent
                 pass
-        self._apply_page(self.current_page if self.current_page in self._pages() else "engine")
-        self._note_failed_pages()
         self.call_after_refresh(self._apply_layout)
         self.call_after_refresh(self._apply_level, "nav")
-        self._refresh_timer = self.set_interval(
-            self.refresh_tick, self._refresh_visible, name="visible-refresh"
-        )
         self._open_first_run()
+        if self.splash_wanted:
+            # Paint the boot card first; build the six pages behind it while
+            # the card is on screen, so the wait is the animation itself.
+            self.call_after_refresh(self._mount_pages)
+        else:
+            self._mount_pages()
+
+    def _mount_pages(self) -> None:
+        """Import and mount the pages after the first frame is on screen."""
+        if getattr(self, "_pages_ready", False):
+            return
+        pages = self._pages()
+        try:
+            host = self.query_one("#page-host", ContentSwitcher)
+        except Exception:  # noqa: BLE001 - the host may not exist yet
+            return
+        children = [cls(id=f"page-{key}", classes="page") for key, cls in pages.items()]
+        self._page_count = len(children)
+        try:
+            host.mount_all(children)
+        except Exception:  # noqa: BLE001 - a page import failure is already caught
+            pass
+        self._finish_mount()
+
+    def _finish_mount(self) -> None:
+        # Children mounted after ContentSwitcher's own on_mount arrive visible.
+        # Hide them all first; _apply_page then shows exactly the current one.
+        try:
+            host = self.query_one("#page-host", ContentSwitcher)
+        except Exception:  # noqa: BLE001 - no host means no pages to show
+            return
+        if len(host.children) < int(getattr(self, "_page_count", 0)):
+            # The mount messages are still in flight; try again next frame.
+            self.set_timer(0, self._finish_mount)
+            return
+        for child in host.children:
+            child.display = False
+        self._pages_ready = True
+        self._apply_page(self.current_page if self.current_page in self._pages() else "engine")
+        self._note_failed_pages()
+        self._sync_nav_index()
+        if self._refresh_timer is None:
+            self._refresh_timer = self.set_interval(
+                self.refresh_tick, self._refresh_visible, name="visible-refresh"
+            )
 
 
 __all__ = ["PAGE_NAMES", "HyperLab"]

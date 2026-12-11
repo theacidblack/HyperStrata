@@ -131,6 +131,83 @@ def _family(key: str) -> str:
     return row.family if row else str(key or "")
 
 
+#: Preset field -> the --defaults row the engine prints for it.
+_FIELD_TO_ROW = {
+    "ctx": "max-context",
+    "kv": "kv",
+    "kv_whole": "kv-whole",
+    "kv_rotate": "kv-rotate",
+    "batch": "prompt-batch",
+    "window": "window",
+    "tail_skip": "tail-skip",
+    "swaps": "expert-swaps",
+    "threads": "threads",
+    "draft": "draft",
+    "mtp": "mtp",
+    "mtp_guesses": "mtp-guesses",
+    "ngram": "ngram",
+    "ngram_guesses": "ngram-guesses",
+    "ngram_match": "ngram-match",
+    "ram_experts": "ram-experts-mib",
+    "vram_reserve": "vram-reserve-mib",
+    "phase_prefill": "phase-prefill-mib",
+    "phase_decode": "phase-decode-mib",
+    "expert_stage_mib": "expert-stage-mib",
+}
+
+#: family -> the --arch name its engine answers to.
+_FAMILY_ARCH = {
+    "qwen36": "qwen35",
+    "qwen4": "qwen4",
+    "flint": "flint",
+    "inkling2": "inkling2",
+}
+
+_INT_FIELDS = {
+    "ctx", "batch", "window", "tail_skip", "swaps", "threads",
+    "mtp_guesses", "ngram_guesses", "ngram_match", "expert_stage_mib",
+}
+_BOOL_FIELDS = {"kv_whole", "kv_rotate", "draft", "mtp", "ngram"}
+
+
+def overlay_engine_defaults(
+    preset: dict[str, Any], defaults: dict[str, str]
+) -> dict[str, Any]:
+    """One shipped preset row with the engine binary's values laid over it.
+
+    The engine is the source of truth: where its ``--defaults`` prints a
+    row for a preset field, that value wins; fields it does not print keep
+    the shipped row's value.  User-saved presets never reach here.
+    """
+    if not defaults:
+        return preset
+    fields = preset.get("fields")
+    if not isinstance(fields, dict):
+        return preset
+    merged = dict(fields)
+    for field, row_name in _FIELD_TO_ROW.items():
+        if row_name not in defaults or field not in merged:
+            continue
+        raw = str(defaults[row_name]).strip()
+        # Sentinel spellings stay the shipped row's: a negative phase/ram/
+        # reserve row is "engine computes it", and threads 0 is "auto".
+        # (swaps keeps -1: that is its real preset value, the derived floor.)
+        if field in {"phase_prefill", "phase_decode", "ram_experts", "vram_reserve"} and raw.startswith("-"):
+            continue
+        if field == "threads" and raw == "0":
+            continue
+        if field in _BOOL_FIELDS:
+            merged[field] = raw == "on"
+        elif field in _INT_FIELDS:
+            try:
+                merged[field] = int(float(raw))
+            except ValueError:
+                continue
+        else:
+            merged[field] = raw
+    return {**preset, "fields": merged}
+
+
 def list_presets(lab: Any = None, family: str = "") -> list[dict[str, Any]]:
     """The presets for one family: the shipped list, user rows winning by name."""
     if not family:
@@ -140,6 +217,18 @@ def list_presets(lab: Any = None, family: str = "") -> list[dict[str, Any]]:
     user, _ = read_presets(user_preset_file(base))
     fam = _family(family)
     mine = [row for row in user if str(row.get("family") or "") == fam]
+    # The selected engine binary is the preset source of truth: its
+    # --defaults values overlay the shipped rows at read time.  A binary
+    # that cannot answer (or a family it does not carry) leaves rows as-is.
+    engine_defaults: dict[str, str] = {}
+    try:
+        from . import runconfig
+
+        engine_defaults = runconfig.engine_preset_defaults(
+            runconfig.resolve_engine(base), _FAMILY_ARCH.get(fam, fam)
+        )
+    except Exception:  # noqa: BLE001 - a preset list never fails on a probe
+        engine_defaults = {}
     out: list[dict[str, Any]] = []
     for preset in shipped:
         if str(preset.get("family") or "") != fam:
@@ -148,7 +237,8 @@ def list_presets(lab: Any = None, family: str = "") -> list[dict[str, Any]]:
             (row for row in mine if str(row.get("name") or "") == str(preset.get("name") or "")),
             None,
         )
-        out.append(replace or preset)
+        # A user-saved preset wins whole; only shipped rows take engine values.
+        out.append(replace or overlay_engine_defaults(preset, engine_defaults))
     for preset in mine:
         name = str(preset.get("name") or "")
         if not any(str(row.get("name") or "") == name for row in out):

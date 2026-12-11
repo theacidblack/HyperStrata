@@ -45,7 +45,7 @@ $script:FlagRegistry = @(
     @{ Name = "--cpu-threads"; Kind = "text"; Group = "CPU"; Arches = @(); Default = "off"; Src = "settings"; SrcMode = "threads";
        Help = "keep the process on these logical processors: 0-11" },
 
-    @{ Name = "--expert-swaps"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = "64"; Field = "swaps"; Step = 8;
+    @{ Name = "--expert-swaps"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = ""; Field = "swaps"; Step = 8;
        Help = "experts on their way into VRAM while an answer is written" },
     @{ Name = "--ram-experts-mib"; Kind = "number"; Group = "EXPERTS"; Arches = @(); Default = "auto"; Field = "ram_experts"; Step = 256;
        Help = "RAM held for the experts outside VRAM (auto = the most used)" },

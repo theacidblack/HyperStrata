@@ -330,10 +330,13 @@ def test_the_state_row_names_the_stage_and_the_clock(fake_world) -> None:
             screen.progress.begin(now=time.monotonic() - 12)
             screen.progress.feed("[stage] build pictures")
             screen.progress.tick()
+            screen._sync_hero()  # noqa: SLF001 - the screen's own 0.25 s tick
             await pilot.pause()
             state = str(screen.query_one("#build-progress-state", Static).render())
             assert "building build pictures" in state, state
-            assert "00:12" in state, state
+            hero = str(screen.hero.render())
+            assert "00:12" in hero, hero
+            assert "00:12" not in state, "the clock belongs to the hero, once"
 
     asyncio.run(check())
 

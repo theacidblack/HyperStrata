@@ -207,8 +207,15 @@ class EditorPage(LabPage):
 
         At 80 columns a path or a long value cannot fit its cell; the one line
         under the list holds it whole, so nothing is hidden from the owner.
+        A launcher an engine update auto-resolved shows what changed here,
+        in edit mode, for as long as it is open.
         """
-        self._show_status(self._status_error or self._value_line())
+        resolved = ""
+        row = self.model_row or {}
+        notes = row.get("_resolved_notes") or []
+        if notes:
+            resolved = "updated *: " + "; ".join(str(n) for n in notes)
+        self._show_status(self._status_error or resolved or self._value_line())
 
     def _value_line(self) -> str:
         """The full value under the cursor, only when its cell cuts it."""

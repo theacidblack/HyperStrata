@@ -394,9 +394,10 @@ DOC_ENTRIES: dict[str, FlagDoc] = {
     # EXPERTS
     "--expert-swaps": _cli(
         "Experts on their way into VRAM while an answer is written; more "
-        "swaps overlap more copies and use more VRAM.",
+        "swaps overlap more copies and use more VRAM. Blank is the engine "
+        "default: every resident slot may be in flight at once.",
         unit="experts",
-        standard="64",
+        standard="",
     ),
     "--ram-experts-mib": _cli(
         "RAM held for the experts outside VRAM; auto keeps the most used.",

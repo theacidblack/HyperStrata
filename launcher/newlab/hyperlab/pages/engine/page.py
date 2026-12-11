@@ -29,7 +29,7 @@ from rich.text import Text
 
 from hyperlab import catalog, keymap, plan, platform
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog, KvRow
+from hyperlab.components import Dialog, KvRow, PageHeader
 from hyperlab.pages.base import LabPage
 from hyperlab.services import (
     build,
@@ -195,8 +195,13 @@ class EnginePage(LabPage):
     }
     EnginePage #engine-build-state {
         display: none;
-        height: auto;
+        height: 1;
+        padding: 0 1;
+        background: $surface-raise;
         color: $on-surface;
+        text-wrap: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     EnginePage #engine-build-state.-bad {
         color: $error;
@@ -228,6 +233,7 @@ class EnginePage(LabPage):
 
     def __init__(self, server: ServerService | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
+        self.masthead = PageHeader("engine")
         self.host: plan.Host | None = None
         self.settings: build_config.BuildSettings | None = None
         self.current_plan: plan.Plan | None = None
@@ -256,6 +262,7 @@ class EnginePage(LabPage):
         self._pending_source: tuple[Path, update_source.UpdatePlan] | None = None
 
     def compose(self) -> ComposeResult:
+        yield self.masthead
         # The reading path is state, this PC's lane, the installed engine, then
         # the one action.  Facts and the engine rows are read-only text, so the
         # cursor never stops on a value that Enter cannot change.
@@ -828,9 +835,32 @@ class EnginePage(LabPage):
         except Exception:  # noqa: BLE001 - first frame may precede the widget
             return
         text, problem = self.build_state_line(build)
-        widget.update(text)
+        theme = getattr(self.app, "theme", palette.DEFAULT_THEME)
+        prompt = Text("❯ ", style=f"bold {palette.colour(theme, 'accent')}")
+        prompt.append(
+            text,
+            style=palette.colour(theme, "error" if problem else "text"),
+        )
+        widget.update(prompt)
         widget.set_class(problem, "-bad")
         widget.display = bool(text)
+        # The masthead answers "what am I?" in the same breath as the title.
+        if "FAILED" in text:
+            word = "BUILD FAILED"
+        elif "not installed" in text.lower():
+            word = "NOT INSTALLED"
+        elif "Wrong lane" in text:
+            word = "WRONG LANE"
+        elif "cancelled" in text.lower():
+            word = "CANCELLED"
+        elif "ready" in text.lower():
+            version = str(getattr(build, "version", "") or "").strip()
+            word = f"READY · {version}" if version else "READY"
+        elif "Enter builds" in text:
+            word = "NO ENGINE"
+        else:
+            word = "BUILDING"
+        self.masthead.set_detail(word)
 
     def note_build_started(self) -> None:
         """A build just left the UI thread: the page says so until it ends."""

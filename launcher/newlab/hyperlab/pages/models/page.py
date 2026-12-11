@@ -14,7 +14,7 @@ from textual.worker import WorkerState
 
 from hyperlab import keymap
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog
+from hyperlab.components import Dialog, PageHeader
 from hyperlab.pages.base import LabPage
 from hyperlab.services import models as service
 from hyperlab.tokens import breakpoints, motion
@@ -121,6 +121,7 @@ class ModelsPage(LabPage):
     def compose(self) -> ComposeResult:
         from hyperlab.components.report import Report
 
+        yield PageHeader("models")
         with Report():
             yield ModelTablePanel()
 

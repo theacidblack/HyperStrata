@@ -179,8 +179,8 @@ def test_the_logs_footer_says_back_not_back_to_the_list(tmp_path: Path) -> None:
     run(check())
 
 
-def test_the_server_empty_state_says_one_sentence_once(tmp_path: Path) -> None:
-    """No model: one state line and one next step, not three copies."""
+def test_the_empty_server_page_shows_the_log_list_once(tmp_path: Path) -> None:
+    """No model: the log list is the surface, with one instruction."""
 
     async def check() -> None:
         app = HyperLab(lab_paths=make_paths(tmp_path), splash=False, onboarding=False)
@@ -189,8 +189,8 @@ def test_the_server_empty_state_says_one_sentence_once(tmp_path: Path) -> None:
             app.action_show_page("server")
             await pilot.pause(0.3)
             body = screen_text(app)
-            assert body.count("No model is running.") == 1, body
-            assert body.count("Choose a model on Launchers") == 1, body
+            assert body.count("No log yet.") == 1, body
+            assert body.count("Start a model from Launchers") == 1, body
             assert "No model is loaded." not in body, body
             stop_timers(app)
 

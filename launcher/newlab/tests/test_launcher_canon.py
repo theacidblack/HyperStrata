@@ -35,7 +35,6 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-guesses": "7",
         "--ngram-match": "2",
         "--tail-skip": "2",
-        "--expert-swaps": "64",
         "--expert-policy": "classic",
         "--ram-experts-mib": "",
     },
@@ -52,7 +51,6 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-guesses": "7",
         "--ngram-match": "0",
         "--tail-skip": "2",
-        "--expert-swaps": "64",
         "--expert-policy": "classic",
         "--ram-experts-mib": "",
     },
@@ -69,7 +67,6 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-guesses": "7",
         "--ngram-match": "2",
         "--tail-skip": "2",
-        "--expert-swaps": "64",
         "--expert-policy": "classic",
         "--attn-requant": "q5_0",
         "--loop-bf16": "on",
@@ -88,7 +85,6 @@ CANON: dict[str, dict[str, str]] = {
         "--ngram-guesses": "auto",
         "--ngram-match": "2",
         "--tail-skip": "2",
-        "--expert-swaps": "64",
         "--expert-policy": "adaptive",
         "--expert-admit": "v2",
         "--expert-stage-mib": "128",
@@ -160,15 +156,19 @@ def test_the_shipped_preset_agrees_with_the_canon() -> None:
         assert str(fields["ngram_guesses"]) == canon["--ngram-guesses"], family
         assert str(fields["ngram_match"]) == canon["--ngram-match"], family
         assert fields["tail_skip"] == 2, family
-        assert fields["swaps"] == 64, family
-        assert fields["threads"] == "auto", family
+        assert fields["swaps"] == -1, family   # -1: no pin, the engine's derived bound
+        # Qwen3.6 ships the 6-thread fast point (record run 2026-12-10);
+        # the other families keep the engine's own auto count.
+        assert fields["threads"] == ("6" if family == "qwen36" else "auto"), family
         assert fields.get("expert_policy", "classic") == canon["--expert-policy"], family
         assert fields.get("expert_admit", "") == canon.get("--expert-admit", ""), family
         if "--expert-hit-target" in canon:
             # The live system steers to the owner's 80-90 band; the A/B control was 70.
             assert str(fields["expert_hit_target"]) == canon["--expert-hit-target"], family
         if "--ram-experts-mib" in canon:
-            assert str(fields["ram_experts"]) == canon["--ram-experts-mib"], family
+            # Qwen3.6 records the RAM-expert pool at -1 (auto-fit all).
+            want = "-1" if family == "qwen36" else canon["--ram-experts-mib"]
+            assert str(fields["ram_experts"]) == want, family
         if "--vram-reserve-mib" in canon:
             assert str(fields["vram_reserve"]) == canon["--vram-reserve-mib"], family
 
@@ -194,14 +194,17 @@ def test_the_shipped_catalog_rows_carry_the_canon() -> None:
             ("kv", "--kv"),
             ("batch", "--prompt-batch"),
             ("window", "--window"),
-            ("swaps", "--expert-swaps"),
         ):
             assert str(row[field]) == canon[flag], (row["id"], field)
+        # No swaps pin: blank is the engine default (every resident slot in
+        # flight, the derived streaming bound); a pinned number caps it.
+        assert str(row["swaps"]) == "", row["id"]
         assert str(row["tail_skip"]) == canon["--tail-skip"], row["id"]
-        assert str(row["threads"]) == "auto", row["id"]
+        assert str(row["threads"]) == ("6" if arch == "qwen35moe" else "auto"), row["id"]
         assert str(row.get("kv_rotate", "on")) != "off", row["id"]
         if "--ram-experts-mib" in canon:
-            assert str(row["ram_experts"]) == canon["--ram-experts-mib"], row["id"]
+            want = "-1" if arch == "qwen35moe" else canon["--ram-experts-mib"]
+            assert str(row["ram_experts"]) == want, row["id"]
         if "--vram-reserve-mib" in canon:
             assert str(row["vram_reserve"]) == canon["--vram-reserve-mib"], row["id"]
 

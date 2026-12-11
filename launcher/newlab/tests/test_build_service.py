@@ -1187,6 +1187,17 @@ def test_a_build_attempt_keeps_its_log_in_the_lab_folder(tmp_path: Path) -> None
     assert "configure failed" in text.lower()
 
 
+def test_the_build_eta_names_kind_and_narrows_the_right_range() -> None:
+    from hyperlab.pages.engine.panels.build_hero import eta_text, kind_label
+
+    assert kind_label("full") == "FULL BUILD"
+    assert "10 MIN" in eta_text("full", 0.0) and "20 MIN" in eta_text("full", 0.0)
+    assert "5 MIN" in eta_text("full", 0.5) and "10 MIN" in eta_text("full", 0.5)
+    assert eta_text("update", 0.0) == "ETA under 1 MIN"
+    assert "3 MIN" in eta_text("rebuild", 0.0)
+    assert "5 MIN" in eta_text("rebuild", 0.0)
+
+
 def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
     """The build screen shows what stage it is in and how long it has run."""
     from hyperlab.pages.engine.panels.build_progress.panel import BuildProgress
@@ -1207,13 +1218,13 @@ def test_the_progress_panel_names_the_stage_the_clock_and_the_bar() -> None:
     panel.feed("[12/24] Building CXX object CMakeFiles/hyper.dir/main.cpp.obj")
     assert panel.fraction > 0.20
     assert "12 of 24 files" == panel.detail
-    assert panel.bar_text().startswith("[") and "12 of 24 files" in panel.bar_text()
+    assert panel.bar_text().startswith("█") and "12 of 24 files" in panel.bar_text()
     assert "%" not in panel.bar_text(), "no percentage the build did not print"
 
     panel.finish(True)
     assert panel.stage == "finished"
     assert panel.fraction == 1.0
-    assert "[############################] done" == panel.bar_text()
+    assert "█" * 28 + "  done" == panel.bar_text()
 
     failed = BuildProgress()
     failed.begin(now=0.0)

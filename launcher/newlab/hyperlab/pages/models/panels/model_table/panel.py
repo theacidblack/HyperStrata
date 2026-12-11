@@ -182,10 +182,23 @@ class ModelTablePanel(Vertical):
     def _rows_cells(
         name: str, quant: str, size: str, ctx: str, word: str,
         name_w: int, theme: str, role: str, muted: str,
+        updated: bool = False, group: str = "",
     ) -> list[Text]:
-        """The five cells of one row, aligned with the header."""
+        """The five cells of one row, aligned with the header.
+
+        ``updated`` marks a launcher an engine update auto-resolved this
+        load: a green ``*`` after the name, shown once per resolution.
+        ``group`` is the engine group tag prefixed to the name when the
+        list spans several engines, so launchers read as engine sections.
+        """
+        name_cell = Text("", no_wrap=True)
+        if group:
+            name_cell.append(f"{group} ", style="bold " + muted)
+        name_cell.append(_shorten_tail(name, max(8, name_w - 2)))
+        if updated:
+            name_cell.append(" *", style="green")
         return [
-            Text(_shorten_tail(name, max(8, name_w - 2)), no_wrap=True),
+            name_cell,
             Text((quant or "-")[: QUANT_CAP], style=muted),
             Text(size, justify="right", style=muted),
             Text(ctx, style=muted),
@@ -217,8 +230,9 @@ class ModelTablePanel(Vertical):
         note.update(self.scan_summary)
 
         selected_id = ""
-        if table.row_count and 0 <= table.cursor_row < len(self.order):
-            selected_id = self.order[table.cursor_row]
+        cursor_model = self._model_index_for_table_row(table.cursor_row)
+        if cursor_model is not None and 0 <= cursor_model < len(self.order):
+            selected_id = self.order[cursor_model]
         scroll_y = int(table.scroll_y)
 
         if not self.rows:
@@ -303,7 +317,13 @@ class ModelTablePanel(Vertical):
         name_w, quant_w, size_w, ctx_w, state_w = self._column_widths(
             names, quants, sizes, contexts, words
         )
-        signature = (tuple(self.order), (name_w, quant_w, size_w, ctx_w, state_w))
+        # Grouped by engine, visibly: rows arrive sorted by engine group
+        # (catalog order) and each name cell carries its group tag, so the
+        # list reads as engine sections without disturbing cursor math.
+        # A group header ROW would desync every cursor->model mapping.
+        groups = self._group_labels()
+        multi_group = len(set(groups)) > 1
+        signature = (tuple(self.order), (name_w, quant_w, size_w, ctx_w, state_w), tuple(groups))
         if signature != self._signature or table.row_count != len(self.rows):
             table.clear(columns=True)
             table.add_column("MODEL", width=name_w)
@@ -311,11 +331,15 @@ class ModelTablePanel(Vertical):
             table.add_column("SIZE", width=size_w)
             table.add_column("CTX", width=ctx_w)
             table.add_column("STATE", width=state_w)
-            for row, name, cells in zip(self.rows, names, rows_cells):
+            for index, (row, name, cells) in enumerate(zip(self.rows, names, rows_cells)):
                 quant, size, ctx, word, role = cells
                 model_id = str(row.get("id") or "")
                 table.add_row(
-                    *self._rows_cells(name, quant, size, ctx, word, name_w, theme, role, muted),
+                    *self._rows_cells(
+                        name, quant, size, ctx, word, name_w, theme, role, muted,
+                        updated=bool(row.get("_updated_once")),
+                        group=groups[index] if multi_group else "",
+                    ),
                     key=model_id or None,
                 )
             self._signature = signature
@@ -325,12 +349,18 @@ class ModelTablePanel(Vertical):
             for index, cells in enumerate(rows_cells):
                 quant, size, ctx, word, role = cells
                 fresh = self._rows_cells(
-                    names[index], quant, size, ctx, word, name_w, theme, role, muted
+                    names[index], quant, size, ctx, word, name_w, theme, role, muted,
+                    updated=bool(self.rows[index].get("_updated_once")),
+                    group=groups[index] if multi_group else "",
                 )
                 for column, cell in enumerate(fresh):
                     table.update_cell_at(Coordinate(index, column), cell)
         index = self.order.index(selected_id) if selected_id in self.order else 0
-        table.move_cursor(row=index)
+        table_row = index
+        mapping = getattr(self, "_table_index", None)
+        if mapping is not None and index in mapping:
+            table_row = mapping.index(index)
+        table.move_cursor(row=table_row)
         if scroll_y:
             table.scroll_to(y=min(scroll_y, int(table.max_scroll_y)), animate=False)
         self._show_detail(index)
@@ -396,14 +426,19 @@ class ModelTablePanel(Vertical):
         return line
 
     def _visible_rows(self) -> int:
-        """The rows the table can paint now, header excluded."""
+        """The rows the table can paint now, header excluded.
+
+        The region height includes the column header row; the content size
+        does not line up with it (borders), so the count line reads the
+        region minus that one header row.
+        """
         try:
             table = self.query_one("#models-table", DataTable)
         except Exception:  # noqa: BLE001 - not mounted yet
             return 0
-        height = int(table.size.height or 0)
+        height = int(table.region.height or 0)
         if height <= 1:
-            height = self._table_height(len(self.rows))
+            height = self._table_height(len(self.rows)) + 1
         return max(0, height - 1)
 
     def _table_height(self, count: int) -> int:
@@ -476,11 +511,27 @@ class ModelTablePanel(Vertical):
         except Exception:  # noqa: BLE001 - a missing folder is not a crash
             return []
 
+    def _group_labels(self) -> list[str]:
+        """The engine group each row belongs to (its sorted position's group)."""
+        out: list[str] = []
+        for row in self.rows:
+            label = str(row.get("family") or row.get("arch") or "").strip()
+            out.append(label or "unknown")
+        return out
+
+    def _model_index_for_table_row(self, table_row: int) -> int | None:
+        """Model index under a table row, or None on a group header."""
+        mapping = getattr(self, "_table_index", None)
+        if mapping is not None and 0 <= table_row < len(mapping):
+            return mapping[table_row]
+        return table_row if 0 <= table_row < len(self.rows) else None
+
     def current_row(self) -> dict | None:
         table = self.query_one("#models-table", DataTable)
-        if not self.order or table.cursor_row < 0 or table.cursor_row >= len(self.order):
+        index = self._model_index_for_table_row(table.cursor_row)
+        if index is None or not self.order or index < 0 or index >= len(self.order):
             return None
-        model_id = self.order[table.cursor_row]
+        model_id = self.order[index]
         for row in self.rows:
             if str(row.get("id") or "") == model_id:
                 return row
@@ -510,7 +561,10 @@ class ModelTablePanel(Vertical):
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id != "models-table":
             return
-        self._show_detail(event.cursor_row)
+        index = self._model_index_for_table_row(event.cursor_row)
+        if index is None:
+            return  # a group header highlights no launcher
+        self._show_detail(index)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         """Enter or a double click on the focused table opens the editor."""

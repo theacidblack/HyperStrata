@@ -26,7 +26,7 @@ from textual.widgets import Static
 
 from hyperlab import catalog, keymap
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog
+from hyperlab.components import Dialog, PageHeader
 from hyperlab.pages.base import LabPage
 from hyperlab.tokens import breakpoints
 from .export import FolderPrompt
@@ -120,6 +120,7 @@ class LogsPage(LabPage):
         self._failed_ids = failed_ids
         self.list_panel.failed_ids = self.failed_ids
         self.open_viewer = False
+        self.show_masthead = True
         self._timer: Timer | None = None
         self._small: bool | None = None
         # A hosted copy (the Server page's Files view) runs no timer of its
@@ -129,6 +130,8 @@ class LogsPage(LabPage):
     def compose(self) -> ComposeResult:
         from hyperlab.components.report import Report
 
+        if getattr(self, "show_masthead", True):
+            yield PageHeader("logs")
         with Report():
             yield self.list_panel
             yield self.panel

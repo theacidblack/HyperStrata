@@ -34,7 +34,7 @@ class MaintenancePanel(Section):
             kind="danger",
         )
         yield KvRow(
-            "migrate old lab",
+            "migrate lab",
             "-",
             value_id="settings-migrate",
             kind="action",

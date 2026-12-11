@@ -107,6 +107,27 @@ def detail_text(row: dict[str, Any] | None, probe_error: str = "") -> str:
     return " | ".join(pieces)
 
 
+def changes_lines(row: dict[str, Any] | None, limit: int = 8) -> list[str]:
+    """What changed in the selected engine, from the UPDATES.md it ships.
+
+    The engine carries its own evolution record; the lab only reads it.
+    A binary with no shipped record shows nothing extra.
+    """
+    if row is None:
+        return []
+    try:
+        changes = engines.engine_changes(str(row.get("file") or ""))
+    except Exception:  # noqa: BLE001 - no changes is not an error state
+        return []
+    lines: list[str] = []
+    for entry in changes:
+        for item in entry.get("items") or []:
+            lines.append(f"{entry.get('version') or ''}: {item}")
+            if len(lines) >= limit:
+                return lines
+    return lines
+
+
 class VersionsScreen(Screen[None]):
     DEFAULT_CSS = """
     VersionsScreen {
@@ -231,6 +252,10 @@ class VersionsScreen(Screen[None]):
             probe_error = info.error
         detail = detail_text(current, probe_error)
         note = self.note or self.state_note
+        # What changed in the selected engine (its shipped UPDATES.md),
+        # shown per engine so an update is never a surprise.
+        changed = changes_lines(current)
+        changes_block = "\n".join(f"  {line}" for line in changed)
         try:
             self.query_one("#versions-head", Static).update(
                 catalog.shorten_middle(head, width)
@@ -239,6 +264,7 @@ class VersionsScreen(Screen[None]):
             self.query_one("#versions-detail", Static).update(
                 catalog.shorten_middle(detail, width)
                 + (f"  {note}" if note and note not in detail else "")
+                + (f"\nchanges in this engine:\n{changes_block}" if changes_block else "")
             )
         except Exception:  # noqa: BLE001 - the screen may not be mounted yet
             pass

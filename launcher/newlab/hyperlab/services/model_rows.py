@@ -55,9 +55,72 @@ class LoadResult:
     load_failed: bool = False
 
 
+def _mark_updated_once(rows: list[dict[str, Any]], lab: Any) -> None:
+    """Flag launchers an engine update auto-resolved, exactly once each.
+
+    A row whose saved flags the current engine would drop or complete
+    (resolution notes) gets ``_updated_once`` for this load and a
+    ``_resolved_seen`` stamp; the stamp persists with the next catalog
+    save, so the marker shows once per distinct resolution and never again
+    until the engine changes the answer.
+    """
+    try:
+        from . import runconfig
+
+        base = _lab(lab)
+        engine = runconfig.resolve_engine(base)
+        if not engine or not Path(str(engine)).is_file():
+            return
+        # Cache only: probing spawns the binary, and a marker must never
+        # stall the load that paints the table.  Once any start/update has
+        # probed this engine the marker works; before that it stays silent.
+        if not runconfig.engine_probe_ready(engine):
+            return
+        allowed = runconfig.probe_engine_options(engine)
+        if allowed is None:
+            return
+        defaults = runconfig.probe_engine_defaults(engine) or {}
+        present_core = {
+            f"--{name}" for name in defaults
+            if f"--{name}" in runconfig.CORE_PRESET_FLAGS and f"--{name}" in allowed
+        }
+    except Exception:  # noqa: BLE001 - a marker never breaks a load
+        return
+    import hashlib
+
+    for row in rows:
+        try:
+            from . import args as args_service
+
+            mapping = args_service.convert_args_to_map(row) or {}
+            notes = [
+                f"dropped {k} (this engine does not list it)"
+                for k in mapping
+                if str(k).startswith("--") and str(k) not in allowed
+            ]
+            notes += [
+                f"added {flag} {defaults[flag.lstrip('-')]} (new engine default)"
+                for flag in sorted(present_core)
+                if flag not in mapping
+            ]
+        except Exception:  # noqa: BLE001 - one bad row keeps no marker
+            continue
+        if not notes:
+            continue
+        stamp = hashlib.sha1(
+            f"{engine}|{'|'.join(sorted(notes))}".encode()
+        ).hexdigest()[:12]
+        if str(row.get("_resolved_seen") or "") != stamp:
+            row["_updated_once"] = True
+            row["_resolved_seen"] = stamp
+            row["_resolved_notes"] = sorted(notes)
+
+
 def load_rows(lab: Any = None) -> LoadResult:
     """Read the lab catalog through the store: merge, repair, quarantine."""
-    state = catalog_store.load_catalog(_lab(lab))
+    base = _lab(lab)
+    state = catalog_store.load_catalog(base)
+    _mark_updated_once(state.rows, base)
     return LoadResult(
         state.rows,
         state.notes,

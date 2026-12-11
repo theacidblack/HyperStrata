@@ -276,9 +276,10 @@ SCREEN_KEYS: dict[str, tuple[KeyRow, ...]] = {
     "server": (
         KeyRow("enter", "enter", "open this run in Logs", "open_run_log", "primary"),
         KeyRow("f", "f", "follow", "follow_feed"),
-        KeyRow("h", "h", "health", "check_health"),
+        KeyRow("H", "H", "health", "check_health"),
         KeyRow("o", "o", "endpoint", "open_endpoint"),
         KeyRow("l", "l", "logs", "open_logs"),
+        KeyRow("v", "v", "records", "toggle_view"),
         KeyRow("R", "R", "restart", "restart"),
         KeyRow("r", "r", "refresh", "refresh"),
         KeyRow("S", "S", "start", "start", "primary"),

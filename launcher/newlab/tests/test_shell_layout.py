@@ -182,17 +182,17 @@ def test_the_run_bar_starts_with_no_model() -> None:
         async with HyperLab().run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             line = str(pilot.app.query_one("#run-bar").render().plain)
-            # One word says the engine is off; nothing repeats it.
-            assert line == "stopped", line
-            assert "no engine loaded" not in line
-            assert "o stopped" not in line
+            # The off state says what is true and what the next key does.
+            assert line.startswith("stopped"), line
+            assert "no model loaded" in line, line
+            assert "S starts one" in line, line
             # There is nothing to unload, so the key is not offered.
             assert "x unload" not in line
             pilot.app.action_show_page("launchers")
             await pilot.pause()
             line = str(pilot.app.query_one("#run-bar").render().plain)
-            assert line == "stopped", line
-            assert "Enter on Launchers" not in line
+            assert line.startswith("stopped"), line
+            assert "S starts one" in line, line
 
     run(check())
 

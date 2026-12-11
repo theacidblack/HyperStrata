@@ -88,7 +88,7 @@ class ArchFactsPanel(Section):
             header = f"MODELS  {start + 1}-{end} of {total}"
             if room >= 44:
                 header += "   h/l switch"
-            out.append(Text("  " + header, style="bold"))
+            out.append(_heading(header, room, self._theme_name()))
             out.append(Text(""))
             for index in range(start, end):
                 out.append(_model_row(arch, index, room, self._theme_name()))
@@ -114,7 +114,7 @@ class ArchFactsPanel(Section):
 
         if arch.stack:
             out.append(Text(""))
-            out.append(Text("  STACK", style="bold"))
+            out.append(_heading("STACK", room, self._theme_name()))
             for step in arch.stack:
                 label = step.repeat or step.label
                 if step.detail:
@@ -124,7 +124,7 @@ class ArchFactsPanel(Section):
 
         if arch.rows:
             out.append(Text(""))
-            out.append(Text("  MODEL", style="bold"))
+            out.append(_heading("MODEL", room, self._theme_name()))
             for fact in arch.rows:
                 out.extend(_field(fact.label, fact.value, room))
         if arch.refused_note:
@@ -147,18 +147,28 @@ class ArchFactsPanel(Section):
             )
         if arch.file_rows:
             out.append(Text(""))
-            out.append(Text("  FILE", style="bold"))
+            out.append(_heading("FILE", room, self._theme_name()))
             for fact in arch.file_rows:
                 out.extend(_field(fact.label, fact.value, room))
         if arch.launcher_rows:
             out.append(Text(""))
-            out.append(Text("  LAUNCHER", style="bold"))
+            out.append(_heading("LAUNCHER", room, self._theme_name()))
             for fact in arch.launcher_rows:
                 out.extend(_field(fact.label, fact.value, room))
         return Text("\n").join(out)
 
     def reload(self) -> None:
         self._paint()
+
+
+def _heading(label: str, room: int, theme: str) -> Text:
+    """A report head: strong CAPS, then a quiet rule to the reading edge."""
+    text = Text("  " + label, style="bold " + _role(theme, "text"))
+    used = len(text.plain)
+    rule = max(0, min(room - used - 2, 52))
+    if rule:
+        text.append("  " + "\u2500" * rule, style=_role(theme, "dim"))
+    return text
 
 
 def _role(theme: str, name: str) -> str:

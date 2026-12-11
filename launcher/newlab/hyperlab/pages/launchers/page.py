@@ -28,7 +28,7 @@ from textual.worker import WorkerState
 
 from hyperlab import catalog
 from hyperlab.actions import ActionResult
-from hyperlab.components import Dialog, PanelGrid, TextDialog
+from hyperlab.components import Dialog, PageHeader, PanelGrid, TextDialog
 from hyperlab.pages.base import LabPage
 from hyperlab.pages.task.load import LoadScreen
 from hyperlab.services.live import SAMPLE_SECONDS, LiveFeed
@@ -144,9 +144,8 @@ class LaunchersPage(LabPage):
         self._tick_profile: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="page-head"):
-            yield Static("Launchers", classes="title")
-            yield Static("", id="launchers-note", classes="subtitle")
+        yield PageHeader("launchers")
+        yield Static("", id="launchers-note", classes="subtitle")
         with PanelGrid(classes="launcher-grid"):
             yield self.list_panel
             yield self.live_panel
@@ -165,6 +164,20 @@ class LaunchersPage(LabPage):
     def on_show(self, event: events.Show) -> None:
         self._start_timer()
         self.focus_if_visible()
+        # The page owns Enter and the launcher keys; a hidden settings row must
+        # never keep focus when this page appears.  Only once the user has
+        # entered the page, though: a tab switch leaves the tab row in charge.
+        self.call_after_refresh(self._take_page_focus)
+
+    def _take_page_focus(self) -> None:
+        if str(getattr(self.app, "focus_level", "page")) != "page":
+            return
+        if not self.is_page_visible():
+            return
+        try:
+            self.focus()
+        except Exception:  # noqa: BLE001 - focus is best effort
+            pass
 
     def on_hide(self, event: events.Hide) -> None:
         self._stop_timer()

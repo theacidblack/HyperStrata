@@ -134,11 +134,11 @@ def test_new_model_flags_is_per_arch() -> None:
     assert qwen["--cache-bias"] == "0"
     assert "--cache-bias" not in flint
     assert qwen["--window"] == "8"
-    assert flint["--window"] == "1"
+    assert flint["--window"] == "8"  # engine effective default (engine.cpp load rule)
     assert inkling["--attn-requant"] == "q5_0"
     assert inkling["--loop-bf16"] == "on"
     assert inkling["--ngram"] == "on"
-    assert inkling["--ngram-match"] == "2"
+    assert inkling["--ngram-match"] == "3"  # engine effective default
     assert "--attn-requant" in inkling and "--attn-requant" not in qwen
     assert qwen["--draft"] == "off" and qwen["--mtp"] == "on"
     assert flint["--draft"] == "off" and flint["--mtp"] == "off"
@@ -254,7 +254,7 @@ def test_presets_shipped_and_user_merge(tmp_path: Path) -> None:
     qwen = presets.list_presets(lab, "qwen36")
     assert qwen and qwen[0]["name"] == "Qwen3.6 131k"
     assert presets.list_presets(lab, "tiel36")[0]["family"] == "qwen36"
-    assert presets.list_presets(lab, "flint")[0]["fields"]["window"] == 1
+    assert presets.list_presets(lab, "flint")[0]["fields"]["window"] == 8  # engine effective default
     assert presets.list_presets(lab, "") == []
     assert presets.default_preset(lab, "inkling2")["family"] == "inkling2"
     assert presets.arch_template(lab, "qwen35moe")["family"] == "qwen36"

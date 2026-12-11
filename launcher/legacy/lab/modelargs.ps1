@@ -393,7 +393,7 @@ function New-ModelFlags([string]$arch) {
     $val = @{
         "--max-context" = "131072"; "--kv" = "q4_0"; "--kv-whole" = "off"
         "--kv-rotate" = "off"
-        "--threads" = "auto"; "--expert-swaps" = "64"; "--ram-experts-mib" = ""
+        "--threads" = "auto"; "--expert-swaps" = ""; "--ram-experts-mib" = ""
         # No fixed reserve and no fixed swap: a new launcher leaves both to the
         # engine, which sizes them from the card. A template that names them
         # overrides these blanks.

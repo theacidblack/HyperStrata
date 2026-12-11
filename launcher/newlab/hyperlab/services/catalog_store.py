@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -196,6 +197,71 @@ def merge_catalog(
     return [by_id[key] for key in order]
 
 
+def _engine_stem(row: dict[str, Any]) -> str:
+    """The engine serial a launcher runs, from its own exe/engine fields.
+
+    A saved launcher names the exact binary it runs (``exe`` in a run
+    config, ``engine`` on some rows); its stem is that engine's serial in
+    the sort, so launchers group by the engine they run, newest stamps
+    together, not merely by arch family.
+    """
+    for key in ("exe", "engine", "engine_id"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return Path(value).stem.lower()
+    return ""
+
+
+_VERSION_RE = re.compile(r"(\d+(?:\.\d+)*)")
+
+
+def _engine_version_key(stem: str) -> tuple[tuple[int, ...], str]:
+    """(negated version tuple, stem without the version) for one serial.
+
+    Newest first within the same engine line, numerically: 0.10.0 sorts
+    ahead of 0.9.0, which a plain string sort gets wrong.
+    """
+    match = _VERSION_RE.search(stem or "")
+    if not match:
+        return ((0, 0, 0, 0), stem or "")
+    parts = [int(p) for p in match.group(1).split(".")]
+    parts += [0] * (4 - len(parts))
+    negated = tuple(-p for p in parts[:4])
+    line = (stem[: match.start()] + stem[match.end() :]).strip("-_")
+    return (negated, line)
+
+
+def model_sort_key(row: dict[str, Any]) -> tuple:
+    """The one catalog order: engine group, engine serial, then model name.
+
+    Every list that reads the store is grouped by the model's own engine, not
+    by the id it happened to be given.  A row that names only its GGUF arch is
+    resolved through the same family table, so a launcher added by a scan and
+    one added by hand land beside each other.  Within an arch group, rows
+    naming a specific engine binary sort by that binary's stem, so a new
+    engine's launchers sit together instead of interleaving with the old
+    binary's.
+    """
+    from . import archs
+
+    family = str(row.get("family") or "").strip()
+    arch = str(row.get("arch") or "").strip()
+    found = archs.arch_row(family) or archs.arch_row(arch)
+    neg_version, stem_line = _engine_version_key(_engine_stem(row))
+    if found is None:
+        return (len(archs.ARCH_TABLE), family or arch or "unknown", stem_line, neg_version, "", str(row.get("id") or "").lower())
+    try:
+        group = archs.ARCH_TABLE.index(found)
+    except ValueError:
+        group = len(archs.ARCH_TABLE)
+    title = str(row.get("name") or row.get("title") or row.get("id") or "").lower()
+    return (group, found.family, stem_line, neg_version, title, str(row.get("id") or "").lower())
+
+
+def sort_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows, key=model_sort_key)
+
+
 def unique_model_id(base: str, gguf: str, taken: Iterable[str] = ()) -> str:
     """A stable id: base plus the first 4 bytes of SHA1 of the lowercased path."""
     prefix = str(base or "").strip() or "model"
@@ -307,6 +373,7 @@ def load_catalog(lab: Any, *, repair: bool = False) -> CatalogState:
         for row in merged
         if row.get("gguf") or str(row.get("id") or "").lower() not in preset
     ]
+    kept = sort_rows(kept)
     changed = len(kept) != len(merged)
 
     repaired = False
@@ -393,6 +460,9 @@ def save_catalog(
             if notes is not None:
                 add_repair_note(notes, f"{item.get('id') or 'a row'}: the launcher was not normalized")
         out.append(item)
+    # Persisted in catalog order (engine group, engine serial, name): a save
+    # must never scramble the grouping the lists show.
+    out = sort_rows(out)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, json.dumps({"models": out}, indent=2) + "\n")

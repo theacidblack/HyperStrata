@@ -19,6 +19,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from hyperlab.components import KvRow, Section
+from ..build_hero import eta_text
 
 BAR_WIDTH = 28
 
@@ -34,11 +35,6 @@ _STAGE = re.compile(r"^\[stage\]\s+([a-z ]+?)\s*(?:\(|$)", re.IGNORECASE)
 _NINJA = re.compile(r"\[(\d+)/(\d+)\]")
 
 
-def _clock(seconds: float) -> str:
-    whole = max(0, int(seconds))
-    return f"{whole // 60:02d}:{whole % 60:02d}"
-
-
 class BuildProgress(Section):
     """Stage, elapsed clock and bar for one build."""
 
@@ -51,6 +47,7 @@ class BuildProgress(Section):
     def __init__(self, **kwargs) -> None:
         super().__init__("Build progress", **kwargs)
         self.stage = "ready"
+        self.kind = "full"
         self.fraction = 0.0
         self.detail = ""
         self.started_at: float | None = None
@@ -88,29 +85,26 @@ class BuildProgress(Section):
             label = self.detail
         else:
             label = self.stage
-        return "[" + "#" * filled + "-" * (BAR_WIDTH - filled) + f"] {label}"
+        return "\u2588" * filled + "\u2591" * (BAR_WIDTH - filled) + f"  {label}"
 
     def state_text(self) -> str:
-        """One row that says what the build is doing right now, and for how long."""
-        if self.started_at is None:
-            return self.stage
-        clock = _clock(self.elapsed())
+        """The stage only: the hero above already owns kind, clock and ETA."""
         if self.finished:
             if self.cancelled:
-                word = "cancelled"
-            elif self.failed:
-                word = "failed"
-            else:
-                word = "done"
-        elif self.stage in ("ready", "starting"):
-            word = "starting"
-        else:
-            word = f"building {self.stage}"
-        return f"{word} · {clock}"
+                return "cancelled"
+            return "failed" if self.failed else "done"
+        if self.stage in ("ready", "starting"):
+            return "starting"
+        return f"building {self.stage}"
+
+    @property
+    def eta(self) -> str:
+        return eta_text(self.kind, self.fraction)
 
     # --- state ----------------------------------------------------------
-    def begin(self, now: float | None = None) -> None:
+    def begin(self, now: float | None = None, *, kind: str = "full") -> None:
         self.stage = "starting"
+        self.kind = kind if kind in ("full", "rebuild", "update") else "full"
         self.fraction = 0.0
         self.detail = ""
         self.finished = False

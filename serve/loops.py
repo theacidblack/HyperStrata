@@ -17,6 +17,8 @@ import re
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
+LOOP_HISTORY_CHARS = 400000      # chars kept of the reasoning: 30000 words fit well inside it, and a
+                                 # bound here keeps the per-token append cost constant on a long reply
 LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 # #606 sees one token repeated; a loop can also cycle a whole phrase (a paragraph, a tool call, a table row).

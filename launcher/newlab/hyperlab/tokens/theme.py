@@ -22,6 +22,16 @@ def css_variables(name: str) -> dict[str, str]:
     variables["rail-wide"] = str(breakpoints.WIDTH_CLASSES[2].rail)
     variables["rail-ultra"] = str(breakpoints.WIDTH_CLASSES[3].rail)
     variables["rail-compact"] = str(breakpoints.WIDTH_CLASSES[0].rail)
+    # Derived surfaces keep every theme's contrast honest: the box is a tint of
+    # the theme's own field, never a borrowed grey or a hardcoded hex.
+    field = palette.field(name)
+    accent = roles["primary"]
+    variables["surface-raise"] = palette.tint(accent, field, 0.055)
+    variables["surface-raise-2"] = palette.tint(accent, field, 0.095)
+    variables["surface-line"] = palette.tint(accent, field, 0.34)
+    variables["surface-line-dim"] = palette.tint(accent, field, 0.18)
+    variables["surface-scan"] = palette.tint(accent, field, 0.035)
+    variables["glow-line"] = palette.tint(accent, field, 0.62)
     return variables
 
 

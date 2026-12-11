@@ -49,7 +49,7 @@ LOAD_GIVE_UP_SECONDS = START_POLICY.ready_timeout_s
 
 _PHASE_WEIGHTS = "reading the weights into VRAM and RAM"
 _PHASE_WARM = "warming the experts in RAM"
-_PHASE_SERVER = "starting the server"
+_PHASE_SERVER = "server initialisation: opening the API port and waiting for health"
 _PHASE_TOKENIZER = "building the tokenizer pack and the chat template"
 
 # Kept from the first port: the mini log shows stages, never raw engine spam.
@@ -93,6 +93,8 @@ class LoadState:
             return "failed"
         if self.ok:
             return "ready"
+        if self.phase in ("server", "initialising"):
+            return "initialising"
         return "loading"
 
     @property
@@ -284,7 +286,13 @@ def unload_state(
         stages = ordered
     if free:
         return UnloadState(
-            title, port, True, elapsed, "unloaded", "the port is free", stages
+            title,
+            port,
+            True,
+            elapsed,
+            "unloaded",
+            "the model is offloaded; the card and the port are free",
+            stages,
         )
     return UnloadState(
         title,
@@ -292,7 +300,7 @@ def unload_state(
         False,
         elapsed,
         "unloading",
-        f"closing the engine and waiting for port {port} to be free",
+        f"offloading the model; waiting for port {port} to be free",
         stages,
     )
 
@@ -363,7 +371,9 @@ class IntroScreen(LabPage):
         self.frame = 0
         self._anim_timer: Timer | None = None
         self._data_timer: Timer | None = None
+        self._hold_timer: Timer | None = None
         self._reading = False
+        self._ready_pending = ""
         self.panel: Any = None
 
     # --- the frame -----------------------------------------------------
@@ -529,6 +539,13 @@ class IntroScreen(LabPage):
 
     def on_unmount(self) -> None:
         self._stop_timers()
+        hold = self._hold_timer
+        self._hold_timer = None
+        if hold is not None:
+            try:
+                hold.stop()
+            except Exception:  # noqa: BLE001 - already fired
+                pass
 
     def _stop_timers(self) -> None:
         self._reading = False
@@ -811,7 +828,7 @@ class LoadScreen(IntroScreen):
 
     # --- the end -------------------------------------------------------
     def _after_data(self, payload: Any) -> None:
-        if self.closed or self._settled:
+        if self.closed or self._settled or self._ready_pending:
             return
         snapshot = self._snapshot_state
         word = str(getattr(snapshot, "state", "") or "").lower()
@@ -849,7 +866,12 @@ class LoadScreen(IntroScreen):
             sentence += f" on port {port}"
         if self.model is not None:
             self.model.finish(True)
-        self._close(sentence, ok=True)
+        # Say it before leaving.  The run really is ready; the hold is the one
+        # beat that lets the user see the word and the new server state, then
+        # the shell lands on the server log by itself.
+        self._ready_pending = sentence
+        self.reload()
+        self._hold_timer = self.set_timer(0.9, lambda: self._close(sentence, ok=True))
 
     def _finish_failed(self, reason: str) -> None:
         sentence = f"the start failed: {reason}"

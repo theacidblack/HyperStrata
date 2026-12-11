@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from textual.app import ComposeResult
@@ -20,6 +21,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Static
 
+from ..panels.build_hero import BuildHero
 from ..panels.build_log.panel import BuildLogPanel
 from ..panels.build_progress.panel import BuildProgress
 from hyperlab import keymap, plan
@@ -84,7 +86,10 @@ class BuildScreen(Screen[None]):
         self.auto_start = start
         self.building = False
         self.progress = BuildProgress()
+        self.hero = BuildHero()
         self.log_panel = BuildLogPanel("build-log-screen")
+        self._hero_timer = None
+        self.serial = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="page-head"):
@@ -95,6 +100,7 @@ class BuildScreen(Screen[None]):
                 classes="subtitle",
             )
         with Vertical(id="build-screen-body"):
+            yield self.hero
             yield self.progress
             yield self.log_panel
 
@@ -107,27 +113,88 @@ class BuildScreen(Screen[None]):
         # screen.  Re-entry must show its clock and stage, not a fresh 0%.
         if self.page.build_running:
             self.building = True
-            self.progress.begin(now=self.page.build_started or None)
+            kind = str(getattr(self.page, "_build_kind", "full") or "full")
+            self.serial = str(getattr(self.page, "_build_serial", "") or "")
+            self.progress.begin(now=self.page.build_started or None, kind=kind)
+            self.hero.begin(kind, self.serial)
             for line in self.page.build_lines:
                 self.progress.feed(line)
+            self._start_hero_timer()
         elif self.page._build_state in ("failed", "cancelled"):
-            self.progress.begin()
+            kind = str(getattr(self.page, "_build_kind", "full") or "full")
+            self.progress.begin(kind=kind)
             self.progress.finish(
                 False,
                 self.page._build_failure,
                 cancelled=self.page._build_state == "cancelled",
             )
+            self.hero.begin(kind, str(getattr(self.page, "_build_serial", "") or ""))
+            self.hero.finish(False)
         self.progress.tick()
+        self._sync_hero()
         if self.auto_start:
             self.call_after_refresh(self.start_now)
+
+    def on_unmount(self) -> None:
+        self._stop_hero_timer()
 
     def refresh_from_page(self) -> None:
         """Nothing to redraw here: the page holds the build state."""
         return None
 
+    def _start_hero_timer(self) -> None:
+        self._stop_hero_timer()
+        try:
+            self._hero_timer = self.set_interval(0.25, self._sync_hero)
+        except Exception:  # noqa: BLE001 - the first frame may precede the mount
+            self._hero_timer = None
+
+    def _stop_hero_timer(self) -> None:
+        timer = self._hero_timer
+        self._hero_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001 - already stopped
+                pass
+
+    def _sync_hero(self) -> None:
+        """Move the hero's clock and narrow its range; never touch the log.
+
+        Self-heal: if the page already knows the build failed or was
+        cancelled but the hero still says BUILDING (a queued finish dropped
+        behind log flooding), paint the truth and stop the timer here.
+        """
+        state = getattr(self.page, "_build_state", "")
+        if state in ("failed", "cancelled") and not self.hero.failed:
+            self.hero.finish(False)
+            self._stop_hero_timer()
+        self.hero.set_state(
+            stage=self.progress.stage,
+            fraction=self.progress.fraction,
+            elapsed=self.progress.elapsed(),
+        )
+
+    def _kind_for(
+        self, fresh: bool, current: plan.Plan, settings: build_config.BuildSettings
+    ) -> str:
+        """Full, rebuild or fast update, from the folder's real state."""
+        if fresh:
+            return "full"
+        try:
+            folder = build.build_folder(self._lab(), current)
+            if not (Path(folder) / "CMakeCache.txt").is_file():
+                return "full"
+            if build.configure_needed(self._lab(), current):
+                return "rebuild"
+            return "update"
+        except Exception:  # noqa: BLE001 - an unknown folder is a full build
+            return "full"
+
     def append_log(self, line: str) -> None:
         self.log_panel.append(line)
         self.progress.feed(line)
+        self._sync_hero()
 
     def clear_log(self) -> None:
         self.log_panel.clear()
@@ -346,7 +413,17 @@ class BuildScreen(Screen[None]):
         self.page.apply_settings(settings, reload=False)
         self.page.current_plan = current
         self.refresh_from_page()
-        self.progress.begin()
+        kind = self._kind_for(fresh, current, settings)
+        try:
+            self.serial = build.head_serial(lab)
+        except Exception:  # noqa: BLE001 - a missing git is an unknown serial
+            self.serial = ""
+        self.page._build_kind = kind
+        self.page._build_serial = self.serial
+        self.progress.begin(kind=kind)
+        self.hero.begin(kind, self.serial)
+        self._start_hero_timer()
+        self._sync_hero()
         # note_build_started reloads once, for the saved settings and the
         # started note together; the old order reloaded twice.
         self._ui(self.page.note_build_started)
@@ -395,6 +472,7 @@ class BuildScreen(Screen[None]):
             message = f"the build stopped with an error: {exc}"
             self._ui(self.append_log, f"[ERROR] {message}")
             self._ui(self.progress.finish, False, message)
+            self._ui(self._finish_hero, False)
             self._ui(self.page.note_build_failed, message)
             self._ui(self._clear_running)
             return
@@ -405,6 +483,7 @@ class BuildScreen(Screen[None]):
                     "[stop] build cancelled; the installed engine is unchanged.",
                 )
                 self._ui(self.progress.finish, False, "cancelled", cancelled=True)
+                self._ui(self._finish_hero, False)
                 self._ui(self.page.note_build_cancelled)
                 return
             if not outcome.ok:
@@ -422,9 +501,11 @@ class BuildScreen(Screen[None]):
                 # looking at, not only on the page behind it.
                 self._ui(self.append_log, f"[ERROR] {message}")
                 self._ui(self.progress.finish, False, message)
+                self._ui(self._finish_hero, False)
                 self._ui(self.page.note_build_failed, message)
                 return
             self._ui(self.progress.finish, True)
+            self._ui(self._finish_hero, True)
             build_config.record_success(lab, settings, current)
             if outcome.installed:
                 self._note(
@@ -439,8 +520,13 @@ class BuildScreen(Screen[None]):
         finally:
             self._ui(self._clear_running)
 
+    def _finish_hero(self, ok: bool) -> None:
+        self.hero.finish(ok)
+        self._sync_hero()
+
     def _clear_running(self) -> None:
         self.building = False
+        self._stop_hero_timer()
         try:
             self.page.note_build_ended()
         except Exception:  # noqa: BLE001 - the page may already be gone

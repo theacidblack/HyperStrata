@@ -116,24 +116,15 @@ size_t free_ram_bytes() {
 #endif
 }
 
-// HYPER_QWEN4_ROUTER_CACHE is ON by default (owner order 2026-12-11: router cache is the engine's main
-// feature, tuned not gated), read once in this file's own spelling (moe.cpp's router_cache_arm() mirrors
-// it).  Unset/empty/`1` = on; `0`/`off`/`no`/`false` (any case) = off (the control).  On: start_swaps()
+// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, DEFAULT OFF - reverted 2026-12-11: on = word salad on
+// the real RTS prompt in same-binary bisect, brain exonerated; the short-prompt t/s win was loop-text
+// draft acceptance).  Read once in this file's own spelling (moe.cpp's router_cache_arm() mirrors it).  On: start_swaps()
 // also starts the two host-read lanes below and the follower runs follow_loop_lanes() instead of
 // follow_loop().  Off: no lane thread, no lane buffer, and the follower is the single thread.
 bool router_cache_armed() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE");
-        if (v == nullptr || v[0] == '\0') return true;
-        char low[8];
-        std::size_t n = 0;
-        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
-            const char c = v[n];
-            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-        }
-        low[n] = '\0';
-        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
-                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }
@@ -147,23 +138,14 @@ template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
     f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
 }
 
-// HYPER_QWEN4_CPU_PREWARM is ON by default (owner order 2026-12-11, part of the router-flood main
-// feature; `0`/`off`/`no`/`false` disarm as the control): CPU+PCIe+NVMe overlap - fault an expert's
+// HYPER_QWEN4_CPU_PREWARM=1 exact only, OFF by default (reverted with router cache 2026-12-11; it only
+// enqueues from router_cache_ask, so it rides that arm's verdict): CPU+PCIe+NVMe overlap - fault an expert's
 // mapped pages on a dedicated thread while the follower copies the same expert, so the follower's
 // mapping memcpy finds the faults already paid.
 bool cpu_prewarm_armed() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_CPU_PREWARM");
-        if (v == nullptr || v[0] == '\0') return true;
-        char low[8];
-        std::size_t n = 0;
-        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
-            const char c = v[n];
-            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-        }
-        low[n] = '\0';
-        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
-                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
+        return v && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }

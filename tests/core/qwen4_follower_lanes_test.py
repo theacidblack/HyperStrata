@@ -50,8 +50,7 @@ def main() -> int:
     # --- 1. the arm: the existing router-cache env, exact 1, read once; lanes and pins only under it.
     arm = between(experts, "bool router_cache_armed() {", "\n}\n")
     s.has(arm, 'std::getenv("HYPER_QWEN4_ROUTER_CACHE")', "the lanes are gated by the existing router-cache arm")
-    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;", "default ON (owner 2026-12-11): unset/empty arms the lanes")
-    s.has(arm, 'std::strcmp(low, "off") == 0', "0/off/no/false disarm the lanes: the control")
+    s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'", "exact `1` only, default OFF (reverted 2026-12-11)")
     s.has(experts, "lanes_on_ = router_cache_armed();", "start_swaps reads the arm once")
     alloc = between(experts, "lanes_on_ = router_cache_armed();", "// R04: the predicted-copy pool")
     s.has(alloc, "if (lanes_on_) {", "lane buffers are allocated only when the arm is on")

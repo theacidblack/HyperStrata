@@ -116,7 +116,7 @@ bool moe_overlap_miss_arm() {
     return on;
 }
 
-// HYPER_QWEN4_ROUTER_CACHE is ON by default (owner order 2026-12-11; `0`/`off`/`no`/`false` disarm -
+// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, DEFAULT OFF - reverted 2026-12-11, salad bisect;
 // mirrored in experts.cpp's router_cache_armed()): a non-resident pick's copy is asked at pick
 // time - in moe()'s pre-pass right after the router fence, before this call's hits launch and before the
 // miss-promote ask at the call's end - into a router-cache lease (pool.cpp's router_cache_ask: short TTL in
@@ -127,16 +127,7 @@ bool moe_overlap_miss_arm() {
 bool router_cache_arm() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE");
-        if (v == nullptr || v[0] == '\0') return true;
-        char low[8];
-        std::size_t n = 0;
-        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
-            const char c = v[n];
-            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-        }
-        low[n] = '\0';
-        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
-                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }

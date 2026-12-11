@@ -52,13 +52,12 @@ def main() -> int:
     agents = (SRC / "AGENTS.md").read_text(encoding="utf-8")
     catalogue = (DEV / "tests/README.md").read_text(encoding="utf-8")
 
-    # --- 1. the arm: exact `1` only, off by default; thread parse refusals named, spare-clamped.
+    # --- 1. the arm: exact `1` only, default off (reverted 2026-12-11); thread parse refusals named.
     arm = between(experts, "bool cpu_prewarm_armed() {", "\n}\n")
     s.check(bool(arm), "cpu_prewarm_armed is found")
     s.has(arm, 'std::getenv("HYPER_QWEN4_CPU_PREWARM")', "the arm env is named")
-    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;",
-          "default ON (owner 2026-12-11): unset/empty arms the prewarm")
-    s.has(arm, 'std::strcmp(low, "off") == 0', "0/off/no/false disarm the prewarm: the control")
+    s.has(arm, "return v && v[0] == '1' && v[1] == '\\0';",
+          "exact `1` only: unset, empty and every other word keep today (default OFF)")
 
     start = between(experts, "prewarm_on_ = cpu_prewarm_armed();",
                     "if (lanes_on_) {   // the lanes first")
@@ -132,7 +131,7 @@ def main() -> int:
 
     # --- 5. the loop: read-only touches over gate/up/down, lock released across the faults.
     spans = between(experts, "template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {",
-                    "// HYPER_QWEN4_CPU_PREWARM is ON by default")
+                    "// HYPER_QWEN4_CPU_PREWARM=1 exact only")
     for ptr in ("L.exp_gate + (size_t) e0 * L.gu_stride", "L.exp_up + (size_t) e0 * L.u_stride",
                 "L.exp_down + (size_t) e0 * L.d_bytes"):
         s.has(spans, ptr, "prewarm touches the follower's own gate/up/down spans (expert_bytes)")
@@ -186,7 +185,7 @@ def main() -> int:
 
     # --- 8. docs and catalogue carry the arm; no other engine learns it.
     s.has(agents, "HYPER_QWEN4_CPU_PREWARM", "the qwen4 rule sheet names the arm")
-    s.has(agents, "is ON by default (owner order 2026-12-11, part of the router-flood main feature;", "the rule sheet states the default-on law")
+    s.has(agents, "is exact `1` only and OFF by default (rides the router-cache verdict, reverted 2026-12-11):", "the rule sheet states the default-off law")
     s.has(catalogue, "core/qwen4_cpu_prewarm_test.py", "the test catalogue carries this file")
     for unit in ("qwen35/qwen35.hpp", "flint/flint.hpp", "inkling2/inkling2.hpp"):
         text = (ARCH / unit).read_text(encoding="utf-8")

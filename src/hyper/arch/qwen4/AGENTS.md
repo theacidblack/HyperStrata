@@ -232,15 +232,15 @@ decode steps.
   unit, a CPU without AVX2+FMA, or a non-Q8_K dot type keeps ggml's
   `from_float` byte for byte.  Build and same-binary A/B are PENDING.
 
-- `HYPER_QWEN4_HEAT_EVICT` is ON by default (owner order 2026-12-11; measured same-binary RTS A/B:
-  experts p50 18.338/14.139 ms off vs 11.884 ms on, CPU touches ~18% -> 6.7%; `0`/`off`/`no`/`false`
-  disarm): session heat map `heat_use_` zeroed at load, never persisted, incremented at the two existing
+- `HYPER_QWEN4_HEAT_EVICT=1` (exact `1` only, DEFAULT OFF - reverted 2026-12-11: same-binary bisect on
+  the real 3,987-token RTS prompt = coherent English only with heat+router off, word salad with either
+  on; the earlier short-prompt p50/CPU-share "wins" were loop-text draft acceptance): session heat map `heat_use_` zeroed at load, never persisted, incremented at the two existing
   `use_` choke points (moe.cpp classification, rows.cpp prompt fold); pool victim ranking becomes
   expired-lease, then `(heat asc, age desc, rating asc)` - never-used margin-free, flood ask preempts
   coldest warm by name, brain ask keeps warm margins, all exclusions bind. Arm off (control) = today's
   scans verbatim. Test `qwen4_heat_evict_test.py` (82 checks).
-- `HYPER_QWEN4_ROUTER_CACHE` is ON by default (owner order 2026-12-11: router cache is the engine's main
-  feature, tuned not gated; `0`/`off`/`no`/`false` disarm as the control) and also arms two follower host-read lanes
+- `HYPER_QWEN4_ROUTER_CACHE=1` (exact `1` only, DEFAULT OFF - reverted 2026-12-11: salad bisect, see
+  HEAT_EVICT bullet) and arms two follower host-read lanes
   (`runtime/engine/experts.cpp` `follow_loop_lanes()`/`lane_loop()`, `engine.hpp` lane members): a RAM lane
   (`Swap::from >= 0`) and an NVMe lane (mapping or `read_file()`), one pinned buffer a lane allocated in
   `start_swaps()`, read copies the follower dispatches by the ask's own source choice while the follower uploads
@@ -263,8 +263,8 @@ decode steps.
   which lane computes them in the prompt path).  `--defaults`/`--help` rows are owed with the cli
   change; build and same-binary A/B are PENDING; tests `qwen4_cpu_share_cap_test.py`, `qwen4_cpu_share_test`.
 - `HYPER_QWEN4_CPU_PREWARM` (`runtime/engine/experts.cpp`, owner idea 2026-12-11: CPU + PCIe + NVMe
-  overlap) is ON by default (owner order 2026-12-11, part of the router-flood main feature;
-  `0`/`off`/`no`/`false` disarm): `router_cache_ask` (pool.cpp) enqueues a read-only
+  overlap) is exact `1` only and OFF by default (rides the router-cache verdict, reverted 2026-12-11):
+  `router_cache_ask` (pool.cpp) enqueues a read-only
   page touch for a mapped NVMe copy (`from < 0 && mapped` - a RAM copy faults no mapping page, and an
   unmapped copy streams through `read_file()` whose pages stay out of the working set) BEFORE its
   `kAsked` store and wakeup, on dedicated thread(s) (`HYPER_QWEN4_CPU_PREWARM_THREADS`, default 1;

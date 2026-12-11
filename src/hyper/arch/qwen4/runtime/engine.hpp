@@ -316,9 +316,10 @@ int qwen4_draft_max_arm();
 /// on.  Read once per engine, in decode.cpp.
 bool qwen4_spec_cost_arm();
 
-/// HYPER_QWEN4_HEAT_EVICT is ON by default (owner order 2026-12-11: measured experts p50 18.3/14.1ms
-/// off vs 11.884ms on, CPU share ~18% -> 6.7%, one variable; `0`/`off`/`no`/`false` disarm as the
-/// control): victim choice in pool.cpp ranks residents by their session use count (`heat_use_`) -
+/// HYPER_QWEN4_HEAT_EVICT=1 (exact `1` only, DEFAULT OFF - reverted 2026-12-11: on = word salad on
+/// the real RTS prompt in same-binary bisect (coherent only with heat+router off), despite the
+/// short-prompt p50/CPU-share wins which were loop-text artefacts): victim choice in pool.cpp ranks
+/// residents by their session use count (`heat_use_`) -
 /// never-used first, then coldest - instead of rating alone.  Read once for the process; every caller
 /// branch is the existing choice statement for statement when off, so it can be judged with or without
 /// HYPER_QWEN4_ROUTER_CACHE.  Inline here because the increment sites (moe.cpp, rows.cpp) and the
@@ -326,16 +327,7 @@ bool qwen4_spec_cost_arm();
 inline bool qwen4_heat_evict_arm() {
     static const bool on = [] {
         const char* v = std::getenv("HYPER_QWEN4_HEAT_EVICT");
-        if (v == nullptr || v[0] == '\0') return true;
-        char low[8];
-        std::size_t n = 0;
-        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
-            const char c = v[n];
-            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
-        }
-        low[n] = '\0';
-        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
-                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
 }

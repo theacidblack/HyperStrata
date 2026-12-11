@@ -55,14 +55,12 @@ def main() -> int:
                        "// The CPU's experts of n tokens into the routed experts' sum")
     s.check(bool(moe_body), "moe() body found")
 
-    # --- 1. the arm: exact `1` only, off by default; arm-off is today's path.
+    # --- 1. the arm: exact `1` only, default off (reverted 2026-12-11); arm-off is today's path.
     arm = between(moe, "bool router_cache_arm() {", "\n}\n")
     s.check(bool(arm), "the router_cache_arm reader is found")
     s.has(arm, 'std::getenv("HYPER_QWEN4_ROUTER_CACHE")', "the arm env is named")
-    s.has(arm, "if (v == nullptr || v[0] == '\\0') return true;",
-          "default ON (owner 2026-12-11): unset/empty arms it")
-    s.has(arm, 'std::strcmp(low, "off") == 0',
-          "0/off/no/false (any case) disarm it: the control")
+    s.has(arm, "v != nullptr && v[0] == '1' && v[1] == '\\0'",
+          "exact `1` only, default OFF (reverted 2026-12-11 salad bisect)")
     s.has(moe_body, "const bool router_cache = router_cache_arm() && miss_promote && !recording_ && n >= 1 && n <= 16 &&",
           "the pre-pass gate: arm, miss-promote gates, recording refused, decode-sized calls only")
     s.has(moe_body, "if (router_cache) {", "arm off: the pre-pass block never runs")

@@ -1001,6 +1001,11 @@ protected:
     void moe_pipeline_drain();
     template <class F>
     void* record(F&& work);
+    /// HYPER_QWEN4_HEAD_CAPTURE=1 (exact 1, off by default; graphs.cpp capture_head): window()'s one-row output
+    /// head (final mixer + vocab product + finish_logits) as a recorded graph ending at wlogits_.  True when the
+    /// graph was captured or launched; false runs today's eager head in window() unchanged.  The logits D2H and
+    /// its sync stay outside the capture (window()).
+    bool capture_head(float* h, int rows);
     void moe_rows(Layer& L, int il, int n);
 public:
     /// HYPER_QWEN4_MOE_FUSED's prompt counter: the cached class runs the fused pair could not take since the last
@@ -1225,6 +1230,14 @@ protected:
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
+    /// HYPER_QWEN4_HEAD_CAPTURE's one-row head graph (graphs.cpp capture_head): mixer + vocab product to
+    /// wlogits_, owned by graphs_ like every record() exec.  head_h_/head_r_ are the buffers it was baked for;
+    /// head_poisoned_ stops the lane for the process after one failed capture, head_told_ prints one refusal line.
+    void* head_ = nullptr;
+    float* head_h_ = nullptr;     ///< the h row the head graph was baked for
+    float* head_r_ = nullptr;     ///< r_ at the capture: the mixer reads it, so a moved r_ refuses the replay
+    bool head_poisoned_ = false;  ///< a failed head capture: the eager head runs for the rest of the process
+    bool head_told_ = false;      ///< the one head-capture refusal line a process prints
     /// The graph census and the stale-band sweep (runtime/engine/graphs.cpp, HYPER_QWEN4_GRAPH_LOG and
     /// HYPER_QWEN4_GRAPH_PRUNE, both off by default).  note_graphs() runs on an idle stream at the top of run()
     /// and step(); it is the only caller of the two below.

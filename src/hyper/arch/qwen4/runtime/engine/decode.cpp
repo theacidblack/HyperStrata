@@ -1081,9 +1081,14 @@ void Engine::window(const int32_t* tokens, int t) {
         return;
     }
     float* h = draft_ ? hn_ + n_embd_ : xn_;
-    output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
-    finish_logits(wlogits_, t);
+    // HYPER_QWEN4_HEAD_CAPTURE=1 (exact 1, off by default; graphs.cpp capture_head): the one-row head as a graph
+    // ending at wlogits_.  The eager three statements are the arm-off/refusal path, unchanged, and they run
+    // whenever capture_head declines.  The logits D2H and its sync below stay outside either way.
+    if (!capture_head(h, t)) {
+        output_rows(0, t, h);
+        lin(output_, h, wlogits_, t);
+        finish_logits(wlogits_, t);
+    }
     if (fused) {
         // The fused lane: the kernel picks each row on the card; t ids and t maxima cross the bus
         // instead of t vocab rows of floats.  The uniforms ride pinned host memory the kernel reads.

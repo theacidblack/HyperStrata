@@ -125,6 +125,16 @@ bool graph_prune_on() {
     return on;
 }
 
+// HYPER_QWEN4_HEAD_CAPTURE=1: exact 1 only, off by default, read once.  Armed, window()'s one-row output head
+// is captured (capture_head below); unset, any other word, and 1 refused by name run today's eager head.
+bool head_capture_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_HEAD_CAPTURE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // The room() band a call ending at `end` runs in: the count of doublings of 1024 from the band that first holds it.
 // room_key(n) is this at pos() + n; a step() row ends at a position of its own.
 int band_of(int64_t end) {
@@ -234,6 +244,65 @@ void* Engine::record(F&& work) {
     ck(made, "cudaGraphInstantiate");
     graphs_.push_back(exec);
     return exec;
+}
+
+// HYPER_QWEN4_HEAD_CAPTURE=1 (exact 1, off by default): window()'s output head as one recorded graph, the same
+// capture discipline eval()'s tail_ graph uses (record() above, one graph, one launch on st_).  The split is
+// named here because the head sits after run()'s profile span: CAPTURED, in order, output_rows() (the final
+// mixer, with its mtp-residual D2D copy), lin() (the vocab GEMV), finish_logits() -- the base class's no-op in
+// this engine (Qwen4 never overrides it, so nothing host-side hides inside; an override that read host data
+// would have to stop the capture at wlogits_ before it).  OUTSIDE the capture, unchanged: the logits D2H copy
+// to h_wlogits_ and its stream sync in window(), and every sample after them.  The graph bakes two pointers --
+// h (the mixer output row) and r_ (what the mixer reads) -- and refuses by name if either has moved since the
+// capture.  hc_mix's host scalars (hc_raw_*) run at capture time only, as they already do in eval()'s tail
+// graph; every hc_mix resets them before any read, so a replay cannot leave a stale claim.  Only the launch
+// overhead goes: the GEMV reads the same bytes a token either way.  A failed capture poisons the lane for the
+// process and the caller runs today's eager head; nothing here changes a logit, a sample, or a stream order.
+bool Engine::capture_head(float* h, int rows) {
+    if (!head_capture_on() || head_poisoned_) return false;   // arm off / poisoned: today's eager head, byte for byte
+    const auto refuse = [&](const char* why) {
+        if (!head_told_) {
+            head_told_ = true;
+            std::fprintf(stderr, "hyper: qwen4 head capture refused (%s); the eager head runs\n", why);
+        }
+        return false;
+    };
+    if (rows != 1) {
+        if (!head_told_) {
+            head_told_ = true;
+            std::fprintf(stderr,
+                         "hyper: qwen4 head capture refused (rows=%d, the per-token graph takes one row); the "
+                         "eager head runs\n",
+                         rows);
+        }
+        return false;
+    }
+    if (recording_) return refuse("a capture is already recording");
+    if (!opt_.graphs) return refuse("graphs are off");
+    if (opt_.dump) return refuse("dump is on");
+    if (qwen4::Profile::get().decode_armed()) return refuse("the decode profile is armed");
+    if (head_ != nullptr && (head_h_ != h || head_r_ != r_))
+        return refuse("a head buffer moved since the capture");
+    if (head_ == nullptr) {
+        try {
+            head_ = record([&] {
+                output_rows(0, 1, h);
+                lin(output_, h, wlogits_, 1);
+                finish_logits(wlogits_, 1);
+            });
+        } catch (const std::exception& e) {
+            // The capture recorded nothing runnable: record() already ended it and took the error back, so the
+            // eager head below this call is the first execution of the head this token.  Poisoned: never again.
+            head_poisoned_ = true;
+            std::fprintf(stderr, "hyper: qwen4 head capture refused (capture failed: %s); the eager head runs\n",
+                         e.what());
+            return false;
+        }
+        head_h_ = h;
+        head_r_ = r_;
+    }
+    ck(cudaGraphLaunch((cudaGraphExec_t) head_, cs(st_)), "head graph");
+    return true;
 }
 
 // C-1 capture legality probe (qwen4-upstream/c1-capture-legality-probe.md sections 2b/2c/3): the
@@ -523,6 +592,7 @@ std::string Engine::graph_summary(int freed) const {
             if (kv.second) ++passes;
     }
     if (tail_) ++tails;
+    if (head_) ++tails;   // HYPER_QWEN4_HEAD_CAPTURE's graph is a tail of the same kind (capture_head)
     for (const auto& kv : passes_)
         if (kv.second) ++passes;
     std::string s = "alive " + std::to_string(graphs_.size()) + " (heads " + std::to_string(heads) + ", tails " +

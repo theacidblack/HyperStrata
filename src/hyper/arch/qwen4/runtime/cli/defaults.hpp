@@ -111,10 +111,11 @@ inline std::string default_idx_kv(const Args&) {
 // file and rule the constant stands for.  None of these is read from the environment: --defaults prints what this
 // build does with the variable unset, never what one shell set.
 inline constexpr bool kEnvSelAsyncDefault = true;      // model/attend.cpp: on unless HYPER_QWEN4_SEL_ASYNC=0/off/no
-// runtime/engine/load.cpp: the arm is ON by owner order (2026-12-10, a main feature).  Unset and empty arm
-// it, only the exact word "0" (HYPER_BRAIN=0) disarms it, and "1" still arms it.  The member still starts
-// false (runtime/engine.hpp, `bool brain_on_ = false`); load() sets it true where the pool and lookahead exist.
-inline constexpr bool kEnvBrainDefault = true;
+// runtime/engine/load.cpp: the arm is OFF by default since 2026-12-11 (owner rig A/B: brain on rotted
+// output progressively across requests; brain off coherent). Only the exact word "1" (HYPER_BRAIN=1)
+// arms it. The member still starts false (runtime/engine.hpp, `bool brain_on_ = false`); load() sets
+// it true where the pool and lookahead exist and the arm is on.
+inline constexpr bool kEnvBrainDefault = false;
 // experts/brain/brain_stats.hpp: parse_stats_armed() takes only 1/on/yes, so this build prints nothing.
 inline constexpr bool kEnvBrainStatsDefault = false;
 // runtime/engine/load.cpp: HYPER_QWEN4_BRAIN_READERS=1 prices budget() at pool_threads_.size(), the pool's real
@@ -357,7 +358,7 @@ inline std::string default_cpu_spin(const Args&) {
 }
 inline std::string default_cache_decay(const Args&) { return default_on_off(kEnvCacheDecayDefault); }
 inline std::string default_brain(const Args&) {
-    static_assert(kEnvBrainDefault, "the brain is on by default");
+    static_assert(!kEnvBrainDefault, "the brain is off by default since 2026-12-11 (progressive rot A/B)");
     return default_arm(kEnvBrainDefault);
 }
 inline std::string default_brain_stats(const Args&) {
@@ -630,7 +631,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"cpu-post", default_cpu_post, "environment arm: HYPER_QWEN4_CPU_POST=0 posts CPU experts late (default on)"},
         {"cpu-pipe", default_cpu_pipe, "environment arm: HYPER_QWEN4_CPU_PIPE=0 keeps one host sum buffer (default on)"},
         {"cpu-spin", default_cpu_spin, "environment arm: HYPER_QWEN4_CPU_SPIN=0 keeps the full-quantum spin and the unpinned caller (default on)"},
-        {"brain", default_brain, "environment arm: HYPER_BRAIN on arms the conductor's preload/evict decisions (default on, owner order 2026-12-10; =0 disarms it.  The recorded harm stands: turned on inside a five-default bundle it measured hit rate 83-87% to 53-56% and decode 38.8 -> 26.2 t/s, b25 A/B; the isolated same-binary re-ask is owed with the F1 record-truth fix, adaptive-systems-audit)"},
+        {"brain", default_brain, "environment arm: HYPER_BRAIN=1 arms the conductor's preload/evict decisions (default off since 2026-12-11: owner-rig A/B showed progressive output rot across requests with the brain on, coherent with it off; the VRAM-fill claim path is the suspect and stays opt-in until proven. Older recorded harm: hit 83-87% to 53-56%, decode 38.8 -> 26.2 t/s, b25 A/B)"},
         {"brain-stats", default_brain_stats, "environment arm: HYPER_QWEN4_BRAIN_STATS=1 prints one line a request with the conductor's ticks, routed uses and their VRAM hits, preloads/evicts asked, decay actions and the budget inputs; it never plans, so the answer is unchanged and only the arm bears on HYPER_BRAIN's A/B (default off)"},
         {"brain-readers", default_brain_readers, "environment arm: HYPER_QWEN4_BRAIN_READERS=1 prices the conductor's copy budget at the pool's own reader count (pool_threads_, eight today) instead of one; =0 or unset keeps the one-reader budget (default off)"},
         {"brain-evict-room", default_brain_evict_room, "environment arm: HYPER_QWEN4_BRAIN_EVICT_ROOM=1 reserves the evict block's room inside the tick's cap (plan_preloads gets cap minus one slot a planned layer), so a tick whose view fills the cap still emits its evictions; =0 or unset asks the planner for the whole cap (default off)"},

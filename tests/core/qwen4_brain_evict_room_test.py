@@ -121,7 +121,7 @@ def main() -> int:
     # The two older arms of this function are not this slice's: HYPER_BRAIN stays off.
     s.has(engine_hpp, "bool brain_on_ = false;", "HYPER_BRAIN's member is still false")
     s.has(load_cpp, 'const char* v = std::getenv("HYPER_BRAIN");', "HYPER_BRAIN's reader is unchanged")
-    s.has(defaults, "inline constexpr bool kEnvBrainDefault = true;", "HYPER_BRAIN is printed as on (owner order)")
+    s.has(defaults, "inline constexpr bool kEnvBrainDefault = false;", "HYPER_BRAIN is printed as off (2026-12-11 rot A/B)")
 
     # --- 5. Registration: the arm is printed by --defaults and --help.
     s.has(defaults, '#include "experts/brain/conductor.hpp"',

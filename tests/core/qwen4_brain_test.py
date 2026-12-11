@@ -178,19 +178,19 @@ def main() -> int:
           "precision and predicted mass close the line")
 
     # --- 6. Registration: every arm the binary reads is on --help and in --defaults.
-    s.has(defaults, "inline constexpr bool kEnvBrainDefault = true;", "the brain's compiled default is printed as on")
-    s.has(defaults, 'static_assert(kEnvBrainDefault, "the brain is on by default");',
+    s.has(defaults, "inline constexpr bool kEnvBrainDefault = false;", "the brain's compiled default is printed as off")
+    s.has(defaults, 'static_assert(!kEnvBrainDefault, "the brain is off by default since 2026-12-11 (progressive rot A/B)");',
           "the compiled default and the reader's answer cannot drift apart")
     s.has(defaults, "inline constexpr bool kEnvBrainStatsDefault = false;", "the stats arm's compiled default is off")
-    s.has(defaults, '{"brain", default_brain, "environment arm: HYPER_BRAIN on arms the conductor\'s preload/evict decisions',
-          "the brain has a --defaults row that says on")
-    s.has(defaults, "=0 disarms it", "and names the one word that disarms it")
+    s.has(defaults, '{"brain", default_brain, "environment arm: HYPER_BRAIN=1 arms the conductor\'s preload/evict decisions',
+          "the brain has a --defaults row that says off by default")
+    s.has(defaults, "default off since 2026-12-11", "and names when and why it went off")
     s.has(defaults, '{"brain-stats", default_brain_stats,', "the stats arm has a --defaults row")
     s.has(defaults, "return default_on_off(hyper::expert_brain::parse_stats_armed(nullptr));",
           "the row asks the header's own rule, never a copy")
-    s.has(main_cpp, "HYPER_BRAIN                 on: the conductor's preload/evict decisions (default on, owner order",
-          "the --help line names HYPER_BRAIN and says it is on by default")
-    s.has(main_cpp, "2026-12-10; =0 disarms it)", "and names the word that disarms it")
+    s.has(main_cpp, "HYPER_BRAIN                 off: =1 arms the conductor's preload/evict decisions (default off",
+          "the --help line names HYPER_BRAIN and says it is off by default")
+    s.has(main_cpp, "since 2026-12-11: progressive output rot with it on in an owner-rig", "and names why it went off")
     s.has(main_cpp, "38.8 -> 26.2 t/s", "and still says what turning it on measured")
     s.has(main_cpp, "hit rate 83-87% to 53-56% in a five-default b25 A/B",
           "with the hit-rate record kept as honest history")

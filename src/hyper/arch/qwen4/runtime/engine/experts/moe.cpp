@@ -99,6 +99,23 @@ bool miss_promote_arm() {
     return on;
 }
 
+// HYPER_QWEN4_MOE_OVERLAP_MISS (exact `1` only, off by default): in moe()'s classification loop an expert
+// whose VRAM copy is already in flight used to be waited on inline (wait_and_claim at the point of use),
+// so a kAsked copy's host spin - and even a kSent claim's host work - sat BEFORE any of this chunk's
+// cached hits were launched and before the CPU misses were dispatched, while the card ran only the
+// shared expert the caller had already queued.  Armed, the pick is recorded as pending instead, the
+// resident hits launch on st_ and the CPU misses are posted, and only then is the copy waited on and
+// claimed and its group launched.  Unset (or any other word) keeps today's inline wait statement for
+// statement.  Ordering proof and the guards that refuse the deferral where it cannot be proven are at
+// the pending record in moe().
+bool moe_overlap_miss_arm() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_MOE_OVERLAP_MISS");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // follow()'s admission margins, repeated because they live in decode.cpp's anonymous namespace and a promotion
 // made at the miss must reach the same decision follow() would reach one step later, or the two paths disagree.
 constexpr double kPromoteRatingMargin = 1.25;   // follow()'s kRatingMargin
@@ -512,6 +529,22 @@ bool mixed_options_ok(const Options& o, bool block, bool recording, bool split, 
     if (o.dump || o.cache_bias > 0.f) return false;
     return true;
 }
+
+// HYPER_QWEN4_ROUTER_FUSED_AHEAD=1 (exact 1 only, default OFF): with the one-launch router, keep the
+// next layer's read-ahead alive.  router_fused_for() already passes prefetch_k_ > 0 (should_publish
+// ignores it since 2026-12-10), but a successful fused launch returned from moe_router() before the
+// read-ahead lin() below, so pool_ahead()/brain_prefetch() in moe() read a stale h_ahead_.  Armed, the
+// fused launch publishes picks, weights, scores and input through the doorbell exactly as today, and
+// moe_router() then runs only the read-ahead tail (its own lin() + async copy on st_, ordered by ev_
+// as the unfused path is).  Unset, any other word: moe_router() returns from the fused launch exactly
+// as it always did.  The next layer's gate keeps lin()'s own types: no fused-kernel refusal is added.
+bool router_fused_ahead_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROUTER_FUSED_AHEAD");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 }  // namespace
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
@@ -558,9 +591,10 @@ int Engine::card_rows() const { return block_guess_ ? std::max(kSumRows, opt_.wi
 
 // HYPER_QWEN4_ROUTER_FUSED=1: the one-launch router (experts/router_fused.hpp).  It asks for everything the
 // publication already asked for - an armed, engaged doorbell block and an eager call - and for the pieces the
-// fused rule cannot reproduce: a cache bias that changes the scores the pick is made on, and a score dump.  The
-// read-ahead (prefetch_k_ > 0) is a separate lin() for the next layer and already refuses a publication, so it
-// keeps today's sequence.
+// fused rule cannot reproduce: a cache bias that changes the scores the pick is made on, and a score dump.  A
+// read-ahead (prefetch_k_ > 0) does not refuse it: should_publish() ignores prefetch_k_ (doorbell.hpp) and
+// moe()'s fence waits ev_ before pool_ahead() reads h_ahead_.  The fused launch's early return used to skip
+// the read-ahead tail below; HYPER_QWEN4_ROUTER_FUSED_AHEAD=1 keeps it (router_fused_ahead_on()).
 bool Engine::router_fused_for(const Layer& L, int n) const {
     return router_fused::ready(doorbell_, doorbell_block_, n, n_expert_, n_embd_, n_used_, L.gate_inp.type) &&
            doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_) &&
@@ -574,7 +608,10 @@ void Engine::moe_router(const Layer& L, int n) {
     // d layers from here" into a deadline.  Arm off: not written, because nothing reads it.
     if (schedule_on_) sched_layer_ = (int) (&L - layers_.data());
     // HYPER_QWEN4_ROUTER_FUSED=1: one launch does the matvec, the softmax, the top-k and the publication.  A
-    // refused launch falls through to the sequence below, which is unchanged for the off arm.
+    // refused launch falls through to the sequence below, which is unchanged for the off arm.  Armed with
+    // HYPER_QWEN4_ROUTER_FUSED_AHEAD=1, a landed launch instead sets fused_done: the scores sequence below is
+    // skipped and only the read-ahead tail at the end of this function runs, as it does unfused.
+    bool fused_done = false;
     if (router_fused_for(L, n)) {
         if (doorbell_pending_ != 0) {   // release a publication moe() never consumed, as the block below does
             *doorbell_block_.h_sense = doorbell_pending_;
@@ -589,17 +626,18 @@ void Engine::moe_router(const Layer& L, int n) {
                                  n_used_, doorbell_.consumed, doorbell_.step, st_)) {
             doorbell_pending_ = doorbell_.step;
             fused_step_ = doorbell_.step;
-            return;
+            if (!router_fused_ahead_on()) return;   // arm off: today's fused return, read-ahead skipped
+            fused_done = true;   // armed: the doorbell carries this layer; fall to the read-ahead tail
         }
     }
-    router_scores(L, n);
+    if (!fused_done) router_scores(L, n);   // the fused kernel already wrote rl_
     // HYPER_QWEN4_DOORBELL=1: the router's scores and the experts' input go to mapped pinned memory and moe()'s
-    // fence polls one word instead of synchronising ev_.  Only a decode-sized, eager, non-read-ahead call publishes:
+    // fence polls one word instead of synchronising ev_.  Only a decode-sized, eager call publishes:
     // a prompt batch does not fit the mapped block, a recorded launch would bake one step's `want`, and the
     // read-ahead copy below is ordered by ev_ alone, so its layer keeps the event.  Everything else is copy2, as
     // today.  Structure from the reference decode/layer.cpp "THE DOORBELL"; the give-up arm is this engine's.
     bool published = false;
-    if (doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_)) {
+    if (!fused_done && doorbell::should_publish(doorbell_, doorbell_block_, n, block_pass_, recording_, prefetch_k_)) {
         // A publication moe() never consumed (the layer routed on the card) is released here, before the next ring,
         // so the device does not wait for a reader that will never come.
         if (doorbell_pending_ != 0) {
@@ -626,7 +664,7 @@ void Engine::moe_router(const Layer& L, int n) {
     // the pick is made on), a dump, a block pass and a recording keep the copy below byte for byte, as
     // does a refused allocation: the arm falls through and says so by copying exactly as today.
     bool device_routed = false;
-    if (!published && qwen4::prefill_device_route_on() && n > doorbell::kMaxRows && n <= rows_ &&
+    if (!fused_done && !published && qwen4::prefill_device_route_on() && n > doorbell::kMaxRows && n <= rows_ &&
         d_ids_ != nullptr && d_wts_ != nullptr && opt_.cache_bias <= 0.f && !opt_.dump && !block_pass_ &&
         !recording_) {
         const int il = (int) (&L - layers_.data());
@@ -659,7 +697,7 @@ void Engine::moe_router(const Layer& L, int n) {
             device_routed = true;
         }
     }
-    if (!published && !device_routed) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+    if (!fused_done && !published && !device_routed) copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
     if (prefetch_k_ <= 0 || block_pass_ || n > 16) return;
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
@@ -961,6 +999,29 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // them before the split lane; the off arm still builds them after the launches.
         uint8_t late[kCpuRows * kMaxUsed];
         bool any_late = false;
+        // HYPER_QWEN4_MOE_OVERLAP_MISS: this chunk's in-flight picks, held out of cached[]/host[] until
+        // their copies are claimed after the hits launch and the CPU post (claim_pending below).  The
+        // deferral is refused by name where its ordering cannot be proven, and every refusal keeps
+        // today's inline wait: off the pipe path the cached launch belongs to a CPU worker thread
+        // (`meanwhile`) or to the `first` hook's half, a halves window claims from two threads at once,
+        // a recording may not take the claim's stream ops late, and a freeze/speculative hold is an
+        // identity split whose claim timing is part of its contract.  `pipe` already excludes the
+        // block pass, a `first` hook, halves and rows past kCpuRows (cpu_post::plan).
+        struct PendPick {
+            float w;
+            int row;
+            int e;
+        };
+        struct PendClaim {
+            Swap* s;
+            int e;
+        };
+        PendPick pend_picks[kCpuRows * kMaxUsed];
+        PendClaim pend_claims[kCpuRows * kMaxUsed];
+        Cached pcached[kCpuRows * kMaxUsed];
+        int n_pend_picks = 0, n_pend_claims = 0, n_pcached = 0;
+        const bool overlap_miss = moe_overlap_miss_arm() && pipe && prefetch_on_ && !freeze_experts_ &&
+                                  !spec_hold_ && !recording_;
         for (int t = 0; t < m; ++t) {
             int ids[kMaxUsed];
             float w[kMaxUsed];
@@ -1042,8 +1103,27 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
                 // R04: a predicted copy still on its way for this expert is waited on here, the first place its
                 // weights are read, and nowhere earlier.  A copy that has already landed makes the wait free.
+                // HYPER_QWEN4_MOE_OVERLAP_MISS: the wait moves behind the launches instead (claim_pending,
+                // after the cached hits are on st_ and the CPU misses are posted).  The pick keeps the weight
+                // and row it would have carried into cached[] today, one claim per distinct expert, and the
+                // hit is still counted here exactly as the claimed slot below counts it.  Safe because the
+                // only thread that can claim or reuse a swap entry during this call is this one (pipe
+                // excludes the two-thread halves window; the follower only sends kAsked -> kSent), so the
+                // recorded Swap* still names this expert's copy when it is waited on, and wait_and_claim's
+                // stream wait on its done event is enqueued before the pending group's launches read the
+                // slot - stream order, never a host read of the bytes.
                 if (prefetch_on_ && !block_pass_ && !L.slot[e]) {
-                    if (Swap* ps = in_flight_swap(il, (int) e)) wait_and_claim(*ps);
+                    if (Swap* ps = in_flight_swap(il, (int) e)) {
+                        if (overlap_miss && n_pend_picks < kCpuRows * kMaxUsed) {
+                            if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_hit();
+                            pend_picks[n_pend_picks++] = {we, at + t, (int) e};
+                            bool seen = false;
+                            for (int q = 0; q < n_pend_claims; ++q) seen = seen || pend_claims[q].e == (int) e;
+                            if (!seen) pend_claims[n_pend_claims++] = {ps, (int) e};
+                            continue;
+                        }
+                        wait_and_claim(*ps);
+                    }
                 }
                 if (const uint8_t* s = L.slot[e]) {
                     if (!block_pass_ && cache_gen_ >= 2 && policy_) policy_->note_hit();
@@ -1171,6 +1251,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             n_host = kept;
         }
         stats_.gpu_experts += n_cached + n_split;
+        if (overlap_miss) stats_.gpu_experts += n_pend_picks;   // deferred picks are GPU experts, counted here as the claimed slot counts them below
         stats_.cpu_experts += n_host;
         // HYPER_MOE_GUARD (2026-12-10): prevent crash when stats are invalid.
         if (n_cached < 0 || n_cached > kCpuRows * kMaxUsed || n_split < 0 || n_split > kSplitRows) {
@@ -1278,8 +1359,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         };
         // HYPER_QWEN4_CPU_POST=1: the layer's ids and its input rows exist here, so the workers start
         // while this thread still copies the split experts and hands the cached experts to the card.
+        // HYPER_QWEN4_MOE_OVERLAP_MISS with a pending pick: the post moves to the launch site below,
+        // after the hits are handed to the card and before the in-flight wait, so neither lane waits
+        // on the follower while the other could be running.
+        const bool overlap_pending = overlap_miss && n_pend_picks > 0;
         std::function<void(const uint8_t*)> wait;
-        if (early_post && n_host > 0) do_post(prepare(), Clock::now());
+        if (early_post && n_host > 0 && !overlap_pending) do_post(prepare(), Clock::now());
         // The launches cost this thread more than they cost the card, so each one less counts.  The cached experts
         // go kSlots at a time, a launch a stage for all of them: gate and up, the activation, its quantization,
         // down.  Then one launch adds up to kSumRows of them into their tokens' rows, in the order they came.  A
@@ -1291,11 +1376,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         // Nothing else goes to the stream until the CPU experts are done, so one of their threads hands these to
         // the card meanwhile: on this thread they held the CPU experts up.
-        const std::function<void()> launch = [&] {
+        const auto launch_some = [&](Cached* list, int count, bool run_first) {
             const Clock::time_point l0 = Clock::now();
             const int launch_n = 1;
             if (split_) cudaSetDevice(device_);   // one of the experts' threads, which every card's engine shares
-            if (first && at == 0) (*first)();
+            if (run_first && first && at == 0) (*first)();
+            int n_cached = count;
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
             // the scratch holds rows_ experts' values, and a launch's down rows stay inside one add_scaled's kSumRows
             // HYPER_QWEN4_GEMV_GROUP: force per>=1 to avoid the 1-row-per-block occupancy trap at decode (87 GB/s
@@ -1342,7 +1428,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             {
                 int kept = 0;
                 for (int i = 0; i < n_cached; ++i)
-                    if (cached[i].slot != nullptr) cached[kept++] = cached[i];
+                    if (list[i].slot != nullptr) list[kept++] = list[i];
                 if (kept < n_cached) {
                     std::fprintf(stderr, "hyper: qwen4: moe: dropped %d evicted cached experts\n",
                                  n_cached - kept);
@@ -1353,7 +1439,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const int m = std::min(per_eff_real, n_cached - i0);
                 kernels::MmvqSlots gate_up{}, up{}, down{};
                 for (int j = 0; j < m; ++j) {
-                    const Cached& c = cached[i0 + j];
+                    const Cached& c = list[i0 + j];
                     if (c.slot == nullptr) continue;  // unreachable after the compaction above
                     gate_up.w[j] = c.slot;
                     gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
@@ -1386,9 +1472,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                         if (MoeFusedHost* d = moe_fused_table().d) {
                             MoeFusedHost h{};
                             for (int j = 0; j < m; ++j) {
-                                h.ptr[j] = cached[i0 + j].slot;
+                                h.ptr[j] = list[i0 + j].slot;
                                 h.grp_expert[j] = j;
-                                h.ent_tok[j] = cached[i0 + j].row;
+                                h.ent_tok[j] = list[i0 + j].row;
                                 h.ent_slot[j] = j;
                             }
                             ck(cudaMemcpyAsync(d, &h, sizeof(MoeFusedHost), cudaMemcpyHostToDevice, cs(st_)),
@@ -1426,10 +1512,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     if (MoeFusedHost* d = moe_fused_table().d) {
                         MoeFusedHost h{};
                         for (int j = 0; j < m; ++j) {
-                            h.ptr[j] = cached[i0 + j].slot;
+                            h.ptr[j] = list[i0 + j].slot;
                             h.grp_expert[j] = j;
                             h.grp_start[j] = j;
-                            h.ent_tok[j] = cached[i0 + j].row;
+                            h.ent_tok[j] = list[i0 + j].row;
                             h.ent_slot[j] = j;
                         }
                         h.grp_start[m] = m;
@@ -1487,7 +1573,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     }
                 }
                 ExpertScales es = expert_scales(L);
-                for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + j].e;
+                for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = list[i0 + j].e;
                 // S10 (q81-epilogue-s10-design.md section 3), site 2: the same gate as site 1 - the arm set, a SwiGLU
                 // layer and a width that is whole 32-value blocks.  Otherwise today's act + quantize pair byte for byte.
                 const bool q81_epi = q81_epilogue_arm() && !gelu_ && n_ff_exp_ % 32 == 0;
@@ -1508,7 +1594,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     }
                 }   // !fused
                 for (int j = 0; j < m; ++j) {
-                    const Cached& c = cached[i0 + j];
+                    const Cached& c = list[i0 + j];
                     const int k = (i0 + j) % kSumRows;
                     // HYPER_MOE_GUARD: validate cached pointer before access.
                     if (c.slot == nullptr) continue;
@@ -1524,11 +1610,40 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 g_moe_launches.fetch_add(1, std::memory_order_relaxed);
             }
         };
+        const std::function<void()> launch = [&] { launch_some(cached, n_cached, true); };
+        // HYPER_QWEN4_MOE_OVERLAP_MISS: wait on and claim each distinct in-flight copy once, then build
+        // the pending group from the slots the claims installed.  Called only after the resident hits
+        // are enqueued on st_ and the CPU post is out, so the follower's remaining transfer and the
+        // kAsked spin run under card and worker work already issued.  wait_and_claim enqueues the
+        // copy's done event on st_ before claim_swap, and the pending launches below enqueue after it,
+        // so no launch reads a slot ahead of its copy in stream order; the hits launched before the
+        // wait read only slots that were resident at classification, which no swap in flight targets
+        // (a victim's slot is cleared when its copy is asked, before any of those slots was read).
+        // A claimed expert with no slot would mean the entry changed hands under the deferral - the
+        // gates above exclude every thread that could claim or reuse it - so refuse by name instead of
+        // letting the launch compaction below drop the pick in silence.
+        const auto claim_pending = [&]() {
+            for (int q = 0; q < n_pend_claims; ++q) {
+                wait_and_claim(*pend_claims[q].s);
+                if (L.slot[(size_t) pend_claims[q].e] == nullptr)
+                    throw std::runtime_error(
+                        "hyper: qwen4: moe overlap-miss: claimed expert has no slot");
+            }
+            for (int q = 0; q < n_pend_picks; ++q)
+                pcached[n_pcached++] = {L.slot[(size_t) pend_picks[q].e], pend_picks[q].w, pend_picks[q].row,
+                                        pend_picks[q].e};
+        };
 
         // The next layer's router wait is what makes h_cpu_ free to write again.
         float* cpu = h_cpu_ + (size_t) at * e_row;
         if (n_host == 0) {
-            launch();
+            if (overlap_pending) {
+                if (n_cached > 0) launch_some(cached, n_cached, true);
+                claim_pending();
+                if (n_pcached > 0) launch_some(pcached, n_pcached, false);
+            } else {
+                launch();
+            }
             std::fill(cpu, cpu + (size_t) m * e_row, 0.f);
             continue;
         }
@@ -1636,18 +1751,31 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // In the deferred path the launches are handed to the card here, on this thread, before the CPU work is
         // posted: everything on st_ is then in order, and the cached experts' kernels run beside the workers'
         // products.  The early arm has already posted, ahead of the split lane.
-        if (pipe && n_cached > 0) launch();
+        // HYPER_QWEN4_MOE_OVERLAP_MISS with a pending pick: the resident hits go to the card first, the CPU
+        // post goes out next (the early post above stood down for this chunk), and only then is the
+        // in-flight copy waited on and claimed and its group launched behind them on st_.
+        if (!overlap_pending && pipe && n_cached > 0) launch();
         const std::function<void()>* meanwhile =
             pipe ? nullptr : (n_cached > 0 || (first && at == 0) ? &launch : nullptr);
         // HYPER_MOE_GUARD (2026-12-10): prevent crash when launch is invalid.
         if (m < 0 || m > kCpuRows || h_cpu_ == nullptr) {
             std::fprintf(stderr, "hyper: qwen4: moe: launch guard m=%d, kCpuRows=%d\n", m, kCpuRows);
-            if (n_cached > 0) {
+            if (overlap_pending) {
+                if (n_cached > 0) launch_some(cached, n_cached, true);
+                claim_pending();
+                if (n_pcached > 0) launch_some(pcached, n_pcached, false);
+            } else if (n_cached > 0) {
                 launch();
             }
             continue;
         }
-        if (!early_post) {
+        if (overlap_pending) {
+            if (n_cached > 0) launch_some(cached, n_cached, true);
+            wait = prepare();
+            do_post(wait, t0);
+            claim_pending();
+            if (n_pcached > 0) launch_some(pcached, n_pcached, false);
+        } else if (!early_post) {
             wait = prepare();
             if (pipe) {
                 do_post(wait, t0);

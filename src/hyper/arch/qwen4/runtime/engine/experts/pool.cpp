@@ -613,6 +613,11 @@ bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
     s->adds = false;
     staged_il_ = -1;   // the staging buffer holds what was not cached
     coming_[x] = 1;
+    // Dual-source lane (owner 2026-12-11), decided by residency at this ask, never a fixed ratio: a ready RAM
+    // pool slot (pool_state_ == 0; 1 is being read, 2 failed) is the RAM lane - `from` set, held by pool_pin_,
+    // the follower's one-span memcpy from pool_at().  Otherwise the NVMe lane: `from` stays -1 and the follower
+    // reads the mapping (kept_ pages warm) or read_file()s it from the files.  Counted here, on the granted ask
+    // only (every refusal returned above), so the inflow share is read from the counters, never asserted.
     s->from = -1;
     if (!pool_of_.empty()) {
         const int32_t v = pool_of_[x];
@@ -621,6 +626,7 @@ bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
             ++pool_pin_[(size_t) v];
         }
     }
+    if (s->from >= 0) ++router_ram_copies_; else ++router_nvme_copies_;
     s->takes = -1;
     s->gets = -1;
     s->pin = -1;

@@ -1944,6 +1944,9 @@ protected:
     int64_t router_live_ = 0;              ///< leases outstanding (asks minus router-side releases; stale marks
                                            ///< are swept at the next ask for their layer, so it can only overcount)
     int64_t router_asks_ = 0, router_hits_ = 0;
+    int64_t router_ram_copies_ = 0, router_nvme_copies_ = 0;  ///< dual-source split at the ask (pool.cpp
+                                       ///< router_cache_ask): ram = a ready pool slot copied from, nvme =
+                                       ///< the mapping/read_file lane; granted asks only, see the lane comment there
     int64_t router_refused_split_ = 0, router_refused_floor_ = 0, router_refused_busy_ = 0;
     std::vector<uint16_t> age_;      ///< per (layer, expert) in VRAM: written tokens since it took its slot
     int swap_half_ = 128;            ///< the decay half-life in written tokens (kSwapHalf): adapted per request

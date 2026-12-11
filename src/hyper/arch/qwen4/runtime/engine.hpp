@@ -1074,6 +1074,12 @@ protected:
     /// Arm off: neither runs, no lane thread or buffer exists, and follow_loop() is today's path unchanged.
     void follow_loop_lanes();
     void lane_loop(int lane);
+    /// HYPER_QWEN4_CPU_PREWARM=1 (experts.cpp): cpu_prewarm_enqueue() queues one (layer, expert) page
+    /// touch from router_cache_ask (pool.cpp, before its kAsked store); cpu_prewarm_loop() faults the
+    /// expert's mapped gate/up/down spans read-only on dedicated thread(s), never on a compute pool.
+    /// Arm off: no thread, no queue, no state; the follower and lanes are today's path unchanged.
+    void cpu_prewarm_loop();
+    void cpu_prewarm_enqueue(int il, int e);
     // R04: the predicted-copy pipeline.  claim_swap() is the one arrival path, called by follow() and by moe()'s
     // point of use; in_flight_swap() finds a copy for (layer, expert); wait_and_claim() waits on that copy's event
     // only where the expert is read and releases its pool entry once; prefetch_collect_stall() reads the trace's
@@ -1688,6 +1694,24 @@ protected:
     int lane_state_[kFollowerLanes] = {};      ///< under swap_m_: 0 free, 1 dispatched (reading), 2 read done (awaiting its upload turn)
     bool lane_stop_ = false;                   ///< under swap_m_: set by the follower as it joins the lanes
     std::condition_variable lane_cv_[kFollowerLanes];   ///< one a lane: dispatch and buffer release wake only that lane
+    // HYPER_QWEN4_CPU_PREWARM=1 only (experts.cpp, started in start_swaps() beside the lanes, joined in
+    // the destructor before the follower stop): dedicated read-only touch thread(s) so a mapped NVMe
+    // copy's page faults are paid in parallel with the follower's copy, not inside its memcpy.  The
+    // queue is bounded by kCpuPrewarmQueueCap and refuses NEW jobs when full (oldest first: the oldest
+    // ask is needed soonest); prewarm_state_ is 1 while a job is queued or running, beside coming_
+    // (the in-flight copy flag the ask already holds).  All counter writes are under prewarm_m_.
+    static constexpr int kCpuPrewarmQueueCap = 64;    ///< queued touches; full refuses the new job by name
+    static constexpr int kCpuPrewarmMaxThreads = 4;   ///< env ceiling; the spare clamp in start_swaps() binds first
+    bool prewarm_on_ = false;                         ///< the arm, read once in start_swaps()
+    int prewarm_threads_ = 0;                         ///< effective threads started (default 1)
+    std::vector<std::thread> prewarm_thr_;            ///< torn down in the destructor (engine.cpp), never detached
+    std::mutex prewarm_m_;
+    std::condition_variable prewarm_cv_;
+    std::deque<int64_t> prewarm_q_;                   ///< (layer * n_expert + expert), FIFO ask order, under prewarm_m_
+    std::vector<uint8_t> prewarm_state_;              ///< per (layer, expert): 1 = queued or running, under prewarm_m_
+    bool prewarm_quit_ = false;                       ///< under prewarm_m_: set by the destructor before the join
+    int64_t prewarm_enqueued_ = 0, prewarm_done_ = 0;
+    int64_t prewarm_refused_full_ = 0, prewarm_dedup_skipped_ = 0;  ///< the two named enqueue refusals, counted
     // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules

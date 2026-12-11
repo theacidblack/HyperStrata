@@ -146,6 +146,36 @@ template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
     if (L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
     f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
 }
+
+// HYPER_QWEN4_CPU_PREWARM is ON by default (owner order 2026-12-11, part of the router-flood main
+// feature; `0`/`off`/`no`/`false` disarm as the control): CPU+PCIe+NVMe overlap - fault an expert's
+// mapped pages on a dedicated thread while the follower copies the same expert, so the follower's
+// mapping memcpy finds the faults already paid.
+bool cpu_prewarm_armed() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_CPU_PREWARM");
+        if (v == nullptr || v[0] == '\0') return true;
+        char low[8];
+        std::size_t n = 0;
+        for (; v[n] != '\0' && n + 1 < sizeof low; ++n) {
+            const char c = v[n];
+            low[n] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c;
+        }
+        low[n] = '\0';
+        return !(std::strcmp(low, "0") == 0 || std::strcmp(low, "off") == 0 ||
+                 std::strcmp(low, "no") == 0 || std::strcmp(low, "false") == 0);
+    }();
+    return on;
+}
+
+// One volatile byte a page (4096: pool.cpp touch_pages' stride, and the PLE pf_worker touch_page
+// idiom in ple/prefetch/qwen4_ple_prefetch.cpp): the read faults the page in on THIS thread.  Read
+// only: it writes nothing, into no buffer and no slot.
+void cpu_prewarm_touch_span(const uint8_t* p, size_t n) {
+    volatile uint8_t seen = 0;
+    for (size_t at = 0; at < n; at += 4096) seen = (uint8_t) (seen + p[at]);
+    if (n > 0) seen = (uint8_t) (seen + p[n - 1]);   // its last page, when it starts in one
+}
 }  // namespace
 
 namespace net_load {
@@ -362,6 +392,29 @@ void Engine::start_swaps() {
     init_policy();
     fade_at_ = 0;
     partner_at_ = 0;
+    // HYPER_QWEN4_CPU_PREWARM=1 (exact 1, default off): dedicated touch thread(s), started here beside
+    // the lanes and joined in the destructor (engine.cpp), so their life is the follower pool's life.
+    // Threads: HYPER_QWEN4_CPU_PREWARM_THREADS, default 1 - unset, junk, trailing junk or <= 0 keep 1
+    // (the named parse refusal), a larger word clamps to kCpuPrewarmMaxThreads and then to the spare
+    // (a quarter of the hardware threads, at least 1): latency hidden, never CPU saturated.  Arm off:
+    // no thread, no state, and cpu_prewarm_enqueue() returns on prewarm_on_ alone.
+    prewarm_on_ = cpu_prewarm_armed();
+    if (prewarm_on_) {
+        int want = 1;
+        if (const char* v = std::getenv("HYPER_QWEN4_CPU_PREWARM_THREADS")) {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (end != v && *end == '\0' && parsed > 0) want = (int) parsed;
+        }
+        want = std::clamp(want, 1, kCpuPrewarmMaxThreads);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int spare = hw ? std::max(1, (int) hw / 4) : 1;
+        prewarm_threads_ = std::min(want, spare);
+        prewarm_state_.assign(ne_all, 0);   // sized here beside coming_, never at ask time
+        prewarm_quit_ = false;
+        for (int t = 0; t < prewarm_threads_; ++t)
+            prewarm_thr_.emplace_back([this] { cpu_prewarm_loop(); });
+    }
     if (lanes_on_) {   // the lanes first: the dispatcher may hand a lane a copy the moment it starts
         lane_thr_[0] = std::thread([this] { lane_loop(0); });   // RAM lane: Swap::from >= 0 copies
         lane_thr_[1] = std::thread([this] { lane_loop(1); });   // NVMe lane: mapping / read_file() copies
@@ -621,6 +674,66 @@ void Engine::lane_loop(int lane) {
         }
         lane_state_[lane] = 2;   // read done: the buffer is the follower's to upload, in fifo order
         swap_cv_.notify_one();
+    }
+}
+
+// HYPER_QWEN4_CPU_PREWARM=1: queue one expert's page touch.  Called from router_cache_ask (pool.cpp)
+// under swap_m_ (lock order swap_m_ -> prewarm_m_; the loop below never takes swap_m_) BEFORE that
+// ask's kAsked store and wakeup, so the touch starts with the copy, not after the follower wakes.
+// Dedup, in order: coming_/in_flight_swap already refused a second ask for this expert at the ask
+// site; prewarm_state_ refuses a second queueing while one touch is queued or running.  A full queue
+// refuses the NEW job (prewarm_refused_full_): the queued oldest ask is needed soonest, so nothing
+// queued is ever dropped.  Never blocks the engine thread: one lock, one push, one notify.
+void Engine::cpu_prewarm_enqueue(int il, int e) {
+    if (!prewarm_on_ || il < 0 || (size_t) il >= layers_.size() || e < 0 || e >= n_expert_) return;
+    const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+    {
+        std::lock_guard<std::mutex> l(prewarm_m_);
+        if (prewarm_quit_ || x >= prewarm_state_.size()) return;
+        if (prewarm_state_[x] != 0) {
+            ++prewarm_dedup_skipped_;
+            return;
+        }
+        if (prewarm_q_.size() >= (size_t) kCpuPrewarmQueueCap) {
+            ++prewarm_refused_full_;
+            return;
+        }
+        prewarm_state_[x] = 1;
+        prewarm_q_.push_back((int64_t) x);
+        ++prewarm_enqueued_;
+    }
+    prewarm_cv_.notify_one();
+}
+
+// HYPER_QWEN4_CPU_PREWARM=1: fault one queued expert's mapped gate/up/down spans (expert_bytes, as
+// the follower reads them) and move on.  Ordering safety, stated once: this thread only READS the
+// read-only mapping - it writes no slot, no pinned buffer and no shared state but its own queue
+// marks - so it cannot race the follower copy, which writes the pinned buffer and the VRAM slot
+// while reading that same const mapping; concurrent const reads of a mapping are safe and the
+// kernel coalesces the duplicate faults to one read a page.  The follower is unchanged: its NVMe
+// lane get() (`if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);` in lane_loop)
+// degenerates to a warm memcpy exactly when these touches landed first.  Dedicated thread(s) on
+// their own queue: a touch never queues ahead of CPU expert compute, and never holds prewarm_m_
+// across the faults (popped under the lock, cleared under the lock, faults between).
+void Engine::cpu_prewarm_loop() {
+    for (;;) {
+        int64_t x = -1;
+        {
+            std::unique_lock<std::mutex> lk(prewarm_m_);
+            prewarm_cv_.wait(lk, [&] { return prewarm_quit_ || !prewarm_q_.empty(); });
+            if (prewarm_quit_) return;
+            x = prewarm_q_.front();
+            prewarm_q_.pop_front();
+        }
+        const Layer& L = layers_[(size_t) x / (size_t) n_expert_];
+        const int e = (int) ((size_t) x % (size_t) n_expert_);
+        expert_bytes(L, e, e + 1, [](const uint8_t* p, size_t n) { cpu_prewarm_touch_span(p, n); });
+        {
+            std::lock_guard<std::mutex> l(prewarm_m_);
+            if ((size_t) x < prewarm_state_.size() && prewarm_state_[(size_t) x] == 1)
+                prewarm_state_[(size_t) x] = 0;   // free to queue again on a later miss of this expert
+            ++prewarm_done_;
+        }
     }
 }
 

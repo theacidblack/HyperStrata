@@ -718,6 +718,17 @@ bool Engine::router_cache_ask(int il, int e, const uint8_t* used) {
         router_until_[xo] = 0;
         if (router_live_ > 0) --router_live_;
     }
+    // HYPER_QWEN4_CPU_PREWARM=1 (experts.cpp; router only by name - the miss-promote ask in moe.cpp
+    // carries the same handover fields but its site is outside this slice, so it enqueues nothing):
+    // a mapped NVMe copy only - from >= 0 reads a ready RAM slot (no mapping page is faulted by the
+    // follower), and !mapped streams through read_file(), whose pages deliberately stay out of this
+    // process's working set (rows.cpp), so touching them here would undo that.  Mapped is the warm
+    // signal: the NVMe lane's get() then memcpy's the mapping (`mapped || !read_file(...)`), and
+    // when the touches landed first that memcpy is RAM speed.  Enqueued BEFORE the kAsked store and
+    // the wakeup below, under swap_m_ (lock order swap_m_ -> prewarm_m_ in experts.cpp), so the
+    // touch races the copy start instead of following it; the touch only reads the mapping, so it
+    // cannot race the follower's writes.  Arm off: cpu_prewarm_enqueue returns on prewarm_on_.
+    if (s->from < 0 && s->mapped) cpu_prewarm_enqueue(il, e);
     s->at.store(Swap::kAsked);
     router_mark_[x] = 1;
     router_until_[x] = answer_written_ + router_cache_ttl_tokens();

@@ -256,6 +256,13 @@ Engine::~Engine() {
     OnCard here(device_, split_);
     map_quit_.store(true);
     if (warm_thread_.joinable()) warm_thread_.join();
+    {   // HYPER_QWEN4_CPU_PREWARM=1 (experts.cpp): stop and join the touch thread(s) before anything
+        // they touch (the layers' mappings) can be freed below; arm off they never started.
+        std::lock_guard<std::mutex> l(prewarm_m_);
+        prewarm_quit_ = true;
+    }
+    prewarm_cv_.notify_all();
+    for (std::thread& t : prewarm_thr_) t.join();
     {
         std::lock_guard<std::mutex> l(pre_m_);
         pre_quit_ = true;

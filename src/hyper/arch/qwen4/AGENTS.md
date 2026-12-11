@@ -262,6 +262,19 @@ decode steps.
   within 200 tokens, owner rig A/B - that arm drops experts to the tail rule, this cap changes only
   which lane computes them in the prompt path).  `--defaults`/`--help` rows are owed with the cli
   change; build and same-binary A/B are PENDING; tests `qwen4_cpu_share_cap_test.py`, `qwen4_cpu_share_test`.
+- `HYPER_QWEN4_CPU_PREWARM` (`runtime/engine/experts.cpp`, owner idea 2026-12-11: CPU + PCIe + NVMe
+  overlap) is ON by default (owner order 2026-12-11, part of the router-flood main feature;
+  `0`/`off`/`no`/`false` disarm): `router_cache_ask` (pool.cpp) enqueues a read-only
+  page touch for a mapped NVMe copy (`from < 0 && mapped` - a RAM copy faults no mapping page, and an
+  unmapped copy streams through `read_file()` whose pages stay out of the working set) BEFORE its
+  `kAsked` store and wakeup, on dedicated thread(s) (`HYPER_QWEN4_CPU_PREWARM_THREADS`, default 1;
+  junk/trailing/<=0 keep 1, clamp 4 then a quarter-of-hardware spare floor 1; queue
+  `kCpuPrewarmQueueCap` 64 refuse-new, dedup `prewarm_state_` beside `coming_`, counters
+  `prewarm_enqueued_/done_/refused_full_/dedup_skipped_`).  The follower and its lanes are unchanged:
+  the NVMe lane's `mapped || !read_file(...)` memcpy finds the faults already paid.  The miss-promote
+  ask in moe.cpp enqueues nothing (same handover fields, site outside this slice - router only by
+  name).  `--help`/`--defaults` and launcher rows are owed by the orchestrator; build and same-binary
+  A/B are PENDING; test `qwen4_cpu_prewarm_test.py`.
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token
 must cost 0.5 ms. Recorded stage costs: mask walk 2.0 ms a row at 131072; PLE

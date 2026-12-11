@@ -129,6 +129,37 @@ def main() -> int:
     s.has(moe_cpp, "const int e = promo_e[q];",
           "the demand miss-promote still asks for its own call's layer, after its rows are launched")
 
+    # --- 5. Round 2 (2026-12-11): "ahead" is not "unplanned".  The pass gate, and its one pure rule.
+    gate = (SRC / "runtime/engine/experts/brain_slot_gate.hpp").read_text(encoding="utf-8")
+    s.has(gate, "inline constexpr bool brain_slot_mutation_allowed(int tick_layer) { return tick_layer < 0; }",
+          "one pure rule: a slot may change hands only at the eval boundary (no plan open)")
+    s.has(gate, "brain_slot_refusal_reason", "the gate names its refusal for the probe line")
+    # The fact the gate rests on, re-read from the code that would make it false:
+    s.has(moe_cpp, "bool same = !h_slots_.empty();",
+          "card_moe() uploads/keeps the whole slot table before the pass (moe.cpp:1818)")
+    s.has(moe_cpp, "if (h_slots_.empty()) h_slots_.assign((size_t) (n_layer_ + 1) * n_expert_, nullptr);",
+          "and so does the per-layer mixed plan (moe.cpp:1862/2297)")
+    # The fill: the pass gate stands BEFORE round 1's `il <= cur_il`, so no layer of an open pass is mutable.
+    s.has(pool_cpp, "if (!hyper::qwen4::brain_slot_mutation_allowed(cur_il)) {",
+          "ask_vram() is gated by the pass, not only by the tick's own layer")
+    pass_gate = ask.find("if (!hyper::qwen4::brain_slot_mutation_allowed(cur_il)) {")
+    s.check(0 <= pass_gate < ask.find("if (il <= cur_il) return false;"),
+            "the pass gate comes before round 1's guard, never in its place")
+    s.has(pool_cpp, "brain_slot_probe(il);", "a refused fill prints its named probe line")
+    s.has(pool_cpp, "brain: slot fill refused L%d", "the probe line names the layer and the reason")
+    # The claim: the tick no longer takes a mid-pass arrival for ANY layer, the tick's own or one ahead.
+    s.has(pool_cpp, "if (!hyper::qwen4::brain_slot_mutation_allowed(il)) break;",
+          "the mid-pass claim loop is stopped by the same rule")
+    claim_gate = pool_cpp.find("if (!hyper::qwen4::brain_slot_mutation_allowed(il)) break;")
+    s.check(pool_cpp.find("if (s.il <= il || s.at.load() != Swap::kSent) continue;") < claim_gate
+            < pool_cpp.find("const cudaError_t arrived = cudaEventQuery(s.done);", claim_gate),
+            "round 1's skip is kept and the gate stands in front of the event query and the claim")
+    # The eviction: a slot this pass still holds is not the brain's to free.
+    evict = _body(pool_cpp, "void Engine::brain_evict(int layer, int expert) {", "// Layer j's likeliest prefetch_k_")
+    s.has(evict, "if (pool_prot_[(size_t) v]) return;",
+          "brain_evict leaves a pool slot this call or the next holds to pool_victim()'s pressure rule")
+    s.lacks(evict, "pool_prot_[(size_t) v] = 0;", "it no longer clears that mark and frees the slot at once")
+
     return s.report()
 
 

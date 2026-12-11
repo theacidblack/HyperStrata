@@ -11,6 +11,7 @@
 #include "experts/stage_plan.hpp"
 #include "experts/moe_group.hpp"
 #include "experts/qwen4_row_table.hpp"
+#include "runtime/engine/experts/brain_slot_gate.hpp"
 #include "experts/brain/heat_map.hpp"
 
 #include "vision/vision_registry.hpp"
@@ -140,6 +141,16 @@ constexpr double kBrainPromoteRatingGuard = 1.15;    // follow()'s kRatingGuard 
 // spends the last kBrainSwapReserve free entries of the n_swap_ table.  When fewer are free it stops
 // and its experts fall back to today's host-pool claim.
 constexpr int kBrainSwapReserve = 2;
+
+// Round 2 (2026-12-11): the first refusal of a card fill, one line a process.  A gate that refuses every
+// fill must not look like a silent no-op in a run; the one bool is off the token path after the first.
+void brain_slot_probe(int il) {
+    static bool told = false;
+    if (told) return;
+    told = true;
+    std::fprintf(stderr, "brain: slot fill refused L%d (%s); host pool instead\n", il,
+                 hyper::qwen4::brain_slot_refusal_reason());
+}
 }  // namespace
 
 // One expert on its way into the cache.  The definition is repeated from runtime/engine/experts.cpp
@@ -294,6 +305,15 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
     // exactly like the promo ask; the follower does the copy, so nothing here touches CUDA.
     bool ask_vram(int il, int ex, const uint8_t* used, unsigned long long* bytes) {
         Engine& g = *e;
+        // Round 2, the pass gate: a card fill may not change any layer's slot while a pass is open, because
+        // from the first routed layer to the eval boundary `card_moe()`'s uploaded row and the host miss list
+        // may already hold the layer the tick calls "ahead".  cur_il is the conductor's layer and is >= 0 from
+        // every tick; a negative value is the eval boundary, where no plan exists and a fill is allowed.  See
+        // runtime/engine/experts/brain_slot_gate.hpp.
+        if (!hyper::qwen4::brain_slot_mutation_allowed(cur_il)) {
+            brain_slot_probe(il);
+            return false;
+        }
         // A card slot is taken only for a layer AHEAD of the tick's own.  On the mixed lane the layer on the
         // stack has its plan fixed before this call: moe_card_plan() uploads its slot row and its d_scale,
         // moe_card_pre() launches the picks, and the host seam then derives the CPU's miss list from
@@ -456,6 +476,11 @@ void Engine::brain_prefetch(int il, int n, size_t part) {
     for (int j = 0; j < n_swap_ && !freeze_experts_; ++j) {
         Swap& s = swap_[(size_t) j];
         if (s.il <= il || s.at.load() != Swap::kSent) continue;
+        // Round 2, the pass gate: an arrived copy is not claimed mid-pass for any layer, the tick's own or one
+        // ahead, because a pass's slot rows are already uploaded and a plan may already read this layer.  It
+        // waits for follow() at the eval boundary, which claims every arrived copy itself, where no launch or
+        // host miss list holds the slot.  The prediction still lands, one token later.
+        if (!hyper::qwen4::brain_slot_mutation_allowed(il)) break;
         const cudaError_t arrived = cudaEventQuery(s.done);
         if (arrived == cudaErrorNotReady) continue;
         ck(arrived, "expert upload");
@@ -700,10 +725,12 @@ void Engine::brain_evict(int layer, int expert) {
         if (v >= 0) {
             // A slot being read or copied cannot be handed on; the brain's intent waits for the next tick.
             if (pool_state_[(size_t) v].load(std::memory_order_acquire) != 0 || pool_pin_[(size_t) v]) return;
-            if (pool_prot_[(size_t) v]) {
-                pool_prot_[(size_t) v] = 0;
-                --pool_sizes_[pool_size_of_[(size_t) layer]].nprot;
-            }
+            // Round 2: nor may a slot this pass still holds.  pool_prot_ is the pool's own "used by this call
+            // or the next" mark, and pool_victim() never takes a protected slot until the pressure rule lets it
+            // go.  brain_evict() used to clear that mark and free the slot at once, which could overwrite the
+            // bytes a posted CPU experts job was still reading (moe.cpp's cpu_experts_post): a wrong expert,
+            // never a miss.  Leave the decision to pool_victim(), which owns the pressure rule.
+            if (pool_prot_[(size_t) v]) return;
             pool_of_[x] = -1;
             pool_who_[(size_t) v] = -1;
             pool_ref_[(size_t) v] = 0;

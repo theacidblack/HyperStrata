@@ -453,9 +453,20 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // written by then, and a use's hq is a copy of its own h, not a sum over anyone else's, so where it runs
     // changes nothing about the bytes.  This takes one barrier a layer out of the path (four regions to three).
     // The counters are this call's own (cpu_run_tile, and the 0xC0000005 of 2026-12-09): a thread_local vector is
-    // one per thread, and only this thread would have sized it.
-    std::vector<int> run_done = cpu_run_tile::make(n_run);
-    const bool counted = cpu_run_tile::counted(run_done.size(), n_run);
+    // one per thread, and only this thread would have sized it.  They live on this stack for the shapes a decode
+    // call has (32 runs covers a token's eight experts and then some); a bigger call takes the heap store, the
+    // same ints either way, so the common call allocates nothing for its counters.
+    alignas(64) int run_done_stack[32 * cpu_run_tile::kCounterStrideInts];
+    std::vector<int> run_done_heap;
+    int* run_done = run_done_stack;
+    const std::size_t run_done_ints = cpu_run_tile::store_size(n_run);
+    if (n_run > 32) {
+        run_done_heap.assign(run_done_ints, 0);
+        run_done = run_done_heap.data();
+    } else {
+        std::fill(run_done_stack, run_done_stack + run_done_ints, 0);
+    }
+    const bool counted = cpu_run_tile::counted(run_done_ints, n_run);
     workers.run(first + n_run * gu_tasks, [&, native_gu, native_q4k8](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
@@ -586,7 +597,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
         // The run's last tile is the one that can read all of its h: every other tile of `u` has finished.
-        if (counted && cpu_run_tile::finishes_last(run_done, u, gu_tasks))
+        if (counted && cpu_run_tile::finishes_last(run_done, run_done_ints, u, gu_tasks))
             for (int q = i0; q < i1; ++q) {
                 const int j = byp[q];
                 hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
@@ -606,14 +617,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         static thread_local std::vector<float> one;   // an output value of every use
         one.resize((size_t) n);
         float* s = one.data();
+        static thread_local std::vector<float> block;   // eight output values of every use, Q5_K down only
+        if (native_q5k) block.resize((size_t) n * 8);
         const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
         for (int r = r0; r < r1; ++r) {
             if (native_q5k) {
                 // Q5_K down, eight weight rows at a time against one use's activation: the kernel decodes the
                 // tile and shares the activation sums.  A false return (a shape this build cannot take) puts
                 // the rows back on ggml's vec_dot, row by row, the same bytes as without the arm.
-                static thread_local std::vector<float> block;
-                block.resize((size_t) n * 8);
                 float* s8 = block.data();
                 const int nr = std::min(8, r1 - r);
                 for (int u = 0; u < n_run; ++u) {
@@ -776,7 +787,8 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                          if (own_act) au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
                      }});
     // The counters are the job's own, so every stage's threads index the one store the post sized (cpu_run_tile).
-    s->run_done = cpu_run_tile::make(n_run);
+    // assign into the reused job's store: a make() here allocated a fresh vector a post only to move it in.
+    s->run_done.assign(cpu_run_tile::store_size(n_run), 0);
     const bool counted = cpu_run_tile::counted(s->run_done.size(), n_run);
     steps.push_back({n_run * gu_tasks, [s, counted, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd,
                                         gu_row, u_row, limit, gelu, situ_beta, situ_lb, gu_tasks, native_gu, hp,
@@ -882,13 +894,13 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                          static thread_local std::vector<float> one;
                          one.resize((size_t) n);
                          float* acc = one.data();
+                         static thread_local std::vector<float> block;   // eight output values of every use, Q5_K down only
+                         if (native_q5k) block.resize((size_t) n * 8);
                          const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
                          for (int r = r0; r < r1; ++r) {
                              if (native_q5k) {
                                  // see cpu_experts(): Q5_K down, eight weight rows at a time, ggml's vec_dot
                                  // row by row when the kernel refuses the shape.
-                                 static thread_local std::vector<float> block;
-                                 block.resize((size_t) n * 8);
                                  float* s8 = block.data();
                                  const int nr = std::min(8, r1 - r);
                                  for (int u = 0; u < n_run; ++u) {

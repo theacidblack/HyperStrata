@@ -38,15 +38,19 @@ int main() {
 
     // One counter a run, and its store exists before any worker can index it: 1 run, 8 runs, and none.
     std::vector<int> one = make(1);
-    check(one.size() == 1 && one.data() != nullptr, "1 run: one counter, and it is not null");
+    check(one.size() == (std::size_t) kCounterStrideInts && one.data() != nullptr,
+          "1 run: one counter on its own cache line, and it is not null");
     check_eq(one[0], 0, "1 run: its counter starts at zero");
 
     std::vector<int> eight = make(8);
-    check(eight.size() == 8 && eight.data() != nullptr, "8 runs: eight counters, and they are not null");
+    check(eight.size() == 8 * (std::size_t) kCounterStrideInts && eight.data() != nullptr,
+          "8 runs: eight counters, a cache line apart, and they are not null");
     bool all_in_bounds = true;
     for (int u = 0; u < 8; ++u)
-        if ((std::size_t) u >= eight.size()) all_in_bounds = false;
-    check(all_in_bounds, "8 runs: every run index is in bounds");
+        if ((std::size_t) (u + 1) * (std::size_t) kCounterStrideInts > eight.size() ||
+            eight[(std::size_t) u * (std::size_t) kCounterStrideInts] != 0)
+            all_in_bounds = false;
+    check(all_in_bounds, "8 runs: every run's counter is in bounds and starts at zero");
 
     std::vector<int> none = make(0);
     check(none.empty(), "0 runs: no counter, because there is no run to count");
@@ -93,7 +97,7 @@ int main() {
     bool every_run_full = true;
     for (int u = 0; u < kRuns; ++u) {
         quantised += last_per_run[(std::size_t) u].load(std::memory_order_relaxed);
-        if (shared[(std::size_t) u] != kTiles) every_run_full = false;
+        if (shared[(std::size_t) u * (std::size_t) kCounterStrideInts] != kTiles) every_run_full = false;
     }
     check(every_run_full, "8 runs: every run's counter reached its tile count");
     check_eq(quantised, kRuns, "8 runs: hq is quantized exactly once a run, never zero and never twice");
@@ -109,7 +113,7 @@ int main() {
     check(!cpp.empty() && !hpp.empty(), "source: the CPU experts files are there");
     check_lacks(cpp, "static thread_local std::vector<int> run_done",
                 "cpu_experts.cpp: the counters are the call's own, never a thread_local");
-    check_has(cpp, "cpu_run_tile::finishes_last(run_done, u, gu_tasks)",
+    check_has(cpp, "cpu_run_tile::finishes_last(run_done, run_done_ints, u, gu_tasks)",
               "cpu_experts.cpp: the direct path counts through the call's store");
     check_has(cpp, "cpu_run_tile::finishes_last(s->run_done, u, gu_tasks)",
               "cpu_experts.cpp: the posted path counts through the job's store");

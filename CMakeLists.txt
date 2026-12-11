@@ -3423,6 +3423,8 @@ if(HYPER_BUILD_TESTS)
   target_include_directories(cpu_pool_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(cpu_run_tile_test tests/engines/qwen4/host/cpu_run_tile_test.cpp)
   target_include_directories(cpu_run_tile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(cpu_path_layout_test tests/engines/qwen4/host/cpu_path_layout_test.cpp)
+  target_include_directories(cpu_path_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(host_path_test tests/engines/qwen4/host/host_path_test.cpp)
   target_include_directories(host_path_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(policy_v3_test tests/engines/qwen4/host/policy_v3_test.cpp

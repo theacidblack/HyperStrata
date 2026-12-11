@@ -98,7 +98,7 @@ int main() {
     check_has(cpp, "steps.push_back({d_tasks,", "regions: the posted third stage is down and its sums");
     check_eq((long long) count_of(cpp, "steps.push_back("), 4,
              "regions: three chained stages and the one conditional barrier stage, and no more");
-    check_has(cpp, "cpu_run_tile::finishes_last(run_done, u, gu_tasks)",
+    check_has(cpp, "cpu_run_tile::finishes_last(run_done, run_done_ints, u, gu_tasks)",
               "regions: hq is quantized by the last gate/up tile of its expert's run");
     check_has(cpp, "cpu_run_tile::finishes_last(s->run_done, u, gu_tasks)",
               "regions: the posted job quantizes hq the same way");

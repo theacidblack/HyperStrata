@@ -70,10 +70,17 @@ inline int workers_for(int mask_cores, int wanted) noexcept {
 /// one at least, so a stage of no rows is one empty tile and never a `t / 0`.
 namespace cpu_run_tile {
 
-/// The counters a call with `n_run` runs owns.  An empty use list has no run and no counter.
-inline std::vector<int> make(int n_run) {
-    return n_run > 0 ? std::vector<int>((std::size_t) n_run, 0) : std::vector<int>();
+/// Ints a counter's store spans: one 64-byte cache line a counter.  Tiles of different runs finish together,
+/// and their fetch_adds on adjacent ints ping-ponged one line between cores; a line a counter lets the runs
+/// finish in parallel.  The counter itself is the first int of its line, and only ever that int is touched.
+inline constexpr int kCounterStrideInts = 64 / (int) sizeof(int);
+
+/// The ints a call with `n_run` runs owns.  An empty use list has no run and no counter.
+inline std::size_t store_size(int n_run) noexcept {
+    return n_run > 0 ? (std::size_t) n_run * (std::size_t) kCounterStrideInts : 0;
 }
+
+inline std::vector<int> make(int n_run) { return std::vector<int>(store_size(n_run), 0); }
 
 /// The tiles a run's gate/up stage has.  Never zero: the shape is a count, and a count of zero is a division by it.
 inline int tasks(int n_ff, int rows_per_task) noexcept {
@@ -84,14 +91,20 @@ inline int tasks(int n_ff, int rows_per_task) noexcept {
 /// True when there is one counter a run, so a tile can be the run's last.  Any other shape takes the barrier after
 /// the region: a counter that cannot be indexed is a crash, never a stage.
 inline bool counted(std::size_t counters, int n_run) noexcept {
-    return n_run > 0 && counters == (std::size_t) n_run;
+    return n_run > 0 && counters == store_size(n_run);
 }
 
 /// One tile of `run` finished; true for the tile that finished last, the one that may quantize the run's hq.  The
 /// index is this call's, checked anyway so a mismatched shape is a plain false and not a fault.
+inline bool finishes_last(int* counters, std::size_t counters_ints, int run, int gu_tasks) noexcept {
+    if (counters == nullptr || run < 0 || gu_tasks <= 0) return false;
+    const std::size_t at = (std::size_t) run * (std::size_t) kCounterStrideInts;
+    if (at + (std::size_t) kCounterStrideInts > counters_ints) return false;
+    return std::atomic_ref<int>(counters[at]).fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tasks;
+}
+
 inline bool finishes_last(std::vector<int>& counters, int run, int gu_tasks) noexcept {
-    if (run < 0 || (std::size_t) run >= counters.size() || gu_tasks <= 0) return false;
-    return std::atomic_ref<int>(counters[(std::size_t) run]).fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tasks;
+    return finishes_last(counters.data(), counters.size(), run, gu_tasks);
 }
 
 }  // namespace cpu_run_tile
@@ -167,7 +180,8 @@ private:
     struct Batch {
         const std::function<void(int)>* fn;
         int n;
-        std::atomic<int> next{0}, left{0};
+        std::atomic<int> next{0};
+        alignas(64) std::atomic<int> left{0};  ///< own cache line: every task fetch_subs it while the fetch_adds on next run beside it
         Work* owner = nullptr;   ///< null: run()'s stack batch, nothing to advance
         size_t stage = 0;
     };

@@ -41,7 +41,7 @@ $compiled = @(
     "cache_decay_test", "latency_census_test", "sel_doorbell_test", "ple_latency_test", "output_lin_draft_test",
     "mtp_gear_test", "keepwarm_test", "launcher_defaults_test", "phase_warm_test",
     "kv_append_ring_test", "portability_hygiene_test", "stage_chunk_plan_test",
-    "kv_ring_guard_test", "prefill_room_test", "cpu_pipe_test", "cpu_down_test", "step_drain_test", "attn_fast_plan_test", "capture_miss_test", "miss_promote_test", "cpu_spin_placement_test", "layer_graph_test", "cpu_pool_budget_test", "cpu_run_tile_test", "host_path_test", "policy_v3_test", "device_route_test", "tier_plan_test", "netload_executor_test", "expert_predictor_test", "mixed_route_test",
+    "kv_ring_guard_test", "prefill_room_test", "cpu_pipe_test", "cpu_down_test", "step_drain_test", "attn_fast_plan_test", "capture_miss_test", "miss_promote_test", "cpu_spin_placement_test", "layer_graph_test", "cpu_pool_budget_test", "cpu_run_tile_test", "host_path_test", "policy_v3_test", "device_route_test", "mmvq_slots_wide_stride_test", "tier_plan_test", "netload_executor_test", "expert_predictor_test", "mixed_route_test",
     "qwen4_raw_store_test",
     "qwen4_low_residency_rules_test", "qwen4_steps_guesses_gate_test", "qwen4_qsa_window_test",
     "qwen4_cpu_share_test", "mixed_tail_test", "arms_defaults_test", "cpu_join_map_test",

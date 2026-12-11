@@ -3433,6 +3433,7 @@ if(HYPER_BUILD_TESTS)
   target_include_directories(policy_v3_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
   hyper_add_suite_test(device_route_test tests/engines/qwen4/host/device_route_test.cpp)
   target_include_directories(device_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  hyper_add_suite_test(mmvq_slots_wide_stride_test tests/engines/qwen4/host/mmvq_slots_wide_stride_test.cpp)
   hyper_add_suite_test(tier_plan_test tests/engines/qwen4/host/tier_plan_test.cpp
     src/hyper/arch/qwen4/experts/brain/tier_plan.cpp)
   target_include_directories(tier_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)

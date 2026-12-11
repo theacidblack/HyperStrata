@@ -1770,6 +1770,13 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     // 512 values are 16): the full warp_sum's steps between the groups added the zeros of the lanes that had none of
     // the row, so a group adds those zeros and sums its own lanes - the same bits again
     constexpr int L = WARP / G;
+    // The stride this warp's own group covers: L lanes hold L / F::T blocks a pass.  It was F::BPI, which is the
+    // WHOLE 128-thread block's coverage (WARPS * WARP / T), so a warp read only its first 32 / T blocks and jumped
+    // past the rest: gate/up (IQ4_XS: 8 blocks, T = 8, BPI = 16) lost blocks 4..7 of every row.  That is the word
+    // salad the wide path showed, not an occupancy effect.  The block kernel keeps F::BPI because its warps share
+    // the row through `partial`; here each group owns its rows and must walk every block itself.
+    constexpr int BPIW = L / F::T;
+    static_assert(BPIW >= 1, "a group's lanes must host at least one block: the launch arms G = 2 only when 2 * T <= WARP");
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
     const auto* w = static_cast<const typename F::Block*>(at.w);
     const auto* x = static_cast<const Q81Block*>(at.x);
@@ -1781,7 +1788,7 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     const int blocks_per_row = n_in / F::DIV;
     float tmp[ROWS] = {};
     if (row0 < n_out) {
-        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += BPIW) {
             const int kby = kbx * F::KBY;
             const int kqs = F::kqs(local);
             if constexpr (B6X<F>::ok && ROWS > 1) {
@@ -1842,11 +1849,18 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
         if (work <= 4 * WARP && n_in % F::DIV == 0) {
             const dim3 threads(WARP, WARPS);
             constexpr int ROWS = 2;
-            if (work <= WARP) {
-                // a row in half a warp: two rows' groups a warp
-                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
-                native_mmvq_slots_warp_kernel<F, ROWS, S, 2><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
-            } else if (work <= 2 * WARP) {
+            // A block's T terms must fit the 16 lanes a half warp holds; with T = 32 (Q6_K) the group cannot host
+            // one block, so the arm is compile-time absent for that format (no G = 2 instantiation) and the G = 1
+            // arm below takes it.
+            if constexpr (2 * F::T <= WARP) {
+                if (work <= WARP) {
+                    // a row in half a warp: two rows' groups a warp
+                    const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(count));
+                    native_mmvq_slots_warp_kernel<F, ROWS, S, 2><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
+                    return;
+                }
+            }
+            if (work <= 2 * WARP) {
                 // work in (WARP, 2*WARP]: rows spread across fewer blocks, each gets 2 output rows
                 const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
                 native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
@@ -1975,6 +1989,9 @@ __global__ void native_mmvq_slots_planned_warp_kernel(MmvqPlanned planned, int n
     // 512 values are 16): the full warp_sum's steps between the groups added the zeros of the lanes that had none of
     // the row, so a group adds those zeros and sums its own lanes - the same bits again
     constexpr int L = WARP / G;
+    // Same stride fix as native_mmvq_slots_warp_kernel: a group's own coverage, never the block's F::BPI.
+    constexpr int BPIW = L / F::T;
+    static_assert(BPIW >= 1, "a group's lanes must host at least one block: the launch arms G = 2 only when 2 * T <= WARP");
     const SlotPtrs at = planned_slot_ptrs(planned, int(blockIdx.y));
     const auto* w = static_cast<const typename F::Block*>(at.w);
     const auto* x = static_cast<const Q81Block*>(at.x);
@@ -1986,7 +2003,7 @@ __global__ void native_mmvq_slots_planned_warp_kernel(MmvqPlanned planned, int n
     const int blocks_per_row = n_in / F::DIV;
     float tmp[ROWS] = {};
     if (row0 < n_out) {
-        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += BPIW) {
             const int kby = kbx * F::KBY;
             const int kqs = F::kqs(local);
             if constexpr (B6X<F>::ok && ROWS > 1) {
@@ -2047,11 +2064,16 @@ void launch_slots_planned(const MmvqPlanned& planned, int n_in, int n_out, cudaS
         if (work <= 4 * WARP && n_in % F::DIV == 0) {
             const dim3 threads(WARP, WARPS);
             constexpr int ROWS = 2;
-            if (work <= WARP) {
-                // a row in half a warp: two rows' groups a warp
-                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.entries));
-                native_mmvq_slots_planned_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
-            } else if (work <= 2 * WARP) {
+            // Compile-time arm: Q6_K's T = 32 does not fit 16 lanes, so no G = 2 instantiation exists for it.
+            if constexpr (2 * F::T <= WARP) {
+                if (work <= WARP) {
+                    // a row in half a warp: two rows' groups a warp
+                    const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.entries));
+                    native_mmvq_slots_planned_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+                    return;
+                }
+            }
+            if (work <= 2 * WARP) {
                 // work in (WARP, 2*WARP]: rows spread across fewer blocks, each gets 2 output rows
                 const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.entries));
                 native_mmvq_slots_planned_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
@@ -2204,6 +2226,9 @@ template<typename F, int ROWS, int G = 1>
 __launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 2 : 1))
 __global__ void native_mmvq_slots_planned_down_warp_kernel(MmvqPlanned planned, int n_in, int n_out) {
     constexpr int L = WARP / G;
+    // Same stride fix as native_mmvq_slots_warp_kernel: a group's own coverage, never the block's F::BPI.
+    constexpr int BPIW = L / F::T;
+    static_assert(BPIW >= 1, "a group's lanes must host at least one block: the launch arms G = 2 only when 2 * T <= WARP");
     const int g = int(blockIdx.y);
     int g0 = 0, nent = 0;
     if (!planned_down_group_run(planned, g, &g0, &nent)) return;   // bounds the run before start[] is read
@@ -2223,7 +2248,7 @@ __global__ void native_mmvq_slots_planned_down_warp_kernel(MmvqPlanned planned, 
     const int blocks_per_row = n_in / F::DIV;
     float tmp[kMmvqPlannedDownGroupMax][ROWS] = {};
     if (row0 < n_out) {
-        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        for (int kbx = local / F::T; kbx < blocks_per_row; kbx += BPIW) {
             const int kby = kbx * F::KBY;
             const int kqs = F::kqs(local);
             if constexpr (B6X<F>::ok && ROWS > 1) {
@@ -2276,10 +2301,15 @@ void launch_slots_planned_down(const MmvqPlanned& planned, int n_in, int n_out, 
         if (work <= 4 * WARP && n_in % F::DIV == 0) {
             const dim3 threads(WARP, WARPS);
             constexpr int ROWS = 2;
-            if (work <= WARP) {
-                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.groups));
-                native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
-            } else if (work <= 2 * WARP) {
+            // Compile-time arm: Q6_K's T = 32 does not fit 16 lanes, so no G = 2 instantiation exists for it.
+            if constexpr (2 * F::T <= WARP) {
+                if (work <= WARP) {
+                    const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(planned.groups));
+                    native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
+                    return;
+                }
+            }
+            if (work <= 2 * WARP) {
                 const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(planned.groups));
                 native_mmvq_slots_planned_down_warp_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(planned, n_in, n_out);
             } else {
@@ -2403,22 +2433,10 @@ __global__ void native_mmvq_rows_down_kernel(MmvqRowsDown rows, int n_in, int n_
 template<typename F>
 void launch_rows_down(const MmvqRowsDown& rows, int n_in, int n_out, cudaStream_t s) {
     // Mirrors launch_slots_planned_down branch for branch; grid.y is the class run's experts, never a group list.
-    if (native_mmvq_slots_wide()) {
-        const int bpr = n_in / F::DIV;
-        const int work = bpr * F::T;
-        if (work <= 4 * WARP && n_in % F::DIV == 0) {
-            const dim3 threads(WARP, WARPS);
-            constexpr int ROWS = 2;
-            if (work <= WARP) {
-                const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS * WARPS - 1) / (2 * ROWS * WARPS)), unsigned(rows.experts));
-                native_mmvq_rows_down_kernel<F, ROWS, 2><<<blocks, threads, 0, s>>>(rows, n_in, n_out);
-            } else {
-                const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(rows.experts));
-                native_mmvq_rows_down_kernel<F, ROWS, 1><<<blocks, threads, 0, s>>>(rows, n_in, n_out);
-            }
-            return;
-        }
-    }
+    // No wide arm here: this kernel is a BLOCK kernel (a row is split across W warps and summed through `partial`),
+    // and it has no group-a-warp twin.  The old arm handed it a warp-kernel grid (ROWS * WARPS rows a block) with
+    // W = 2 while launching WARPS warps, so three quarters of every block's rows were never written and
+    // partial[2..3] ran past a [1] array.  With the wide path disarmed this fallback is the path in use today.
     const int blocks_per_row = n_in / F::DIV;
     const int need = (blocks_per_row * F::T + WARP - 1) / WARP;
     const int warps = need < 1 ? 1 : (need < WARPS ? need : WARPS);

@@ -792,8 +792,12 @@ __global__ void __launch_bounds__(WARP) ink_attn_split_kernel(InkAttn a, int t0)
     __shared__ float e[G][kSplitTile];
     const int s = blockIdx.x, g = blockIdx.y, tt = blockIdx.z, t = t0 + tt, lane = threadIdx.x;
     const long long p = a.at ? a.at[2 * t] : a.pos + t;
-    const long long lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
-    const int nk = (int) (p - lo + 1);
+    // The host tier's chunk bound (key_lo >= 0): this launch reads only [key_lo, key_hi), intersected
+    // with the window and causality - the fold's merge combines the chunks. Unbounded: today's derivation.
+    const long long win_lo = a.window > 0 ? (p - a.window + 1 > 0 ? p - a.window + 1 : 0) : 0;
+    const long long lo = a.key_lo >= 0 ? (a.key_lo > win_lo ? a.key_lo : win_lo) : win_lo;
+    const long long hi = a.key_lo >= 0 ? (a.key_hi < p + 1 ? a.key_hi : p + 1) : p + 1;
+    const int nk = (int) (hi - lo > 0 ? hi - lo : 0);
     const long long n0 = lo + (long long) s * nk / kSplitS;             // this split's keys, [n0, n1);
     const long long n1 = lo + (long long) (s + 1) * nk / kSplitS;       // empty when nk < kSplitS
     const size_t head0 = size_t(t) * a.n_head + size_t(g) * G;          // the group's heads lie together
@@ -817,7 +821,7 @@ __global__ void __launch_bounds__(WARP) ink_attn_split_kernel(InkAttn a, int t0)
         const int nt = (int) (n1 - j0 < kSplitTile ? n1 - j0 : kSplitTile);
         for (int r = 0; r < nt; ++r) {   // the key row read once for all of the group's heads
             const long long key = j0 + r;   // n0/n1 already carry lo
-            const long long row = a.ring > 0 ? key % a.ring : key;
+            const long long row = a.ring > 0 ? key % a.ring : key - a.row_base;
             float k[VPL];
             kv_lane(a.keys, a.fmt, row, a.n_kv, DIM, g, lane, VPL, k);
             if (CHECK) {   // DEBUG: the scalar reference beside the 32-bit lane read
@@ -855,7 +859,7 @@ __global__ void __launch_bounds__(WARP) ink_attn_split_kernel(InkAttn a, int t0)
         }
         for (int r = 0; r < nt; ++r) {   // the value row read once for all of the group's heads
             const long long key = j0 + r;   // n0/n1 already carry lo
-            const long long row = a.ring > 0 ? key % a.ring : key;
+            const long long row = a.ring > 0 ? key % a.ring : key - a.row_base;
             float v[VPL];
             kv_lane(a.vals, a.fmt, row, a.n_kv, DIM, g, lane, VPL, v);
             if (CHECK) {   // DEBUG: the scalar reference beside the 32-bit lane read
@@ -928,6 +932,72 @@ void launch_attn_split(const InkAttn& a, int t0, int m, bool check, cudaStream_t
     else
         ink_attn_split_kernel<128, G, false><<<sg, WARP, 0, s>>>(a, t0);
     ink_attn_merge_kernel<128><<<dim3((unsigned) a.n_head, (unsigned) m), WARP, 0, s>>>(a, t0);
+}
+
+// The host tier's fold merge: ink_attn_merge_kernel over nchunks partial sets. Partials of chunk c sit
+// at score + c * (n_head * kSplitS * (DIM + 2)) a head-block; chunks combine in order (oldest keys
+// first), over the extra term of score 0, exactly as splits combine in one launch. One token a launch
+// (rows == 1): the caller waves prefill tokens through it one at a time.
+template <int DIM>
+__global__ void __launch_bounds__(WARP) ink_attn_foldmerge_kernel(InkAttn a, int nchunks) {
+    constexpr int VPL = DIM / WARP;
+    const int h = blockIdx.x, lane = threadIdx.x;
+    const size_t chunk_stride = (size_t) a.n_head * kSplitS * (DIM + 2);
+    const float* pt = a.score + (size_t) h * kSplitS * (DIM + 2);
+    float mx = 0.0f;   // the extra term of score 0
+    for (int c = 0; c < nchunks; ++c)
+        for (int s = 0; s < kSplitS; ++s) mx = fmaxf(mx, pt[(size_t) c * chunk_stride + (size_t) s * (DIM + 2) + DIM]);
+    float l = expf(0.0f - mx), acc[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) acc[j] = 0.0f;
+    for (int c = 0; c < nchunks; ++c) {
+        const float* pc = a.score + (size_t) c * chunk_stride + (size_t) h * kSplitS * (DIM + 2);
+        for (int s = 0; s < kSplitS; ++s) {
+            const float* ps = pc + (size_t) s * (DIM + 2);
+            const float f = expf(ps[DIM] - mx);
+            l += f * ps[DIM + 1];
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) acc[j] += f * ps[lane * VPL + j];
+        }
+    }
+    const float inv = 1.0f / l;
+    const size_t at = (size_t) h * DIM + lane * VPL;
+    const bool gate_on = a.gate && !a.rotate;   // a rotated result is un-rotated and gated by the caller
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) {
+        float v = acc[j] * inv;
+        if (gate_on) v *= 1.0f / (1.0f + expf(-a.gate[at + j]));
+        a.out[at + j] = v;
+    }
+}
+
+// The host tier's chunked attend of one token (rows == 1): the caller runs the split kernel over each
+// gathered chunk with a.score at that chunk's partials, a.keys/a.vals at the chunk's slab half and
+// a.key_lo/a.key_hi/a.row_base the chunk's key range; this launcher then folds the partials. Splits
+// are launched by the caller (run_split) because gathers between chunks run on the copy stream.
+void ink_attend_foldmerge(const InkAttn& a, int nchunks, void* stream) {
+    if (a.rows != 1 || nchunks < 1) throw std::invalid_argument("ink_attend_foldmerge: one token, at least one chunk");
+    if (a.dim != 128) throw std::invalid_argument("ink_attend_foldmerge: 128-value heads only");
+    const size_t stride = (size_t) a.n_head * kSplitS * (128 + 2);
+    if (a.score_n < stride * (size_t) nchunks)
+        throw std::logic_error("ink_attend_foldmerge: the partials do not fit the scratch");
+    ink_attn_foldmerge_kernel<128><<<dim3((unsigned) a.n_head, 1), WARP, 0, cs(stream)>>>(a, nchunks);
+}
+
+// One chunk's splits for the host tier's fold: rows == 1, partials at a.score (the caller offsets it a
+// chunk a time). Exposed so the model layer can gather chunk c+1 on the copy stream between splits.
+void ink_attend_chunk_splits(const InkAttn& a, void* stream) {
+    if (a.rows != 1 || a.dim != 128 || a.n_head % a.n_kv != 0)
+        throw std::invalid_argument("ink_attend_chunk_splits: one token, 128-value heads");
+    const int group = a.n_head / a.n_kv;
+    const cudaStream_t s = cs(stream);
+    const dim3 sg((unsigned) kSplitS, (unsigned) a.n_kv, 1);
+    switch (group) {
+        case 1: ink_attn_split_kernel<128, 1, false><<<sg, WARP, 0, s>>>(a, 0); break;
+        case 2: ink_attn_split_kernel<128, 2, false><<<sg, WARP, 0, s>>>(a, 0); break;
+        case 3: ink_attn_split_kernel<128, 3, false><<<sg, WARP, 0, s>>>(a, 0); break;
+        default: ink_attn_split_kernel<128, 4, false><<<sg, WARP, 0, s>>>(a, 0); break;
+    }
 }
 
 // The split path's gate: INKLING2_ATTN_SPLIT=1, read once, and only for the shape the path is proven for - 128-value
@@ -1814,6 +1884,7 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
     if (a.rows <= 0) return true;
     const int per = a.n_kv > 0 && a.n_head % a.n_kv == 0 ? a.n_head / a.n_kv : 0;
     if (per < 1 || per > kMaxPer || a.dim != 128 || a.n_rel != kFlashRel) return false;
+    if (a.key_lo >= 0 || a.row_base != 0) return false;   // the host tier's chunk fold reads slab halves
     // The cache's three formats all take the path: q4_0's nibbles are staged and expanded exactly as before, and
     // q8_0's codes with their block scales and fp16's halves are read from the cache by the same expand step, so
     // the operands, the mma order, the softmax and the value math are one code.  A value outside the three leaves

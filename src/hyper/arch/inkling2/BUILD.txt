@@ -16,6 +16,9 @@ platform/gpu_lane.cpp
 platform/memory.cpp
 drafter/draft_policy.cpp
 drafter/suffix_drafter.cpp
+cache/kv_host/arena.cpp
+cache/kv_host/page_table.cpp
+cache/kv_host/kv_tier.cpp
 
 # cu
 kernels/kernels.cu
@@ -28,3 +31,4 @@ kernels/native_mmvq.cu
 kernels/iq_kernels.cu
 kernels/verify_kernels.cu
 platform/device.cu
+cache/kv_host/gather.cu

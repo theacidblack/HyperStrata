@@ -16,6 +16,8 @@
 
 #include "experts/cpu_experts.hpp"
 #include "experts/expert_hint.hpp"
+#include "experts/session_heat.hpp"
+#include "experts/cpu_share.hpp"
 #include "artifact/gguf_reader.hpp"
 #include "core/expert_policy.hpp"
 #include "core/expert_prefetch.hpp"
@@ -101,8 +103,9 @@ struct Options {
     float cpu_share = -1;         ///< of the experts outside VRAM that such a call routes to, the share the CPU
                                   ///< computes while the others are copied: the ones the fewest tokens chose;
                                   ///< below 0: as the two took the time between them; 0: none
-    int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
-                                  ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
+    int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
+                                  ///< to the slot of one the answer uses less; -1 (the default): every resident
+                                  ///< slot may be in flight (the derived bound, no cap); 0: the cache stays as loaded
     int expert_policy = 0;        ///< --expert-policy classic: the fixed admission margin the record build ran;
                                   ///< 1 (adaptive): the residency margin follows the session's own
                                   ///< reuse rhythm and tiers (hyper/core/expert_policy.hpp)
@@ -242,6 +245,10 @@ struct Stats {
     double moe_host_ms = 0, moe_launch_ms = 0;   ///< HYPER_MOE_TIME: a decode step's host time in moe() and in its
                                                  ///< launch lane (diagnostic; never filled unless the flag is set)
     int64_t moe_launches = 0;                    ///< and the launches that lane handed to the card
+    uint64_t router_ask_refused = 0;             ///< HYPER_INKLING2_ROUTER_CACHE: pick-time asks refused (no free swap
+                                                 ///< slot, or no victim): the pick is served on the CPU this token
+    uint64_t lane_ram_copies = 0, lane_nvme_copies = 0;       ///< HYPER_INKLING2_ROUTER_CACHE_LANES: completed lane copies
+    uint64_t lane_ram_bytes = 0, lane_nvme_bytes = 0;         ///< and the bytes they moved
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -1150,15 +1157,83 @@ protected:
         float recent = 0;
         int64_t prior = 0;
         double rating = 0;   ///< expert_rating(), the admission order
+        uint32_t heat = 0;   ///< session heat (experts/session_heat.hpp): the coldest-first victim order when armed
     };
-    std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
+    std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, swap_bound() at most
     int n_swap_ = 0, n_trade_ = 0;
+    int swap_cursor_ = 0;            ///< rotating scan start for free-swap claims (cursor, never a full scan)
+    /// The swap table's bound: an explicit --expert-swaps N, else every resident slot (cached_ at
+    /// start_swaps - each in-flight copy targets a distinct slot, so it can never be too small).
+    int swap_bound() const { return opt_.expert_swaps >= 0 ? opt_.expert_swaps : cached_; }
+    /// Per-expert in-flight index: swap_of_[layer*n_expert+e] is the Swap bound to that expert between
+    /// its ask (fields written, kAsked stored) and its claim, else null.  Makes in_flight_swap() O(1)
+    /// instead of a scan over every swap - at the derived (uncapped) bound the scan is the ask path's
+    /// quadratic term.  Written under swap_m_ at the ask sites, cleared in claim_swap beside coming_;
+    /// the Swap's own `at` stays the authority, this is only the find.
+    std::vector<Swap*> swap_of_;
+    /// The session heat map (experts/session_heat.hpp), indexed (visit, expert): visits() applications
+    /// over n_expert_, since the looped core routes the same weights in three passes and a per-layer
+    /// count would collapse them.  Armed only by HYPER_INKLING2_HEAT_EVICT=1; empty otherwise.
+    SessionHeat heat_;
+    bool heat_on() const { return inkling2_heat_evict_arm() && !heat_.empty(); }
+    /// This layer's session heat summed over its applications (the victim order's read: experts are
+    /// per physical layer though their picks are per visit).  0 when the map is off or empty.  The
+    /// architecture sums its own visits (Inkling2's looped core); the default here is the plain
+    /// per-layer place for a one-application engine of this frame.
+    virtual uint32_t heat_of(int il, int e) const { return heat_.use((size_t) il * (size_t) n_expert_ + (size_t) e); }
+    /// The application (visit) a routed pick of layer il in this call belongs to, for the heat map's
+    /// (visit, expert) index.  Inkling2 overrides (its core passes); the default is the layer itself.
+    virtual int heat_visit(int il) const { (void) il; return 0; }
+    /// HYPER_INKLING2_ROUTER_CACHE=1: ask the follower for a routed pick at pick time (before any hit
+    /// launches).  False counts stats_.router_ask_refused: no free swap slot, no victim, recording, or
+    /// frozen - the pick is served on the CPU this token, exactly as a classic late ask would leave it.
+    bool router_ask(int il, int e);
+    /// The router-cache arm (HYPER_INKLING2_ROUTER_CACHE, exact `1`): read once.  Off adds one cached
+    /// bool at the pick and late asks are the whole path.
+    bool router_cache_on() const;
+    // HYPER_INKLING2_CPU_PREWARM=1 (exact `1`, default off): a mapped-NVMe router ask enqueues a
+    // read-only page touch BEFORE its kAsked store, on dedicated thread(s), so the follower's lane
+    // memcpy finds the mapping's faults already paid (CPU + PCIe + NVMe overlap).  Queue cap 64,
+    // refuse-new; deduped beside coming_.  The follower and its lanes are unchanged.
+    bool cpu_prewarm_on() const;
+    void prewarm_ask(int il, int e);           ///< enqueue the touch (no-op while off or unmapped)
+    void prewarm_loop();
+    std::mutex prewarm_m_;
+    std::condition_variable prewarm_cv_;
+    std::deque<int64_t> prewarm_queue_;        ///< (layer, expert) keys awaiting a touch
+    std::vector<uint8_t> prewarm_state_;       ///< dedup flags beside coming_
+    std::vector<std::thread> prewarm_th_;
+    bool prewarm_quit_ = false;
+    uint64_t prewarm_enqueued_ = 0, prewarm_done_ = 0, prewarm_refused_full_ = 0, prewarm_dedup_skipped_ = 0;
+    static constexpr size_t kCpuPrewarmQueueCap = 64;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
     void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
+    // HYPER_INKLING2_ROUTER_CACHE_LANES (1..8; 0 or unset: the classic single follower above): the
+    // follower becomes a dispatcher handing asks round-robin to N lane threads, each a self-driving
+    // pipeline (own stream, kLanePins pinned buffers, query-spin buffer waits - never a sync).  Even
+    // lanes copy RAM sources (from >= 0), odd lanes NVMe; lane 0 alone takes both.  Bounds are
+    // physical only (pins, streams): no cap on asks.  Capture law: no ask or guard record while
+    // recording (router_ask refuses; the dispatcher's guard record is skipped then).
+    static constexpr int kLanesMax = 8;
+    static constexpr int kLanePins = 4;
+    int n_lanes_ = 0;                    ///< armed lane count (0 = classic follower)
+    std::thread lane_th_[kLanesMax];
+    void* lane_st_[kLanesMax] = {};      ///< each lane's upload stream
+    uint8_t* lane_pin_[kLanesMax][kLanePins] = {};
+    void* lane_ev_[kLanesMax][kLanePins] = {};   ///< each buffer's last upload left it
+    std::deque<Swap*> lane_queue_[kLanesMax];
+    std::condition_variable lane_cv_[kLanesMax];
+    int lane_cursor_[2] = {0, 0};        ///< round-robin per source class (0 RAM, 1 NVMe)
+    int dispatch_cursor_ = 0;            ///< the dispatcher's scan start over the swap table
+    void* ev_swap_guard_ = nullptr;      ///< (cudaEvent_t) recorded on st_ at each hand-over: a lane
+                                         ///< upload waits it before overwriting the handed-over slot
+    void lane_loop(int lane);
+    void follow_loop_lanes();
+    bool lanes_on() const { return n_lanes_ > 0; }
     // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules

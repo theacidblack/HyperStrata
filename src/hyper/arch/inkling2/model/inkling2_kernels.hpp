@@ -136,12 +136,24 @@ struct InkAttn {
     int room = 0;
     int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0, extent = 0, window = 0, ring = 0;
     float scale = 1.f;
+    /// The host KV tier's chunk fold (cache/kv_host): this launch reads keys [key_lo, key_hi) at cache
+    /// rows key - row_base. key_lo < 0 keeps today's derivation (lo from window and pos, hi = pos + 1 a
+    /// token) and row_base 0 keeps row = key: the tier off is today's launches statement for statement.
+    /// The flash batch refuses a bounded launch (key_lo >= 0) and the caller runs ink_attend().
+    long long row_base = 0;
+    long long key_lo = -1, key_hi = -1;
     /// INKLING2_Q4_CHECK=1 (debug): compare each read row with a scalar reference in register, once a site, and
     /// report the largest difference through `check` (3 maxima, then 3 unsigned long long counts).
     bool q4_check = false;
     float* check = nullptr;
 };
 void ink_attend(const InkAttn& a, void* stream);
+/// The host KV tier's fold (cache/kv_host): ink_attend_chunk_splits() runs one gathered chunk's splits
+/// into a.score (rows == 1; the caller offsets score a chunk a time and points keys/vals at the chunk's
+/// slab half with key_lo/key_hi/row_base its range), ink_attend_foldmerge() folds nchunks partial sets
+/// over the score-0 term into a.out. Refused by name off one token or 128-value heads.
+void ink_attend_chunk_splits(const InkAttn& a, void* stream);
+void ink_attend_foldmerge(const InkAttn& a, int nchunks, void* stream);
 /// ink_attend() of a prompt batch on the tensor cores, FlashAttention-2's way: heads of 128 values, up to 4 on a key
 /// head, 16 relative values, positions on the host.  True when it launched; false where it does not take them, and
 /// the caller runs ink_attend().

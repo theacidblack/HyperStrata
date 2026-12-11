@@ -16,6 +16,8 @@
 
 #include "runtime/engine.hpp"
 #include "model/inkling2_kernels.hpp"
+#include "cache/kv_host/kv_tier.hpp"
+#include "cache/kv_host/gather.hpp"
 
 namespace hyper {
 
@@ -155,6 +157,22 @@ private:
     /// when the caller must run them itself.  The values are native_mmvq()'s, slot for slot.
     bool lin2(const Dev& a, const Dev& b, const void* xq_a, const void* xq_b, float* ya, float* yb, int n);
 
+    /// The session heat, summed over this layer's applications (experts/session_heat.hpp): the core's
+    /// three passes route the same weights apart, so the victim order reads their sum.
+    uint32_t heat_of(int il, int e) const override {
+        if (heat_.empty() || il < 0 || e < 0) return 0;
+        const size_t ne = (size_t) n_expert_;
+        uint32_t sum = 0;
+        const bool core = il >= core_start_ && il < core_end_;
+        for (int pass = 0; pass < n_pass_; ++pass) {
+            if (pass > 0 && !core) break;
+            sum += heat_.use((size_t) visit_of(il, pass) * ne + (size_t) e);
+        }
+        return sum;
+    }
+    /// The application a pick under way belongs to (the heat map's index): the core's current pass.
+    int heat_visit(int il) const override { return visit_of(il, pass_of(il)); }
+
     /// The application number of layer il in pass `pass`, in the order a call runs them (the drafter's taps name
     /// three of these).
     int visit_of(int il, int pass) const {
@@ -223,6 +241,32 @@ private:
           *fc_ = nullptr;
     float* score_ = nullptr;
     size_t score_n_ = 0;        ///< the floats of score_
+    // ---- the host KV tier (cache/kv_host), HYPER_INKLING2_KV_TIER=1 ----
+    // Slot-indexed over the FULL slots only (layers in the tier = full slots, in slots_ order; window
+    // rings and the DSpark ring stay resident). The host arena is authoritative; the VRAM slab (quota
+    // blocks a slot) is a ring cache of it. kv_full_of_[slot] is the tier layer or -1 when the slot is
+    // windowed or the tier is off. kv_slab_[tier layer][plane] is the slab base; pairs with Slot's
+    // k_quants/k_scales/v_quants/v_scales, which point at plane 0's/2's/... bases when tiered.
+    kv_host::KvTierInk kv_tier_;
+    std::vector<int> kv_full_of_;              ///< slot -> tier layer, -1 = not tiered
+    uint8_t* kv_slab_[64][4] = {};             ///< [tier layer][plane] slab bases (<= 64 full slots)
+    int kv_planes_ = 4;                        ///< 4 for q4_0/q8_0, 2 for fp16
+    int kv_slots_ = 0;                         ///< slab blocks a slot (the ring size)
+    unsigned long long kv_epoch_ = 0;
+    float* fold_ = nullptr;                    ///< chunk partials: nchunks * n_head * kSplitS * 130 floats
+    size_t fold_n_ = 0;
+    uint8_t* kv_stage_ = nullptr;              ///< pinned staging for the store's D2H append
+    size_t kv_stage_bytes_ = 0;
+    void* kv_copy_st_ = nullptr;               ///< cudaStream_t: gathers + appends run here
+    void* kv_ev_[2] = {nullptr, nullptr};      ///<(cudaEvent_t) ping-pong orders for the rolling fold
+    /// Open the tier over this run's full slots and size the slab. False leaves today's VMM path.
+    bool kv_tier_open();
+    /// The tier layer of slot si, or -1 (window slot, or the tier is off).
+    int kv_layer_of(int si) const { return si < (int) kv_full_of_.size() ? kv_full_of_[(size_t) si] : -1; }
+    /// Rows the slab holds flat a slot (quota * kBlockRows); past it, attend folds chunk by chunk.
+    int64_t kv_flat_rows() const { return (int64_t) kv_slots_ * kv_host::kBlockRows; }
+    /// Store the rows just written at [first, first+n) of tier layer tl from device into the host arena.
+    void kv_append_rows(int tl, int64_t first, int n, const uint8_t* planes_d[4]);
     void* aq_ = nullptr;        ///< the attention's inputs in Q8_1, a slot each: 3 * rows_ * n_embd_'s blocks
 
     /// The core's pass the call under way is in.  The base advances the loop in a const call (next_layer()), so the

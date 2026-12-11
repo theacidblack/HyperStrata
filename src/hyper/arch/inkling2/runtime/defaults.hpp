@@ -55,14 +55,27 @@ inline std::string default_kv(const Options& o) {
 // kv_grow is the inverse of --kv-whole: true (the default) grows the caches, so kv-whole prints off.
 inline std::string default_kv_whole(const Options& o) { return o.kv_grow ? "off" : "on"; }
 inline std::string default_kv_rotate(const Options& o) { return o.kv_rotate ? "on" : "off"; }
-// engine.cpp:4069 computes an unset window as 8 only where recurrent_floats()==0 or snaps_spread(), else 4.
-// Inkling 2 always has recurrent (convolution) state - recurrent_floats() is slots * past_floats > 0
-// (model/inkling2.cpp:338) - and does not override snaps_spread() (runtime/engine.hpp:517, false), so the
-// effective value is 4, never the raw 0 sentinel. engine.cpp:4070's min with prompt_batch/max_context does
-// not bind at the defaults (1024 and 8192 both exceed 4).
-inline std::string default_window(const Options& o) { return std::to_string(o.window == 0 ? 4 : o.window); }
+// An unset window is resolved by the loader (model/inkling2.cpp load_geometry): 1, or the DSpark block
+// size when a drafter file is loaded - never the shared frame's 4. The row prints the effective value.
+inline std::string default_window(const Options& o) { return std::to_string(o.window == 0 ? 1 : o.window); }
 inline std::string default_tail_skip(const Options& o) { return std::to_string(o.tail_skip); }
 inline std::string default_expert_swaps(const Options& o) { return std::to_string(o.expert_swaps); }
+// The env arms, read with their engines' exact spellings (exact `1` arms; 0/unset is the control).
+inline std::string default_env_exact1(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && v[0] == '1' && v[1] == '\0') ? "on" : "off";
+}
+inline std::string default_router_cache(const Options&) { return default_env_exact1("HYPER_INKLING2_ROUTER_CACHE"); }
+inline std::string default_heat_evict(const Options&) { return default_env_exact1("HYPER_INKLING2_HEAT_EVICT"); }
+inline std::string default_kv_tier(const Options&) { return default_env_exact1("HYPER_INKLING2_KV_TIER"); }
+inline std::string default_lanes(const Options&) {
+    const char* v = std::getenv("HYPER_INKLING2_ROUTER_CACHE_LANES");
+    return v && *v ? v : "0";
+}
+inline std::string default_cpu_share_cap(const Options&) {
+    return std::to_string(cpu_share::cap());
+}
+inline std::string default_cpu_prewarm(const Options&) { return default_env_exact1("HYPER_INKLING2_CPU_PREWARM"); }
 // ram_experts_mib -2 is the adaptive hold, a sentinel load() rates against the free RAM (runtime/engine.hpp:132);
 // the preset spells it with the flag absent. Print the sentinel the parser holds.
 inline std::string default_ram_experts_mib(const Options& o) { return std::to_string(o.ram_experts_mib); }
@@ -103,7 +116,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"kv", default_kv, "the K and V attention caches' storage format"},
         {"kv-whole", default_kv_whole, "attention caches given VRAM for the whole context at load (off: grown as the conversation grows)"},
         {"kv-rotate", default_kv_rotate, "KV heads held in the orthonormal Hadamard basis before storage (HYPER_KV_ROTATE=1 also turns it on)"},
-        {"window", default_window, "tokens through the model in one pass with guesses (unset: 4, computed in load for this family's recurrent state)"},
+        {"window", default_window, "tokens through the model in one pass with guesses (unset: 1, or the DSpark block size when a drafter is loaded - the loader's override in model/inkling2.cpp)"},
         {"draft", default_draft, "a separate draft head from --draft-model guesses ahead (off: no head file is named)"},
         {"mtp", default_mtp, "the model's own draft block guesses ahead (on where the file has one)"},
         {"mtp-guesses", default_mtp_guesses, "most tokens the block may guess in a round"},
@@ -111,7 +124,13 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"ngram-guesses", default_ngram_guesses, "most tokens the suffix lookup may fill"},
         {"ngram-match", default_ngram_match, "the shortest repeat worth proposing from (0: never)"},
         {"tail-skip", default_tail_skip, "routed picks ranked this far down or later are dropped from a call (0 = exact, none dropped)"},
-        {"expert-swaps", default_expert_swaps, "experts on their way into the cache while an answer is written (0: the cache stays as loaded)"},
+        {"expert-swaps", default_expert_swaps, "experts on their way into the cache while an answer is written (-1: every resident slot may be in flight; 0: the cache stays as loaded)"},
+        {"router-cache", default_router_cache, "HYPER_INKLING2_ROUTER_CACHE=1: a routed pick asks for its copy at pick time (exact 1 only; unset is today's late ask)"},
+        {"router-cache-lanes", default_lanes, "HYPER_INKLING2_ROUTER_CACHE_LANES 1..8: netloader lanes copying in parallel (0/unset: the classic single follower; outside 0..8 refused by name)"},
+        {"heat-evict", default_heat_evict, "HYPER_INKLING2_HEAT_EVICT=1: session-heat coldest-first victims (exact 1 only; unset keeps the classic rating)"},
+        {"kv-tier", default_kv_tier, "HYPER_INKLING2_KV_TIER=1: full-slot KV in a host arena + VRAM slab (exact 1 only; unset keeps the resident cache)"},
+        {"cpu-share-cap", default_cpu_share_cap, "HYPER_INKLING2_CPU_SHARE_CAP: hard ceiling on the prompt path's CPU share pick (0.10 while the router cache is armed, 0.95 today's split while it is not)"},
+        {"cpu-prewarm", default_cpu_prewarm, "HYPER_INKLING2_CPU_PREWARM=1: mapped-NVMe router asks fault their pages in ahead of the copy (exact 1 only; unset is today's demand fault)"},
         {"ram-experts-mib", default_ram_experts_mib, "RAM held for experts outside VRAM (-2: the adaptive hold, sized from the free RAM in load)"},
         {"vram-reserve-mib", default_vram_reserve_mib, "VRAM left free beside the expert cache (-1: computed in load from the card, a sixty-fourth clamped to 128..768 MiB)"},
         {"phase-prefill-mib", default_phase_prefill, "MiB the expert cache gives up for a prompt read of 2048 tokens or more (the family swap when no --phase-swap is given)"},

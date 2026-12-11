@@ -1149,13 +1149,23 @@ Engine::~Engine() {
     }
     pool_cv_.notify_all();
     for (std::thread& t : pool_threads_) t.join();
+    {
+        std::lock_guard<std::mutex> l(prewarm_m_);
+        prewarm_quit_ = true;
+    }
+    prewarm_cv_.notify_all();
+    for (std::thread& t : prewarm_th_)
+        if (t.joinable()) t.join();
     if (follower_.joinable()) {
         {
             std::lock_guard<std::mutex> l(swap_m_);
             swap_quit_ = true;
         }
         swap_cv_.notify_all();
+        for (auto& cv : lane_cv_) cv.notify_all();
         follower_.join();
+        for (std::thread& t : lane_th_)
+            if (t.joinable()) t.join();
     }
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
     stage_join();
@@ -2920,14 +2930,38 @@ void Engine::init_policy() {
     if (copy_ms_per_byte_ > 0.0) policy_->set_copy_rate((float) copy_ms_per_byte_);
 }
 
+namespace {
+// HYPER_INKLING2_CPU_PREWARM_THREADS: junk, trailing garbage or <= 0 keep 1, then clamp 4, then a
+// quarter-of-hardware spare floor of 1.
+int cpu_prewarm_threads() {
+    static const int n = [] {
+        const char* v = std::getenv("HYPER_INKLING2_CPU_PREWARM_THREADS");
+        long want = 1;
+        if (v && *v) {
+            char* end = nullptr;
+            const long got = std::strtol(v, &end, 10);
+            if (end != v && *end == '\0' && got > 0) want = got;
+        }
+        want = std::min<long>(want, 4);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const long spare_from = hw > 0 ? (long) (hw / 4) : 1;
+        return (int) std::max<long>(1, std::min(want, std::max<long>(1, spare_from)));
+    }();
+    return n;
+}
+}  // namespace
+
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
     if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
-    swap_ = std::make_unique<Swap[]>((size_t) opt_.expert_swaps);
+    // The derived bound (swap_bound()): every resident slot may be in flight - an in-flight copy
+    // targets a distinct slot, so cached_ can never be too small.  An explicit --expert-swaps N caps it.
+    const int bound = swap_bound();
+    swap_ = std::make_unique<Swap[]>((size_t) bound);
     cudaStream_t up = nullptr;
     ck(cudaStreamCreateWithFlags(&up, cudaStreamNonBlocking), "cudaStreamCreate");
     swap_st_ = up;
-    for (; n_swap_ < opt_.expert_swaps; ++n_swap_)
+    for (; n_swap_ < bound; ++n_swap_)
         ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].done, cudaEventDisableTiming), "cudaEventCreate");
     for (int b = 0; b < kSwapPins; ++b) {
         swap_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
@@ -2978,9 +3012,57 @@ void Engine::start_swaps() {
     if (recent_.size() != ne_all) recent_.assign(ne_all, 0.f);   // keep the hot the profile seeded at load
     coming_.assign(ne_all, 0);
     age_.assign(ne_all, 0);
+    if (swap_of_.size() != ne_all) swap_of_.assign(ne_all, nullptr);
+    // The session heat map (HYPER_INKLING2_HEAT_EVICT=1), sized (visit, expert) and zeroed at load -
+    // never seeded from the profile.  Empty while the arm is off.
+    if (inkling2_heat_evict_arm()) heat_.reset((size_t) visits() * (size_t) n_expert_);
+    // HYPER_INKLING2_CPU_PREWARM: dedup flags beside coming_, sized with it; threads only while armed.
+    prewarm_state_.assign(layers_.size() * (size_t) n_expert_, 0);
+    if (cpu_prewarm_on()) {
+        const int nt = cpu_prewarm_threads();
+        for (int i = 0; i < nt; ++i) prewarm_th_.emplace_back([this] { prewarm_loop(); });
+        std::fprintf(stderr, "hyper: inkling2 CPU prewarm: %d touch thread(s)\n", nt);
+    }
     init_policy();
     fade_at_ = 0;
     partner_at_ = 0;
+    // HYPER_INKLING2_ROUTER_CACHE_LANES: 1..8 lanes (0 or unset: the classic single follower; any
+    // other value refused by name, classic kept).  Read once, here.  Each lane: own stream, kLanePins
+    // pinned buffers + events.  Bounds are physical only - no cap on asks.
+    {
+        static const int lanes = [] {
+            const char* v = std::getenv("HYPER_INKLING2_ROUTER_CACHE_LANES");
+            if (!v || !*v) return 0;
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || n < 0 || n > 8) {
+                std::fprintf(stderr,
+                             "hyper: HYPER_INKLING2_ROUTER_CACHE_LANES=%s is outside 0..8 - lanes off, "
+                             "the classic follower is kept\n",
+                             v);
+                return 0;
+            }
+            return (int) n;
+        }();
+        if (lanes > 0) {
+            n_lanes_ = lanes;
+            for (int i = 0; i < n_lanes_; ++i) {
+                cudaStream_t ls = nullptr;
+                ck(cudaStreamCreateWithFlags(&ls, cudaStreamNonBlocking), "lane stream");
+                lane_st_[i] = ls;
+                for (int b = 0; b < kLanePins; ++b) {
+                    lane_pin_[i][b] = (uint8_t*) hmalloc(slot_max_, "lane pinned memory");
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "lane event");
+                    lane_ev_[i][b] = ev;
+                }
+                lane_th_[i] = std::thread([this, i] { lane_loop(i); });
+            }
+            ck(cudaEventCreateWithFlags((cudaEvent_t*) &ev_swap_guard_, cudaEventDisableTiming), "swap guard event");
+            std::fprintf(stderr, "hyper: inkling2 netloader: %d lanes (%d pinned buffers a lane)\n", n_lanes_,
+                         kLanePins);
+        }
+    }
     follower_ = std::thread([this] { follow_loop(); });
 }
 
@@ -3097,6 +3179,15 @@ void Engine::resize_card_cache(int mib) {
     opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
     fill_expert_cache();
     ensure_stage();
+    // The resize grew the cache past the swap table's derived bound: grow the table to it here, between
+    // requests (every swap settled kFree above, events recreated - never on an ask path).
+    if (swap_ && opt_.expert_swaps < 0 && cached_ > n_swap_) {
+        for (int j = 0; j < n_swap_; ++j) cudaEventDestroy((cudaEvent_t) swap_[(size_t) j].done);
+        swap_ = std::make_unique<Swap[]>((size_t) cached_);
+        n_swap_ = 0;
+        for (; n_swap_ < cached_; ++n_swap_)
+            ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].done, cudaEventDisableTiming), "cudaEventCreate");
+    }
     start_swaps();
 }
 
@@ -3375,7 +3466,136 @@ void Engine::prefetch_moe_layer(int il, int n) {
 // event - so several copies are in flight at once and one slow copy does not hold the others up.  The entry is held
 // until the engine claims the slot (claim_swap()).  A full pool, or a key already in flight, falls back to the two
 // rotating buffers: the pool is an accelerator, never a reason to stop the follower.
+// HYPER_INKLING2_ROUTER_CACHE_LANES: the follower as dispatcher only.  It takes asked swaps in ask order
+// and hands each to a lane queue round-robin (RAM sources to even lanes, NVMe to odd; one lane takes
+// both), then immediately takes the next.  It never waits on a read or an upload: the lanes are
+// self-driving pipelines, so copies overlap across lanes while asks pend.  The slot-overwrite guard is
+// recorded on the compute stream's tail at each hand-over - never while recording (capture law: no
+// record, no ask, no pin-wait inside a capture).
+void Engine::follow_loop_lanes() {
+    cudaSetDevice(device_);
+    std::unique_lock<std::mutex> lk(swap_m_);
+    for (;;) {
+        Swap* s = nullptr;
+        swap_cv_.wait(lk, [&] {
+            for (int scanned = 0; scanned < n_swap_ && !s; ++scanned) {
+                if (swap_[(size_t) dispatch_cursor_].at.load() == Swap::kAsked) s = &swap_[(size_t) dispatch_cursor_];
+                dispatch_cursor_ = (dispatch_cursor_ + 1) % n_swap_;
+            }
+            return swap_quit_ || s;
+        });
+        if (swap_quit_) return;
+        const int cls = s->from >= 0 ? 0 : 1;   // 0 RAM, 1 NVMe (source chosen at ask time)
+        int lane = 0;
+        if (n_lanes_ == 1) {
+            lane = 0;
+        } else {
+            // Even lanes RAM, odd NVMe; round-robin within the class's lanes {cls, cls+2, ...} below
+            // n_lanes_.  n_lanes_ >= 2 always has both parities, so the class is never lane-less.
+            const int in_class = (n_lanes_ - cls + 1) / 2;
+            lane = cls + 2 * (lane_cursor_[cls] % in_class);
+            ++lane_cursor_[cls];
+        }
+        lane_queue_[lane].push_back(s);
+        lane_cv_[lane].notify_one();
+        if (!recording_ && ev_swap_guard_) (void) cudaEventRecord((cudaEvent_t) ev_swap_guard_, cs(st_));
+    }
+}
+
+// One lane's pipeline: pop an ask, wait (query-spin only - never a host sync) until this buffer's last
+// upload has left it, read the source into it, wait the slot-overwrite guard on the lane's own stream,
+// issue the upload, record done + buffer events, drop/touch pages, count, mark sent, take the next.
+// With kLanePins buffers, read(N+1) starts the moment upload(N) is issued and overlaps it.
+void Engine::lane_loop(int lane) {
+    cudaSetDevice(device_);
+    const cudaStream_t cp = cs(lane_st_[lane]);
+    int buf = 0;
+    std::unique_lock<std::mutex> lk(swap_m_);
+    for (;;) {
+        lane_cv_[lane].wait(lk, [&] { return swap_quit_ || !lane_queue_[lane].empty(); });
+        if (swap_quit_ && lane_queue_[lane].empty()) return;
+        Swap* s = lane_queue_[lane].front();
+        lane_queue_[lane].pop_front();
+        const int32_t from = s->from;
+        const bool mapped = s->mapped;
+        const int il = s->il, e = s->e;
+        const int64_t takes = s->takes;
+        const bool refill = s->adds;
+        lk.unlock();
+        const Layer& L = layers_[(size_t) il];
+        uint8_t* const h = lane_pin_[lane][buf];
+        const cudaEvent_t left = (cudaEvent_t) lane_ev_[lane][buf];
+        buf = (buf + 1) % kLanePins;
+        // Query-spin: never cudaEventSynchronize (the capture law, and a sync would stall the pipeline).
+        cudaError_t err = cudaSuccess;
+        for (;;) {
+            err = cudaEventQuery(left);
+            if (err == cudaSuccess) break;
+            if (err == cudaErrorNotReady) {
+                _mm_pause();
+                continue;
+            }
+            break;
+        }
+        (void) cudaGetLastError();   // cudaErrorNotReady from a poll is not an error
+        if (err == cudaSuccess) {
+            const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
+            };
+            const size_t gu = L.gu_bytes, gu2 = L.gu2();
+            if (from >= 0) {
+                std::memcpy(h, pool_at((size_t) from), gu2 + L.d_bytes);
+            } else {
+                get(h, L.exp_gate + (size_t) e * L.gu_stride, gu);
+                get(h + gu, L.exp_up + (size_t) e * L.u_stride, L.u_bytes);
+                get(h + gu2, L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+            }
+            // Slot-overwrite guard: before this lane writes a handed-over slot, the compute work queued
+            // before the hand-over (which may still read it) has finished - in stream, not on this thread.
+            if (ev_swap_guard_) err = cudaStreamWaitEvent(cp, (cudaEvent_t) ev_swap_guard_, 0);
+            if (err == cudaSuccess)
+                err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+            if (err == cudaSuccess && cache_gen_ >= 2) {
+                if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
+                trace_copy_bytes_.fetch_add((std::uint64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+            }
+            if (err == cudaSuccess && takes >= 0) {
+                const Layer& T = layers_[(size_t) takes / (size_t) n_expert_];
+                const int te = (int) (takes % n_expert_);
+                std::vector<PoolJob> jobs;
+                const auto as = [&](int32_t k) {
+                    return [&jobs, k](const uint8_t* p, size_t n) { jobs.push_back({nullptr, p, n, k}); };
+                };
+                expert_bytes(L, e, e + 1, as(kDrop));
+                expert_bytes(T, te, te + 1, as(kTouch));
+                {
+                    std::lock_guard<std::mutex> l(pool_m_);
+                    pool_pages_.insert(pool_pages_.end(), jobs.begin(), jobs.end());
+                    pool_n_.fetch_add((int) jobs.size(), std::memory_order_release);
+                }
+                pool_cv_.notify_all();
+            }
+        }
+        if (err == cudaSuccess) err = cudaEventRecord(s->done, cp);
+        if (err == cudaSuccess) err = cudaEventRecord(left, cp);
+        lk.lock();
+        if (err != cudaSuccess) {
+            swap_error_ = cudaGetErrorString(err);
+            return;
+        }
+        if (lane % 2 == 0 && (n_lanes_ == 1 || from >= 0)) {
+            ++stats_.lane_ram_copies;
+            stats_.lane_ram_bytes += (uint64_t) (L.gu2() + L.d_bytes);
+        } else {
+            ++stats_.lane_nvme_copies;
+            stats_.lane_nvme_bytes += (uint64_t) (L.gu2() + L.d_bytes);
+        }
+        s->at.store(Swap::kSent);
+    }
+}
+
 void Engine::follow_loop() {
+    if (lanes_on()) { follow_loop_lanes(); return; }   // HYPER_INKLING2_ROUTER_CACHE_LANES: dispatcher follower
     cudaSetDevice(device_);   // a thread starts on card 0
     std::unique_lock<std::mutex> lk(swap_m_);
     for (int b = 0;; b = (b + 1) % kSwapPins) {
@@ -3471,6 +3691,8 @@ void Engine::claim_swap(Swap& s) {
     layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
     if (!age_.empty()) age_[(size_t) s.il * ne + (size_t) s.e] = 0;
     coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
+    if (prewarm_state_.size() == (size_t) layers_.size() * ne) prewarm_state_[(size_t) s.il * ne + (size_t) s.e] = 0;
+    if (swap_of_.size() == (size_t) layers_.size() * ne) swap_of_[(size_t) s.il * ne + (size_t) s.e] = nullptr;
     if (policy_) policy_->note_admitted((size_t) s.il * ne + (size_t) s.e);
     if (prefetch_on_ && s.pin >= 0) {
         // The copy's event is done (or the main stream has waited on it): the slot is claimed, so the pinned
@@ -3510,11 +3732,185 @@ void Engine::claim_swap(Swap& s) {
 // R04: the copy on its way for (layer, expert), or nullptr.  Only a copy that has been sent (kSent) can be waited on;
 // a kAsked one has no event recorded yet and is still the follower's.
 Engine::Swap* Engine::in_flight_swap(int il, int e) {
-    for (int j = 0; j < n_swap_; ++j) {
-        Swap& s = swap_[(size_t) j];
-        if (s.at.load() == Swap::kSent && s.il == il && s.e == e) return &s;
+    // O(1) through the index (bound at the ask sites, cleared at claim).  The swap's own state stays
+    // the authority - only a kSent copy can be waited on, exactly as the old scan found it.
+    if (swap_of_.empty()) return nullptr;
+    const size_t xi = (size_t) il * (size_t) n_expert_ + (size_t) e;
+    if (xi >= swap_of_.size()) return nullptr;
+    Swap* s = swap_of_[xi];
+    return (s && s->at.load() == Swap::kSent && s->il == il && s->e == e) ? s : nullptr;
+}
+
+// HYPER_INKLING2_ROUTER_CACHE=1: a routed pick asks for its copy at pick time - before any hit of this
+// layer launches - into the coldest resident's slot of the same trade size.  No lease, no TTL: the
+// heat law is the ranking when armed, the classic rating otherwise.  The slot handover is follow()'s
+// own discipline - fields written before the kAsked store, the victim's slot nulled at ask time,
+// coming_ set so a second pick asks nothing.  moe() waits at the point of use (wait_and_claim);
+// off the arm this function is never called and today's late follow() asks are the whole path.
+bool Engine::router_cache_on() const {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_INKLING2_ROUTER_CACHE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// HYPER_INKLING2_CPU_PREWARM (exact `1` only, default off - it rides the router-cache verdict):
+// the touch thread count, HYPER_INKLING2_CPU_PREWARM_THREADS - junk, trailing garbage or <= 0 keep
+// 1, then clamp 4, then a quarter-of-hardware spare floor of 1.
+bool Engine::cpu_prewarm_on() const {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_INKLING2_CPU_PREWARM");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+
+// Enqueue a read-only page touch for a mapped NVMe copy (from < 0 && mapped): a RAM copy faults no
+// mapping page, and an unmapped copy streams through read_file() whose pages stay out of the working
+// set.  Called from router_ask BEFORE the kAsked store and wakeup, so the touch starts first; the
+// follower and its lanes are unchanged (the lane's mapped memcpy finds the faults already paid).
+// The miss-promote ask enqueues nothing (same handover fields, site outside this slice - router only
+// by name).  Deduped beside coming_; the queue refuses new work at kCpuPrewarmQueueCap.
+void Engine::prewarm_ask(int il, int e) {
+    if (!cpu_prewarm_on() || prewarm_th_.empty()) return;
+    const size_t xi = (size_t) il * (size_t) n_expert_ + (size_t) e;
+    if (xi >= prewarm_state_.size()) return;
+    std::lock_guard<std::mutex> l(prewarm_m_);
+    if (prewarm_state_[xi]) {
+        ++prewarm_dedup_skipped_;
+        return;
     }
-    return nullptr;
+    if (prewarm_queue_.size() >= kCpuPrewarmQueueCap) {
+        ++prewarm_refused_full_;
+        return;
+    }
+    prewarm_state_[xi] = 1;
+    prewarm_queue_.push_back((int64_t) xi);
+    ++prewarm_enqueued_;
+    prewarm_cv_.notify_one();
+}
+
+void Engine::prewarm_loop() {
+    std::unique_lock<std::mutex> lk(prewarm_m_);
+    for (;;) {
+        prewarm_cv_.wait(lk, [&] { return prewarm_quit_ || !prewarm_queue_.empty(); });
+        if (prewarm_quit_ && prewarm_queue_.empty()) return;
+        const int64_t xi = prewarm_queue_.front();
+        prewarm_queue_.pop_front();
+        lk.unlock();
+        // The touch itself: read the first byte of every page of the expert's three extents in the
+        // mapping, faulting each page in.  Read-only: nothing is written back.
+        const Layer& L = layers_[(size_t) (xi / (int64_t) n_expert_)];
+        const size_t e = (size_t) (xi % (int64_t) n_expert_);
+        volatile uint8_t sink = 0;
+        const auto touch = [&sink](const uint8_t* p, size_t n) {
+            for (size_t off = 0; off < n; off += 4096) sink ^= *(const volatile uint8_t*) (p + off);
+            if (n) sink ^= *(const volatile uint8_t*) (p + n - 1);
+        };
+        touch(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+        touch(L.exp_up + e * L.u_stride, L.u_bytes);
+        touch(L.exp_down + e * L.d_bytes, L.d_bytes);
+        (void) sink;
+        ++prewarm_done_;
+        lk.lock();
+    }
+}
+
+bool Engine::router_ask(int il, int e) {
+    if (!router_cache_on() || il < 0 || il >= (int) layers_.size() || e < 0 || e >= n_expert_ || !swap_) return false;
+    const size_t ne = (size_t) n_expert_;
+    const size_t xi = (size_t) il * ne + (size_t) e;
+    if (coming_.empty() || xi >= coming_.size()) return false;
+    if (layers_[(size_t) il].slot[(size_t) e] || coming_[xi]) return false;   // resident, or already coming
+    if (in_flight_swap(il, e)) return true;                                     // a copy is already on its way
+    if (recording_ || freeze_experts_ || block_pass_) { ++stats_.router_ask_refused; return false; }
+    const bool heat_law = heat_on();
+    int victim_il = -1, victim_e = -1;
+    double victim_rating = 0.0;
+    {
+        std::lock_guard<std::mutex> l(swap_m_);
+        Swap* s = nullptr;
+        for (int scanned = 0; scanned < n_swap_ && !s; ++scanned) {
+            if (swap_[(size_t) swap_cursor_].at.load() == Swap::kFree) s = &swap_[(size_t) swap_cursor_];
+            swap_cursor_ = (swap_cursor_ + 1) % n_swap_;
+        }
+        if (!s) { ++stats_.router_ask_refused; return false; }   // every upload is busy: the pick is served as today
+        const auto consider = [&](int vl, int ve) {
+            const size_t vi = (size_t) vl * ne + (size_t) ve;
+            if (heat_law) {
+                // Coldest by summed picks over the victim layer's applications (heat_of), tie-break by
+                // the older last-fire of its hottest application, then the classic rating.
+                const uint32_t hv = heat_of(vl, ve), hb = victim_il < 0 ? 0 : heat_of(victim_il, victim_e);
+                if (victim_il < 0 || hv < hb || (hv == hb && expert_rating(vl, vi) < victim_rating)) {
+                    victim_il = vl;
+                    victim_e = ve;
+                    victim_rating = expert_rating(vl, vi);
+                }
+            } else {
+                const double rv = expert_rating(vl, vi);
+                if (victim_il < 0 || rv < victim_rating) {
+                    victim_il = vl;
+                    victim_e = ve;
+                    victim_rating = rv;
+                }
+            }
+        };
+        const auto scan_layer = [&](int vl) {
+            const Layer& VL = layers_[(size_t) vl];
+            for (int ve = 0; ve < n_expert_; ++ve) {
+                if (!VL.slot[(size_t) ve]) continue;
+                const size_t vi = (size_t) vl * ne + (size_t) ve;
+                if (coming_[vi] || in_flight_swap(vl, ve)) continue;
+                consider(vl, ve);
+            }
+        };
+        scan_layer(il);
+        if (victim_il < 0) {
+            for (int vl = 0; vl < (int) layers_.size(); ++vl) {
+                if (vl == il) continue;
+                const Layer& VL = layers_[(size_t) vl];
+                if (VL.trade != layers_[(size_t) il].trade || VL.trade < 0) continue;
+                scan_layer(vl);
+            }
+        }
+        if (victim_il < 0) { ++stats_.router_ask_refused; return false; }   // no resident to give up: served as today
+        const size_t xo = (size_t) victim_il * ne + (size_t) victim_e;
+        uint8_t*& given = layers_[(size_t) victim_il].slot[(size_t) victim_e];
+        s->il = il;
+        s->e = e;
+        s->slot = given;
+        given = nullptr;
+        staged_il_ = -1;
+        coming_[xi] = 1;
+        if (policy_) policy_->note_evicted(xo);
+        s->from = -1;
+        if (pool_) {
+            const int32_t v = pool_of_[xi];
+            if (v >= 0 && pool_state_[(size_t) v].load(std::memory_order_acquire) == 0) {
+                s->from = v;
+                ++pool_pin_[(size_t) v];
+            }
+        }
+        s->mapped = !pool_ || kept_[xi];
+        s->takes = -1;
+        s->gets = -1;
+        s->ahead = prefetch_on_;
+        if (pool_ && s->from >= 0 && !kept_[xo]) s->gets = (int64_t) xo;
+        if (pool_ && kept_[xi]) {
+            kept_[xi] = 0;
+            kept_[xo] = 1;
+            s->takes = (int64_t) xo;
+        }
+        if (xi < swap_of_.size()) swap_of_[xi] = s;   // the in-flight index (cleared at claim)
+        // HYPER_INKLING2_CPU_PREWARM: a mapped-NVMe copy faults its pages in on the touch threads
+        // BEFORE the ask is published, so the lane's memcpy finds them paid.  Router asks only.
+        if (s->from < 0 && s->mapped) prewarm_ask(il, e);
+        s->at.store(Swap::kAsked);
+    }
+    swap_cv_.notify_one();
+    return true;
 }
 
 // R04: wait on the copy's event where the expert's weights are read, never earlier.  The wait is on the card's own
@@ -3576,15 +3972,28 @@ void Engine::follow(int written) {
     if (freeze_experts_) return;
     const size_t ne = (size_t) n_expert_;
     int n_free = 0;
-    for (int j = 0; j < n_swap_; ++j) {
-        Swap& s = swap_[(size_t) j];
-        if (s.at.load() == Swap::kSent) {
-            const cudaError_t arrived = cudaEventQuery(s.done);
-            if (arrived == cudaErrorNotReady) continue;
-            ck(arrived, "expert upload");
-            claim_swap(s);
+    // The claim sweep is budgeted: at most 64 event queries a call, from a rotating cursor, so a token
+    // never pays n_swap_ driver calls (at the derived bound the table is every resident slot - the
+    // scan was the ask path's quadratic term).  The free count stays exact: it reads the atomic state
+    // over the whole table, which is a load, not a driver call.
+    {
+        int budget = 64;
+        const int start = n_swap_ > 0 ? swap_cursor_ % n_swap_ : 0;
+        int next = start;   // where the next call resumes: just past the last entry this call queried
+        for (int scanned = 0; scanned < n_swap_; ++scanned) {
+            const int j = (start + scanned) % n_swap_;
+            Swap& s = swap_[(size_t) j];
+            next = (j + 1) % n_swap_;
+            if (s.at.load() == Swap::kSent && budget > 0) {
+                --budget;
+                const cudaError_t arrived = cudaEventQuery(s.done);
+                if (arrived == cudaErrorNotReady) continue;
+                ck(arrived, "expert upload");
+                claim_swap(s);
+            }
         }
-        n_free += s.at.load() == Swap::kFree;
+        swap_cursor_ = next;
+        for (int j = 0; j < n_swap_; ++j) n_free += swap_[(size_t) j].at.load() == Swap::kFree;
     }
     if (written <= 0) {
         return;
@@ -3651,6 +4060,7 @@ void Engine::follow(int written) {
         s.mapped = !pool_ || kept_[(size_t) s.il * ne + (size_t) s.e];
         s.takes = -1;
         s.ahead = false;   // a refill of an empty slot is not a prediction
+        if (s.il * ne + (size_t) s.e < swap_of_.size()) swap_of_[(size_t) s.il * ne + (size_t) s.e] = &s;
         s.at.store(Swap::kAsked);
         asked = true;
         --n_free;
@@ -3670,7 +4080,7 @@ void Engine::follow(int written) {
     in_.assign((size_t) n_trade_ * most, Pick{});
     out_.assign((size_t) n_trade_ * most, Pick{});
     // p to its place in a list, whose last one drops out; equals stay in the order they came
-    const auto put = [most](Pick* list, const Pick& p, bool (*before)(const Pick&, const Pick&)) {
+    const auto put = [most](Pick* list, const Pick& p, auto&& before) {
         if (list[most - 1].il >= 0 && !before(p, list[most - 1])) return;
         size_t at = most - 1;
         for (; at > 0 && (list[at - 1].il < 0 || before(p, list[at - 1])); --at) list[at] = list[at - 1];
@@ -3679,7 +4089,12 @@ void Engine::follow(int written) {
     const auto more = [](const Pick& a, const Pick& b) {
         return a.rating != b.rating ? a.rating > b.rating : (a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior);
     };
-    const auto less = [](const Pick& a, const Pick& b) {
+    const auto less = [this](const Pick& a, const Pick& b) {
+        // HYPER_INKLING2_HEAT_EVICT=1: coldest first (session heat, then rating) - never-fired margin-free.
+        if (heat_on()) {
+            if (a.heat != b.heat) return a.heat < b.heat;
+            return a.rating < b.rating;
+        }
         return a.rating != b.rating ? a.rating < b.rating : (a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior);
     };
     if (policy_) best_il_.assign(layers_.size(), 0.f);   // the adaptive policy's per-layer top value, for its tier gradient
@@ -3699,7 +4114,7 @@ void Engine::follow(int written) {
                     age_[i] = (uint16_t) std::min<int>(kAgeCap, (int) age_[i] + written);
                 // a re-rank leaves a slot alone until it has been idle for one cadence, so a swap does not bounce
                 if (!rerank || age_.empty() || age_[i] >= every)
-                    put(out, {il, e, r, p, rv}, less);
+                    put(out, {il, e, r, p, rv, heat_on() ? heat_of(il, e) : 0u}, less);
             } else if ((rerank ? r > 0.f : r >= kSwapMin) && !coming_[i]) {
                 put(in, {il, e, r, p, rv}, more);
             }
@@ -3800,6 +4215,7 @@ void Engine::follow(int written) {
             kept_[xo] = 1;
             s->takes = (int64_t) xo;
         }
+        if (xi < swap_of_.size()) swap_of_[xi] = s;   // the in-flight index (cleared at claim)
         s->at.store(Swap::kAsked);
         asked = true;
     }
@@ -3899,8 +4315,8 @@ void Engine::load(const Options& o) {
         throw std::runtime_error("a prompt batch is 1 to 4096 tokens");
     if (opt_.stage_mib < 0) throw std::runtime_error("the staging buffer must be at least 1 MiB (0: the default)");
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
-    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 64)
-        throw std::runtime_error("0 to 64 experts can be on their way into the cache at a time");
+    if (opt_.expert_swaps < -1)
+        throw std::runtime_error("--expert-swaps is -1 (every resident slot may be in flight), 0 (off), or a count");
     if (opt_.window < 0 || opt_.window > 8)
         throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
     if (opt_.lock_experts && opt_.ram_experts_mib >= 0)
@@ -4614,6 +5030,13 @@ void Engine::save_profile() const {
         if (all_hot.size() < e->recent_.size()) all_hot.resize(e->recent_.size(), 0.f);
         for (size_t i = 0; i < e->recent_.size(); ++i)
             all_hot[i] += e->policy_ ? e->policy_->frequency(i) : e->recent_[i];
+        // HYPER_INKLING2_HEAT_EVICT fold-back: the session heat counts (summed over each layer's
+        // applications into its physical index) join the hot term, so the persisted map this session
+        // learned is what the next load's fill orders by.  The live counter is never seeded from it -
+        // this only writes.
+        if (e->heat_on())
+            for (size_t i = 0; i < e->use_.size() && i < all_hot.size(); ++i)
+                all_hot[i] += (float) e->heat_of((int) (i / (size_t) e->n_expert_), (int) (i % (size_t) e->n_expert_));
     }
     // Nothing changed since the load (the counts are the profile's own): no write.
     uint64_t sum = 1469598103934665603ull;
@@ -4708,6 +5131,13 @@ void Engine::write_live_heat() const {
     std::fprintf(f, "live-total %d\n", n_moe_ * n_expert_);
     std::fprintf(f, "live-hit %d\n", (int) std::lround(std::max(0.f, hit_avg_) * 100.f));
     std::fprintf(f, "live-swaps %llu\n", (unsigned long long) stats_.swapped_experts);
+    std::fprintf(f, "live-router-asks-refused %llu\n", (unsigned long long) stats_.router_ask_refused);
+    std::fprintf(f, "live-copies-ram %llu (%.1f MiB) nvme %llu (%.1f MiB)\n",
+                 (unsigned long long) stats_.lane_ram_copies, (double) stats_.lane_ram_bytes / 1048576.0,
+                 (unsigned long long) stats_.lane_nvme_copies, (double) stats_.lane_nvme_bytes / 1048576.0);
+    std::fprintf(f, "live-prewarm enqueued %llu done %llu refused-full %llu dedup %llu\n",
+                 (unsigned long long) prewarm_enqueued_, (unsigned long long) prewarm_done_,
+                 (unsigned long long) prewarm_refused_full_, (unsigned long long) prewarm_dedup_skipped_);
     std::fprintf(f, "live-vram-free %lld\n", (long long) vram_free_mib());
     std::fprintf(f, "live-reserve %d\n", reserve_mib_);
     std::fprintf(f, "saved %lld\n", (long long) stamp);
@@ -5220,13 +5650,17 @@ void Engine::adapt_half() {
             std::fprintf(stderr,
                          "hyper: policy card %d: hit %.1f%%, half-life %d, damper %.2f, cost cpu %.2f / copy %.2f ms, "
                          "stage %zu B (hit %.0f%%, conf %.2f), swaps %lld (%.3f/token), moved %.0f B/token, cache "
-                         "%zu MiB, thrash %.1f, cpu experts %lld\n",
+                         "%zu MiB, thrash %.1f, cpu experts %lld, router asks refused %llu, copies ram %llu "
+                         "(%.1f MiB) nvme %llu (%.1f MiB)\n",
                          lo_, hit_avg_ >= 0.f ? 100.0 * (double) hit_avg_ : 0.0, swap_half_,
                          (double) policy_->damper(), (double) policy_->cpu_ms(), (double) policy_->copy_ms(),
                          (size_t) policy_->staged_bytes(), 100.0 * (double) policy_->stage_precision(),
                          (double) policy_->stage_conf(), (long long) stats_.swapped_experts, swapped / (double) tok,
                          swapped * (double) expert_bytes / (double) tok, arena_.mapped >> 20,
-                         (double) policy_->thrash(), (long long) now.cpu_experts);
+                         (double) policy_->thrash(), (long long) now.cpu_experts,
+                         (unsigned long long) stats_.router_ask_refused,
+                         (unsigned long long) stats_.lane_ram_copies, (double) stats_.lane_ram_bytes / 1048576.0,
+                         (unsigned long long) stats_.lane_nvme_copies, (double) stats_.lane_nvme_bytes / 1048576.0);
         }
         // HYPER_EXPERT_TRACE=1: one line a request with the v2 counters.  The line is built and printed only
         // when the flag is set and the mode is v2; the hot path paid a few integer adds and nothing else.
@@ -6206,6 +6640,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // a block's guesses are not the answer's tokens: the cache is not filled by them
                 if (!block_pass_) {
                     ++use_[(size_t) il * n_expert_ + e];
+                    if (heat_on())
+                        heat_.note_pick((size_t) heat_visit(il) * n_expert_ + e, answer_written_);
                     if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
                     if (policy_) {
                         if (spec_capture_) {   // a guess's row: kept in a capture, observed only if keep() keeps it
@@ -6221,9 +6657,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
                 // NVFP4's down scale goes on the weight (ExpertScales)
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
+                // HYPER_INKLING2_ROUTER_CACHE=1: a pick the cache lacks asks for its copy now, at pick
+                // time, before the cached/host split below launches anything.  Off (the default), this
+                // is one cached bool and the classic late follow() ask is the whole path.
+                if (!block_pass_ && !L.slot[e]) router_ask(il, (int) e);
                 // R04: a predicted copy still on its way for this expert is waited on here, the first place its
                 // weights are read, and nowhere earlier.  A copy that has already landed makes the wait free.
-                if (prefetch_on_ && !block_pass_ && !L.slot[e]) {
+                // A router-cache copy is waited on the same way (the arm's point-of-use wait).
+                if ((prefetch_on_ || router_cache_on()) && !block_pass_ && !L.slot[e]) {
                     if (Swap* ps = in_flight_swap(il, (int) e)) wait_and_claim(*ps);
                 }
                 if (const uint8_t* s = L.slot[e]) {
@@ -6802,9 +7243,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                   w + (size_t) t * n_used_, tmp);
     });
     count_.assign((size_t) n_expert_, 0);
+    const size_t heat_base = heat_on() ? (size_t) heat_visit(il) * n_expert_ : 0;
     for (int i = 0; i < rr; ++i) {
         ++count_[(size_t) ids_[(size_t) i]];
         ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
+        if (heat_on()) heat_.note_pick(heat_base + (size_t) ids_[(size_t) i], answer_written_);
         if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
     }
     // Phase 2: a read's routed experts per layer, added to recent_ once at the read's end (fold_read()), never here.
@@ -6837,7 +7280,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });
         n_spare = (int) spare_.size();
-        const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size];
+        // HYPER_INKLING2_CPU_SHARE_CAP: a hard ceiling on the picked share, fixed and adaptive alike
+        // (experts/cpu_share.hpp).  Picks above the cap stay off on_cpu_ and take the staged groups.
+        const double s = cpu_share::clamp_share(opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size]);
         n_cpu = (int) std::lround(s * n_spare);
         for (int j = 0; j < n_cpu; ++j) on_cpu_[(size_t) spare_[(size_t) j]] = 1;
     }
@@ -7107,8 +7552,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         stats_.cpu_experts += (int64_t) host_.size();
         // the share that would have had both done at once, if each one's time grows with its share
         if (opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_) {
-            const double s = (double) n_cpu / n_spare, c = cpu / s, g = gpu / (1 - s);
-            share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
+            // The update's ceiling is min(0.95, cap) (experts/cpu_share.hpp): the cap holds the bucket too.
+            share_[size] = cpu_share::update(share_[size], n_cpu, n_spare, cpu, gpu);
         }
     }
     moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);

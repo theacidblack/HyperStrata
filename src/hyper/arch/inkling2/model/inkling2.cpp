@@ -339,6 +339,120 @@ size_t Inkling2::recurrent_floats() const { return slots_.size() * past_floats()
 
 int Inkling2::widest() const { return std::max(n_head_ * head_dim_, 2 * n_embd_); }
 
+// The host KV tier's arena allocator: pinned host memory (cudaMallocHost), so gathers run zero-copy
+// over PCIe. Installed once, before the first Arena is built; a refusal falls back to pageable memory
+// inside the arena (host page faults, never a wrong answer).
+namespace {
+void* kv_arena_alloc(size_t bytes) {
+    void* p = nullptr;
+    return cudaMallocHost(&p, bytes) == cudaSuccess ? p : nullptr;
+}
+void kv_arena_release(void* p) { cudaFreeHost(p); }
+}  // namespace
+
+// Open the host KV tier over the full slots (HYPER_INKLING2_KV_TIER=1, exact). Layers here are SLOTS:
+// the full-attention slots in slots_ order - a per-physical-layer index would halve the cache on the
+// looped core. False (a refused shape, named on stderr) leaves today's whole-context VMM path.
+bool Inkling2::kv_tier_open() {
+    if (!kv_host::kv_tier_armed() || kv_tier_.on()) return kv_tier_.on();
+    kv_full_of_.assign(slots_.size(), -1);
+    int full = 0;
+    for (size_t si = 0; si < slots_.size(); ++si)
+        if (!blocks_[(size_t) slots_[si].il].swa) kv_full_of_[si] = full++;
+    if (full == 0 || full > 64) {
+        std::fprintf(stderr, "hyper: inkling2 KV tier: %d full slots, outside the slab's 64 - tier off\n", full);
+        return false;
+    }
+    const bool fp16 = kv_fmt() == InkKvFmt::kFp16;
+    kv_planes_ = fp16 ? 2 : 4;
+    const size_t qrow = quants_row(), srow = scales_row();
+    kv_host::Config c;
+    c.layers = full;
+    c.planes = kv_planes_;
+    c.max_rows = (int) opt_.max_context;
+    c.max_blocks = (int) ((opt_.max_context + kv_host::kBlockRows - 1) / kv_host::kBlockRows);
+    c.max_sequences = 1;
+    // The slab's flat reach in rows (HYPER_INKLING2_KV_SLAB_ROWS, default 16384): past it, decode
+    // attend folds chunk by chunk through the ring halves.
+    int slab_rows = 16384;
+    if (const char* v = std::getenv("HYPER_INKLING2_KV_SLAB_ROWS")) {
+        const int want = std::atoi(v);
+        if (want >= 2048) slab_rows = want;
+    }
+    slab_rows = std::min(slab_rows, (int) opt_.max_context);
+    c.slots_per_layer = std::max(2, slab_rows / kv_host::kBlockRows);
+    const size_t rb[4] = {qrow, srow, qrow, srow};
+    const size_t pb[4] = {fp16 ? qrow * kv_host::kBlockRows : rb[0] * kv_host::kBlockRows,
+                          fp16 ? qrow * kv_host::kBlockRows : rb[1] * kv_host::kBlockRows,
+                          rb[2] * kv_host::kBlockRows, rb[3] * kv_host::kBlockRows};
+    for (int p = 0; p < kv_planes_; ++p) c.plane_block[p] = pb[p];
+    kv_host::set_arena_alloc({kv_arena_alloc, kv_arena_release});
+    std::string err;
+    if (!kv_tier_.open(c, err)) {
+        std::fprintf(stderr, "hyper: %s - host KV tier off, resident cache kept\n", err.c_str());
+        return false;
+    }
+    kv_slots_ = c.slots_per_layer;
+    // The copy stream and its two ping-pong events (rolling fold), and the pinned store staging.
+    cudaStream_t cp = nullptr;
+    ck(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking), "kv tier copy stream");
+    kv_copy_st_ = cp;
+    for (void*& ev : kv_ev_) ck(cudaEventCreateWithFlags((cudaEvent_t*) &ev, cudaEventDisableTiming), "kv tier events");
+    kv_stage_bytes_ = (size_t) rows_ * kv_row() + kv_host::kBlockRows * kv_row();
+    kv_stage_ = (uint8_t*) hmalloc(kv_stage_bytes_, "kv tier staging");
+    std::fprintf(stderr,
+                 "hyper: inkling2 KV tier: %d full slots on a %d-block slab (%.1f MiB VRAM a slot), "
+                 "host arena %.1f MiB pinned, %d blocks at %d rows\n",
+                 full, kv_slots_, (double) kv_tier_.vram_bytes() / full / 1048576.0,
+                 (double) kv_tier_.host_bytes() / 1048576.0, c.max_blocks, kv_host::kBlockRows);
+    return true;
+}
+
+// Copy the rows just stored at [first, first+n) of tier layer tl from the slab into the authoritative
+// host arena. The store ordered itself on st_; the copy stream waits that event, stages the rows
+// (plane-major, contiguous - the ring's block break is gathered here), and the host appends them from
+// pinned staging once the copy event lands. One event sync a stored layer (the v1 law, named).
+void Inkling2::kv_append_rows(int tl, int64_t first, int n, const uint8_t* planes_d[4]) {
+    const size_t qrow = quants_row(), srow = scales_row();
+    const size_t rb[4] = {qrow, srow, qrow, srow};
+    const bool fp16 = kv_fmt() == InkKvFmt::kFp16;
+    cudaStream_t cp = cs(kv_copy_st_);
+    ck(cudaEventRecord((cudaEvent_t) kv_ev_[0], cs(st_)), "kv tier append event");
+    ck(cudaStreamWaitEvent(cp, (cudaEvent_t) kv_ev_[0], 0), "kv tier append wait");
+    // Plane-major staging: plane p's n rows at staging + p * n * rb(p) (fp16: p * n * qrow).
+    int64_t at = first;
+    int left = n;
+    while (left > 0) {
+        const int block = (int) (at / kv_host::kBlockRows);
+        const int row = (int) (at % kv_host::kBlockRows);
+        const int take = std::min(left, kv_host::kBlockRows - row);
+        const int slot = kv_tier_.slot_of(tl, block);
+        if (slot < 0) throw std::logic_error("the inkling2 KV tier: appended block is not in the slab ring");
+        const size_t slab_row = (size_t) slot * kv_host::kBlockRows + (size_t) row;
+        size_t dst_off = 0;
+        for (int p = 0; p < kv_planes_; ++p) {
+            const size_t rbytes = fp16 ? qrow : rb[p];
+            ck(cudaMemcpyAsync(kv_stage_ + dst_off + (size_t) (at - first) * rbytes,
+                               planes_d[p] + slab_row * rbytes, (size_t) take * rbytes, cudaMemcpyDeviceToHost, cp),
+               "kv tier append copy");
+            dst_off += (size_t) n * rbytes;
+        }
+        at += take;
+        left -= take;
+    }
+    ck(cudaEventRecord((cudaEvent_t) kv_ev_[1], cp), "kv tier append done");
+    ck(cudaEventSynchronize((cudaEvent_t) kv_ev_[1]), "kv tier append done");
+    const void* hp[4];
+    size_t dst_off = 0;
+    for (int p = 0; p < kv_planes_; ++p) {
+        hp[p] = kv_stage_ + dst_off;
+        dst_off += (size_t) n * (fp16 ? qrow : rb[p]);
+    }
+    std::vector<int> rows;
+    if (!kv_tier_.append(tl, first, n, hp, kv_planes_, rows))
+        throw std::logic_error("the inkling2 KV tier: append refused for slot " + std::to_string(tl));
+}
+
 // Every application of a layer has caches of its own: a full layer's keep a row a position, a window layer's a
 // ring of the rows a call can read.  The convolutions' past inputs are in state_.  A row is its format's: q4_0's
 // nibble bytes and fp16 scales, q8_0's int8 codes and the same scales, or fp16's halves alone.
@@ -353,8 +467,10 @@ void Inkling2::alloc_caches() {
         else ++full;
     }
     std::fprintf(stderr, "hyper: inkling2: %d slots, %d full, %d windowed\n", (int) slots_.size(), full, rings);
+    const bool tiered = kv_tier_open();
     float* st = state_;
-    for (Slot& s : slots_) {
+    for (size_t si = 0; si < slots_.size(); ++si) {
+        Slot& s = slots_[si];
         if (!runs(s.il)) continue;
         s.past = st;
         st += past_floats();
@@ -363,6 +479,18 @@ void Inkling2::alloc_caches() {
             s.k_scales = srow ? (uint16_t*) seq_alloc((size_t) ring_ * srow, "the attention cache") : nullptr;
             s.v_quants = (uint8_t*) seq_alloc((size_t) ring_ * qrow, "the attention cache");
             s.v_scales = srow ? (uint16_t*) seq_alloc((size_t) ring_ * srow, "the attention cache") : nullptr;
+        } else if (tiered) {
+            // The slab: quota blocks a slot on the card; the whole context lives in the host arena.
+            const int tl = kv_full_of_[si];
+            const size_t phys = (size_t) kv_slots_ * kv_host::kBlockRows;
+            const bool fp16 = kv_fmt() == InkKvFmt::kFp16;
+            for (int p = 0; p < kv_planes_; ++p)
+                kv_slab_[tl][p] = (uint8_t*) seq_alloc(phys * (fp16 ? qrow : (p % 2 ? srow : qrow)),
+                                                       "the attention cache slab");
+            s.k_quants = kv_slab_[tl][0];
+            s.k_scales = kv_planes_ > 2 ? (uint16_t*) kv_slab_[tl][1] : nullptr;
+            s.v_quants = kv_slab_[tl][kv_planes_ > 2 ? 2 : 1];
+            s.v_scales = kv_planes_ > 2 ? (uint16_t*) kv_slab_[tl][3] : nullptr;
         } else {
             s.k_quants = (uint8_t*) kv_alloc(qrow, 1);
             s.k_scales = srow ? (uint16_t*) kv_alloc(srow, 1) : nullptr;
@@ -402,6 +530,15 @@ void Inkling2::assign_scratch() {
     // a token's scores of the whole context, and what ink_attend() keeps beside them
     score_n_ = ink_attend_floats(n_head_, n_kv_, head_dim_, opt_.max_context);
     score_ = fbuf(score_n_);
+    // The host tier's fold partials: chunks of half a slab (quota/2 blocks) over the whole context,
+    // one token's splits (8 splits x 130 floats a head) a chunk. Refused by name at the fold if short.
+    if (kv_tier_.on()) {
+        const int half = std::max(1, kv_slots_ / 2);
+        const int64_t blocks = (opt_.max_context + kv_host::kBlockRows - 1) / kv_host::kBlockRows;
+        const int nchunks = (int) ((blocks + half - 1) / half);
+        fold_n_ = (size_t) n_head_ * 8 * (128 + 2) * (size_t) nchunks;
+        fold_ = fbuf(fold_n_);
+    }
     ck_ = fbuf(10);
     // where carry_at(nullptr) points them: the arena's own six rows (read() moves them to a call's half)
     std::copy(bl_, bl_ + kBlocks, home_);
@@ -815,6 +952,7 @@ void Inkling2::store_kv(const float* x, const Slot& s, bool value, const long lo
 // A layer from its input to its router's copy: the attention, the block's residual, and the experts' input.
 void Inkling2::layer_head(Layer& L, int il, int n) {
     if (il == lo_) pass_ = 0;   // a call starts at its first layer
+    if (il == lo_ && pos_ == 0 && kv_tier_.on()) kv_tier_.reset(0);   // a fresh sequence: every block Missing
     if (ds_loaded_) {           // the drafter's features: the inputs of three layer applications
         const int visit = visit_of(il, pass_of(il));
         for (int k = 0; k < 3; ++k)
@@ -953,12 +1091,79 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     // past state, the relative values, the sinks and the relative bias stay unrotated.
     // the caches in the run's format: a row the position, or its place in a window layer's ring.  q4_0 stores
     // both sides in one launch; --kv-rotate and the other formats keep their own store.
-    if (kv_fmt() == InkKvFmt::kQ4_0 && !opt_.kv_rotate) {
-        ink_store_kv_q4(k_, v_, S.k_quants, S.k_scales, S.v_quants, S.v_scales, kv, pos_, n, B.swa ? ring_ : 0, at,
-                        st_);
-    } else {
-        store_kv(k_, S, false, at, n);
-        store_kv(v_, S, true, at, n);
+    // The host tier (full slots only): each block the rows span is placed in the slab ring, the store
+    // writes at the slab row, and the rows are appended to the authoritative host arena after. A
+    // recorded launch (at) reads the slab flat and is refused by name past the flat reach.
+    const int tl = B.swa ? -1 : kv_layer_of((int) (&S - slots_.data()));
+    if (tl >= 0 && kv_tier_.on()) {
+        if (at && pos_ + n > kv_flat_rows())
+            throw std::runtime_error("the inkling2 KV tier: a recorded launch past the slab's flat reach (" +
+                                     std::to_string(kv_flat_rows()) + " rows) cannot be served from the host tier");
+        if (!at) {
+            ++kv_epoch_;
+            int64_t seg = pos_;
+            int left = n;
+            int done = 0;
+            Slot slab_slot = S;   // the store kernels take the slot's pointers; aim them at the slab rows
+            while (left > 0) {
+                const int block = (int) (seg / kv_host::kBlockRows);
+                const int row = (int) (seg % kv_host::kBlockRows);
+                const int take = std::min(left, kv_host::kBlockRows - row);
+                const int slot = kv_tier_.place_ring(tl, block, kv_epoch_);
+                if (slot < 0)
+                    throw std::runtime_error("the inkling2 KV tier: block " + std::to_string(block) +
+                                             " overflowed the slab ring (slots a slot " + std::to_string(kv_slots_) + ")");
+                const int64_t slab_pos = (int64_t) slot * kv_host::kBlockRows + row;
+                const size_t srow_b = scales_row();
+                slab_slot.k_quants = kv_slab_[tl][0] + (size_t) slab_pos * quants_row();
+                slab_slot.k_scales = kv_planes_ > 2 ? (uint16_t*) (kv_slab_[tl][1] + (size_t) slab_pos * srow_b) : nullptr;
+                slab_slot.v_quants = kv_slab_[tl][kv_planes_ > 2 ? 2 : 1] + (size_t) slab_pos * quants_row();
+                slab_slot.v_scales = kv_planes_ > 2 ? (uint16_t*) (kv_slab_[tl][3] + (size_t) slab_pos * srow_b) : nullptr;
+                const float* kk = k_ + (size_t) done * kv;
+                const float* vv = v_ + (size_t) done * kv;
+                if (kv_fmt() == InkKvFmt::kQ4_0 && !opt_.kv_rotate) {
+                    ink_store_kv_q4(kk, vv, slab_slot.k_quants, slab_slot.k_scales, slab_slot.v_quants,
+                                    slab_slot.v_scales, kv, slab_pos, take, 0, nullptr, st_);
+                } else {
+                    // store_kv() addresses rows by pos_ into the slot's base, so aim the base at the
+                    // slab (not offset) and park pos_ at the segment's slab row for the two calls.
+                    slab_slot.k_quants = kv_slab_[tl][0];
+                    slab_slot.k_scales = kv_planes_ > 2 ? (uint16_t*) kv_slab_[tl][1] : nullptr;
+                    slab_slot.v_quants = kv_slab_[tl][kv_planes_ > 2 ? 2 : 1];
+                    slab_slot.v_scales = kv_planes_ > 2 ? (uint16_t*) kv_slab_[tl][3] : nullptr;
+                    const int64_t save_pos = pos_;
+                    pos_ = slab_pos;
+                    store_kv(kk, slab_slot, false, nullptr, take);
+                    store_kv(vv, slab_slot, true, nullptr, take);
+                    pos_ = save_pos;
+                }
+                seg += take;
+                done += take;
+                left -= take;
+            }
+            const uint8_t* pd[4] = {kv_slab_[tl][0], kv_slab_[tl][1],
+                                    kv_planes_ > 2 ? kv_slab_[tl][2] : kv_slab_[tl][1],
+                                    kv_planes_ > 2 ? kv_slab_[tl][3] : kv_slab_[tl][1]};
+            kv_append_rows(tl, pos_, n, pd);
+        }
+    }
+    if (tl < 0 || !kv_tier_.on()) {
+        if (kv_fmt() == InkKvFmt::kQ4_0 && !opt_.kv_rotate) {
+            ink_store_kv_q4(k_, v_, S.k_quants, S.k_scales, S.v_quants, S.v_scales, kv, pos_, n, B.swa ? ring_ : 0, at,
+                            st_);
+        } else {
+            store_kv(k_, S, false, at, n);
+            store_kv(v_, S, true, at, n);
+        }
+    } else if (at) {
+        // Recorded: the slab flat, exactly the resident store (the host arena is stale past a capture;
+        // an unrecorded store re-appends on its next pass) - qwen35's law, named here.
+        if (kv_fmt() == InkKvFmt::kQ4_0 && !opt_.kv_rotate) {
+            ink_store_kv_q4(k_, v_, S.k_quants, S.k_scales, S.v_quants, S.v_scales, kv, pos_, n, 0, at, st_);
+        } else {
+            store_kv(k_, S, false, at, n);
+            store_kv(v_, S, true, at, n);
+        }
     }
 
     InkAttn a;
@@ -988,7 +1193,120 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.scale = 1.f / std::sqrt((float) head_dim_);
     a.q4_check = q4_check_;
     a.check = ck_;
-    if (n >= kStageRows && ink_attend_batch(a, st_)) {
+    // The host tier past the slab's flat reach: stream chunk after chunk through the ring halves
+    // (ping-pong - chunk c+1 gathers on the copy stream while chunk c's splits fold on st_), folding
+    // each chunk's splits into the token's out. One token a fold (the v1 law, named): a prompt past
+    // the flat reach waves its tokens through one at a time, gather-bound as it is. Within the flat
+    // reach the slab IS the cache and today's dispatch below reads it exactly as before.
+    const bool tier_fold = tl >= 0 && kv_tier_.on() && !at && pos_ + n > kv_flat_rows();
+    if (tier_fold) {
+        if (head_dim_ != 128)
+            throw std::runtime_error("the inkling2 KV tier: the chunk fold needs 128-value heads");
+        const int quota = kv_slots_;
+        const int half = std::max(1, quota / 2);
+        const size_t bpb[4] = {(size_t) kv_tier_.arena(tl, 0).bytes_per_block(),
+                               kv_planes_ > 2 ? (size_t) kv_tier_.arena(tl, 1).bytes_per_block() : 0,
+                               kv_planes_ > 2 ? (size_t) kv_tier_.arena(tl, 2).bytes_per_block() : 0,
+                               kv_planes_ > 2 ? (size_t) kv_tier_.arena(tl, 3).bytes_per_block() : 0};
+        const size_t stride = (size_t) n_head_ * 8 * (128 + 2);
+        ++kv_epoch_;
+        cudaStream_t cp = cs(kv_copy_st_);
+        auto gather_chunk = [&](int64_t b0, int nb, int h, std::vector<int32_t>& gblk, std::vector<int32_t>& gsl) {
+            gblk.clear();
+            gsl.clear();
+            for (int b = 0; b < nb; ++b) {
+                const int block = (int) b0 + b;
+                const int slot = kv_tier_.ring_claim(tl, block, kv_epoch_);
+                if (slot < 0)
+                    throw std::runtime_error("the inkling2 KV tier: block " + std::to_string(block) +
+                                             " overflowed the slab ring (slots a slot " + std::to_string(quota) + ")");
+                if (!kv_tier_.ring_resident(tl, block)) {
+                    gblk.push_back(block);
+                    gsl.push_back(slot);
+                }
+            }
+            if (!gblk.empty()) {
+                kv_host::GatherPlan plan;
+                plan.n_blocks = (int) gblk.size();
+                plan.blocks_h = gblk.data();
+                plan.slots_h = gsl.data();
+                plan.n_planes = kv_planes_;
+                for (int p = 0; p < kv_planes_; ++p) {
+                    plan.host_planes[p] = kv_tier_.arena(tl, p).aligned_base();
+                    plan.slab_planes[p] = kv_slab_[tl][p];
+                    plan.plane_block[p] = bpb[p];
+                }
+                if (!kv_host::gather_plan_ok(plan) || !kv_host::kv_gather_claims(plan, cp))
+                    throw std::runtime_error("the inkling2 KV tier: gather refused for slot " + std::to_string(tl));
+                for (int32_t blk : gblk) kv_tier_.mark_resident(tl, blk);
+            }
+        };
+        for (int t = 0; t < n; ++t) {
+            const int64_t pt = pos_ + t;
+            const int64_t end = pt + 1;
+            const int64_t blocks = (end + kv_host::kBlockRows - 1) / kv_host::kBlockRows;
+            const int nchunks = (int) ((blocks + half - 1) / half);
+            const size_t need = stride * (size_t) nchunks;
+            if (need > fold_n_)
+                throw std::runtime_error("the inkling2 KV tier: " + std::to_string(nchunks) +
+                                         " chunks do not fit the fold partials (" + std::to_string(fold_n_) +
+                                         " floats); grow HYPER_INKLING2_KV_SLAB_ROWS");
+            std::vector<int32_t> gblk[2], gsl[2];
+            // Prime chunk 0's gather on the copy stream; st_ waits it before the first splits.
+            {
+                const int nb0 = (int) std::min<int64_t>(half, blocks);
+                gather_chunk(0, nb0, 0, gblk[0], gsl[0]);
+                ck(cudaEventRecord((cudaEvent_t) kv_ev_[0], cp), "kv tier gather event");
+                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) kv_ev_[0], 0), "kv tier gather wait");
+            }
+            for (int c = 0; c < nchunks; ++c) {
+                const int h = c % 2;
+                const int64_t b0 = (int64_t) c * half;
+                const int nb = (int) std::min<int64_t>(half, blocks - b0);
+                const int64_t r0 = b0 * kv_host::kBlockRows;
+                const size_t half_off = (size_t) h * (size_t) half * (size_t) kv_host::kBlockRows;
+                InkAttn ac = a;
+                ac.q = q_ + (size_t) t * n_head_ * head_dim_;
+                ac.r = rr_ + (size_t) t * n_head_ * n_rel_;
+                ac.sink = sink_ + (size_t) t * n_head_;
+                ac.gate = gate_ ? gate_ + (size_t) t * n_head_ * head_dim_ : nullptr;
+                ac.out = att_ + (size_t) t * n_head_ * head_dim_;
+                ac.score = fold_ + (size_t) c * stride;
+                ac.score_n = stride;
+                ac.pos = pt;
+                ac.rows = 1;
+                ac.keys = Kvq4{kv_slab_[tl][0] + half_off * quants_row(),
+                               kv_planes_ > 2 ? (uint16_t*) (kv_slab_[tl][1] + half_off * scales_row()) : nullptr};
+                ac.vals = Kvq4{kv_slab_[tl][kv_planes_ > 2 ? 2 : 1] + half_off * quants_row(),
+                               kv_planes_ > 2 ? (uint16_t*) (kv_slab_[tl][3] + half_off * scales_row()) : nullptr};
+                ac.key_lo = r0;
+                ac.key_hi = r0 + (int64_t) nb * kv_host::kBlockRows;
+                ac.row_base = r0;
+                ac.q4_check = false;
+                ink_attend_chunk_splits(ac, st_);
+                if (c + 1 < nchunks) {
+                    // st_ is done with this half: its fold event frees it for chunk c+2's gather.
+                    ck(cudaEventRecord((cudaEvent_t) kv_ev_[h], cs(st_)), "kv tier fold event");
+                    ck(cudaStreamWaitEvent(cp, (cudaEvent_t) kv_ev_[h], 0), "kv tier fold wait");
+                    const int64_t nb2 = std::min<int64_t>(half, blocks - (int64_t) (c + 1) * half);
+                    gather_chunk((int64_t) (c + 1) * half, (int) nb2, (c + 1) % 2, gblk[(c + 1) % 2], gsl[(c + 1) % 2]);
+                    ck(cudaEventRecord((cudaEvent_t) kv_ev_[(c + 1) % 2], cp), "kv tier gather event");
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) kv_ev_[(c + 1) % 2], 0), "kv tier gather wait");
+                }
+            }
+            InkAttn am = a;
+            am.q = q_ + (size_t) t * n_head_ * head_dim_;
+            am.r = rr_ + (size_t) t * n_head_ * n_rel_;
+            am.sink = sink_ + (size_t) t * n_head_;
+            am.gate = gate_ ? gate_ + (size_t) t * n_head_ * head_dim_ : nullptr;
+            am.out = att_ + (size_t) t * n_head_ * head_dim_;
+            am.score = fold_;
+            am.score_n = fold_n_;
+            am.pos = pt;
+            am.rows = 1;
+            ink_attend_foldmerge(am, nchunks, st_);
+        }
+    } else if (n >= kStageRows && ink_attend_batch(a, st_)) {
         // the prompt's tokens on the tensor cores, no score written out
     } else {
         ink_attend(a, st_);
@@ -1190,6 +1508,36 @@ size_t Inkling2::card_row_bytes() const {
 void Inkling2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
+    if (kv_tier_.on() && n > 0) {
+        // The host arena is authoritative: rows come from it, block by block (the slab ring's layout
+        // never shows). The conversation store's wire format is unchanged.
+        ck(cudaStreamSynchronize(cs(st_)), "save rows");
+        const size_t qrow = quants_row(), srow = scales_row();
+        const bool fp16 = kv_fmt() == InkKvFmt::kFp16;
+        for (size_t si = 0; si < slots_.size(); ++si) {
+            const int tl = kv_layer_of((int) si);
+            if (tl < 0) continue;
+            for (int p = 0; p < kv_planes_; ++p) {
+                const size_t rbytes = fp16 ? qrow : (p % 2 ? srow : qrow);
+                if (p == 1 && kv_planes_ > 2 && srow == 0) continue;
+                int64_t at = first;
+                int64_t left = n;
+                while (left > 0) {
+                    const int block = (int) (at / kv_host::kBlockRows);
+                    const int row = (int) (at % kv_host::kBlockRows);
+                    const int64_t take = std::min<int64_t>(left, kv_host::kBlockRows - row);
+                    const uint8_t* src = kv_tier_.arena(tl, p).block_ptr(block);
+                    if (!src) throw std::logic_error("save_rows: the host tier's arena is short");
+                    std::memcpy(dst + (size_t) (at - first) * rbytes, src + (size_t) row * rbytes,
+                                (size_t) take * rbytes);
+                    at += take;
+                    left -= take;
+                }
+                dst += (size_t) n * rbytes;
+            }
+        }
+        return;
+    }
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     const size_t qrow = quants_row(), srow = scales_row();
     const size_t at_q = (size_t) first * qrow, at_s = (size_t) first * srow;
@@ -1214,6 +1562,41 @@ void Inkling2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 void Inkling2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
+    if (kv_tier_.on() && n > 0) {
+        // Into the host arena, block by block; the blocks read as Ram and gather on demand.
+        const size_t qrow = quants_row(), srow = scales_row();
+        const bool fp16 = kv_fmt() == InkKvFmt::kFp16;
+        const size_t sk_q = (size_t) (first - from) * qrow, sk_s = (size_t) (first - from) * srow;
+        const size_t all_q = (size_t) count * qrow, all_s = (size_t) count * srow;
+        for (size_t si = 0; si < slots_.size(); ++si) {
+            const int tl = kv_layer_of((int) si);
+            if (tl < 0) continue;
+            for (int p = 0; p < kv_planes_; ++p) {
+                const size_t rbytes = fp16 ? qrow : (p % 2 ? srow : qrow);
+                const size_t skip = p % 2 ? sk_s : sk_q;
+                const size_t all = (p % 2 && kv_planes_ > 2) ? all_s : all_q;
+                const uint8_t* s0 = src + skip;
+                int64_t at = first;
+                int64_t left = n;
+                while (left > 0) {
+                    const int block = (int) (at / kv_host::kBlockRows);
+                    const int row = (int) (at % kv_host::kBlockRows);
+                    const int64_t take = std::min<int64_t>(left, kv_host::kBlockRows - row);
+                    uint8_t* dst = kv_tier_.arena(tl, p).block_ptr(block);
+                    if (!dst) throw std::logic_error("load_rows: the host tier's arena is short");
+                    std::memcpy(dst + (size_t) row * rbytes, s0 + (size_t) (at - first) * rbytes,
+                                (size_t) take * rbytes);
+                    at += take;
+                    left -= take;
+                }
+                src += all;
+            }
+        }
+        for (int tl = 0; tl < kv_tier_.layers(); ++tl)
+            for (int64_t at = first; at < first + n; at += kv_host::kBlockRows)
+                kv_tier_.page_table(tl).set_residence((int) (at / kv_host::kBlockRows), kv_host::Res::Ram);
+        return;
+    }
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     const size_t qrow = quants_row(), srow = scales_row();

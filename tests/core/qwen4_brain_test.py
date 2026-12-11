@@ -67,8 +67,8 @@ def main() -> int:
     s.has(engine_hpp, "std::unique_ptr<hyper::expert_brain::Conductor> conductor_;",
           "the conductor is a null unique_ptr until the arm is set")
     s.has(load_cpp, 'const char* v = std::getenv("HYPER_BRAIN");', "load.cpp is the one reader of the arm")
-    s.has(load_cpp, "const bool arm = !(v != nullptr && v[0] == '0' && v[1] == '\\0');",
-          "unset and empty arm it; only the exact word 0 disarms it (the AUTO_EXPERT_PROFILE rule)")
+    s.has(load_cpp, "const bool arm = v != nullptr && v[0] == '1' && v[1] == '\\0';",
+          "unset and empty leave it off; only the exact word 1 arms it (2026-12-11 rot A/B)")
     s.has(load_cpp, "38.8 -> 26.2 t/s", "the recorded harm stays in the source comment")
     s.has(load_cpp, "adaptive-systems-audit", "and names the F1 record-truth re-ask in flight")
     s.has(load_cpp, "if (arm && pool_ && prefetch_k_ > 0 && h_ahead_ && ahead_dev_ && n_used_ <= kMaxUsed) {",

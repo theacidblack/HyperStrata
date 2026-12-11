@@ -47,6 +47,7 @@
 #include <exception>
 #include <filesystem>
 #include <platform/cpu_relax.hpp>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -109,6 +110,26 @@ thread_local ChunkStagePlan t_chunk_plan;
 
 bool plan_has(const ChunkStagePlan& plan, int il) {
     return plan.first >= 0 && il >= plan.first && il < plan.last && (size_t) (il - plan.first) < plan.sets.size();
+}
+
+// HYPER_QWEN4_READ_TRACE lands here too (2026-12-11, round 4).  The read's lookahead copy is joined and queued in
+// this file, on a thread of its own: a crash inside that thread leaves no line of its own, and the read's last
+// printed boundary is then the group's `embed`, one step short of `layer-enter`.  One line a turn names the layer
+// joined, the layer queued, its slice, whether the filler pool exists and whether a thread was started, so the
+// next log says which side of the join died.  Off unless the value is exactly "1"; it decides no branch.
+bool stage_read_trace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_READ_TRACE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+void stage_read_trace(const char* at, int il, int next_il, int slot, int slices, int pool, int joined, int queued) {
+    if (!stage_read_trace_on()) return;
+    std::fprintf(stderr,
+                 "hyper: qwen4 read trace: %s il=%d next=%d slot=%d slices=%d pool=%d joined=%d queued=%d\n", at,
+                 il, next_il, slot, slices, pool, joined, queued);
 }
 
 }  // namespace
@@ -251,6 +272,14 @@ void Engine::stage_read_queue(int il, int slot, int n) {
 // known.  A layer outside the plan (or arm 0) recomputes its own, as before.
 void Engine::stage_read_start(int il, int n) {
     if (!read_lookahead_ || il < 0 || il >= (int) layers_.size()) return;
+    // The lookahead copy fills its rounds on a pool of its own: stage_read_queue() calls stage(..., alone=true),
+    // which reads stagers_.  Make it here, on the read's own thread, before the first copy thread exists.  Nothing
+    // else can make it in time: prefetch_moe_layer() stands aside for the whole lookahead read (read_lookahead_),
+    // and moe_rows()' copy is reached inside layer 0, which runs after this copy is joined.  A copy thread that
+    // found no pool dereferenced a null stagers_ - a host 0xC0000005 with no line of its own, landing between the
+    // group's `embed` copy and `layer-enter` in the reader's thread (2026-12-11, round 4).
+    if (!stagers_)
+        stagers_ = std::make_unique<Workers>(stage_ab_ ? stage_fill_threads(workers_ ? workers_->threads() : 8) : 4);
     if (prefill_stage_on() && hi_ > il) {
         t_chunk_plan.first = il;
         t_chunk_plan.last = std::min(hi_, (int) layers_.size());
@@ -277,9 +306,15 @@ void Engine::stage_read_start(int il, int n) {
 // launch is waited for by moe_rows() on its slice's event, never here.
 void Engine::stage_read_next(int il, int next_il, int n) {
     if (!read_lookahead_) return;
+    const bool joined = read_stage_th_.joinable();
     stage_read_join();
-    if (next_il < 0 || next_il >= (int) layers_.size()) return;
-    stage_read_queue(next_il, stage_layer(next_il), n);
+    const bool in_range = next_il >= 0 && next_il < (int) layers_.size();
+    const int slot = in_range ? stage_layer(next_il) : -1;
+    if (in_range) stage_read_queue(next_il, slot, n);
+    // The probe line: the layer this turn joins, the layer it queues, the slice, the filler pool, and whether
+    // each of the two happened.  A thread that dies inside the copy leaves this as the last line, never nothing.
+    stage_read_trace("stage-next", il, next_il, slot, (int) stage_more_.size(), stagers_ ? 1 : 0, joined ? 1 : 0,
+                     in_range && read_stage_th_.joinable() ? 1 : 0);
 }
 
 void Engine::stage_events_make(int slots) {
@@ -518,7 +553,15 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
                     put(h + piece[k].dst, src, piece[k].bytes);
             }
         };
-        (alone ? *stagers_ : *workers_).run((int) c, copy);
+        // A copy thread must never dereference a pool nobody made.  stage_read_start() creates it before the
+        // first thread exists (2026-12-11, round 4: a null stagers_ here was the read's 0xC0000005, in a thread
+        // with no line of its own).  A thread that still finds none fills the round on its own stack, byte for
+        // byte, instead of walking through a null Workers.
+        if (alone && !stagers_) {
+            for (int i = 0; i < (int) c; ++i) copy(i);
+        } else {
+            (alone ? *stagers_ : *workers_).run((int) c, copy);
+        }
         ck(cudaMemcpyAsync(base + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaMemcpyAsync(base + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,

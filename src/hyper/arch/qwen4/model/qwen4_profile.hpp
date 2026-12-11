@@ -318,8 +318,9 @@ public:
     void end_call(void* stream);
     bool in_call() const { return open_; }
 
-    // The expert gap: the end of layer_head to the start of layer_tail, which is the routing, the shared
-    // expert, the staging and the routed experts together.
+    // The expert gap: the head's end to the tail's start, which is the routing, the shared expert, the
+    // staging and the routed experts together.  layer_head records head_done before moe_router launches,
+    // so the router's device time is inside this bucket, not in the idle gap.
     void head_done(void* stream);
     void tail_begin(void* stream);
 

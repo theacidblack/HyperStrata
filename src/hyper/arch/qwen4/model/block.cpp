@@ -525,8 +525,12 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                combined ? hc_xh_ : nullptr);
     }
     dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    // The expert gap starts here, before moe_router launches its gate GEMV and D2H copies: the profile's
+    // stated intent (qwen4_profile.hpp) is that the gap is routing, shared expert, staging and routed
+    // experts together, so the router's device time belongs in the experts bucket, not in idle.  The
+    // event is recorded only under prof_here (off: no call taken); real launches keep their order.
     if (prof_here) prof.head_done(st_);
+    if (!batched(L, n)) moe_router(L, n);
 }
 
 // An attention layer's head is recorded once for the room() band it was sized for: its launches (the sparse

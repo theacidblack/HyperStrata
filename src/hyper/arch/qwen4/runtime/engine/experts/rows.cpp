@@ -1103,7 +1103,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // never widens it.  Unset or 0 is today's round(share x n_spare) over every spare expert, byte for byte.
         const int width = prefill_share_width::nt();
         if (kCpuSharePartition) {
-            const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size];
+            // HYPER_QWEN4_CPU_SHARE_CAP (cpu_share.hpp, owner order 2026-12-11): the picked share - the
+            // operator's fixed --cpu-share exactly as the adaptive bucket - is locked under the ceiling
+            // here, the one read every branch below partitions from (the width take included).  Picks
+            // above the cap stay off on_cpu_ and take the staged GPU groups build_groups() already
+            // carries them in: nothing is dropped, the residual merely changes lane.
+            const double s = cpu_share::clamp_share(opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size]);
             if (width <= 0) {
                 n_cpu = cpu_share::partition(s, n_spare);
             } else if (!prefill_share_width::chunk_in_share(n, width)) {
@@ -1887,7 +1892,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // the share that would have had both done at once, if each one's time grows with its share.  A bucket
         // whose call measured neither wall keeps its share: no update is guessed.
         if (kCpuSharePartition && opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_)
-            share_[size] = cpu_share::update(share_[size], n_cpu, n_spare, cpu, gpu);
+            share_[size] = cpu_share::update(share_[size], n_cpu, n_spare, cpu, gpu, cpu_share::cap());
     }
     // The partner observe deferred from the grouping (above): the launches are queued, the ids it reads
     // are joined (the fence, or the S4 fetch wait, drained the copy before ids_ was filled), and this

@@ -243,6 +243,18 @@ decode steps.
   waiter in lanes mode). The follower joins its lanes as it exits at the existing destructor stop. Arm off: no
   lane thread or buffer, today's single follower byte for byte. Build and same-binary A/B PENDING; test
   `qwen4_follower_lanes_test.py`.
+- `HYPER_QWEN4_CPU_SHARE_CAP` (`runtime/engine/experts/cpu_share.hpp`, owner order 2026-12-11: CPU share
+  LOCKED SMALL) is a hard ceiling on the share `moe_rows()` picks for the CPU, adaptive buckets and a
+  fixed `--cpu-share` alike: the picked share is clamped where it is read and the update's own ceiling
+  is `min(0.95, cap)`.  Unset or refused (junk, negative, above 1, NaN/Inf) the cap is 0.10 while the
+  router cache is armed (read in `moe.cpp`'s mirrored shape) and 0.95 - today's split byte for byte -
+  while it is not; an explicit float in [0, 1] is the cap as written.  Picks above the cap are not
+  dropped: they stay off `on_cpu_` and take the staged GPU groups, as a share below 1 has always left
+  its residual there.  This is not `HYPER_QWEN4_PREFILL_CPU_SHARE` (the worker-pool ceiling) and not
+  `HYPER_QWEN4_CPU_QUOTA` (the decode compensation arm, default off: quota + tail-skip 2 rotted output
+  within 200 tokens, owner rig A/B - that arm drops experts to the tail rule, this cap changes only
+  which lane computes them in the prompt path).  `--defaults`/`--help` rows are owed with the cli
+  change; build and same-binary A/B are PENDING; tests `qwen4_cpu_share_cap_test.py`, `qwen4_cpu_share_test`.
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token
 must cost 0.5 ms. Recorded stage costs: mask walk 2.0 ms a row at 131072; PLE

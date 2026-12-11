@@ -342,6 +342,46 @@ void Engine::shrink_cache(size_t bytes) {
     }
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     vmm_unmap(arena_, cut);
+    // Every non-null slot must lie wholly inside the mapped arena: a slot the cut left in VRAM the driver has
+    // unmapped is not a pointer any consumer may read.  The prompt grouped path hands L.slot to mmq_->mul, the card
+    // lane copies the rows to d_slots_, and a captured graph reads that table with no per-element test, so a stale
+    // entry faults as 0xC0000005 inside a kernel with no name attached (2026-12-11).  The rules above are meant to
+    // null every such slot; a layer the scan skips (HYPER_EXPERT_LAYER_COMPLETE's whole layer, a trade it does not
+    // name) keeps its entry.  The extent test below is the one that holds whatever the scan did: anything past the
+    // cut is dropped here and named, and the reader's own range test (rows.cpp) refuses one it still meets.
+    {
+        int strays = 0, first_il = -1, first_e = -1;
+        const uintptr_t slot_lo = (uintptr_t) exp_;
+        const uintptr_t slot_hi = slot_lo + arena_.mapped;
+        for (int il = 0; exp_ != nullptr && il < (int) layers_.size(); ++il) {
+            Layer& L = layers_[(size_t) il];
+            for (size_t e = 0; e < L.slot.size(); ++e) {
+                uint8_t*& s = L.slot[e];
+                if (!s) continue;
+                const uintptr_t at = (uintptr_t) s;
+                if (at < slot_lo || at > slot_hi || L.slot_bytes > (size_t) (slot_hi - at)) {
+                    s = nullptr;
+                    if (strays++ == 0) {
+                        first_il = il;
+                        first_e = (int) e;
+                    }
+                }
+            }
+        }
+        if (strays > 0)
+            std::fprintf(stderr,
+                         "hyper: expert cache: %d slot(s) lie past the cut, dropped (first layer %d expert %d)\n",
+                         strays, first_il, first_e);
+        cached_ = std::max(0, cached_ - strays);   // the scan skipped them, so it never took them off its count
+        static const bool trace = [] {
+            const char* v = std::getenv("HYPER_QWEN4_SLOT_TRACE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (trace)
+            std::fprintf(stderr,
+                         "hyper: expert cache: shrink %zu MiB, mapped %zu MiB, %d slots kept, %d stray\n",
+                         bytes >> 20, arena_.mapped >> 20, cached_, strays);
+    }
     if (cut > kTail) zero_vram(exp_ + end, kTail);
     exp_at_ = std::min(exp_at_, end);
     staged_il_ = -1;

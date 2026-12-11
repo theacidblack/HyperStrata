@@ -1381,17 +1381,29 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             j += m;
         }
-        // A phase-swap shrink nulls a slot the cache gives up.  chan_ and runs_ are built in this same call, so a
-        // null here means a slot went away under the plan (a stale slot table or a trade this call did not take).
-        // The decode path compacts such entries out (moe.cpp, 2026-12-10); a prompt run cannot drop an expert's
-        // rows without a wrong answer, and handing the null to MMQ was the 0xC0000005 of 2026-12-11.  Refuse by
-        // name instead: the request stops with the layer and expert, never a silent zero.
+        // A phase-swap shrink nulls a slot the cache gives up, but chan_ was built by dropping exactly the null
+        // entries (above), so a null can never reach this loop - the 2026-12-11 guard written against null alone
+        // was dead code and the crash it meant to name went unnamed.  The state that survives a bad cut is a
+        // NON-NULL slot whose address lies in VRAM the cut unmapped; MMQ reads it and faults.  So the test here is
+        // the extent, not nullness: every slot a run hands to mmq_->mul must lie wholly inside the mapped arena.
+        // The decode path compacts evicted entries out (moe.cpp, 2026-12-10); a prompt run cannot drop an expert's
+        // rows without a wrong answer, so it refuses by name: the request stops with the layer and expert, never a
+        // silent zero and never a 0xC0000005 inside a kernel.
+        const uintptr_t slot_lo = (uintptr_t) exp_;
+        const uintptr_t slot_hi = slot_lo + arena_.mapped;
         for (const Run& r : runs_)
-            for (int j = r.j; j < r.j + r.m; ++j)
-                if (slot_of(j) == nullptr)
+            for (int j = r.j; j < r.j + r.m; ++j) {
+                const uint8_t* slot = slot_of(j);
+                const uintptr_t at = (uintptr_t) slot;
+                if (slot == nullptr || at < slot_lo || at > slot_hi ||
+                    L.slot_bytes > (size_t) (slot_hi - at))
                     throw std::runtime_error("qwen4: layer " + std::to_string(il) + " expert " +
                                              std::to_string(chan_[(size_t) j]) +
-                                             " has no slot during the prompt run");
+                                             " has no mapped slot during the prompt run (" +
+                                             std::to_string((unsigned long long) at) + " outside " +
+                                             std::to_string((unsigned long long) slot_lo) + ".." +
+                                             std::to_string((unsigned long long) slot_hi) + ")");
+            }
         // ---- F2 rows-down switch (HYPER_QWEN4_ROWS_DOWN=1, F3-S4 taken leg only) ----------------------------
         // The words are host-built from the plan this call already has; only the destination places come from the
         // device (one D2D copy a launch, d_place), so the taken leg adds no D2H.  A launch the plan cannot describe

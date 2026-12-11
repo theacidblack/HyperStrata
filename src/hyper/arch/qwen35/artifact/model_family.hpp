@@ -41,13 +41,10 @@ inline const char* model_family_title(ModelFamily f) {
     }
 }
 
-/// Whether this header's engine path runs the family.  None does: the live engine selects its family in
-/// src/hyper/engine.cpp, so a recognised family here is refused with `model_family_not_supported`.
-inline bool model_family_runs(ModelFamily) { return false; }
-
-/// The refusal for a recognised family this engine path does not run (empty when it runs it).
+/// The refusal for a recognised family this engine path does not run.  This header's path runs none: the
+/// live engine selects its family in src/hyper/engine.cpp (QW-13: the always-false model_family_runs()
+/// stub is folded into this test).
 inline std::string model_family_not_supported(ModelFamily f) {
-    if (model_family_runs(f)) return {};
     if (f == ModelFamily::Unknown) return "this is not a model family Hyper knows";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "'): this engine path does not run it yet";

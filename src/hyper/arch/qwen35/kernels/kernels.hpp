@@ -25,13 +25,7 @@ void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out,
 void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows);
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
-/// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
-/// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
-/// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
-/// SwiGLU's output can be that large: 45,000 has been seen, and a block of 32 summed past 65,504 is infinite.
-/// The products of the divided rows are the true ones divided by the same power, to the bit: scale_rows() puts
-/// them back.
-void guard_half_sums(float* x, int64_t ld, int width, int rows, float* factor, void* stream);
+/// (guard_half_sums deleted, QW-13: its only callers were behind the never-set half_sum_guard_.)
 /// The rows of y (ld floats apart, row r at row place[r] when place is given) multiplied by factor[r], or divided
 /// by it; a row whose factor is 1 is not touched.
 void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place, const float* factor, bool divide,
@@ -48,44 +42,7 @@ void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, vo
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring, void* stream,
                   int rotate_width = 0);
-/// --kv int8 (and int8k) keeps an attention cache's K and V as 8-bit codes with a delta a block of
-/// kQ8_0Values values: that is llama.cpp's Q8_0 rule (delta = the block's largest magnitude / 127, code =
-/// roundf(x / delta)) but NOT its block layout.  ggml's block_q8_0 is 34 bytes - a delta then 32 codes - so
-/// half its blocks put the codes at an address that is 2 mod 4 and a lane's four codes can only be read
-/// conservatively (memcpy into an int).  With the codes of a row back to back they are 4-aligned throughout
-/// and a step is one load, and a row of a layer is n_kv heads of head_dim codes, head_dim being a multiple of
-/// kQ8_0Values.  A reader carries two pointers instead of one.
-inline constexpr int kQ8_0Values = 32;
-
-/// One side of an attention cache in --kv int8's form (store_int8, attend_int8).
-struct KvInt8 {
-    const int8_t* code = nullptr;     ///< n_kv * head_dim codes a row, kQ8_0Values of them a block, back to back
-    const uint16_t* delta = nullptr;  ///< n_kv * head_dim / kQ8_0Values halves a row, one a block
-};
-
-/// Turns an int8 cache back into halves, one kQ8_0Values-block a thread (out is the same shapes as the caches:
-/// rows * n_kv * head_dim halves).  The fp16 kernels can then run over it - which is how a quantized cache is
-/// used at its best, and what llama.cpp does on CUDA: its tensor-core flash attention converts a quantized
-/// cache's K and V to f16 first ("other kernels convert these to f16"), and its Metal backend gained a dedicated
-/// pass for the same thing.  It costs one O(rows) pass to get the attention back onto the fast path.
-void dequant_int8_to_f16(const int8_t* code, const uint16_t* delta, uint16_t* out, int64_t n_blocks, void* stream);
-
-/// A runtime capability probe for the int8 tensor-core path: it runs one m16n8k32 on this card and checks the
-/// result against the same product computed on the host, so a kernel can be dispatched on the answer rather than
-/// on an assumed architecture.  True on sm_80 and up; a backend whose int8 mma is not there (HIP without
-/// mfma_i32_16x16x32_i8, a card before Ampere) answers false and the caller keeps dp4a.
-bool probe_mma_layout();
-
-/// Whether attend_int8 can take its tensor-core tier here: the m16n8k32 int8 step needs Ampere (sm_80), where the
-/// fp16 tensor-core kernels need only Turing.  False under HIP, before Ampere, and on an older card's PTX.
-bool int8_tensor_cores();
-
-/// Stores the tokens' latents (n_kv * head_dim values a row, every kQ8_0Values of them a block) as codes and their
-/// deltas from row `pos` of the layer's cache; `at` and `ring` as in store_f16_at.  Half the bytes a token takes.
-void store_int8(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int64_t pos, int rows,
-                void* stream);
-void store_int8_at(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int rows,
-                   const long long* at, int ring, void* stream);
+/// (--kv int8/int8k and its KvInt8 readers are deleted, QW-11 2026-12-11; refused at the CLI parse.)
 
 /// Stores the tokens' rows as ggml Q8_0 (one fp16 scale a 32-value block of int8 codes) from row `pos`.
 /// codes: n int8 a row; scales: n/32 fp16 a row.  n must be a multiple of 32 (QK8_0).
@@ -119,10 +76,7 @@ struct ExpertScales {
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
-/// out = gelu(gate) * up, with the tanh form of GELU that ggml's CUDA backend computes.
-void geglu(const float* gate, const float* up, float* out, int n, void* stream);
-/// geglu for rows that each hold n gate values and then n up values; out has n values a row.
-void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales = nullptr);
+/// (geglu/geglu_rows deleted, QW-13: the GELU activation was never armed in this folder.)
 /// w[r] *= scale[ids[r]] for `rows` weights: the down scales of ExpertScales' experts, on their routing weights.
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream);
 /// The routing of `rows` tokens from their router scores (n_expert a token, times in_scale), as an architecture's
@@ -167,6 +121,15 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq = nullptr,
                     const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr,
                     bool rotate = false);
+/// KF-3: head_norm_rope(K) + store_q4(K) in one launch - the same values, the fp32 row never materialised.
+/// quants/scales are the cache planes (row stride heads * dim/2 bytes, heads * dim/32 scales); the store
+/// row is pos + tok, or *at_store + tok on a recording (at_rope carries the rope positions, at_store the
+/// row - attn_store's at+1/at pair).  dim a multiple of 32 up to 256.
+void head_norm_rope_store_q4(const float* x, int x_stride, const float* w, uint8_t* quants, uint16_t* scales,
+                             int dim, int heads, int n_rot, float theta_scale, int64_t pos, int rows, float eps,
+                             void* stream, const float* freq = nullptr, const int32_t* axes = nullptr,
+                             int sections = 1, const long long* at_rope = nullptr,
+                             const long long* at_store = nullptr, int64_t store_pos = -1, bool rotate = false);
 /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
 /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
 /// A q8 read is active wherever `codes` is not null.  The value a block holds is
@@ -198,10 +161,9 @@ struct Kvq4 {
 /// With `at`, the tokens start at the position the card holds there; the launches are sized for `room` rows,
 /// which must be no fewer than a launch's tokens attend between them, and score has room for them.  With `whole`
 /// too the call is one launch: rows is no more than chunk.
-/// score_floats: the floats score holds, when more than the above.  Heads of 64 values in groups of 4, or of 128 in
-/// groups of 8, over the whole conversation then take a launch block each block of rows, a launch as many tokens as
-/// score has room for those blocks' sums of at the longest the call can attend (attend_split_floats() for chunk of
-/// them); the results differ from the other kernels' in the last bits.
+/// score_floats: the floats score holds, when more than the above.  (The dim-64/128 split-attention launch -
+/// attn_split_kernel/attn_join_kernel and attend_split_floats() - is deleted, QW-12 2026-12-11: this model's
+/// heads are 256 values in groups of 8 and never took it.)
 /// With `kq8` or `vq8` (codes not null) that cache is read as Q8_0 rather than fp16: its codes/scale pointers
 /// follow the same row and head index the fp16 cache would, and a block of 32 values dequantizes as
 /// `(float)codes[..] * __half2float(scales[..])`.  The fp16 path is unchanged where they are left null.
@@ -214,9 +176,6 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
             int ring = 0, bool whole = false, const long long* at = nullptr, int room = 0, size_t score_floats = 0,
             Kvq8 kq8 = {}, Kvq8 vq8 = {}, const float* sinks = nullptr, size_t part_floats = 0,
             Kvq4 kq4 = {}, Kvq4 vq4 = {});
-/// The floats of score that attend()'s blocks of rows take for calls of up to chunk tokens attending up to max_rows
-/// rows (score_floats): with that much a model's every call takes them.
-size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim);
 /// attend() for a prompt batch: the same attention with cuBLAS products on the tensor cores, several times
 /// faster on many tokens.  The products read the cache's halves where they lie, take the queries and the
 /// softmax's weights rounded to halves, and sum floats.  A token's result depends on the tokens beside it, so
@@ -243,22 +202,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                   float scale, void* stream, int window = 0, int ring = 0, bool whole = false, Kvq8 kq8 = {},
                   Kvq8 vq8 = {}, uint16_t* kwork = nullptr, uint16_t* vwork = nullptr, size_t work_halves = 0,
                   const float* sinks = nullptr, Kvq4 kq4 = {}, Kvq4 vq4 = {});
-/// attend() over int8 caches (store_int8): the same attention, the same order of products and sums.  `q8` is scratch
-/// in the same form for this call's queries (rows * n_head * dim / kQ8_0Values blocks of codes, and as many
-/// deltas).  A score is a dp4a of a lane's own run of codes - the query's against the key's, both 4-aligned - and
-/// the block's two deltas scale the integer sum once: llama.cpp's vec_dot_q8_0_q8_1, whose whole point is that
-/// neither side is ever turned into floats.  No transposed-value path (a decode-time call has few tokens and reads
-/// the weights from the scores' buffer).  `at` (a recorded launch) and `room` as in attend().
-void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int rows, float* score, int chunk,
-                 float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window = 0, int ring = 0,
-                 bool whole = false, const long long* at = nullptr, int room = 0);
-/// attend_int8 with the values' side left in fp16 (--kv int8k): the scores are the int8 ones against the keys'
-/// codes, the weighted sums read the fp16 cache the usual way.  `v_h` is the values' cache, `n_kv * dim`
-/// halves a row, the ring's included.
-void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h, int64_t pos, int rows,
-                       float* score, int chunk, float* out, int dim, int n_head, int kv_heads, float scale,
-                       void* stream, int window = 0, int ring = 0, bool whole = false,
-                       const long long* at = nullptr, int room = 0);
 /// The first of the largest of n logits and the softmax's probability of it, summed without the logits more than
 /// 20 below it.
 struct Likeliest {
@@ -270,6 +213,9 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream);
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream,
                  bool rotate = false);
+/// KF-5: dst[r][i] += src[r][i] * sigmoid(g[r]) - mul_sigmoid(one_gate) and the axpy add in one launch,
+/// the same values to the bit (the product and the add round separately).
+void mul_sigmoid_axpy(const float* src, const float* g, float* dst, int n, int rows, void* stream);
 /// A causal convolution of four taps over each of `channels` channels, and its SiLU.  x and out: `channels` values
 /// a token.  state: 3 past inputs a channel, oldest first, advanced here by `rows` tokens.  w: (4, channels).
 /// With snap, the state as it is after some of the call's tokens is also written there, for a window of guessed
@@ -306,3 +252,12 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
 void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream);
 
 }  // namespace hyper
+
+namespace hyper::kernels {
+
+/// KF-1: silu(gate) * up over gate_up's rows (n gate values then n up values a row), quantized to q8_1 in one
+/// launch - bit for bit swiglu_clamp_rows at an infinite limit and no scales, then native_quantize_q8_1() of the
+/// result.  y holds n/32 Q8_1 blocks a row; n is a multiple of 32.
+void swiglu_quantize_q8_1_rows(const float* gate_up, void* y, int n, int rows, void* stream);
+
+}  // namespace hyper::kernels

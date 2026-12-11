@@ -36,7 +36,8 @@ public:
     static bool fits(int ggml_type, int64_t w_rows, int64_t w_cols);
     /// Bytes of `rows` rows of `cols` values as quantize() writes them.
     static size_t q8_bytes(int64_t rows, int64_t cols);
-    /// quantize() keeps the rows' block sums in halves for a matrix of ggml_type (guard_half_sums()).
+    /// quantize() keeps the rows' block sums in halves for a matrix of ggml_type.  (The guard that divided
+    /// such rows by a power of two before quantizing is deleted, QW-13 - it never ran here.)
     static bool half_sums(int ggml_type);
     /// A row's product with a matrix of ggml_type is the same to the bit however the rows are split between
     /// launches.  Not on a card where llama.cpp splits a tile's sum between blocks by the launch's tile count

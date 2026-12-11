@@ -164,6 +164,14 @@ below it, a decode step.
 | `HYPER_FATTN_Q4` | unset: on | `0` sends a q4_0 prompt batch back to `attend_batch` |
 | `HYPER_FDEC` | unset: on from 4096 positions | `0` never; `1` from the first position |
 
+Sampling penalties: the engine standalone defaults `penalty_last_n` to 4096 (0 = off,
+-1 = the whole history; `--penalty-last-n`, `--presence-penalty`,
+`--frequency-penalty`, `--repeat-penalty` set them), and the server injects
+`penalty_last_n=4096` whenever any penalty is on (`serve/engine_service.py`), so the
+window is the same on both paths. Keys this engine does not own (the shared server
+fronts every arch: `pcie_frac`, `ckpt`, `pin`, `cvec`, ...) are skipped and named
+once on stderr, never refused - refusing would break the other engines' requests.
+
 ## 7. Refusals
 
 One sentence each, before the model is used:

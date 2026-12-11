@@ -26,7 +26,7 @@ struct DeviceInfo {
     uint64_t free_bytes = 0;
     int driver_version = 0, runtime_version = 0;
     int multi_processor_count = 0;
-    std::string arch;              // unused on CUDA (always empty): no caller fills or reads a device arch string
+    // (KR-9: the unused `arch` string is deleted - nothing filled or read it.)
 };
 
 // CUDA: whether GPU `ordinal` can run this binary, judged against the SASS and PTX lists the build recorded

@@ -40,6 +40,10 @@ public:
     /// The stages one after another, each published only when the one before it has run every task, on this
     /// thread or on a worker.  0: no stage had a task.
     Job post_chain(std::vector<Step> steps);
+    /// The span form: the caller's array, no vector allocation (cpu_experts_post posts ≤5 stages a call from a
+    /// stack array; the steps are moved from, the array is dead after).  Zero-task stages are skipped while
+    /// copying into the job, never erased in place.
+    Job post_chain(Step* steps, int n_steps);
     /// Waits for every stage of `job`.  0 is a no-op.
     void join(Job job);
     int threads() const { return (int) th_.size() + 1; }
@@ -72,6 +76,9 @@ private:
     std::atomic<uint32_t> posted_{0};            ///< counts the batches: what a sleeping worker waits on
     std::atomic<bool> quit_{false};
     std::unique_ptr<Work> job_;                  ///< the posted job between post_chain() and join()
+    std::unique_ptr<Work> spare_;                ///< a joined job's Work, refilled by the next post_chain (its
+                                                 ///< vectors and Batches keep their allocations; was ~12 heap
+                                                 ///< allocs a posted job: Work, both vectors, every Batch)
     Job job_id_ = 0;
     Job next_job_ = 1;
 };

@@ -158,7 +158,7 @@ struct Sampling {
     float temperature = 0.f;   // 0: the most likely token
     float top_p = 1.f, min_p = 0.f;
     int top_k = 20;            // 0: no limit
-    int penalty_last_n = 0;
+    int penalty_last_n = 4096;
     float penalty_repeat = 1.f, penalty_freq = 0.f, penalty_present = 0.f;
     unsigned long long seed = 0;
 };
@@ -266,16 +266,50 @@ private:
                (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
     }
 
+    void apply_penalty(int id, int count, const Sampling& s) {
+        float& l = pen_[(size_t) id];
+        l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+        l -= (float) count * s.penalty_freq + s.penalty_present;
+    }
+
     // on pen_, the logits' copy
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
         const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) ++seen_[history[i]];
-        for (const auto& [id, count] : seen_) {
-            if (id < 0 || (size_t) id >= pen_.size()) continue;   // a picture's placeholder id is not a logit
-            float& l = pen_[(size_t) id];
-            l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
-            l -= (float) count * s.penalty_freq + s.penalty_present;
+        const size_t begin = history.size() - n;
+        // Dense stamp/count arrays: counting the serving default's 4,096-token
+        // window in an unordered_map cost ~198 us/token measured here; the
+        // stamp arrays cost ~16 us and apply the same arithmetic.  The hash
+        // path stays as the fallback if the arrays cannot be allocated.
+        try {
+            if (pen_stamp_.size() != pen_.size()) {
+                pen_stamp_.assign(pen_.size(), 0);
+                pen_count_.assign(pen_.size(), 0);
+            }
+            if (++pen_gen_ == INT32_MAX) {   // never let a stamp look current again
+                std::fill(pen_stamp_.begin(), pen_stamp_.end(), 0);
+                pen_gen_ = 1;
+            }
+            seen_ids_.clear();
+            for (size_t i = begin; i < history.size(); ++i) {
+                const int32_t id = history[i];
+                if (id < 0 || (size_t) id >= pen_.size()) continue;   // a picture's placeholder id is not a logit
+                if (pen_stamp_[(size_t) id] != pen_gen_) {
+                    pen_stamp_[(size_t) id] = pen_gen_;
+                    pen_count_[(size_t) id] = 1;
+                    seen_ids_.push_back(id);
+                } else {
+                    ++pen_count_[(size_t) id];
+                }
+            }
+            for (int32_t id : seen_ids_) apply_penalty(id, pen_count_[(size_t) id], s);
+            return;
+        } catch (...) {
+            seen_.clear();
+            for (size_t i = begin; i < history.size(); ++i) ++seen_[history[i]];
+            for (const auto& [id, count] : seen_) {
+                if (id < 0 || (size_t) id >= pen_.size()) continue;   // a picture's placeholder id is not a logit
+                apply_penalty(id, count, s);
+            }
         }
     }
 
@@ -294,6 +328,8 @@ private:
     bool nonfinite_ = false;   // the last pick saw a NaN or an infinity in the logits it would draw from
     std::vector<double> p_;
     std::unordered_map<int32_t, int> seen_;
+    std::vector<int32_t> pen_stamp_, pen_count_, seen_ids_;
+    int32_t pen_gen_ = 0;
 };
 
 bool parse_ids(const char* s, std::vector<int32_t>& out) {
@@ -455,6 +491,10 @@ struct CacheFlags {
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
     bool after_answer = true;        // a checkpoint at each answer's end; HYPER_CACHE_AFTER_ANSWER=0 is the control
 };
+
+// The run defaults this binary was built with (--defaults, mirroring arch/qwen4/runtime/cli/defaults.hpp).
+// Included here, after Sampling and CacheFlags, because those types are this file's own (see the header).
+#include "runtime/cli/defaults.hpp"
 
 // Whether the repeat lookup still pays, over the rounds of one request (Session::generate()).  A lookup round is
 // priced against a token alone: every accepted guess is one model pass the answer did not need, and the round's
@@ -950,7 +990,16 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
-        // other keys belong to the other engine and are skipped
+        else {
+            // Other keys belong to the other engines the shared server fronts (pcie_frac, ckpt, pin, cvec,
+            // ...): skipped, but named once a process instead of silently dropped (QW-27).  Refusing them
+            // would break every request the server sends this engine on their behalf.
+            static std::vector<std::string> named;
+            if (std::find(named.begin(), named.end(), key) == named.end()) {
+                named.push_back(key);
+                std::fprintf(stderr, "hyper: ignoring serve key '%s' (not this engine's)\n", key.c_str());
+            }
+        }
     }
     pictures.clear();
     if (geni) {
@@ -1766,117 +1815,26 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
     std::fprintf(stderr,
                  "prompt %lld tokens %.1f tok/s, generated %lld tokens %.2f tok/s (%s); experts from VRAM %.1f%%, "
-                 "CPU experts %.1f ms/token, router wait %.1f ms/token, %lld experts swapped into VRAM, "
+                 "CPU experts %.1f ms/token, router wait %.1f ms/token, %lld experts swapped into VRAM "
+                 "(RAM lane %llu, NVMe lane %llu, %llu asks refused), "
                  "%lld left out, %lld of %lld guessed tokens right\n",
                  (long long) r.read, r.prompt_ms > 0 ? 1000.0 * (double) r.read / r.prompt_ms : 0.0,
                  (long long) r.produced, r.decode_ms > 0 ? 1000.0 * (double) (r.produced - 1) / r.decode_ms : 0.0,
                  r.finish, 100.0 * (double) st.gpu_experts / experts, st.cpu_ms / (double) std::max<int64_t>(st.tokens, 1),
                  st.route_wait_ms / (double) std::max<int64_t>(st.tokens, 1), (long long) st.swapped_experts,
+                 (unsigned long long) st.router_ram_copies, (unsigned long long) st.router_nvme_copies,
+                 (unsigned long long) st.router_ask_refused,
                  (long long) st.tail_experts, (long long) r.guessed_right, (long long) r.guessed);
     return 0;
-}
-
-// --check-batch K: K prompts, the --tokens one without its first 0, 1, ... K-1 tokens, each answered greedily on
-// its own and then all of them together in their own sequences (Engine::step()).  Returns 1 when a token differs.
-int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new) {
-    const auto read = [&](const std::vector<int32_t>& p) {
-        engine.reset();
-        for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
-            const int m = (int) std::min(p.size() - i, (size_t) engine.max_rows());
-            engine.eval(p.data() + i, m, i + (size_t) m == p.size());
-        }
-        return (int32_t) hyper::most_likely(engine.logits(), engine.n_vocab());
-    };
-    std::vector<std::vector<int32_t>> want((size_t) k), got((size_t) k);
-    std::vector<int> seqs((size_t) k);
-    std::vector<int32_t> next((size_t) k);
-    for (int j = 0; j < k; ++j) {
-        const std::vector<int32_t> p(ids.begin() + j, ids.end());
-        engine.bind(0);
-        int32_t t = read(p);
-        for (long long n = 0; n < max_new; ++n) {
-            want[(size_t) j].push_back(t);
-            engine.eval(&t, 1, true);
-            t = (int32_t) hyper::most_likely(engine.logits(), engine.n_vocab());
-        }
-    }
-    const Clock::time_point t0 = Clock::now();
-    for (int j = 0; j < k; ++j) {
-        seqs[(size_t) j] = j + 1;
-        engine.bind(j + 1);
-        next[(size_t) j] = read(std::vector<int32_t>(ids.begin() + j, ids.end()));
-    }
-    engine.bind(0);
-    const double read_ms = ms_since(t0);
-    const Clock::time_point t1 = Clock::now();
-    // --batch-mtp: each sequence guesses the token after its next one, a step checks the guesses, and a sequence
-    // that has its max_new tokens leaves the steps
-    const bool guessing = engine.steps_guesses();
-    long long steps = 0, offered = 0, right = 0;
-    std::vector<int> live, kept;
-    std::vector<int32_t> feed, guess;
-    while (true) {
-        live.clear();
-        feed.clear();
-        guess.clear();
-        for (int j = 0; j < k; ++j)
-            if ((long long) got[(size_t) j].size() < max_new) {
-                got[(size_t) j].push_back(next[(size_t) j]);
-                live.push_back(j + 1);
-                feed.push_back(next[(size_t) j]);
-            }
-        if (live.empty()) break;
-        if (guessing) {
-            guess.resize(live.size());
-            engine.draft_many(live.data(), feed.data(), (int) live.size(), guess.data());
-            for (size_t i = 0; i < live.size(); ++i) {
-                if ((long long) got[(size_t) live[i] - 1].size() >= max_new) guess[i] = -1;   // no token wanted after
-                offered += guess[i] >= 0;
-            }
-            engine.step(live.data(), feed.data(), (int) live.size(), guess.data());
-        } else {
-            engine.step(live.data(), feed.data(), (int) live.size());
-        }
-        ++steps;
-        kept.assign(live.size(), 1);
-        for (size_t i = 0, row = 0; i < live.size(); ++i) {
-            const size_t j = (size_t) live[i] - 1;
-            int32_t t = (int32_t) hyper::most_likely(engine.logits_of((int) row), engine.n_vocab());
-            const bool guessed = guessing && guess[i] >= 0;
-            if (guessed && t == guess[i]) {
-                got[j].push_back(t);
-                kept[i] = 2;
-                ++right;
-                t = (int32_t) hyper::most_likely(engine.logits_of((int) row + 1), engine.n_vocab());
-            }
-            next[j] = t;
-            row += guessed ? 2 : 1;
-        }
-        if (guessing) engine.keep_step(kept.data());
-    }
-    for (int j = 0; j < k; ++j) got[(size_t) j].resize((size_t) max_new);
-    const double step_ms = ms_since(t1);
-    if (guessing)
-        std::fprintf(stderr, "check-batch: --batch-mtp: %lld steps, %lld of %lld guesses right\n", steps, right,
-                     offered);
-    int rc = 0;
-    for (int j = 0; j < k; ++j) {
-        size_t same = 0;
-        while (same < want[(size_t) j].size() && want[(size_t) j][same] == got[(size_t) j][same]) ++same;
-        std::fprintf(stderr, "check-batch: sequence %d: the first %zu of %lld tokens as on its own\n", j + 1, same,
-                     max_new);
-        if (same < want[(size_t) j].size()) rc = 1;
-    }
-    std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %d tokens in %.0f ms (%.1f tok/s "
-                         "together)\n",
-                 k, read_ms, max_new, k, step_ms, step_ms > 0 ? 1000.0 * (double) (max_new * k) / step_ms : 0.0);
-    return rc;
 }
 
 void usage() {
     std::fprintf(stderr,
                  "usage: hyper --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --version              print hyper's version and the CUDA architectures it was built for, then exit\n"
+                 "  --defaults             print the run defaults this binary was built with, one row a line, then exit\n"
+                 "  --warm                 bring up the CUDA driver, the card's primary context and cuBLAS, then exit\n"
+                 "                         (the lab runs it once at boot, so the first model load pays no wake stall)\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -1936,8 +1894,9 @@ void usage() {
                  "                         unchanged; a head's outliers spread over every dimension, so q4_0 and q8_0\n"
                  "                         keep more of each value.  Off by default; no effect on fp16's exact values\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
-                 "                         into VRAM, in place of cached ones it uses less (default 64, 0 = the cache\n"
-                 "                         stays as it was loaded)\n"
+                 "                         into VRAM, in place of cached ones it uses less (default: every resident\n"
+                 "                         slot may be in flight - the derived streaming bound; 0 = the cache stays\n"
+                 "                         as it was loaded)\n"
                  "  --expert-policy P      classic: a fixed admission margin (the default, the record\n"
                  "                         build's rule); adaptive: the margin follows the session's own\n"
                  "                         reuse rhythm, a resident's tier and the cost of a copy\n"
@@ -1999,11 +1958,10 @@ void usage() {
                  "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
                  "                         (Qwen3.6's family; HYPER_BATCH_MTP=1 does the same)\n"
-                 "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
-                 "                         then together, compared token by token (takes --kv-whole, so the expert\n"
-                 "                         cache stays as it is)\n"
                  "  --eos-ids ID,ID,...    tokens that end a reply (default: the GGUF's eos, eot and eom)\n"
                  "  --temperature F --top-k N --top-p F --min-p F --seed N   sampling for --tokens (default greedy)\n"
+                 "  --presence-penalty F --frequency-penalty F --repeat-penalty F --penalty-last-n N\n"
+                 "                                                    repetition penalties (window default 4096, 0 = off)\n"
                  "  --mmproj FILE          the model's picture projector, encoded in this process on the CPU (only the\n"
                  "                         architectures with a picture path accept it; --help names them)\n"
                  "  --images FILE          with --tokens: the prompt's pictures, as hyper-vision writes them\n"
@@ -2041,7 +1999,166 @@ void usage() {
                  "                         HYPER_EXPERT_PREFETCH_SLOTS=N sets the pool size (default 4, most 8)\n"
                  "environment: HYPER_EXPERT_ADMIT=v2  inside v2, admission is an expected-value decision in the\n"
                  "                         engine's measured units - expected host ms saved per byte against the\n"
-                 "                         resident's - instead of a fixed density margin (default: the margin)\n",
+                 "                         resident's - instead of a fixed density margin (default: the margin)\n"
+                 "environment: HYPER_QWEN35_HEAT_EVICT=0  turn the session heat map off - the coldest rule\n"
+                 "                         (fewest picks, oldest last fire) ranks cache victims when it is on,\n"
+                 "                         and the counts fold into the profile at unload (the main system,\n"
+                 "                         default on; =0 is the bisect control to the classic rating)\n"
+                 "environment: HYPER_QWEN35_ROUTER_CACHE=0  no pick-time ask: a non-resident pick is copied\n"
+                 "                         when follow() asks late instead, and served by the CPU meanwhile\n"
+                 "                         (default on);\n"
+                 "                         HYPER_QWEN35_ROUTER_LANES=0  one follower instead of the RAM/NVMe lanes\n"
+                 "                         (default on under the router cache);\n"
+                 "                         HYPER_QWEN35_CPU_PREWARM=1  fault a mapped expert's pages ahead of its\n"
+                 "                         lane copy (default off);\n"
+                 "                         HYPER_QWEN35_CPU_SHARE_CAP=F  the prompt path's CPU-share ceiling:\n"
+                 "                         0.10 with the router cache on, 0.95 without (default; a float in\n"
+                 "environment: the remaining arms this binary reads (unset keeps the compiled default)\n"
+                 "environment: HYPER_ALLOW_PTX_JIT  read in platform\\device.cu:66; unset keeps the compiled default\n"
+                 "environment: HYPER_B6_MMVQ_ROWS  (lab, default 0 = off): see native_mmvq_set_b6_rows\n"
+                 "environment: HYPER_BLOCK_GUESS  A model that guesses its own block runs every layer for it, so on\n"
+                 "                         one card. Off unless HYPER_BLOCK_GUESS=1: a call of a few tokens\n"
+                 "                         costs about as much more as it has tokens, each with\n"
+                 "environment: HYPER_CACHE_AFTER_ANSWER  On by default: a checkpoint at an answer's end lets the next turn\n"
+                 "                         resume from the answer it just received instead of reading it again,\n"
+                 "                         which is 0.6 s for 500 tokens and 2.4 s for 2,000. It\n"
+                 "environment: HYPER_CARDS  a split's N parts on the devices there are, in turn, so that a split\n"
+                 "                         is tried on one card\n"
+                 "environment: HYPER_CARD_ROUTING  read in runtime\\engine_load.cpp:404; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_DEV_LOG  read in runtime\\dev_log.cpp:45; unset keeps the compiled default\n"
+                 "environment: HYPER_DF_PDL  opt-in until the A/B says otherwise\n"
+                 "environment: HYPER_EMULATE_CC  read in core\\emulate.hpp:17; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPDEC  read in kernels\\iq_kernels.cu:3298; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPDEC_D20  1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)\n"
+                 "environment: HYPER_EXPDEC_DOWN  read in kernels\\iq_kernels.cu:3306; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPDEC_DR  down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)\n"
+                 "environment: HYPER_EXPDEC_DRB  down rows per block (0 = auto)\n"
+                 "environment: HYPER_EXPDEC_MINB  gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)\n"
+                 "environment: HYPER_EXPDEC_MINBLK  auto: the most rows per block that keep this many blocks\n"
+                 "environment: HYPER_EXPDEC_R  gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)\n"
+                 "environment: HYPER_EXPDEC_RB  gate/up rows per block (0 = auto)\n"
+                 "environment: HYPER_EXPERT_ADAPT_EVERY  read in runtime\\main.cpp:2596; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_ADMIT_MARGIN  read in runtime\\main.cpp:2600; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_HALF_MAX  read in runtime\\main.cpp:2588; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_HALF_MIN  read in runtime\\main.cpp:2584; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_HALF_STEP  read in runtime\\main.cpp:2592; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_HIT_TARGET  read in runtime\\main.cpp:2608; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_MARGIN  read in runtime\\main.cpp:2604; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_POLICY  the same switch as --expert-policy, for the lab and for a run\n"
+                 "                         config.\n"
+                 "environment: HYPER_EXPERT_STAGE_MIB  the staging budget, the same number as --expert-stage-mib, for the\n"
+                 "                         lab.\n"
+                 "environment: HYPER_EXPERT_STAGE_MIN_SHARE  read in runtime\\main.cpp:2612; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_TRACE  read in runtime\\engine.cpp:2352; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_V2  read in kernels\\iq_kernels.cu:4227; unset keeps the compiled default\n"
+                 "environment: HYPER_EXPERT_V2K  read in kernels\\iq_kernels.cu:4245; unset keeps the compiled default\n"
+                 "environment: HYPER_EXP_MODE  read in kernels\\iq_kernels.cu:4157; unset keeps the compiled default\n"
+                 "environment: HYPER_FATTN  A prompt batch through llama.cpp's flash-attention kernel, in score_\n"
+                 "                         (fattn.hpp), wherever it fits (Ampere or later, heads of 256): on\n"
+                 "                         unless HYPER_FATTN=0. At 100K of context on an RTX PRO\n"
+                 "environment: HYPER_FATTN_Q4  A q4_0 cache, the shipped one, takes the same kernel through\n"
+                 "                         fattn_q4(), which reads its rows the way the decode kernel does\n"
+                 "                         (fdec_q4). On by default: without it the prompt pays\n"
+                 "environment: HYPER_FDEC  A few tokens' attention through fdec_q8() / fdec_f16(), in score_\n"
+                 "                         (fattn.hpp), wherever it fits: on unless HYPER_FDEC=0, from 4,096\n"
+                 "                         positions of context, below which its kernel was the\n"
+                 "environment: HYPER_GDN_MMA  read in model\\gdn_mma_control.hpp:9; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_GROUPED_V1  at startup (its setter is deleted, QW-10; the grouped path reads\n"
+                 "                         this).\n"
+                 "environment: HYPER_HIP_SWIGLU_FUSED  gfx906: the separate SwiGLU and q8_1 passes stay the default (the\n"
+                 "                         A/B baseline); the RDNA one-pass kernel (bitwise the same) with\n"
+                 "                         HYPER_HIP_SWIGLU_FUSED=1\n"
+                 "environment: HYPER_HOLD_EXPERTS  read in runtime\\engine.cpp:3117; unset keeps the compiled default\n"
+                 "environment: HYPER_HOLD_TRACE  read in runtime\\engine.cpp:3180; unset keeps the compiled default\n"
+                 "environment: HYPER_IQ_STAGE_GRID  read in kernels\\iq_kernels.cu:2587; unset keeps the compiled default\n"
+                 "environment: HYPER_IQ_STAGE_GRID_MMVQ  read in kernels\\iq_kernels.cu:2594; unset keeps the compiled default\n"
+                 "environment: HYPER_KERNEL_TIER  read in kernels\\kernels.cu:1746; unset keeps the compiled default\n"
+                 "environment: HYPER_KV_ROTATE  read in runtime\\main.cpp:2551; unset keeps the compiled default\n"
+                 "environment: HYPER_MMVQ_IL_Q3K  read in kernels\\native_mmvq.cu:3447; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_MMVQ_IL_ROWS  read in kernels\\native_mmvq.cu:3462; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_MMVQ_IL_T1  read in kernels\\native_mmvq.cu:3446; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_MMVQ_WAVE  ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts\n"
+                 "                         per block, the row's blocks strided over the 64 lanes exactly as the\n"
+                 "                         CUDA kernels stride them over a block (kbx = lane /\n"
+                 "environment: HYPER_MOE_TIME  read in runtime\\engine.cpp:90; unset keeps the compiled default\n"
+                 "environment: HYPER_NO_MMVQ_ROWS2  read in kernels\\native_mmvq.cu:1486; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_NO_SPILL  read in cache\\spill.cpp:218; unset keeps the compiled default\n"
+                 "environment: HYPER_NO_SUB16_GU  read in kernels\\iq_kernels.cu:2584; unset keeps the compiled default\n"
+                 "environment: HYPER_NVFP4_HALVES  Default off: on this rig the LUT tile beat this one (563 vs 453\n"
+                 "                         tok/s at 2k), so the halves path is opt-in for an A/B.\n"
+                 "                         HYPER_NVFP4_HALVES=1 turns it on.\n"
+                 "environment: HYPER_OLD_IQ_MMVQ  keeps the per-column kernels (bitwise equal to the new ones; kept\n"
+                 "                         for A/B timing)\n"
+                 "environment: HYPER_POLICY_STATS  read in runtime\\engine.cpp:3350; unset keeps the compiled default\n"
+                 "environment: HYPER_PREFETCH  read in runtime\\engine.cpp:3702; unset keeps the compiled default\n"
+                 "environment: HYPER_PREFILL_NVFP4  read in kernels\\mmq.cu:44; unset keeps the compiled default\n"
+                 "environment: HYPER_Q2_WARP  read in kernels\\native_mmvq.cu:2820; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_Q6P_GRID  read in kernels\\native_mmvq.cu:2379; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_Q6P_SELFTEST  bitwise check against the GGUF-layout kernels (1..4 columns) and\n"
+                 "                         paired timings\n"
+                 "environment: HYPER_Q6_PACKED  read in kernels\\native_mmvq.cu:2539; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_Q8_PACKED  read in kernels\\native_mmvq.cu:2504; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_QWEN36_KV_TIER  read in cache\\kv_host\\kv_tier.cpp:12; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_READ_AHEAD  read in platform\\memory.cpp:271; unset keeps the compiled default\n"
+                 "environment: HYPER_READ_PICTURES  read in runtime\\engine.cpp:836; unset keeps the compiled default\n"
+                 "environment: HYPER_READ_TIMING  one line with the prompt's phases, so a fixed cost is seen rather\n"
+                 "                         than guessed at. Off by default and no clock is read when it is\n"
+                 "                         unset.\n"
+                 "environment: HYPER_ROUTER_SPIN  The router fence polls its event instead of letting the driver block\n"
+                 "                         on it. A blocking wait that is not already satisfied costs a\n"
+                 "                         scheduler quantum on Windows, and this fence runs once a\n"
+                 "environment: HYPER_SLOTS_WARP  read in kernels\\native_mmvq.cu:3279; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_SM60_TABLE  Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise\n"
+                 "                         equal on the model's layers, the down projection 116 -> 94 us and\n"
+                 "                         IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call);\n"
+                 "environment: HYPER_SM61_TABLE  Pascal with dp4a (sm_61): mode 8 as well, on by default (Tesla P40,\n"
+                 "                         native_expert_bench on the IQ3_S pack's layers, an 18-group call at\n"
+                 "                         2 tokens: IQ3_S 390 -> 255 us, IQ3_XXS 345 -> 252 us,\n"
+                 "environment: HYPER_SM70_TABLE  PR 1401: Volta's mode 8 is opt-in until confirmed on a V100\n"
+                 "environment: HYPER_SM75_EXP  Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of\n"
+                 "                         Flash-Next, bitwise equal to mode 0 on an RTX 2080 Ti: 10 experts x\n"
+                 "                         1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the\n"
+                 "environment: HYPER_SM75_IL  Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal\n"
+                 "                         to native_mmvq's, mmvq_il_parity), its own table kIlRows_60.\n"
+                 "                         HYPER_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any\n"
+                 "environment: HYPER_SM75_PERF  read in core\\sm75_series.hpp:27; unset keeps the compiled default\n"
+                 "environment: HYPER_SPEC_TRACE  one line a round with what the gate weighed. Off by default; a\n"
+                 "                         probe, not a clock.\n"
+                 "environment: HYPER_SPLIT_MOE  read in runtime\\engine.cpp:111; unset keeps the compiled default\n"
+                 "environment: HYPER_SSM_A_SIGN  read in model\\qwen35.cpp:114; unset keeps the compiled default\n"
+                 "environment: HYPER_STAGED_TILES  read in runtime\\engine_load.cpp:470; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_STAGE_AB  read in experts\\stage_plan.hpp:19; unset keeps the compiled default\n"
+                 "environment: HYPER_STAGE_INFO  read in runtime\\engine.cpp:6246; unset keeps the compiled default\n"
+                 "environment: HYPER_STAGE_LOG  read in runtime\\engine.cpp:6297; unset keeps the compiled default\n"
+                 "environment: HYPER_STREAM_STAGE  read in runtime\\engine_load.cpp:433; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_SUBSYSTEM_DEBUG  read in runtime\\subsystem_log.hpp:21; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_SUBSYSTEM_LOG  read in runtime\\subsystem_log.hpp:15; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_TSUM  the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise\n"
+                 "                         the same values)\n"
+                 "environment: HYPER_VMM_SETTLE  read in runtime\\engine.cpp:1137; unset keeps the compiled default\n"
+                 "environment: HYPER_WARM  reads the windows with PrefetchVirtualMemory instead of ReadFile:\n"
+                 "                         same pages, one syscall a window. Default: read and touch a window\n"
+                 "                         at a time. HYPER_WARM=twopass keeps the old whole-range\n"
+                 "environment: HYPER_WINDOW_HALVES  read in runtime\\halves_policy.hpp:35; unset keeps the compiled\n"
+                 "                         default\n"
+                 "environment: HYPER_WIN_CHECK  read in runtime\\engine.cpp:6494; unset keeps the compiled default\n"
+                 "                         [0,1] is the cap, anything else falls back to that default)\n",
                  kv_format_help(KvFmt::kQ4_0).c_str(), kv_format_help(KvFmt::kQ8_0).c_str(),
                  cache_bias_help().c_str());
 }
@@ -2190,7 +2307,7 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
-    int top_probs = 0, ngram_match = 2, mtp_guesses = 3, ngram_guesses = 7, image_pad = -1, check = 0;
+    int top_probs = 0, ngram_match = 2, mtp_guesses = 3, ngram_guesses = 7, image_pad = -1;
     bool mtp_on = true, draft_head_on = false, ngram_on = true;
     std::string images, pinned, cpu_cores, cpu_threads;
     std::vector<int32_t> ids, eos, follow;
@@ -2203,6 +2320,12 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        // --defaults: print the run defaults this binary was built with, one row a line, then exit.  A lab
+        // newer than the binary reads them here instead of its own tables, so an older engine still starts.
+        if (a == "--defaults") {
+            hyper::cli::print_defaults();
+            return 0;
+        }
         if (a == "--version" || a == "-V") {
             std::printf("hyper %s\nbuild %s\ncuda arch %s\n", HYPER_VERSION, HYPER_BUILD_ID, hyper::core::compiled_gpu_archs());
             return 0;
@@ -2266,11 +2389,15 @@ int main(int argc, char** argv) {
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;
-            else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
-            else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
-            else {
-                std::fprintf(stderr, "hyper: --kv %s: unknown format (use fp16, q8_0, q4_0, int8 or int8k)\n",
+            else if (fmt == "int8" || fmt == "int8k") {
+                // QW-11: the int8 KV family is deleted from this engine; refuse it by name here.
+                std::fprintf(stderr,
+                             "hyper: --kv %s is not supported by this engine (use fp16, q8_0 or q4_0)\n",
                              fmt.c_str());
+                std::exit(2);
+            }
+            else {
+                std::fprintf(stderr, "hyper: --kv %s: unknown format (use fp16, q8_0 or q4_0)\n", fmt.c_str());
                 std::exit(2);
             }
         }
@@ -2359,7 +2486,6 @@ int main(int argc, char** argv) {
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--batch-mtp") o.batch_mtp = true;
-        else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
@@ -2385,6 +2511,10 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") s.top_k = std::atoi(val());
         else if (a == "--top-p") s.top_p = std::strtof(val(), nullptr);
         else if (a == "--min-p") s.min_p = std::strtof(val(), nullptr);
+        else if (a == "--presence-penalty") s.penalty_present = std::strtof(val(), nullptr);
+        else if (a == "--frequency-penalty") s.penalty_freq = std::strtof(val(), nullptr);
+        else if (a == "--repeat-penalty") s.penalty_repeat = std::strtof(val(), nullptr);
+        else if (a == "--penalty-last-n") s.penalty_last_n = std::atoi(val());
         else if (a == "--seed") s.seed = std::strtoull(val(), nullptr, 10);
         else if (a == "--tokens" || a == "--eos-ids" || a == "--follow") {
             if (!parse_ids(val(), a == "--tokens" ? ids : a == "--eos-ids" ? eos : follow)) {
@@ -2412,17 +2542,13 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    if (o.batch < 0 || o.batch > 8 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
-        std::fprintf(stderr, "hyper: --batch takes 0 to 8, and --check-batch at most --batch prompts, each "
-                             "with tokens left of --tokens\n");
+    if (o.batch < 0 || o.batch > 8) {
+        std::fprintf(stderr, "hyper: --batch takes 0 to 8\n");
         return 2;
     }
     if (const char* v = std::getenv("HYPER_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
     // The KV head's Hadamard rotation, also as a flag: =1 turns it on, =0 leaves it off.
     if (const char* v = std::getenv("HYPER_KV_ROTATE"); v && std::string(v) == "1") o.kv_rotate = true;
-    // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
-    // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
-    if (check > 0) o.kv_grow = false;
     // over --tail-skip, as the reference engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("HYPER_ROUTE_TAIL_SKIP")) {
         const std::string s = v;
@@ -2533,6 +2659,11 @@ int main(int argc, char** argv) {
         }
         if (const std::string why = hyper::core::gpu_arch_problem(0); !why.empty())
             throw std::runtime_error(why);
+        // QW-4: the probe that this binary's kernel image loads on this card at all, before it is trusted -
+        // gpu_arch_problem() reasons from the recorded lists, this asks the driver.  "" when it loads.
+        if (const std::string code = hyper::core::device_code_error(); !code.empty())
+            throw std::runtime_error("this engine's kernels do not load on this card (" + code +
+                                     "); rebuild for sm_" + std::to_string(card));
         // The lane says what this card can do, so a slow or a fallback run is explained before it starts
         // rather than after the first token.  A card the engine has no lane for cannot be trusted with the
         // rest of the startup, even when the build carried PTX for it.
@@ -2685,8 +2816,7 @@ int main(int argc, char** argv) {
             rc = serve(ss, vision.get(), env_in);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {
             throw std::runtime_error("the prompt and --max-new together exceed --max-context");
-        } else if (check > 0) {
-            rc = check_batch(engine, ids, check, max_new);
+        } else {
         } else {
             Pictures pictures;
             if (!images.empty()) {

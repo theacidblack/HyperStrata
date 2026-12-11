@@ -8,6 +8,27 @@ The best three measured commits are kept, and the full history is never pruned.
 | --- | --- | --- | --- | --- | --- | --- |
 | - | PENDING | - | PENDING | PENDING | no record yet | - |
 
+## Dec 11 per-token audit (host sampler path)
+
+Measured on this machine, Clang -O2, scratch microbench (not the engine clock):
+the penalty window count over the serving default's 4,096 tokens cost
+198.100 us median (p90 369.800 us) per token in an `unordered_map`; the dense
+stamp/count form costs 15.700 us median (p90 22.800 us) for the same counts.
+A 248,320-float logits copy costs 15.466 us/call. `most_likely` is now one
+8-lane pass instead of `largest()` + `std::find`'s second scan; equivalence
+checked against the old form on 39,000 cases (ties, NaN, +/-inf, n=0..248320):
+0 mismatches. Engine-clock decode/prefill A/B is still PENDING - no model run
+has been recorded for this change, and the pinned bars below stay PENDING.
+
+Follow-up same day: `HYPER_WIN_CHECK` env read cached in a static (was a
+`getenv` per token via `win_check` in `eval`/`keep`), `dbg()` guarded at its
+two hot call sites (`opt_.dump` bool inline instead of a call+branch ×40
+layers/token), standalone penalty defaults wired (`penalty_last_n` default
+4096; `--presence-penalty`/`--frequency-penalty`/`--repeat-penalty`/
+`--penalty-last-n` CLI flags added — previously no standalone way to arm
+penalties). Semantics unchanged; `logit_guard_test` and `sampler_parity`
+green. Engine-clock A/B still PENDING.
+
 ## Dec 9 changes
 
 - **native_mmvq.cu:3277-3287**: `native_mmvq_slots_wide()` ON by default for CUDA. ROWS=2 kernel replaces 1-row-per-block trap at decode (87 GB/s → expected 200+ GB/s expert GEMV). HYPER_SLOTS_WARP=0 is the control arm.

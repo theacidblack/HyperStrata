@@ -11,8 +11,9 @@
 //   * HYPER_KERNEL_TIER=off pins the portable tier for an A/B or a rollback without a rebuild;
 //   * a lane below a floor is never forced onto it: "on" cannot invent an instruction the card lacks.
 //
-// The PTX version a kernel actually runs from (kernels_ptx()) is the lane's number here.  A build with no
-// tensor-core code reports a lower one, and a lane absent from the table gets the portable tier.
+// The lane a kernel actually runs from (kernels_ptx(), keyed on binaryVersion - the arch the loaded image was
+// compiled for, not the PTX ISA version) is the lane's number here.  A build with no tensor-core code reports
+// a lower one, and a lane absent from the table gets the portable tier.
 #pragma once
 
 #include <cstddef>
@@ -36,8 +37,10 @@ struct LaneRules {
     bool mma_int8;
 };
 
-/// The lanes this engine builds, from docs/GPU_LANES.md.  Kept in capability order; lane 121 (DGX Spark) is
-/// refused at load, so it has no tensor-core tier here.
+/// The lanes this engine builds, from docs/GPU_LANES.md.  Kept in capability order.  Lane 121 (DGX Spark,
+/// Grace-Blackwell) has a row but no tensor-core tier: a 120a binary cannot run on it, and until a 121a build
+/// exists its tensor paths are refused by `cuda_arch_problem()` at load, by name, unless HYPER_ALLOW_PTX_JIT=1
+/// - in which case this row keeps it on the portable tier, which is correct on every lane.  (QW-3.)
 inline constexpr LaneRules kLaneRules[] = {
     {60, false, false, false},   // Pascal
     {61, false, false, false},   // Pascal consumer
@@ -50,6 +53,7 @@ inline constexpr LaneRules kLaneRules[] = {
     {100, true, true, true},     // Blackwell
     {103, true, true, true},     // Blackwell Ultra
     {120, true, true, true},     // Blackwell consumer
+    {121, false, false, false},  // Grace-Blackwell (GB10): portable tier; see the note above
 };
 
 /// The KV formats every lane implements on the portable tier.  The store and the read are plain CUDA, so this

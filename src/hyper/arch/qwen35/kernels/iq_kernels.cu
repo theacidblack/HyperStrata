@@ -2534,23 +2534,7 @@ __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* 
         }
     }
 }
-// gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
-                                  __half* __restrict__ y, const float* __restrict__ tail) {
-    const int64_t i = blockIdx.x;
-    const int parity = blockIdx.y;
-    const int64_t r = i / per_row, c = i % per_row;
-    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
-    dq_dispatch<__half>(ty, parity ? up : gate, i, dst, threadIdx.x);
-    if (tail != nullptr) {        // NVFP4: gate * s_gate, up * s_up (s_down on the down output: FP16 would underflow)
-        __syncwarp();
-        const float sc = parity ? tail[1] : tail[0];
-        for (int k = 0; k < 8; ++k) {
-            const int j = threadIdx.x * 8 + k;
-            dst[j] = __float2half(__half2float(dst[j]) * sc);
-        }
-    }
-}
+// (QW-10: dequant_gu_kernel deleted with iq_dequant_gu_f16 - no caller in this folder.)
 
 // the types dq_dispatch dequantizes, from the one list in kernels/quant_roles.hpp.  Q6_K (14) is here in
 // both build modes: iq_row_bytes, native_mmvq and slots_kind all accept 14 unconditionally, and
@@ -3476,9 +3460,6 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 
 }  // namespace
 
-void iq_set_old_kernels(bool old) { g_old_kernels = old; }
-bool iq_old_kernels() { return g_old_kernels; }
-
 bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30; }
 
@@ -3515,16 +3496,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / QK_MXFP4) * sizeof(block_mxfp4);     // MXFP4: 17 bytes per 32 values
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
+        case 30: return (size_t) n * 2;   // BF16: the token embedding's row size
         default: iq_row_bytes_unknown(t);
     }
-}
-
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
-    const long long n = (long long) n_rows * n_cols;
-    if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
-    check("quantize_q8_1_rows");
 }
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -3582,72 +3556,11 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
     check("iq_dequant_f16");
 }
 
-namespace {
-__global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
-                                  const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
-    const int t = blockIdx.y;
-    const int64_t b = blockIdx.x;
-    const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
-    dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, threadIdx.x);
-}
-}  // namespace
-
-void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
-                   float* out, void* stream) {
-    if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !embed_type_supported(t)) throw std::runtime_error("iq_embed_rows: bad arguments");
-    embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
-        t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
-    check("iq_embed_rows");
-}
-
-void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !embed_type_supported(t)) throw std::runtime_error("iq_dequant_f32: bad arguments");
-    dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst, nullptr);
-    check("iq_dequant_f32");
-}
-
-void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
-                       const float* tail) {
-    // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) throw std::runtime_error("iq_dequant_gu_f16: type " + std::to_string(t) + " / " + std::to_string((long long) n_embd));
-    const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
-                                                                                           (__half*) dst, tail);
-    check("iq_dequant_gu_f16");
-}
-
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     return qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
-
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
-    NativeExpertLayout L;
-    L.gu_type = gu_type;
-    L.d_type = d_type;
-    L.n_embd = n_embd;
-    L.n_ff = n_ff;
-    L.gu_row = iq_row_bytes(gu_type, n_embd);
-    L.d_row = iq_row_bytes(d_type, n_ff);
-    L.up_off = (size_t) n_ff * L.gu_row;
-    L.down_off = 2 * L.up_off;
-    L.bytes = L.down_off + (size_t) n_embd * L.d_row;
-    // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
-    // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
-    if (gu_type == 40 || d_type == 40) {
-        L.tail_off = L.bytes;
-        L.bytes += 16;
-    }
-    return L;
-}
-
-size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
-    const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
-    return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
-}
-
 
 // The AMD layouts below (HYPER_EXP_MODE) also build for CUDA: Volta takes mode 8 by default (exp_mode), every
 // other CUDA card keeps mode 0, the CUDA layout above.
@@ -4239,7 +4152,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     }
 }
 
-int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = HYPER_EXP_MODE, else the card's default
+int g_exp_mode = -1;   // -1 = HYPER_EXP_MODE, else the card's default (the bench setter is deleted, QW-10)
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("HYPER_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
@@ -4293,50 +4206,10 @@ int sm75_down_em(int em0, int64_t cap_groups) {
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
 
-void native_expert_set_mode(int mode, int phase) {
-#if HYPER_EXP_LAYOUTS
-    g_exp_mode = mode;
-#else
-    (void) mode;
-#endif
-    g_exp_phase = phase;
-}
-
 namespace {
+// HYPER_GROUPED_V1 at startup (its setter is deleted, QW-10; the grouped path reads this).
 bool g_grouped_v1 = env_on("HYPER_GROUPED_V1");
 }  // namespace
-
-void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
-
-void native_expert_set_expdec(int on) { g_expdec = on ? 1 : 0; }
-int native_expert_expdec() { return g_expdec; }
-void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {
-    if (p.gu_rows_per_lane > 0) g_expdec_r = p.gu_rows_per_lane;
-    if (p.down_rows_per_lane > 0) g_expdec_dr = p.down_rows_per_lane;
-    if (p.gu_min_blocks_per_sm > 0) g_expdec_minb = p.gu_min_blocks_per_sm;
-    if (p.down_iq4_nl >= 0) g_expdec_d20 = p.down_iq4_nl;
-    if (p.down >= 0) g_expdec_down = p.down;
-    if (p.gu_rows_per_block >= 0) g_expdec_rb = p.gu_rows_per_block;
-    if (p.down_rows_per_block >= 0) g_expdec_drb = p.down_rows_per_block;
-    if (p.min_blocks > 0) g_expdec_minblk = p.min_blocks;
-}
-NativeExpertExpdecParams native_expert_expdec_params() {
-    NativeExpertExpdecParams p;
-    p.gu_rows_per_lane = expdec_r();
-    p.down_rows_per_lane = expdec_dr();
-    p.gu_min_blocks_per_sm = g_expdec_minb >= 4 ? 4 : 2;
-    p.down_iq4_nl = g_expdec_d20 ? 1 : 0;
-    p.down = g_expdec_down ? 1 : 0;
-    p.gu_rows_per_block = g_expdec_rb;
-    p.down_rows_per_block = g_expdec_drb;
-    p.min_blocks = g_expdec_minblk;
-    return p;
-}
-bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& down) {
-    gu = expdec_gu_ok(L);
-    down = expdec_down_ok(L);
-    return gu || down;
-}
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,

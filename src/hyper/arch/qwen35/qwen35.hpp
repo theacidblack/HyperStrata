@@ -9,6 +9,7 @@
 
 #include "runtime/engine.hpp"
 #include "model/gdn_mma_control.hpp"
+#include "cache/kv_host/kv_tier.hpp"
 
 namespace hyper {
 
@@ -27,7 +28,6 @@ protected:
     void begin_pass() override;
     void check_draft_block() override;
     size_t recurrent_floats() const override;
-    bool snaps_spread() const override { return true; }
     // English answers write no token past 77,000, Chinese prose one in twenty past 131,072, and guesses from the
     // first 131,072 still write a Chinese answer faster than from all 248,320
     int guess_vocab() const override { return 131072; }
@@ -35,7 +35,6 @@ protected:
     void alloc_caches() override;
     void assign_scratch() override;
     int widest() const override;
-    int streams() const override { return 1; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
@@ -45,11 +44,10 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
-    bool batch_heads() const override { return true; }
-    bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
+    void reset_tier() override;
 
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
@@ -80,6 +78,7 @@ private:
         uint8_t*  v_quants = nullptr;
         uint16_t* v_qscales = nullptr;
         Dev sh_gate_inp;   ///< the shared expert's gate
+        int attn_ord = -1;  ///< dense attention ordinal (0..n_attn_-1); the tier layer index when armed
     };
 
     void gdn(Block& B, int n);
@@ -128,6 +127,31 @@ private:
     bool fattn_q4_ = false;            ///< a q4_0 prompt batch through fattn_q4() (HYPER_FATTN_Q4=0: never)
     bool fdec_ = false;                ///< a few tokens through fdec_q8() / fdec_f16() (HYPER_FDEC=0: never)
     int64_t fdec_from_ = 0;            ///< ...once the cache holds this many positions (HYPER_FDEC=1: from the first)
+
+    // 3-tier KV (HYPER_QWEN36_KV_TIER=1): small VRAM slab + authoritative host arena (blueprint §6).
+    // Arm off = today's VRAM-resident cache byte for byte. The slab pointers B.* above point into
+    // kv_slab_ planes when armed; stores still write VRAM, then the rows are copied slab -> arena.
+    kv_host::KvTierQ35 kv_tier_;
+    std::vector<std::vector<uint8_t*>> kv_slab_;  ///< [plane][attn_ord] device slab bases
+    int kv_slots_ = 0;                            ///< slab slots a layer (ring size)
+    int kv_planes_ = 0;                           ///< 4 (q4_0/q8_0) or 2 (fp16)
+    int kv_epoch_ = 0;                            ///< ring_claim epoch, bumped per tiered attend
+    float* kv_acc_ = nullptr;                     ///< running fold: acc (n*n_head*dim)
+    float* kv_max_ = nullptr;                     ///< running fold: max (n*n_head)
+    float* kv_sum_ = nullptr;                     ///< running fold: sum (n*n_head)
+    float* kv_part_ = nullptr;                    ///< range scratch part (splits*kv_heads*32*dim)
+    float* kv_ml_ = nullptr;                      ///< range scratch ml (2*splits*kv_heads*32)
+    int kv_scratch_splits_ = 0;                   ///< splits the range scratch holds
+    std::vector<int32_t> kv_blocks_;
+    std::vector<int32_t> kv_slots_h_;
+    std::vector<int> kv_slab_rows_;
+    std::vector<uint8_t> kv_stage_h_;             ///< pinned staging for slab->arena copies (store rows)
+    // Rolling KV (JIT preload): while chunk k folds on st_, chunk k+1 gathers host -> VRAM on
+    // kv_copy_st_ into the other half of the sequence's ring quota. Events order the two streams;
+    // no host sync in the loop. Created once with the slab in alloc_caches().
+    void* kv_copy_st_ = nullptr;                  ///< copy stream the gathers run on (cudaStream_t)
+    void* kv_ev_gather_[2] = {};                  ///< per ping-pong half: recorded on kv_copy_st_ after its gather
+    void* kv_ev_fold_[2] = {};                    ///< per ping-pong half: recorded on st_ after its fold
 
 };
 

@@ -29,9 +29,11 @@ inline bool env_flag_on(const char* name) {
 }
 
 /// The halves run only when the arch allows them and the arm asks with a true value.
-/// An arch that refuses cannot be forced by HYPER_WINDOW_HALVES=1.
+/// An arch that refuses cannot be forced by HYPER_WINDOW_HALVES=1.  HP-3: the env read is
+/// cached (window() asks per call; the arm is a startup choice).
 inline bool halves_forced(bool arch_halves) {
-    return arch_halves && env_flag_on("HYPER_WINDOW_HALVES");
+    static const bool arm = env_flag_on("HYPER_WINDOW_HALVES");
+    return arch_halves && arm;
 }
 
 }  // namespace hyper

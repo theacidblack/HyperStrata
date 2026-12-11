@@ -321,7 +321,7 @@ __global__ void __launch_bounds__(D / 64 * WARP_SIZE)
 fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint16_t* __restrict__ ks,
             const void* __restrict__ vc, const uint16_t* __restrict__ vs, long long pos,
             const long long* __restrict__ at, int first, int tokens, int n_head, int kv_heads, float scale,
-            float* __restrict__ part, float* __restrict__ ml) {
+            float* __restrict__ part, float* __restrict__ ml, long long key_first = 0) {
     constexpr int kD = D;                    // hides the namespace constants: this launch's head width
     constexpr int kDecWarps = D / 64;        // a warp a 64-value slice of the head
     constexpr int kTile = 16 * kDecWarps;    // keys a block takes at a time: 16 a warp
@@ -331,7 +331,10 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
     __shared__ float red[2][kDecWarps][Q];
     const int w = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE, g8 = lane / 4, t = lane % 4;
     const int grp = blockIdx.y, split = blockIdx.x;
-    const long long p0 = (at ? *at : pos) + first, last = p0 + tokens - 1, r0 = (long long) split * kSplit;
+    // key_first is the 3-tier slab window's first absolute key row (0 on the resident path):
+    // splits are window-local, pointer keys are key - key_first, the causal mask is absolute.
+    const long long p0 = (at ? *at : pos) + first, last = p0 + tokens - 1,
+                    r0 = key_first + (long long) split * kSplit;
     if (r0 > last) return;
     const long long r1 = r0 + kSplit < last + 1 ? r0 + kSplit : last + 1;
     for (int i = threadIdx.x; i < Q * kD; i += blockDim.x) {
@@ -369,11 +372,13 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
         for (int nt = 0; nt < 2; ++nt) {
             const long long key = tb + 16 * w + 8 * nt + g8;
 #pragma unroll
-            for (int b = 0; b < 8; ++b)
+            for (int b = 0; b < 8; ++b) {
+                const long long pk = key - key_first;
                 kx[nt][b] = key > last ? make_uint4(kZero, kZero, kZero, kZero)
-                          : Q4 ? widen(*reinterpret_cast<const uint2*>(kg + key * (width / 2) + 16 * b + 8 * (t & 1)))
-                          : F16 ? *reinterpret_cast<const uint4*>(kg + (key * width + 32 * b + 8 * t) * E)
-                                : widen(*reinterpret_cast<const uint2*>(kg + key * width + 32 * b + 8 * t));
+                          : Q4 ? widen(*reinterpret_cast<const uint2*>(kg + pk * (width / 2) + 16 * b + 8 * (t & 1)))
+                          : F16 ? *reinterpret_cast<const uint4*>(kg + (pk * width + 32 * b + 8 * t) * E)
+                                : widen(*reinterpret_cast<const uint2*>(kg + pk * width + 32 * b + 8 * t));
+            }
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const long long k2 = tb + 16 * w + 8 * nt + 2 * t + j;
@@ -381,9 +386,11 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
                 // uint4 load would read 8 bytes past the K-scale array on the last row.  The extra halves are
                 // never used: the S loop runs b < kD / 32.  widen zero-fills .z and .w so the 256 layout is
                 // byte-identical and the 128 load stops at the head's own scales.
-                if (!F16 && k2 <= last)
-                    ksc[nt][j] = kD == 256 ? *reinterpret_cast<const uint4*>(ksg + k2 * swidth)
-                                           : widen(*reinterpret_cast<const uint2*>(ksg + k2 * swidth));
+                if (!F16 && k2 <= last) {
+                    const long long pk2 = k2 - key_first;
+                    ksc[nt][j] = kD == 256 ? *reinterpret_cast<const uint4*>(ksg + pk2 * swidth)
+                                           : widen(*reinterpret_cast<const uint2*>(ksg + pk2 * swidth));
+                }
             }
         }
 #pragma unroll
@@ -391,11 +398,12 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const long long key = tb + 16 * kk + 2 * t + (i & 1) + 8 * (i >> 1);
+                const long long pk = key - key_first;
                 vx[kk][i] = key > last ? make_uint4(kZero, kZero, kZero, kZero)
-                          : Q4 ? widen(*reinterpret_cast<const uint2*>(vg + key * (width / 2)))
-                          : F16 ? *reinterpret_cast<const uint4*>(vg + key * width * E)
-                                : widen(*reinterpret_cast<const uint2*>(vg + key * width));
-                if (!F16 && key <= last) vsc[kk][i] = vsg[key * swidth];
+                          : Q4 ? widen(*reinterpret_cast<const uint2*>(vg + pk * (width / 2)))
+                          : F16 ? *reinterpret_cast<const uint4*>(vg + pk * width * E)
+                                : widen(*reinterpret_cast<const uint2*>(vg + pk * width));
+                if (!F16 && key <= last) vsc[kk][i] = vsg[pk * swidth];
             }
         // S = Q K^T, a 32-value block (two k-steps) at a time, then times the keys' scales of the block
         float s[MT][2][4];
@@ -624,17 +632,87 @@ __global__ void fdec_merge_kernel(const float* __restrict__ part, const float* _
 template <int D>
 size_t fdec_floats(int rows, int kv_heads) { return (size_t) grid(rows, kSplit) * kv_heads * kDecRows * (D + 2); }
 
+// 3-tier range merge (blueprint §6): fold one chunk's splits [0, n_splits) into the running
+// (acc, max_run, sum_run) state in `out` (acc at out + ((tok*n_head+h)*D)), instead of writing
+// the final normalized output. init=1 zeroes the state and takes the chunk's own top/sum basis;
+// init=0 rescales acc and sum_run by exp(max_run - new_top) and folds the chunk in. One block a
+// (head, token), a thread a dimension - the same shape as fdec_merge_kernel. -INFINITY tops are
+// empty chunks: exp(-inf - -inf) is NaN, so both arms guard with the `top == -INFINITY` test;
+// max_run == -INFINITY (nothing folded yet) rescales by 1 (no fold).
+template <int Group, int D>
+__global__ void fdec_merge_range_kernel(const float* __restrict__ part, const float* __restrict__ ml,
+                                        float* __restrict__ acc, float* __restrict__ max_run,
+                                        float* __restrict__ sum_run, int first, int tokens, int init,
+                                        int n_splits, int n_head, int kv_heads) {
+    constexpr int kD = D;
+    const int h = blockIdx.x, tok = blockIdx.y, d = threadIdx.x, grp = h / Group;
+    const int row = tok * Group + h % Group;
+    (void) tokens;
+    float top = -INFINITY;
+    for (int i = 0; i < n_splits; ++i) top = fmaxf(top, ml[2 * (((size_t) i * kv_heads + grp) * kDecRows + row)]);
+    const size_t oi = (((size_t) (first + tok) * n_head + h) * kD) + d;
+    const size_t ri = (size_t) (first + tok) * (size_t) n_head + h;
+    float run_top = max_run ? max_run[ri] : -INFINITY;
+    if (top == -INFINITY) {  // empty chunk: acc untouched, state unchanged (init still zeroes)
+        if (init != 0 && d == 0) {
+            if (max_run) max_run[ri] = -INFINITY;
+            if (sum_run) sum_run[ri] = 0.f;
+        }
+        if (init != 0) acc[oi] = 0.f;
+        return;
+    }
+    if (init != 0) {
+        float sum = 0.f, a = 0.f;
+        for (int i = 0; i < n_splits; ++i) {
+            const size_t idx = ((size_t) i * kv_heads + grp) * kDecRows + row;
+            const float e = expf(ml[2 * idx] - top);
+            sum += ml[2 * idx + 1] * e;
+            a += part[idx * kD + d] * e;
+        }
+        acc[oi] = a;
+        if (d == 0) {
+            max_run[ri] = top;
+            sum_run[ri] = sum;
+        }
+        return;
+    }
+    // fold: new_top = max(run_top, top); rescale the running state by exp(run_top - new_top)
+    const float new_top = fmaxf(run_top, top);
+    float sum = 0.f, a = 0.f;
+    for (int i = 0; i < n_splits; ++i) {
+        const size_t idx = ((size_t) i * kv_heads + grp) * kDecRows + row;
+        const float e = expf(ml[2 * idx] - new_top);
+        sum += ml[2 * idx + 1] * e;
+        a += part[idx * kD + d] * e;
+    }
+    const float resc = run_top == -INFINITY ? 0.f : expf(run_top - new_top);
+    acc[oi] = acc[oi] * resc + a;
+    if (d == 0) {
+        max_run[ri] = new_top;
+        sum_run[ri] = (sum_run ? sum_run[ri] * resc : 0.f) + sum;
+    }
+}
+
+// finalize: out = acc / sum_run, one block a (head, token), a thread a dimension. sum 0 -> 0.
+template <int D>
+__global__ void fdec_finalize_kernel(const float* __restrict__ acc, const float* __restrict__ sum_run,
+                                     float* __restrict__ out, int first, int tokens, int n_head) {
+    constexpr int kD = D;
+    const int h = blockIdx.x, tok = blockIdx.y, d = threadIdx.x;
+    const size_t oi = (((size_t) (first + tok) * n_head + h) * kD) + d;
+    const size_t ri = (size_t) (first + tok) * (size_t) n_head + h;
+    const float s = sum_run[ri];
+    out[oi] = s == 0.f ? 0.f : acc[oi] / s;
+}
+
 }  // namespace
 
 bool fattn_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floats) {
     if (dim != kD || kv_heads <= 0 || rows <= 0) return false;
+    // QW-12: this model's group is 8 (16 Q / 2 KV); the Group=16 instantiation is deleted.
     if (n_head == 8 * kv_heads) {
         const Setup& S = setup<8>();
         return S.ok && layout<8>(rows, dim, n_head, kv_heads, S.nbatch_fa, scratch_floats).rows > 0;
-    }
-    if (n_head == 16 * kv_heads) {
-        const Setup& S = setup<16>();
-        return S.ok && layout<16>(rows, dim, n_head, kv_heads, S.nbatch_fa, scratch_floats).rows > 0;
     }
     return false;
 }
@@ -642,37 +720,28 @@ bool fattn_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floa
 bool fattn_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
               float scale, float* scratch, size_t scratch_floats, void* stream) {
     return kq8.codes && vq8.codes &&
-           (n_head == 16 * kv_heads
-                ? run<16>(q, kq8, vq8, Kvq4{}, Kvq4{}, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
-                          scratch, scratch_floats, stream)
-                : run<8>(q, kq8, vq8, Kvq4{}, Kvq4{}, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
-                         scratch, scratch_floats, stream));
+           run<8>(q, kq8, vq8, Kvq4{}, Kvq4{}, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, scratch,
+                  scratch_floats, stream);
 }
 
 bool fattn_q4(const float* q, Kvq4 kq4, Kvq4 vq4, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
               float scale, float* scratch, size_t scratch_floats, void* stream) {
     return kq4.quants && kq4.scales && vq4.quants && vq4.scales &&
-           (n_head == 16 * kv_heads
-                ? run<16>(q, Kvq8{}, Kvq8{}, kq4, vq4, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
-                          scratch, scratch_floats, stream)
-                : run<8>(q, Kvq8{}, Kvq8{}, kq4, vq4, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale,
-                         scratch, scratch_floats, stream));
+           run<8>(q, Kvq8{}, Kvq8{}, kq4, vq4, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, scratch,
+                  scratch_floats, stream);
 }
 
 bool fattn_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, float* out, int dim,
                int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream) {
     return keys && vals &&
-           (n_head == 16 * kv_heads
-                ? run<16>(q, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, (const half*) keys, (const half*) vals, pos, n, out, dim,
-                          n_head, kv_heads, scale, scratch, scratch_floats, stream)
-                : run<8>(q, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, (const half*) keys, (const half*) vals, pos, n, out, dim,
-                         n_head, kv_heads, scale, scratch, scratch_floats, stream));
+           run<8>(q, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, (const half*) keys, (const half*) vals, pos, n, out, dim, n_head,
+                  kv_heads, scale, scratch, scratch_floats, stream);
 }
 
 bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floats) {
-    if ((dim != 128 && dim != kD) || kv_heads <= 0 || (n_head != 8 * kv_heads && n_head != 16 * kv_heads) || rows <= 0)
-        return false;
-    const size_t need = dim == 128 ? fdec_floats<128>(rows, kv_heads) : fdec_floats<256>(rows, kv_heads);
+    // QW-12: dim==128 (the narrower head width) and Group=16 are deleted; this model's heads are 256, group 8.
+    if (dim != kD || kv_heads <= 0 || n_head != 8 * kv_heads || rows <= 0) return false;
+    const size_t need = fdec_floats<256>(rows, kv_heads);
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc) && need <= scratch_floats;
 }
@@ -695,7 +764,7 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
         const dim3 blocks(splits, kv_heads);
         const auto kernel = c * Group <= 16 ? fdec_kernel<1, F16, Q4, Group, D> : fdec_kernel<2, F16, Q4, Group, D>;
         kernel<<<blocks, (D / 64) * WARP_SIZE, 0, s>>>(q, kc, ks, vc, vs, (long long) pos, at, first, c, n_head, kv_heads,
-                                                       scale, scratch, ml);
+                                                       scale, scratch, ml, 0LL);
         fdec_merge_kernel<Group, D><<<dim3(n_head, c), D, 0, s>>>(scratch, ml, out, (long long) pos, at, first, n_head,
                                                                   kv_heads);
     }
@@ -703,14 +772,12 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     return true;
 }
 
-// The head width is a kernel parameter now: 256 for this model's full-attention layers, 128 for the narrower shape.
+// The head width is a kernel parameter: 256 for this model's full-attention layers.  (The 128 arm is deleted,
+// QW-12: this model's heads are 256 values.)
 template <bool F16, bool Q4, int Group>
 bool run_dec_dim(int dim, const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs,
                  int64_t pos, int n, const long long* at, int room, float* out, int n_head, int kv_heads, float scale,
                  float* scratch, size_t scratch_floats, void* stream) {
-    if (dim == 128)
-        return run_dec<F16, Q4, Group, 128>(q, kc, ks, vc, vs, pos, n, at, room, out, dim, n_head, kv_heads, scale, scratch,
-                                            scratch_floats, stream);
     if (dim == 256)
         return run_dec<F16, Q4, Group, 256>(q, kc, ks, vc, vs, pos, n, at, room, out, dim, n_head, kv_heads, scale, scratch,
                                             scratch_floats, stream);
@@ -722,31 +789,114 @@ bool run_dec_dim(int dim, const float* q, const void* kc, const uint16_t* ks, co
 bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long long* at, int room, float* out,
              int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream) {
     return kq8.scales && vq8.scales &&
-           (n_head == 16 * kv_heads
-                ? run_dec_dim<false, false, 16>(dim, q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, pos, n, at, room,
-                                                out, n_head, kv_heads, scale, scratch, scratch_floats, stream)
-                : run_dec_dim<false, false, 8>(dim, q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, pos, n, at, room,
-                                               out, n_head, kv_heads, scale, scratch, scratch_floats, stream));
+           run_dec_dim<false, false, 8>(dim, q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, pos, n, at, room, out,
+                                        n_head, kv_heads, scale, scratch, scratch_floats, stream);
 }
 
 bool fdec_q4(const float* q, Kvq4 kq4, Kvq4 vq4, int64_t pos, int n, const long long* at, int room, float* out,
              int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream) {
     return kq4.quants && kq4.scales && vq4.quants && vq4.scales &&
-           (n_head == 16 * kv_heads
-                ? run_dec_dim<false, true, 16>(dim, q, kq4.quants, kq4.scales, vq4.quants, vq4.scales, pos, n, at, room,
-                                               out, n_head, kv_heads, scale, scratch, scratch_floats, stream)
-                : run_dec_dim<false, true, 8>(dim, q, kq4.quants, kq4.scales, vq4.quants, vq4.scales, pos, n, at, room,
-                                              out, n_head, kv_heads, scale, scratch, scratch_floats, stream));
+           run_dec_dim<false, true, 8>(dim, q, kq4.quants, kq4.scales, vq4.quants, vq4.scales, pos, n, at, room, out,
+                                       n_head, kv_heads, scale, scratch, scratch_floats, stream);
 }
 
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream) {
-    return n_head == 16 * kv_heads
-               ? run_dec_dim<true, false, 16>(dim, q, keys, nullptr, vals, nullptr, pos, n, at, room, out, n_head,
-                                              kv_heads, scale, scratch, scratch_floats, stream)
-               : run_dec_dim<true, false, 8>(dim, q, keys, nullptr, vals, nullptr, pos, n, at, room, out, n_head,
-                                             kv_heads, scale, scratch, scratch_floats, stream);
+    return run_dec_dim<true, false, 8>(dim, q, keys, nullptr, vals, nullptr, pos, n, at, room, out, n_head, kv_heads,
+                                       scale, scratch, scratch_floats, stream);
+}
+
+// ---- 3-tier range attend: one slab chunk at a time -------------------------------------------
+// The caller supplies FdecRangeScratch part/ml sized for sc.splits splits and the running
+// (acc, max_run, sum_run) buffers inside `out`'s family: `acc` is out-sized (n * n_head * dim),
+// max_run/sum_run are n * n_head floats. The public wrappers below take an explicit scratch and
+// the running buffers. First chunk: init=1 (zeroes/starts the state). Later chunks: fold.
+
+bool fdec_range_fits(int dim, int n_head, int kv_heads, int rows_in_slab, size_t scratch_floats) {
+    if (dim != kD || kv_heads <= 0 || n_head != 8 * kv_heads || rows_in_slab <= 0) return false;
+    const size_t need = fdec_floats<256>(rows_in_slab, kv_heads);
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc) && need <= scratch_floats;
+}
+
+namespace {
+
+template <bool F16, bool Q4, int Group, int D>
+bool run_dec_range(const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs,
+                   int64_t pos, int n, int r0, int rows_in_slab, float* acc, float* max_run, float* sum_run,
+                   int init, int dim, int n_head, int kv_heads, float scale, FdecRangeScratch sc, void* stream) {
+    constexpr int kD = D;
+    if (dim != kD || n <= 0 || !kc || !vc || !sc.part || !sc.ml || sc.splits <= 0 || rows_in_slab <= 0 ||
+        rows_in_slab > sc.splits * kSplit || !fdec_range_fits(dim, n_head, kv_heads, rows_in_slab,
+                                                               (size_t) sc.splits * kv_heads * kDecRows * (D + 2)))
+        return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kDecTokens = kDecRows / Group;
+    for (int first = 0; first < n; first += kDecTokens) {
+        const int c = std::min(kDecTokens, n - first);
+        const dim3 blocks(sc.splits, kv_heads);
+        const auto kernel = c * Group <= 16 ? fdec_kernel<1, F16, Q4, Group, D> : fdec_kernel<2, F16, Q4, Group, D>;
+        kernel<<<blocks, (D / 64) * WARP_SIZE, 0, s>>>(q, kc, ks, vc, vs, (long long) pos, nullptr, first, c, n_head,
+                                                        kv_heads, scale, sc.part, sc.ml, (long long) r0);
+        fdec_merge_range_kernel<Group, D><<<dim3(n_head, c), D, 0, s>>>(
+            sc.part, sc.ml, acc, max_run, sum_run, first, c, init, sc.splits, n_head, kv_heads);
+    }
+    ck("range decode attention");
+    return true;
+}
+
+template <bool F16, bool Q4, int Group>
+bool run_dec_range_dim(int dim, const float* q, const void* kc, const uint16_t* ks, const void* vc,
+                       const uint16_t* vs, int64_t pos, int n, int r0, int rows_in_slab, float* acc,
+                       float* max_run, float* sum_run, int init, int n_head, int kv_heads, float scale,
+                       FdecRangeScratch sc, void* stream) {
+    if (dim == 256)
+        return run_dec_range<F16, Q4, Group, 256>(q, kc, ks, vc, vs, pos, n, r0, rows_in_slab, acc, max_run,
+                                                   sum_run, init, dim, n_head, kv_heads, scale, sc, stream);
+    return false;
+}
+
+}  // namespace
+
+bool fdec_q4_range(const float* q, Kvq4 kq4slab, Kvq4 vq4slab, int64_t pos, int n, int r0, int rows_in_slab,
+                   float* acc, float* max_run, float* sum_run, int init, int dim, int n_head, int kv_heads,
+                   float scale, FdecRangeScratch sc, void* stream) {
+    return kq4slab.quants && kq4slab.scales && vq4slab.quants && vq4slab.scales && acc && max_run && sum_run &&
+           run_dec_range_dim<false, true, 8>(dim, q, kq4slab.quants, kq4slab.scales, vq4slab.quants,
+                                              vq4slab.scales, pos, n, r0, rows_in_slab, acc, max_run, sum_run,
+                                              init, n_head, kv_heads, scale, sc, stream);
+}
+
+bool fdec_q8_range(const float* q, Kvq8 kq8slab, Kvq8 vq8slab, int64_t pos, int n, int r0, int rows_in_slab,
+                   float* acc, float* max_run, float* sum_run, int init, int dim, int n_head, int kv_heads,
+                   float scale, FdecRangeScratch sc, void* stream) {
+    return kq8slab.scales && vq8slab.scales && acc && max_run && sum_run &&
+           run_dec_range_dim<false, false, 8>(dim, q, kq8slab.codes, kq8slab.scales, vq8slab.codes,
+                                               vq8slab.scales, pos, n, r0, rows_in_slab, acc, max_run, sum_run,
+                                               init, n_head, kv_heads, scale, sc, stream);
+}
+
+bool fdec_f16_range(const float* q, const uint16_t* keys_slab, const uint16_t* vals_slab, int64_t pos, int n,
+                    int r0, int rows_in_slab, float* acc, float* max_run, float* sum_run, int init, int dim,
+                    int n_head, int kv_heads, float scale, FdecRangeScratch sc, void* stream) {
+    return acc && max_run && sum_run && keys_slab && vals_slab &&
+           run_dec_range_dim<true, false, 8>(dim, q, keys_slab, nullptr, vals_slab, nullptr, pos, n, r0,
+                                              rows_in_slab, acc, max_run, sum_run, init, n_head, kv_heads, scale, sc,
+                                              stream);
+}
+
+bool fdec_finalize_range(const float* acc, const float* sum_run, int n, float* out, int dim, int n_head,
+                         void* stream) {
+    if (!acc || !sum_run || !out || n <= 0 || dim != 256 || n_head <= 0) return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kDecTokens = kDecRows / 8;
+    for (int first = 0; first < n; first += kDecTokens) {
+        const int c = std::min(kDecTokens, n - first);
+        fdec_finalize_kernel<256><<<dim3(n_head, c), dim, 0, s>>>(acc, sum_run, out, first, c, n_head);
+    }
+    ck("range finalize");
+    return true;
 }
 
 #else
@@ -782,6 +932,25 @@ bool fattn_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, flo
                size_t, void*) {
     return false;
 }
+
+bool fdec_range_fits(int, int, int, int, size_t) { return false; }
+
+bool fdec_q4_range(const float*, Kvq4, Kvq4, int64_t, int, int, int, float*, float*, float*, int, int, int, int,
+                   float, FdecRangeScratch, void*) {
+    return false;
+}
+
+bool fdec_q8_range(const float*, Kvq8, Kvq8, int64_t, int, int, int, float*, float*, float*, int, int, int, int,
+                   float, FdecRangeScratch, void*) {
+    return false;
+}
+
+bool fdec_f16_range(const float*, const uint16_t*, const uint16_t*, int64_t, int, int, int, float*, float*, float*,
+                    int, int, int, int, float, FdecRangeScratch, void*) {
+    return false;
+}
+
+bool fdec_finalize_range(const float*, const float*, int, float*, int, int, void*) { return false; }
 
 #endif
 

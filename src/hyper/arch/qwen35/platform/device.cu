@@ -150,8 +150,8 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-        throw CudaError("no CUDA device is present; Hyper needs an NVIDIA GPU (GTX 10 series or newer, "
-                        "compute capability 6.1)",
+        throw CudaError("no CUDA device is present; Hyper needs an NVIDIA GPU (RTX 20 series or newer, "
+                        "compute capability 7.5)",
                         -1);
     }
     if (ordinal < 0 || ordinal >= count) {

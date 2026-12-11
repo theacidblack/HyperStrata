@@ -1,5 +1,6 @@
 // src/hyper/arch/qwen35/runtime/dev_log.cpp - the formatting half of the developer metrics line.  No clocks, no
 // counter reads, no CUDA: main.cpp fills DevRequest and DevRun, these print them.
+#include "dev_instruments.hpp"   // QW-15 gate
 #include "dev_log.hpp"
 
 #include <algorithm>
@@ -38,6 +39,9 @@ std::string clean(const std::string& v) {
 }  // namespace
 
 bool dev_log_enabled() {
+#if !HYPER_DEV_INSTRUMENTS
+    return false;   // QW-15: the dev surface is compiled out of the shipping build
+#else
     const char* v = std::getenv("HYPER_DEV_LOG");
     if (v == nullptr) return false;
     char low[8];
@@ -48,6 +52,7 @@ bool dev_log_enabled() {
     }
     low[n] = '\0';
     return std::strcmp(low, "1") == 0 || std::strcmp(low, "on") == 0 || std::strcmp(low, "true") == 0;
+#endif
 }
 
 const char* dev_kv_format_name(int kv_format) {

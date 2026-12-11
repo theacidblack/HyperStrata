@@ -5,12 +5,19 @@
 # cpp
 runtime/main.cpp
 runtime/engine.cpp
+runtime/engine_follow.cpp
+runtime/engine_vram.cpp
+runtime/engine_load.cpp
+platform/page_lock.cpp
 model/qwen35.cpp
 runtime/dev_log.cpp
 runtime/dev_env.cpp
 runtime/dev_steps.cpp
 experts/cpu_experts.cpp
 cache/spill.cpp
+cache/kv_host/page_table.cpp
+cache/kv_host/arena.cpp
+cache/kv_host/kv_tier.cpp
 vision/vision.cpp
 platform/gpu_lane.cpp
 platform/memory.cpp
@@ -18,6 +25,7 @@ drafter/draft_policy.cpp
 drafter/suffix_drafter.cpp
 
 # cu
+cache/kv_host/gather.cu
 kernels/kernels.cu
 kernels/fwht.cu
 kernels/mmq.cu
@@ -25,7 +33,7 @@ kernels/mmq_nvfp4.cu
 kernels/mmq_nvfp4_halves.cu
 kernels/native_mmvq.cu
 kernels/iq_kernels.cu
-kernels/verify_kernels.cu
+kernels/pdl_scope.cu
 kernels/gdn_mma.cu
 platform/device.cu
 attention/fattn.cu

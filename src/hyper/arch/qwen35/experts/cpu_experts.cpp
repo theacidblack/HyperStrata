@@ -148,24 +148,36 @@ void Workers::advance(Work& w, size_t stage) {
 }
 
 Workers::Job Workers::post_chain(std::vector<Step> steps) {
-    for (auto it = steps.begin(); it != steps.end();)
-        if (it->first <= 0) it = steps.erase(it);
-        else ++it;
-    if (steps.empty()) return 0;
+    // Forwarding form: the span path filters zero-task stages while copying, so nothing here erases in place.
+    return post_chain(steps.data(), (int) steps.size());
+}
+
+Workers::Job Workers::post_chain(Step* steps, int n_steps) {
+    if (n_steps <= 0) return 0;
     if (in_task) throw std::logic_error("Workers::post: called from inside a batch");
-    auto w = std::make_unique<Work>();
-    w->fns.reserve(steps.size());
-    for (Step& s : steps) w->fns.push_back(std::move(s.second));
-    w->stages.reserve(steps.size());
-    for (size_t i = 0; i < steps.size(); ++i) {
-        auto b = std::make_unique<Batch>();
-        b->fn = &w->fns[i];
-        b->n = steps[i].first;
-        b->left.store(steps[i].first);
-        b->owner = w.get();
-        b->stage = i;
-        w->stages.push_back(std::move(b));
+    // The spare Work from the last joined job, refilled: its vectors and Batch objects keep their allocations
+    // (this path ran a dozen heap allocs a posted job - Work, both vectors, every Batch - per layer per token
+    // on the CPU-experts path).  A spare is taken only while no job is outstanding, which the throw below
+    // already enforces; join() hands its Work back here.
+    auto w = spare_ ? std::move(spare_) : std::make_unique<Work>();
+    w->fns.clear();
+    for (int i = 0; i < n_steps; ++i)
+        if (steps[i].first > 0) w->fns.push_back(std::move(steps[i].second));
+    if (w->fns.empty()) { spare_ = std::move(w); return 0; }
+    const size_t n_stages = w->fns.size();
+    while (w->stages.size() < n_stages) w->stages.push_back(std::make_unique<Batch>());
+    w->stages.resize(n_stages);
+    for (size_t i = 0, si = 0; i < n_stages; ++i) {
+        while (steps[si].first <= 0) ++si;   // the kept steps, in order
+        Batch& b = *w->stages[i];
+        b.fn = &w->fns[i];
+        b.n = steps[si].first;
+        b.left.store(steps[si].first);
+        b.owner = w.get();
+        b.stage = i;
+        ++si;
     }
+    w->done.store(false, std::memory_order_relaxed);
     // One batch at a time, as run() has it: the lock is held from here to join(), so a card's other thread and its
     // posts still take turns exactly as its runs did.  Nothing after the lock may throw but the tasks themselves.
     one_.lock();
@@ -193,7 +205,9 @@ void Workers::join(Job job) {
     while (!w.done.load(std::memory_order_acquire)) hyper::platform::cpu_relax();
     // a worker may still be on its way out of the last batch it helped: its Batch pointer may not be freed yet
     while (users_.load() != 0) hyper::platform::cpu_relax();
-    job_.reset();
+    // Hand the Work back as the spare the next post_chain refills (see there).  users_ == 0 above is what
+    // makes the reuse safe: no worker still holds a Batch or fn pointer into it.
+    spare_ = std::move(job_);
     job_id_ = 0;
     one_.unlock();
 }
@@ -429,7 +443,20 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
 
     s->by.resize((size_t) n);
     std::iota(s->by.begin(), s->by.end(), 0);
-    std::stable_sort(s->by.begin(), s->by.end(), [&](int a, int b) { return s->experts[(size_t) a].gate < s->experts[(size_t) b].gate; });
+    // Insertion sort at decode sizes (n <= 8 a token): stable like stable_sort (equal gates keep their order,
+    // which the run grouping below reads), no temporary allocation - stable_sort's merge scratch was a heap
+    // alloc a call here.  Larger batches (prefill) keep stable_sort.
+    if (n <= 64) {
+        for (int i = 1; i < n; ++i) {
+            const int v = s->by[(size_t) i];
+            const uint8_t* const gv = s->experts[(size_t) v].gate;
+            int j = i - 1;
+            for (; j >= 0 && s->experts[(size_t) s->by[(size_t) j]].gate > gv; --j) s->by[(size_t) j + 1] = s->by[(size_t) j];
+            s->by[(size_t) j + 1] = v;
+        }
+    } else {
+        std::stable_sort(s->by.begin(), s->by.end(), [&](int a, int b) { return s->experts[(size_t) a].gate < s->experts[(size_t) b].gate; });
+    }
     s->run.clear();
     for (int i = 0; i < n; ++i)
         if (i == 0 || s->experts[(size_t) s->by[(size_t) i]].gate != s->experts[(size_t) s->by[(size_t) i - 1]].gate)
@@ -449,16 +476,18 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     const auto hq_from = traits(td->vec_dot_type)->from_float;
     const auto au_from = traits(tu->vec_dot_type)->from_float;
 
-    std::vector<Workers::Step> steps;
-    steps.reserve(own_act ? 5 : 4);
-    steps.push_back({rows, [actp, act_from, x, n_embd, a_bytes](int t) {
-                         act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
-                     }});
+    // A stack array, not a vector: this ran per layer per token on the CPU-experts path (one heap alloc plus
+    // the by-value move chain into post_chain).  The span post_chain moves the functors out; the array dies here.
+    Workers::Step steps[5];
+    int n_steps = 0;
+    steps[n_steps++] = {rows, [actp, act_from, x, n_embd, a_bytes](int t) {
+                            act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
+                        }};
     if (own_act)
-        steps.push_back({rows, [actup, au_from, x, n_embd, au_bytes](int t) {
-                             au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
-                         }});
-    steps.push_back({n_run * gu_tasks, [s, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd, gu_row, u_row,
+        steps[n_steps++] = {rows, [actup, au_from, x, n_embd, au_bytes](int t) {
+                                au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
+                            }};
+    steps[n_steps++] = {n_run * gu_tasks, [s, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd, gu_row, u_row,
                                         limit, gelu, situ_beta, situ_lb, gu_tasks](int t) {
                          const int u = s->order[(size_t) (t / gu_tasks)], i0 = s->run[(size_t) u],
                                    i1 = s->run[(size_t) u + 1];
@@ -491,14 +520,14 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                                  }
                                  g = std::min(g, limit);
                                  uu = std::clamp(uu, -limit, limit);
-                                 s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
-                             }
-                         }
-                     }});
-    steps.push_back({n, [hp, hqp, hq_from, n_ff, h_bytes](int j) {
-                         hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
-                     }});
-    steps.push_back({d_tasks, [s, td, hqp, d_row, h_bytes, n_embd, n_ff, rows, n, n_run, out](int t) {
+                                  s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
+                              }
+                          }
+                      }};
+    steps[n_steps++] = {n, [hp, hqp, hq_from, n_ff, h_bytes](int j) {
+                            hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                        }};
+    steps[n_steps++] = {d_tasks, [s, td, hqp, d_row, h_bytes, n_embd, n_ff, rows, n, n_run, out](int t) {
                          static thread_local std::vector<float> one;
                          one.resize((size_t) n);
                          float* acc = one.data();
@@ -515,11 +544,11 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                              for (int row = 0; row < rows; ++row) {
                                  float sum = 0.f;
                                  for (; j < n && s->experts[(size_t) j].row == row; ++j) sum += s->experts[(size_t) j].weight * acc[j];
-                                 out[(size_t) row * n_embd + r] = sum;
-                             }
-                         }
-                     }});
-    const Workers::Job job = workers.post_chain(std::move(steps));
+                                  out[(size_t) row * n_embd + r] = sum;
+                              }
+                          }
+                      }};
+    const Workers::Job job = workers.post_chain(steps, n_steps);
     // Hand the buffers back for the next call on this thread.  While the job runs its stages hold references of
     // their own, so a post that finds spare still in use makes a fresh object instead of touching this one.
     spare = s;

@@ -105,14 +105,14 @@ C++ (`ctest`), in this folder or in the shared suite:
 | test | pins |
 | --- | --- |
 | `hyper_fdec128_test` | the 128-wide decode shape the GDN side depends on |
-| `hyper_guesses_test` | the 131072 guess vocabulary |
+| *(none)* | the 131072 guess vocabulary is pinned host-side by `guess_vocab()` in `qwen35_meta_test`; the old `hyper_guesses_test` row named a target that does not exist here (QW-7, 2026-12-11) |
 | `hyper_q35_scratch_arena_test` | the arena plan: alignment, aliasing, overflow |
 | `qwen35_meta_test` | the metadata gates: declared context, draft-only shape, stop ids |
 | `qwen35_draft_file_gate_test` | a standalone draft/MTP head is refused as `--model` |
 | `qwen35_quant_rows_test` | every role list in `quant_roles.hpp` is sized, dispatched and non-drifting |
 | `qwen35_mmq_gate_test` | the batch gate before the tile kernels |
 | `qwen35_iq1_s_test` | IQ1_S dequant and product against ggml's row decode |
-| `hyper_gdn_mma_control_test` | the `HYPER_GDN_MMA` capture, one-shot init, fallback |
+| `poly_gdn_mma_control_test` | the `HYPER_GDN_MMA` capture, one-shot init, fallback |
 | `hyper_gdn_mma_policy_test` | when the GDN MMA path may be offered |
 | `hyper_store_rot_test` | the `--kv-rotate` store path |
 | `hyper_fattn_test` | the prompt-batch flash-attention path |
@@ -125,8 +125,8 @@ Python:
 | test | pins |
 | --- | --- |
 | `tests/arch/registry_parity_test.py` | the two arch strings, in all registry rows |
-| `serve/test_archs.py` | the server's row for this family |
-| `serve/test_q36_config.py` | the Qwen and Cyber-Tiel pad token differ |
+| `serve/tests/models/test_archs.py` | the server's row for this family |
+| `serve/tests/models/test_q36_config.py` | the Qwen and Cyber-Tiel pad token differ |
 
 Known gaps: no test pins the `ssm_a` sign convention or this family's rope
 sections. Both break silently; the first change to either owes the test.

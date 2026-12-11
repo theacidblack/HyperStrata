@@ -4,6 +4,7 @@
 #include "kernels/fwht.hpp"
 #include "core/gpu_tier.hpp"
 #include "kernels/dp4a.hpp"
+#include "kernels/q8_1_finite.hpp"
 #ifdef HYPER_GDN_MMA
 #include "gdn_mma.hpp"
 #include "kernels/gdn_mma_policy.hpp"
@@ -203,30 +204,6 @@ gemm_tile_kernel(const float* __restrict__ w, const float* __restrict__ x, float
             const int t = t0 + to + i, o = o0 + oo + j;
             if (t < rows && o < n_out) y[size_t(t) * n_out + o] = acc[i][j];
         }
-}
-
-// Where a row's Q8_1 blocks would keep a sum past the halves' range: a power of two to divide the row by, 1 for
-// most.  The test is on runs of 16 (Q2_K's blocks keep sums of 16, the others of 32) against a quarter of 65504,
-// so a block of 32 stays under half of it, and on the largest value, whose block delta is a half too.
-__global__ void guard_half_sums_kernel(float* x, size_t ld, int width, float* __restrict__ factor) {
-    __shared__ float part[8];
-    float* row = x + size_t(blockIdx.x) * ld;
-    float most = 0.0f;
-    for (int g = threadIdx.x; g < width / 16; g += blockDim.x) {
-        float s = 0.0f, big = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const float v = row[g * 16 + j];
-            s += v;
-            big = fmaxf(big, fabsf(v));
-        }
-        most = fmaxf(most, fmaxf(2.0f * fabsf(s), big / 64.0f));
-    }
-    most = block_max(most, part);
-    const int k = most > 32768.0f ? (int) ceilf(log2f(most / 32768.0f)) : 0;
-    if (threadIdx.x == 0) factor[blockIdx.x] = ldexpf(1.0f, k);
-    if (k == 0) return;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) row[i] = ldexpf(row[i], -k);
 }
 
 // Rows of y (row r at place[r] when place is given) times their factor, or divided by it.
@@ -436,28 +413,43 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
 }
 
+// KF-1: swiglu_clamp_rows (limit = inf, no scales) and native_quantize_q8_1 in one launch, the same values
+// statement for statement: the activation is the kernel above with limit inf (fminf(x, inf) and the two clamps
+// are the identity, and g/(1+expf(-g)) is silu), and the quantization is native_quantize_q8_1_kernel's rules
+// (q8_1_finite.hpp) over a warp's 32 values out of the row's n.  One warp holds one 32-value block, so a block
+// of 256 threads covers 8 blocks; gridDim.x blocks a row is (n/32 + 7) / 8 and threads past the row end take no
+// value.  gate_up holds n gate values then n up values a row; y is n/32 Q8_1 blocks a row (36 bytes a block).
+// The caller guarantees no scales, an infinite limit and n a multiple of 32, and asks only on the SiLU path.
+struct Q81BlockView {
+    half2 ds;
+    int8_t qs[32];
+};
+
+__global__ void __launch_bounds__(256, 1) swiglu_quantize_q8_1_rows_kernel(const float* __restrict__ gate_up,
+                                                                            Q81BlockView* __restrict__ y, int n) {
+    const int blk = int((size_t(blockIdx.y) * gridDim.x + blockIdx.x) * 8u) + int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31u);
+    const int i = blk * 32 + lane;
+    if (i >= n) return;  // a partial last block: its warps take no value and write no block
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float g = row[i];
+    const float xi = g / (1.0f + expf(-g)) * row[n + i];
+    float amax = fabsf(xi);
+    float sum = xi;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffff, sum, o, WARP);
+    }
+    Q81BlockView* b = y + (size_t(blockIdx.y) * (n / 32) + blk);
+    b->qs[lane] = kernels::q8_1_quant(xi, kernels::q8_1_finite(amax / 127.0f), amax);
+    if (lane == 0) b->ds = kernels::q8_1_ds(kernels::q8_1_finite(amax / 127.0f), sum);
+}
+
 __global__ void expert_weights_kernel(float* __restrict__ w, const float* __restrict__ scale,
                                       const int32_t* __restrict__ ids, int rows) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < rows) w[r] *= scale[ids[r]];
-}
-
-__device__ __forceinline__ float gelu(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
-}
-
-__global__ void geglu_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
-                             int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = gelu(gate[i]) * up[i];
-}
-
-__global__ void geglu_rows_kernel(const float* __restrict__ gate_up, float* __restrict__ out, int n, ExpertScales s) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
-    const float2 sc = row_scales(s, blockIdx.y);
-    out[size_t(blockIdx.y) * n + i] = gelu(row[i] * sc.x) * (row[n + i] * sc.y);
 }
 
 // A warp a token, a lane every 32nd expert.  The pick is the host's: the n_used largest of the probabilities plus
@@ -626,6 +618,77 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
         if (threadIdx.x < 32) fwht_head_warp_shared(head, dim);
         __syncthreads();
         if (threadIdx.x < dim) yr[threadIdx.x] = head[threadIdx.x];
+    }
+}
+
+// KF-3: head_norm_rope(K) into store_q4(K) in one launch.  A block a token and kv head (the rope kernel's
+// grid): the norm and turn land in shared (the head[] the rotate pass already stages), the rotate pass runs
+// in place there, and the first nb threads quantize their 32-blocks from shared serially - the same values
+// in the same order as the two launches, so the cache bytes are the same to the bit.  The store row is the
+// token's: pos + tok, or *at_store + tok on a recording (at_rope is the rope positions' own pointer, as
+// attn_store has always passed at+1 there).  dim a multiple of 32 up to 256 (the shared head).
+__global__ void head_norm_rope_store_q4_kernel(const float* __restrict__ x, int x_stride,
+                                               const float* __restrict__ w, uint8_t* __restrict__ quants,
+                                               half* __restrict__ scales, int dim, int heads, int n_rot,
+                                               float theta_scale, const float* __restrict__ freq, long long pos,
+                                               float eps, const int* __restrict__ axes, int sections,
+                                               const long long* __restrict__ at_rope,
+                                               const long long* __restrict__ at_store, long long store_pos,
+                                               bool rotate) {
+    __shared__ float part[8];
+    __shared__ float head[256];
+    const float* xr = x + size_t(blockIdx.x) * x_stride;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    const int tok = blockIdx.x / heads;
+    const float own = float((at_rope ? *at_rope : pos) + tok);
+    const int half = n_rot / 2;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if (i >= n_rot) {
+            head[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
+            continue;
+        }
+        const int j = i < half ? i : i - half;
+        const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
+        const float turn = p * powf(theta_scale, float(j));
+        const float theta = freq ? turn / freq[j] : turn;
+        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+        head[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+    }
+    if (rotate) {
+        __syncthreads();
+        if (threadIdx.x < 32) fwht_head_warp_shared(head, dim);
+    }
+    __syncthreads();   // every thread's head[] values are in before the quantizers read other threads' blocks
+    const int nb = dim / 32, blk = threadIdx.x;
+    if (blk >= nb) return;
+    const long long row = (at_store ? *at_store : store_pos) + tok;
+    const int h = blockIdx.x % heads;
+    const float* hv = head + blk * 32;
+    float amax = 0.0f, mx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float v = hv[j];
+        if (amax < fabsf(v)) {
+            amax = fabsf(v);
+            mx = v;
+        }
+    }
+    const float d = mx / -8;
+    const float id = d ? 1.0f / d : 0.0f;
+    scales[(size_t) row * (heads * nb) + h * nb + blk] = __float2half(d);
+    uint8_t* qr = quants + (size_t) row * (heads * (dim / 2)) + h * (dim / 2) + blk * 16;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float x0 = hv[j] * id;
+        const float x1 = hv[j + 16] * id;
+        const uint8_t xi0 = min(15, (int) (int8_t) (x0 + 8.5f));
+        const uint8_t xi1 = min(15, (int) (int8_t) (x1 + 8.5f));
+        qr[j] = xi0;
+        qr[j] |= xi1 << 4;
     }
 }
 
@@ -1042,261 +1105,7 @@ __global__ void attn_value_kernel(const float* __restrict__ score, const half* _
     }
 }
 
-// attend() for a few tokens over the whole conversation, for heads of 64 values in groups of 4 or of 128
-// in groups of 8: the keys in blocks of `split` (SPLIT_KEYS unless HYPER_Q4_SPLIT_KEYS says otherwise), a
-// launch block each with a group and a token, which scores them (half a warp a row of 64 values, a warp one of 128),
-// takes the softmax's exponentials of its block for each head (a warp a head) and their values; attn_join_kernel adds
-// the blocks up.  For a token of these shapes the score, softmax and value kernels launch 16 to 32 blocks, each walking
-// the whole conversation.  A block's rows are counted from the cache's first, so a token comes out the same whatever
-// tokens the call has beside it.
-constexpr int SPLIT_KEYS = 64;
-// HYPER_Q4_SPLIT_KEYS: the keys a block takes, 16 to 128.  Unset, a block takes SPLIT_KEYS as it always has.  The
-// array that holds a block's scores is sized for the largest the variable may ask for, so the setting moves only the
-// block size and the number of blocks a launch has, and no kernel works out a different number.
-constexpr int SPLIT_KEYS_MAX = 128;
 
-// The keys a block takes: HYPER_Q4_SPLIT_KEYS clamped to 16..128, or SPLIT_KEYS when it is unset.
-int split_keys() {
-    static const int sk = [] {
-        const char* e = std::getenv("HYPER_Q4_SPLIT_KEYS");
-        if (!e || !*e) return SPLIT_KEYS;
-        const int v = std::atoi(e), c = std::min(SPLIT_KEYS_MAX, std::max(16, v));
-        std::fprintf(stderr, "hyper: HYPER_Q4_SPLIT_KEYS=%d: %d keys a block of the split attention\n", v, c);
-        return c;
-    }();
-    return sk;
-}
-
-bool split_keys_given() {
-    static const bool given = [] {
-        const char* e = std::getenv("HYPER_Q4_SPLIT_KEYS");
-        return e && *e;
-    }();
-    return given;
-}
-
-// Heads of 128 values in groups of 8 take more keys a block as the call grows.  Every block
-// writes its rows of DIM + 2 floats and pays its own launch and both reductions, so a long call's blocks cost
-// bandwidth and scheduling that the keys already spent; a short call keeps 64 so its launch still fills the card.
-// 512 keys leaves 48 KiB of static shared a block, the most a block may take without opting in, and still puts
-// over a thousand blocks in a 131072-row launch.
-int split_keys_128(long long span) {
-    if (span <= 16384) return SPLIT_KEYS;
-    if (span <= 49152) return 128;
-    if (span <= 98304) return 256;
-    return 512;
-}
-
-template <int DIM, int G>
-__global__ void __launch_bounds__(G * WARP)
-attn_split_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
-                  float* __restrict__ part, int n_head, int kv_heads, long long pos, int first, int tokens, float scale,
-                  int blocks, int split, const long long* __restrict__ at, const uint8_t* __restrict__ kq4 = nullptr,
-                  const uint16_t* __restrict__ kq4s = nullptr, const uint8_t* __restrict__ vq4 = nullptr,
-                  const uint16_t* __restrict__ vq4s = nullptr) {
-    constexpr int ROW = DIM / SCORE_VALUES, ROWS = WARP / ROW, WARPS = G, VALS = DIM / WARP;
-    constexpr int MAXKEYS = DIM == 128 ? 512 : SPLIT_KEYS_MAX;
-    static_assert(ROW * ROWS == WARP && ROW % G == 0 && VALS % 2 == 0, "a row is half a warp or a warp, a warp a head");
-    // A block's scores of a head and its values' sums are never live together, so a head of 128 values
-    // keeps them in one buffer, its larger.  That is 32 KiB a block, one more block a multiprocessor.  The scores
-    // are a row MAXKEYS + 1 wide there: eight lanes store eight heads of one key, and 512 floats a head would put
-    // all eight in the same bank.  A head of 64 values keeps the two buffers side by side, as it always has.
-    constexpr int ESTRIDE = DIM == 128 ? MAXKEYS + 1 : MAXKEYS;
-    constexpr int E_FLOATS = G * ESTRIDE, S_FLOATS = WARPS * G * DIM;
-    constexpr int SMEM_FLOATS = DIM == 128 ? (E_FLOATS > S_FLOATS ? E_FLOATS : S_FLOATS) : E_FLOATS + S_FLOATS;
-    __shared__ float smem[SMEM_FLOATS];
-    float(*const e)[ESTRIDE] = reinterpret_cast<float(*)[ESTRIDE]>(smem);
-    float(*const sums)[G][DIM] = DIM == 128 ? reinterpret_cast<float(*)[G][DIM]>(smem)
-                                            : reinterpret_cast<float(*)[G][DIM]>(smem + E_FLOATS);
-    const int g = blockIdx.y, b = blockIdx.x, t = blockIdx.z, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
-    const int side = lane / ROW, rl = lane % ROW;
-    const long long p = (at ? *at : pos) + first;
-    const int k0 = b * split, span = int(p) + tokens;   // the call's tokens attend rows [0, span)
-    if (k0 >= span) return;
-    const int nk = min(split, span - k0);
-    const int own = int(p) + t + 1;   // the token attends rows [0, own)
-    const float* qt = q + ((size_t(first) + t) * n_head + g * G) * DIM + SCORE_VALUES * rl;
-    float4 y[G];
-#pragma unroll
-    for (int i = 0; i < G; ++i) y[i] = *reinterpret_cast<const float4*>(qt + i * DIM);
-#pragma unroll 2
-    for (int pair = w; ROWS * pair < nk; pair += WARPS) {   // every lane of the warp goes round alike
-        const int r = ROWS * pair + side, key = k0 + r;
-        float acc[G];
-#pragma unroll
-        for (int i = 0; i < G; ++i) acc[i] = 0.0f;
-        if (r < nk && key < own) {
-            float x[SCORE_VALUES];
-            if (kq4) {
-                // ggml Q4_0: values j and j + 16 share byte j as the low and high nibbles; a lane's SCORE_VALUES
-                // values are that many bytes of one half of a 32-value block.  A lane of four reads its four
-                // bytes as one word.
-                const int off = SCORE_VALUES * rl;
-                const uint8_t* kb =
-                    kq4 + (size_t(key) * kv_heads + g) * (DIM / 2) + (off >> 5) * 16 + ((off & 31) & 15);
-                const float sc = __half2float(
-                    __ushort_as_half(kq4s[(size_t(key) * kv_heads + g) * (DIM / 32) + off / 32]));
-                const bool hi = (off & 31) >= 16;
-                if constexpr (SCORE_VALUES == 4) {
-                    const uint32_t w = *reinterpret_cast<const uint32_t*>(kb);
-#pragma unroll
-                    for (int j = 0; j < SCORE_VALUES; ++j)
-                        x[j] = (float((w >> (8 * j + (hi ? 4 : 0))) & 0xFu) - 8.f) * sc;
-                } else {
-#pragma unroll
-                    for (int j = 0; j < SCORE_VALUES; ++j)
-                        x[j] = (float(hi ? (kb[j] >> 4) : (kb[j] & 0xF)) - 8.f) * sc;
-                }
-            } else {
-                const half* k = kcache + (size_t(key) * kv_heads + g) * DIM + SCORE_VALUES * rl;
-                const unsigned long long bits = *reinterpret_cast<const unsigned long long*>(k);
-#pragma unroll
-                for (int j = 0; j < SCORE_VALUES; ++j)
-                    x[j] = __half2float(__ushort_as_half((unsigned short) (bits >> 16 * j)));
-            }
-#pragma unroll
-            for (int i = 0; i < G; ++i) {
-                acc[i] += y[i].x * x[0];
-                acc[i] += y[i].y * x[1];
-                acc[i] += y[i].z * x[2];
-                acc[i] += y[i].w * x[3];
-            }
-        }
-        int which;
-        const float sum = scores_sum<G, ROW / 2>(acc, lane, &which);
-        if (r < nk && (rl & (ROW / G - 1)) == 0) e[which][r] = key < own ? sum * scale : -INFINITY;
-    }
-    __syncthreads();
-    float m = -INFINITY;
-    for (int j = lane; j < nk; j += WARP) m = fmaxf(m, e[w][j]);
-#pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    float l = 0.0f;
-    for (int j = lane; j < nk; j += WARP) {
-        const float x = m == -INFINITY ? 0.0f : expf(e[w][j] - m);   // a block the token sees none of: 0
-        e[w][j] = x;
-        l += x;
-    }
-    l = warp_sum(l);
-    __syncthreads();
-    // the values: warp w takes every WARPS-th row for all the heads, a lane VALS values of a row, so a row of the
-    // cache is read once; then warp w adds the warps' sums of head w
-    float o[G][VALS];
-#pragma unroll
-    for (int i = 0; i < G; ++i)
-#pragma unroll
-        for (int u = 0; u < VALS; ++u) o[i][u] = 0.0f;
-    const half* v = vcache + (size_t(k0) * kv_heads + g) * DIM + VALS * lane;
-    // a q4 value row's byte and scale of the lane's first value
-    const int voff = VALS * lane;
-    const int vbyte = (voff >> 5) * 16 + ((voff & 31) & 15);
-    const int vblk = voff / 32;
-    const bool vhi = (voff & 31) >= 16;
-    for (int j = w; j < nk; j += WARPS) {
-        float x[VALS];
-        if (vq4) {
-            // a lane's values are back-to-back nibbles of its own bytes: one read of all of them, not one of each pair
-            const size_t rowq = size_t(k0 + j) * kv_heads + g;
-            const float sc = __half2float(__ushort_as_half(vq4s[rowq * (DIM / 32) + vblk]));
-            const uint8_t* pb = vq4 + rowq * (DIM / 2) + vbyte;
-            if constexpr (VALS == 4) {
-                const uint32_t four = *reinterpret_cast<const uint32_t*>(pb);   // vbyte is 4-aligned
-#pragma unroll
-                for (int u = 0; u < VALS; ++u)
-                    x[u] = (float((four >> (8 * u + (vhi ? 4 : 0))) & 0xFu) - 8.f) * sc;
-            } else {
-                const uint16_t two = *reinterpret_cast<const uint16_t*>(pb);    // a head of 64: two values
-#pragma unroll
-                for (int u = 0; u < VALS; ++u)
-                    x[u] = (float((two >> (8 * u + (vhi ? 4 : 0))) & 0xFu) - 8.f) * sc;
-            }
-        } else {
-#pragma unroll
-            for (int u = 0; u < VALS; u += 2) {
-                const float2 v2 = __half22float2(*reinterpret_cast<const half2*>(v + size_t(j) * kv_heads * DIM + u));
-                x[u] = v2.x;
-                x[u + 1] = v2.y;
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < G; ++i) {
-            const float wgt = e[i][j];
-#pragma unroll
-            for (int u = 0; u < VALS; ++u) o[i][u] += wgt * x[u];
-        }
-    }
-    if constexpr (DIM == 128) __syncthreads();   // the scores are dead: the sums take their room
-#pragma unroll
-    for (int i = 0; i < G; ++i)
-#pragma unroll
-        for (int u = 0; u < VALS; ++u) sums[w][i][VALS * lane + u] = o[i][u];
-    __syncthreads();
-    float r[VALS];
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) r[u] = 0.0f;
-#pragma unroll
-    for (int k = 0; k < WARPS; ++k)
-#pragma unroll
-        for (int u = 0; u < VALS; ++u) r[u] += sums[k][w][VALS * lane + u];
-    float* out = part + ((size_t(t) * n_head + g * G + w) * blocks + b) * (DIM + 2);
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) out[VALS * lane + u] = r[u];
-    if (lane == 0) {
-        out[DIM] = m;
-        out[DIM + 1] = l;
-    }
-}
-
-// The blocks of attn_split_kernel added up for a head of a token: each block's sums scaled to the largest score.  A
-// warp takes every JOIN_WARPS-th block, a lane DIM / 32 values, and the warps' sums are added in their order; a block
-// past the token's own rows has none it attends and is skipped, so the sums are the same whatever tokens the call
-// has.  A head's sink, with `sinks`, takes its share of the weight as one more score that weighs no value.
-constexpr int JOIN_WARPS = 16;
-
-template <int DIM>
-__global__ void __launch_bounds__(JOIN_WARPS * WARP)
-attn_join_kernel(const float* __restrict__ part, float* __restrict__ out, int n_head, long long pos, int first,
-                 int tokens, int blocks, int split, const long long* __restrict__ at, const float* __restrict__ sinks) {
-    constexpr int VALS = DIM / WARP;
-    __shared__ float top[JOIN_WARPS], sl[JOIN_WARPS], so[JOIN_WARPS][DIM];
-    const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
-    const long long p = (at ? *at : pos) + first;
-    const int used = int((p + tokens + split - 1) / split);   // the blocks the split kernel wrote
-    const float* pb = part + (size_t(t) * n_head + h) * blocks * (DIM + 2);
-    float mx = -INFINITY;
-    for (int b = threadIdx.x; b < used; b += JOIN_WARPS * WARP) mx = fmaxf(mx, pb[size_t(b) * (DIM + 2) + DIM]);
-    mx = block_max(mx, top);
-    if (sinks) mx = fmaxf(mx, sinks[h]);
-    float l = 0.0f, o[VALS];
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) o[u] = 0.0f;
-#pragma unroll 4
-    for (int b = w; b < used; b += JOIN_WARPS) {
-        const float* x = pb + size_t(b) * (DIM + 2);
-        if (x[DIM] == -INFINITY) continue;
-        const float f = expf(x[DIM] - mx);
-        l += f * x[DIM + 1];
-#pragma unroll
-        for (int u = 0; u < VALS; ++u) o[u] += f * x[VALS * lane + u];
-    }
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) so[w][VALS * lane + u] = o[u];
-    if (lane == 0) sl[w] = l;
-    __syncthreads();
-    if (w != 0) return;
-    float s[VALS], sum = 0.0f;
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) s[u] = 0.0f;
-    for (int k = 0; k < JOIN_WARPS; ++k) {
-#pragma unroll
-        for (int u = 0; u < VALS; ++u) s[u] += so[k][VALS * lane + u];
-        sum += sl[k];
-    }
-    if (sinks) sum += expf(sinks[h] - mx);
-    float* y = out + ((size_t(first) + t) * n_head + h) * DIM;
-#pragma unroll
-    for (int u = 0; u < VALS; ++u) y[VALS * lane + u] = s[u] / sum;
-}
 
 // attn_value_kernel with the weights as attn_softmax_kernel leaves them with `wt`: a row's queries side by side,
 // so a warp reads a row's weights in two loads that every lane makes alike, where the other passes them from lane
@@ -1466,23 +1275,8 @@ __global__ void attn_scale_kernel(float* out, const float* __restrict__ factor, 
     out[size_t(blockIdx.y) * dim + i] *= divide ? 1.0f / f : f;
 }
 
-// One m16n8k32 on the int8 tensor cores: A is [16][32] row-major (a query's codes), B is [8][32] (a key's codes,
-// and that is the column-major 32x8 the instruction asks for), C comes back as a 16x8 block of int32 in four
-// registers.  Both caches already lie in exactly these shapes, so nothing has to be shuffled into fragments.
-#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
-// ROCm and cards before Ampere have no mma.sync.aligned.m16n8k32.s8 (ptxas refuses it below sm_80): attend_int8
-// never launches the tensor-core tier there (int8_tensor_cores()), so the body is never run.
-__device__ __forceinline__ void mma_s8(int&, int&, int&, int&, unsigned, unsigned, unsigned,
-                                       unsigned, unsigned, unsigned) {}
-#else
-__device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1, unsigned a2,
-                                       unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-#endif
+// (QW-11: the int8 KV kernels and the m16n8k32 mma_s8 helper that served only them are deleted;
+//  --kv int8/int8k is refused at the CLI parse.  q8_0, q4_0 and fp16 readers are unchanged.)
 // attend_batch(): the bytes of a chunk's results, which every block of rows reads and writes once more: in the
 
 // The tensor cores' m16n8k16 step and ldmatrix need Turing; AMD builds have neither, and the host keeps the cuBLAS
@@ -1493,376 +1287,6 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
 #define HYPER_MMA 1
 #endif
 
-#if HYPER_MMA
-__device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(b[0]));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[2]), "r"(a[3]), "r"(b[1]));
-#else
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#endif
-}
-
-__device__ __forceinline__ void ldmatrix_x4(uint32_t* r, const half* p, bool trans) {
-    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
-    if (trans)
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-    else
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-
-__device__ __forceinline__ uint32_t half2_bits(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-
-// 16 bytes from global to shared memory, or zeros where `whole` is false; asynchronous from Ampere on (cp.async: a
-// thread's copies are a group from flash_commit() on, waited for by flash_wait()), a plain load and store on Turing.
-__device__ __forceinline__ void flash_copy(half* dst, const half* src, bool whole) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 16 : 0));
-#else
-    *reinterpret_cast<uint4*>(dst) = whole ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
-#endif
-}
-
-__device__ __forceinline__ void flash_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
-#endif
-}
-
-// Wait until at most `ahead` of the thread's groups are still on their way.
-template <int ahead> __device__ __forceinline__ void flash_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(ahead));
-#endif
-}
-#endif
-
-// attend_batch() for heads of 64 values in groups of 4, the way FlashAttention-2 goes: a launch block takes
-// FLASH_TOKENS tokens of a group, 64 rows of queries with a token's 4 heads side by side, a warp 16 of them, and walks
-// the keys FLASH_KEYS at a time on the tensor cores, keeping each row's softmax as it goes, so no score leaves the
-// registers.  The queries and the weights are rounded to halves and the products sum floats, as with the cuBLAS
-// products.  Fragment layouts are PTX's for mma.m16n8k16: a thread holds rows gid and gid + 8, columns 2 tig and
-// 2 tig + 1 of each block of 8.  The next block of keys and values is copied in while one is worked on, two buffers
-// in turn.
-constexpr int FLASH_TOKENS = 16;
-__global__ void __launch_bounds__(4 * WARP)
-attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
-                    float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2) {
-#if HYPER_MMA
-    // FLASH_ROW: a cache row in shared memory, in halves; 16-byte aligned, and ldmatrix's eight rows on different
-    // banks.
-    constexpr int DIM = 64, G = 4, FLASH_KEYS = 64, FLASH_ROW = 64 + 8;
-    __shared__ __align__(16) half ks[2][FLASH_KEYS][FLASH_ROW], vs[2][FLASH_KEYS][FLASH_ROW];
-    const int g = blockIdx.y, t0 = blockIdx.x * FLASH_TOKENS, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
-    const int gid = lane / 4, tig = lane % 4;
-    int tok[2], head[2];   // the thread's rows gid and gid + 8 of the warp's
-    for (int i = 0; i < 2; ++i) {
-        const int r = w * 16 + gid + 8 * i;
-        tok[i] = t0 + r / G;
-        head[i] = g * G + r % G;
-    }
-    uint32_t qa[4][4];   // a block of 16 values a step, in log2 units
-    for (int k = 0; k < 4; ++k)
-        for (int i = 0; i < 2; ++i)
-            for (int hi = 0; hi < 2; ++hi) {
-                float2 x = make_float2(0.0f, 0.0f);
-                if (tok[i] < rows)
-                    x = *reinterpret_cast<const float2*>(q + (size_t(tok[i]) * n_head + head[i]) * DIM + 16 * k +
-                                                         8 * hi + 2 * tig);
-                qa[k][i + 2 * hi] = half2_bits(x.x * scale_log2, x.y * scale_log2);
-            }
-    float o[8][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
-    for (int n = 0; n < 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
-    const int n_keys = int(pos) + min(t0 + FLASH_TOKENS, rows);   // the block's last token attends rows [0, n_keys)
-    const auto fetch = [&](int buf, int k0) {
-        for (int i = threadIdx.x; i < FLASH_KEYS * DIM / 8; i += 4 * WARP) {
-            const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-            const bool whole = k0 + r < n_keys;
-            const size_t at = whole ? (size_t(k0 + r) * kv_heads + g) * DIM + c : 0;
-            flash_copy(&ks[buf][r][c], kcache + at, whole);
-            flash_copy(&vs[buf][r][c], vcache + at, whole);
-        }
-        flash_commit();
-    };
-    fetch(0, 0);
-    for (int k0 = 0, buf = 0; k0 < n_keys; k0 += FLASH_KEYS, buf ^= 1) {
-        __syncthreads();   // the buffer the last block was worked on in is free
-        if (k0 + FLASH_KEYS < n_keys) {
-            fetch(buf ^ 1, k0 + FLASH_KEYS);
-            flash_wait<1>();
-        } else {
-            flash_wait<0>();
-        }
-        __syncthreads();
-        float s[8][4];
-        for (int n = 0; n < 8; ++n) {
-            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
-            for (int k = 0; k < 4; k += 2) {
-                uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
-                ldmatrix_x4(b, &ks[buf][8 * n + lane % 8][16 * k + 8 * (lane / 8)], false);
-                mma16816(s[n], qa[k], b);
-                mma16816(s[n], qa[k + 1], b + 2);
-            }
-        }
-        for (int i = 0; i < 2; ++i) {
-            const int own = int(pos) + tok[i];   // the row's token attends rows [0, own]
-            float mx = -INFINITY;
-            for (int n = 0; n < 8; ++n)
-                for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    if (k0 + 8 * n + 2 * tig + j % 2 > own) s[n][j] = -INFINITY;
-                    mx = fmaxf(mx, s[n][j]);
-                }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            const float now = fmaxf(m[i], mx), base = now == -INFINITY ? 0.0f : now;
-            const float f = exp2f(m[i] - base);
-            m[i] = now;
-            l[i] *= f;
-            for (int n = 0; n < 8; ++n) {
-                o[n][2 * i] *= f;
-                o[n][2 * i + 1] *= f;
-                for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    s[n][j] = exp2f(s[n][j] - base);
-                    l[i] += s[n][j];
-                }
-            }
-        }
-        for (int k = 0; k < 4; ++k) {   // keys 16 k..: the weights as an A fragment
-            const uint32_t pa[4] = {half2_bits(s[2 * k][0], s[2 * k][1]), half2_bits(s[2 * k][2], s[2 * k][3]),
-                                    half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]),
-                                    half2_bits(s[2 * k + 1][2], s[2 * k + 1][3])};
-            for (int n = 0; n < 8; n += 2) {
-                uint32_t b[4];   // keys 16 k.., values 8 n.. and 8 (n + 1)..
-                ldmatrix_x4(b, &vs[buf][16 * k + lane % 8 + 8 * (lane / 8 % 2)][8 * n + 8 * (lane / 16)], true);
-                mma16816(o[n], pa, b);
-                mma16816(o[n + 1], pa, b + 2);
-            }
-        }
-    }
-    for (int i = 0; i < 2; ++i) {
-        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
-        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
-        if (tok[i] >= rows) continue;
-        float* y = out + (size_t(tok[i]) * n_head + head[i]) * DIM + 2 * tig;
-        for (int n = 0; n < 8; ++n)
-            *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
-    }
-#else
-    (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
-        (void) scale_log2;   // a card without the tensor cores' steps never launches it (tensor_cores())
-#endif
-}
-
-// The eight values a batch's line of eight reads from a q4_0 cache row, dequantized exactly as dequant_q4_kernel()
-// dequantizes a row into the fp16 workspace: (nibble - 8) * __half2float(scale), the low nibble of byte (col & 15)
-// for a column in the block's first 16 values and the high one for the second (Kvq4's layout).  `row` is a whole KV
-// row of `width` values and `col` a multiple of 8, so eight bytes and one scale cover the line.
-__device__ __forceinline__ uint4 q4_line(const uint8_t* __restrict__ quants, const uint16_t* __restrict__ scales,
-                                         size_t row, int col, int width) {
-    const int blk = col >> 5, p = col & 31;
-    const unsigned long long b = *reinterpret_cast<const unsigned long long*>(
-        quants + row * (size_t) (width >> 1) + (size_t) blk * 16 + (p & 15));
-    const float d = __half2float(__ushort_as_half(scales[row * (size_t) (width >> 5) + blk]));
-    const int sh = p < 16 ? 0 : 4;   // a block's two halves of 16 values differ only in their nibble
-    uint32_t r[4];
-    for (int j = 0; j < 4; ++j) {
-        const int a = (int) ((b >> (8 * (2 * j) + sh)) & 0xF), c = (int) ((b >> (8 * (2 * j + 1) + sh)) & 0xF);
-        const __half2 h = __floats2half2_rn((float) (a - 8) * d, (float) (c - 8) * d);
-        r[j] = *reinterpret_cast<const uint32_t*>(&h);
-    }
-    return make_uint4(r[0], r[1], r[2], r[3]);
-}
-
-// The q8_0 line, as dequant_q8_kernel(): (float) code * __half2float(scale), 32 codes to a block.
-__device__ __forceinline__ uint4 q8_line(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                         size_t row, int col, int width) {
-    const unsigned long long b =
-        *reinterpret_cast<const unsigned long long*>(codes + row * (size_t) width + col);
-    const float d = __half2float(__ushort_as_half(scales[row * (size_t) (width >> 5) + (col >> 5)]));
-    uint32_t r[4];
-    for (int j = 0; j < 4; ++j) {
-        const int a = (int8_t) (b >> (8 * (2 * j))), c = (int8_t) (b >> (8 * (2 * j + 1)));
-        const __half2 h = __floats2half2_rn((float) a * d, (float) c * d);
-        r[j] = *reinterpret_cast<const uint32_t*>(&h);
-    }
-    return make_uint4(r[0], r[1], r[2], r[3]);
-}
-
-// attend_batch() for heads of 128 values in groups of 8, the way attn_flash64_kernel goes, with a window
-// over a ring of rows and a sink a head: a launch block takes FLASH128_TOKENS tokens of a group, 64 rows of queries
-// with a token's 8 heads side by side, a warp two tokens, and walks the keys KEYS at a time.  The walk starts at a
-// multiple of KEYS, so a token's keys go in the same blocks whatever tokens the call has beside it: a block it
-// attends none of changes none of its sums.  KEYS is 64, 32 or 16: the two buffers of keys and values take
-// 4 * KEYS * FLASH128_ROW bytes, 68 KiB at 64, past the 48 a block has without asking (attend_batch() asks), and
-// 34 KiB at 32, two blocks to a multiprocessor where the card's carveout allows it.
-// QFMT names what the caches hold: 0 the fp16 halves where they lie, 1 a q4_0 row, 2 a q8_0 row.  A quantized row is
-// dequantized in registers into the same shared buffers by the same arithmetic the dequant + cuBLAS path used
-// (dequant_q4_kernel() / dequant_q8_kernel()), so only the read of a row changes: the blocks, window, ring, sink and
-// mask below are one code for every format.
-constexpr int FLASH128_TOKENS = 8, FLASH128_ROW = 128 + 8;
-constexpr int FLASH128_KEYS_MAX = 64;
-constexpr int flash128_smem(int keys) { return 2 * 2 * keys * FLASH128_ROW * int(sizeof(half)); }
-constexpr int FLASH128_SMEM = flash128_smem(FLASH128_KEYS_MAX);
-
-template <int QFMT, int KEYS>
-__global__ void __launch_bounds__(4 * WARP)
-attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
-                     const uint8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
-                     const uint8_t* __restrict__ vcodes, const uint16_t* __restrict__ vscales, float* __restrict__ out,
-                     int rows, int n_head, int kv_heads, long long pos, float scale_log2, int window, int ring,
-                     const float* __restrict__ sinks) {
-#if HYPER_MMA
-    constexpr int DIM = 128, G = 8, ROW = FLASH128_ROW;
-    extern __shared__ __align__(16) half flash_sm[];
-    half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
-    half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + 2 * KEYS * ROW);
-    const int g = blockIdx.y, t0 = blockIdx.x * FLASH128_TOKENS, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
-    const int gid = lane / 4, tig = lane % 4, head = g * G + gid;
-    const int tok[2] = {t0 + 2 * w, t0 + 2 * w + 1};   // the thread's rows gid and gid + 8: a head of two tokens
-    uint32_t qa[8][4];   // a block of 16 values a step, in log2 units
-    for (int k = 0; k < 8; ++k)
-        for (int i = 0; i < 2; ++i)
-            for (int hi = 0; hi < 2; ++hi) {
-                float2 x = make_float2(0.0f, 0.0f);
-                if (tok[i] < rows)
-                    x = *reinterpret_cast<const float2*>(q + (size_t(tok[i]) * n_head + head) * DIM + 16 * k +
-                                                         8 * hi + 2 * tig);
-                qa[k][i + 2 * hi] = half2_bits(x.x * scale_log2, x.y * scale_log2);
-            }
-    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
-    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
-    // the block's tokens attend positions [lo, hi): from the first one's window to the last one
-    const long long hi = pos + min(t0 + FLASH128_TOKENS, rows);
-    const long long lo = window > 0 ? max(0LL, pos + t0 - window + 1) : 0;
-    const auto fetch = [&](int buf, long long k0) {
-        if constexpr (QFMT == 0) {
-            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 4 * WARP) {
-                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-                const long long key = k0 + r;
-                const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
-                const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
-                flash_copy(&ks[buf][r][c], kcache + at, whole);
-                flash_copy(&vs[buf][r][c], vcache + at, whole);
-            }
-        } else {
-            // A quantized row keeps its own layout, so it is read and dequantized in registers and stored as the
-            // halves the products read: no cp.async.  The row and the column are the fp16 path's `at`, so a value
-            // that path reads is the one read here, and a row the walk excludes is zeros here too.
-            const int width = kv_heads * DIM;   // a cache row's values, which a quantized row's blocks cover
-            for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 4 * WARP) {
-                const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-                const long long key = k0 + r;
-                const bool whole = key >= lo && key < hi;
-                const size_t row = (size_t) (ring > 0 ? key % ring : key);
-                const int col = g * DIM + c;
-                const uint4 zero = make_uint4(0, 0, 0, 0);
-                if constexpr (QFMT == 1) {
-                    *reinterpret_cast<uint4*>(&ks[buf][r][c]) =
-                        whole ? q4_line(kcodes, kscales, row, col, width) : zero;
-                    *reinterpret_cast<uint4*>(&vs[buf][r][c]) =
-                        whole ? q4_line(vcodes, vscales, row, col, width) : zero;
-                } else {
-                    *reinterpret_cast<uint4*>(&ks[buf][r][c]) =
-                        whole ? q8_line(kcodes, kscales, row, col, width) : zero;
-                    *reinterpret_cast<uint4*>(&vs[buf][r][c]) =
-                        whole ? q8_line(vcodes, vscales, row, col, width) : zero;
-                }
-            }
-        }
-        flash_commit();
-    };
-    const long long first = lo / KEYS * KEYS;
-    fetch(0, first);
-    int buf = 0;
-    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
-        __syncthreads();   // the buffer the last block was worked on in is free
-        if (k0 + KEYS < hi) {
-            fetch(buf ^ 1, k0 + KEYS);
-            flash_wait<1>();
-        } else {
-            flash_wait<0>();
-        }
-        __syncthreads();
-        float s[KEYS / 8][4];
-        for (int n = 0; n < KEYS / 8; ++n) {
-            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
-            for (int k = 0; k < 8; k += 2) {
-                uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
-                ldmatrix_x4(b, &ks[buf][8 * n + lane % 8][16 * k + 8 * (lane / 8)], false);
-                mma16816(s[n], qa[k], b);
-                mma16816(s[n], qa[k + 1], b + 2);
-            }
-        }
-        for (int i = 0; i < 2; ++i) {
-            const long long own = pos + tok[i];   // the row's token attends positions (own - window, own]
-            float mx = -INFINITY;
-            for (int n = 0; n < KEYS / 8; ++n)
-                for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    const long long key = k0 + 8 * n + 2 * tig + j % 2;
-                    if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
-                    mx = fmaxf(mx, s[n][j]);
-                }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            const float now = fmaxf(m[i], mx), base = now == -INFINITY ? 0.0f : now;
-            const float f = exp2f(m[i] - base);
-            m[i] = now;
-            l[i] *= f;
-            for (int n = 0; n < 16; ++n) {
-                o[n][2 * i] *= f;
-                o[n][2 * i + 1] *= f;
-            }
-            for (int n = 0; n < KEYS / 8; ++n)
-                for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    s[n][j] = exp2f(s[n][j] - base);
-                    l[i] += s[n][j];
-                }
-        }
-        for (int k = 0; k < KEYS / 16; ++k) {   // keys 16 k..: the weights as an A fragment
-            const uint32_t pa[4] = {half2_bits(s[2 * k][0], s[2 * k][1]), half2_bits(s[2 * k][2], s[2 * k][3]),
-                                    half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]),
-                                    half2_bits(s[2 * k + 1][2], s[2 * k + 1][3])};
-            for (int n = 0; n < 16; n += 2) {
-                uint32_t b[4];   // keys 16 k.., values 8 n.. and 8 (n + 1)..
-                ldmatrix_x4(b, &vs[buf][16 * k + lane % 8 + 8 * (lane / 8 % 2)][8 * n + 8 * (lane / 16)], true);
-                mma16816(o[n], pa, b);
-                mma16816(o[n + 1], pa, b + 2);
-            }
-        }
-    }
-    for (int i = 0; i < 2; ++i) {
-        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
-        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
-        float f = 1.0f;
-        if (sinks) {   // the sink, in log2 units like the scores, as one more weight of no value
-            const float sink = sinks[head] * 1.44269504f, now = fmaxf(m[i], sink);
-            f = exp2f(m[i] - now);
-            l[i] = l[i] * f + exp2f(sink - now);
-        }
-        if (tok[i] >= rows) continue;
-        float* y = out + (size_t(tok[i]) * n_head + head) * DIM + 2 * tig;
-        for (int n = 0; n < 16; ++n)
-            *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] * f / l[i], o[n][2 * i + 1] * f / l[i]);
-    }
-#else
-    (void) q, (void) kcache, (void) vcache, (void) kcodes, (void) kscales, (void) vcodes, (void) vscales, (void) out,
-        (void) rows, (void) n_head, (void) kv_heads, (void) pos, (void) scale_log2, (void) window, (void) ring,
-        (void) sinks;   // never launched without the tensor cores
-#endif
-}
 
 // One block of 1024; a thread has every 1024th value.
 __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* __restrict__ out) {
@@ -1892,6 +1316,16 @@ __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restr
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     acc[size_t(blockIdx.y) * n + i] *= sigmoid(g[size_t(blockIdx.y) * g_stride + (one_gate ? 0 : i)]);
+}
+
+// KF-5: mul_sigmoid_kernel (one_gate) and axpy_kernel(add, a=1) in one launch - dst += src * sigmoid(g[row]).
+// The product and the add round separately (__fmul_rn/__fadd_rn), so the values are the two launches' to the bit.
+__global__ void mul_sigmoid_axpy_kernel(const float* __restrict__ src, const float* __restrict__ g,
+                                        float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t at = size_t(blockIdx.y) * n + i;
+    dst[at] = __fadd_rn(dst[at], __fmul_rn(src[at], sigmoid(g[blockIdx.y])));
 }
 
 // --kv-rotate, fused into the gate: the un-rotate and the multiply are one pass over acc instead of a transform pass
@@ -2073,12 +1507,22 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // a token reads and writes no state.  The sums go in the same order, so the result is the same to the bit.  A
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
-// took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
+// took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.  (KF-2: the
+// kernel below is this march with the norm and gates folded into fetch; gdn_step dispatches it for the reg
+// dims, and this unfused form is deleted - its only caller was that switch.)
+
+// KF-2: gdn_state_reg_kernel with gdn_norm_kernel and gdn_gates_kernel folded into fetch(), so the decode
+// chain drops two launches a layer.  Each warp norms its own head's q/k in registers - the sums in
+// gdn_norm_kernel's block_sum order (one xor-tree a 32-run, the partials added in run order), so the values
+// are the same to the bit - and forms its head's decay/share from the raw alpha/beta exactly as
+// gdn_gates_kernel does.  qkv/alpha/beta are read, never written: no caller reads them back normed/gated
+// (the next layer's projections overwrite them).  PER = dim / WARP, as the reg kernel.
 template <int PER>
 __global__ void __launch_bounds__(1024)
-gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
-                     float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                     float* __restrict__ snap, size_t stride, unsigned snaps) {
+gdn_state_reg_fused_kernel(const float* __restrict__ qkv, const float* __restrict__ alpha,
+                           const float* __restrict__ beta, const float* __restrict__ dt, const float* __restrict__ a,
+                           float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads,
+                           int rows, float norm_eps, float* __restrict__ snap, size_t stride, unsigned snaps) {
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -2090,7 +1534,9 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
     float c[PER];
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
-    // a token's inputs: its query and key values of this lane, its value of the column, its decay and share
+    const float qscale = 1.0f / sqrtf(float(dim));
+    // a token's inputs: its normed query/key values of this lane (the raw reads, normed here in the same
+    // order gdn_norm_kernel norms them), its value of the column, its decay and share (the gated forms)
     float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
     auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
         const float* x = qkv + size_t(row) * row_n;
@@ -2099,15 +1545,27 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
             q[k] = x[size_t(hk) * dim + lane + k * WARP];
             kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
         }
+        float qs = 0.0f, ks = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            qs += warp_sum(q[k] * q[k]);
+            ks += warp_sum(kk[k] * kk[k]);
+        }
+        const float qr = sqrtf(qs + norm_eps), kr = sqrtf(ks + norm_eps);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = q[k] / qr * qscale;
+            kk[k] = kk[k] / kr;
+        }
         v = x[2 * keys + size_t(h) * dim + j];
-        dc = decay[size_t(row) * n_head + h];
-        sh = share[size_t(row) * n_head + h];
+        const float g = alpha[size_t(row) * n_head + h] + dt[h];
+        dc = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+        sh = sigmoid(beta[size_t(row) * n_head + h]);
     };
     if (rows > 0) fetch(0, qa, ka, va, da, sa);
     for (int row = 0; row < rows; ++row) {
         float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
         if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
-        // the products and sums as gdn_state_kernel's compiled code has them, so that the result is the same bits
         float sk = 0.0f;
 #pragma unroll
         for (int k = 0; k < PER; ++k) sk = __fmaf_rn(__fmul_rn(da, c[k]), ka[k], sk);
@@ -2266,14 +1724,17 @@ __global__ void coreset_mask_kernel(float* __restrict__ logits, int n_expert, in
 inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
 inline int grid(size_t n, int block) { return int((n + block - 1) / block); }
 
-// The PTX version the kernels run from here, 0 under HIP: a card running an older card's PTX has only that card's
-// instructions.
+// The lane number the kernels run from here, 0 under HIP: a card running an older card's PTX has only that card's
+// instructions.  Keyed on binaryVersion (the arch the loaded kernel image was compiled for), NOT ptxVersion
+// (the PTX ISA version the toolkit emitted): a CUDA 13 sm_75 build reports ptxVersion 87, which resolved to
+// lane 86 - int8 tensor cores on a Turing card that has none.  A pure-PTX (JIT) image reports binaryVersion 0
+// and takes the portable tier, which is the correct answer for it.  (QW-2.)
 int kernels_ptx() {
 #if defined(__HIPCC__)
     return 0;
 #else
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, attn_flash64_kernel) == cudaSuccess ? a.ptxVersion : 0;
+    return cudaFuncGetAttributes(&a, dequant_q4_kernel) == cudaSuccess ? a.binaryVersion : 0;
 #endif
 }
 
@@ -2298,10 +1759,6 @@ void say_tier_once() {
                  hyper::core::feature_on(hyper::core::Feature::mma_fp16, lane, f) ? "on" : "portable",
                  hyper::core::feature_on(hyper::core::Feature::mma_int8, lane, f) ? "on" : "portable",
                  f.forced_off ? " (HYPER_KERNEL_TIER=off)" : "");
-}
-bool flash_kernels() {
-    say_tier_once();
-    return hyper::core::feature_on(hyper::core::Feature::flash, kernels_ptx(), tier_flags());
 }
 }  // namespace
 
@@ -2382,10 +1839,6 @@ void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, in
                                       (long long) rows_per_x * n_in, x, groups * n_in, n_in, &zero, y, n_out,
                                       rows_per_x, groups),
             "a batch's projections");
-}
-
-void guard_half_sums(float* x, int64_t ld, int width, int rows, float* factor, void* stream) {
-    if (rows > 0) guard_half_sums_kernel<<<rows, 256, 0, cs(stream)>>>(x, size_t(ld), width, factor);
 }
 
 void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place, const float* factor, bool divide,
@@ -2517,84 +1970,6 @@ void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, i
     store_f16_at_kernel<<<grid(size_t(n) * rows, 256), 256, 0, cs(stream)>>>(x, (half*) cache, n, rows, at, ring);
 }
 
-// --------------------------------------------------- int8 attention caches (--kv int8 / int8k, see the header)
-
-// One block of quantize_row_q8_0_ref's rule, one thread: the largest magnitude sets the delta, every value rounds
-// to that delta's units.  roundf, not __float2int_rn - the rule the CPU reference uses, to the bit.  (An all-zero
-// block leaves the delta at 0 and every code 0; llama.cpp writes id = 0 there for the same reason.)  The codes go
-// to their own array, which is what keeps them 4-aligned for every reader.
-__device__ __forceinline__ void quantize_q8_0_block(const float* __restrict__ v, int8_t* __restrict__ code,
-                                                    uint16_t* __restrict__ delta) {
-    float amax = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kQ8_0Values; ++j) amax = fmaxf(amax, fabsf(v[j]));
-    const float d = amax / 127.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-    *delta = __half_as_ushort(__float2half(d));
-#pragma unroll
-    for (int j = 0; j < kQ8_0Values; ++j) code[j] = (int8_t) roundf(v[j] * id);
-}
-
-// One thread, one block.  per_row is the blocks a cache row has (n_kv * head_dim / kQ8_0Values).
-__global__ void store_int8_kernel(const float* __restrict__ x, int8_t* __restrict__ code, uint16_t* __restrict__ delta,
-                                int64_t n_blocks, int per_row) {
-    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
-    if (i >= n_blocks) return;
-    const float* v = x + (i / per_row) * ((int64_t) per_row * kQ8_0Values) + (i % per_row) * kQ8_0Values;
-    quantize_q8_0_block(v, code + i * kQ8_0Values, delta + i);
-}
-
-// The row a block goes to comes from what the card holds at `at` (a recorded launch), as store_f16_at's.
-__global__ void store_int8_at_kernel(const float* __restrict__ x, int8_t* __restrict__ code,
-                                   uint16_t* __restrict__ delta, int64_t n_blocks, int per_row,
-                                   const long long* __restrict__ at, int ring) {
-    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
-    if (i >= n_blocks) return;
-    const int64_t row = i / per_row, b = i % per_row;
-    const float* v = x + row * ((int64_t) per_row * kQ8_0Values) + b * kQ8_0Values;
-    const int64_t dst_row = ring > 0 ? (*at + row) % ring : *at + row;
-    quantize_q8_0_block(v, code + (dst_row * per_row + b) * kQ8_0Values, delta + dst_row * per_row + b);
-}
-
-// A Q8_0 cache back as halves: a thread a kQ8_0Values-block, its codes read four at a time (back to back inside a
-// block, so every fourth one is 4-aligned) and its delta once.  ggml's own kernel for this
-// (dequantize_block_q8_0_f16) stages 34-byte blocks through shared memory to line the codes up; here they already
-// are, so it is eight half2 multiplies and no shared memory at all.
-__global__ void dequant_int8_f16_kernel(const int8_t* __restrict__ code, const uint16_t* __restrict__ delta,
-                                      half* __restrict__ out, int64_t n_blocks) {
-    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const half2 d2 = __half2half2(__ushort_as_half(delta[b]));
-    const int8_t* c = code + b * kQ8_0Values;
-    half2* o = reinterpret_cast<half2*>(out + b * kQ8_0Values);
-#pragma unroll
-    for (int j = 0; j < kQ8_0Values / 4; ++j) {
-        const char4 q = *reinterpret_cast<const char4*>(c + 4 * j);
-        o[2 * j] = __hmul2(make_half2(q.x, q.y), d2);
-        o[2 * j + 1] = __hmul2(make_half2(q.z, q.w), d2);
-    }
-}
-
-void dequant_int8_to_f16(const int8_t* code, const uint16_t* delta, uint16_t* out, int64_t n_blocks, void* stream) {
-    if (n_blocks <= 0) return;
-    dequant_int8_f16_kernel<<<grid((size_t) n_blocks, 256), 256, 0, cs(stream)>>>(
-        code, delta, reinterpret_cast<half*>(out), n_blocks);
-}
-
-void store_int8(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int64_t pos, int rows,
-              void* stream) {
-    const int per_row = n_kv * head_dim / kQ8_0Values;
-    const int64_t all = (int64_t) per_row * rows;
-    store_int8_kernel<<<grid((size_t) all, 256), 256, 0, cs(stream)>>>(
-        x, code + (size_t) pos * per_row * kQ8_0Values, delta + (size_t) pos * per_row, all, per_row);
-}
-
-void store_int8_at(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int rows,
-                 const long long* at, int ring, void* stream) {
-    const int per_row = n_kv * head_dim / kQ8_0Values;
-    const int64_t all = (int64_t) per_row * rows;
-    store_int8_at_kernel<<<grid((size_t) all, 256), 256, 0, cs(stream)>>>(x, code, delta, all, per_row, at, ring);
-}
 
 void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
               int rotate_width) {
@@ -2668,18 +2043,21 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                                                                                 scales ? *scales : ExpertScales{});
 }
 
+// KF-1: the host wrapper.  n a multiple of 32, rows >= 1, as the callers guarantee; the launcher is
+// unconditional (the guards live at the call sites, where limit and scales are known).  Declared in
+// hyper::kernels (kernels.hpp) because the engine calls it beside native_quantize_q8_1; defined qualified
+// here, inside hyper's anonymous namespace by the file's usual arrangement.
+void kernels::swiglu_quantize_q8_1_rows(const float* gate_up, void* y, int n, int rows, void* stream) {
+    const int blocks_a_row = (n / 32 + 7) / 8;
+    swiglu_quantize_q8_1_rows_kernel<<<dim3(blocks_a_row, rows), 256, 0, cs(stream)>>>(
+        gate_up, static_cast<Q81BlockView*>(y), n);
+}
+
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream) {
     if (rows > 0) expert_weights_kernel<<<grid(rows, 256), 256, 0, cs(stream)>>>(w, scale, ids, rows);
 }
 
-void geglu(const float* gate, const float* up, float* out, int n, void* stream) {
-    geglu_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(gate, up, out, n);
-}
-
-void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales) {
-    geglu_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n,
-                                                                        scales ? *scales : ExpertScales{});
-}
+// (QW-13: geglu/geglu_rows deleted - gelu_ was never set true in this folder; see experts_act().)
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
@@ -2707,6 +2085,20 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, rotate);
 }
 
+// KF-3: the K store's two launches (head_norm_rope into the fp32 row, store_q4 into the cache) as one.
+// at_store/at_rope are the two device position pointers attn_store passes (at and at+1); either null when
+// the position is host-known.  The cache row is the token's, in both forms.
+void head_norm_rope_store_q4(const float* x, int x_stride, const float* w, uint8_t* quants, uint16_t* scales,
+                             int dim, int heads, int n_rot, float theta_scale, int64_t pos, int rows, float eps,
+                             void* stream, const float* freq, const int32_t* axes, int sections,
+                             const long long* at_rope, const long long* at_store, int64_t store_pos, bool rotate) {
+    if (dim % 32 != 0 || dim > 256)
+        throw std::invalid_argument("head_norm_rope_store_q4: dim a multiple of 32 up to 256");
+    head_norm_rope_store_q4_kernel<<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
+        x, x_stride, w, quants, (half*) scales, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes,
+        sections, at_rope, at_store, (long long) store_pos, rotate);
+}
+
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
             int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window,
             int ring, bool whole, const long long* at, int room, size_t score_floats, Kvq8 kq8, Kvq8 vq8,
@@ -2721,52 +2113,6 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const int per = n_head / kv_heads;
     const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
     const bool k4 = kq4.quants != nullptr, v4 = vq4.quants != nullptr;
-    // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
-    // can attend.  Heads of 128 take split_keys_128()'s block (64 up to 16k rows, then 128, 256, 512); heads of 64
-    // take 64.  HYPER_Q4_SPLIT_KEYS, set, fixes the block for both at 16..128.
-    const bool split64 = dim == 64 && per == 4, split128 = dim == 128 && per == 8;
-    if (split128) {
-        // The block's scores and sums share 32 KiB, so three fit a multiprocessor's 100 KiB; the driver's default
-        // carveout for a 32 KiB block would keep it at two.  A hint, once: a refusal leaves the launch as it was.
-        static const bool carve = [] {
-            cudaFuncSetAttribute(reinterpret_cast<const void*>(&attn_split_kernel<128, 8>),
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            return true;
-        }();
-        (void) carve;
-    }
-    const long long span = (long long) (at ? room : pos + rows);
-    const int sk = split128 && !split_keys_given() ? split_keys_128(span) : split_keys();
-    const int most = grid(size_t(span), sk);
-    const int fit = (int) std::min<size_t>(chunk, score_floats / (size_t(n_head) * most * (dim + 2)));
-    // a q4 cache takes the blocks of rows where heads are 128 values in groups of 8.
-    // HYPER_Q4_SPLIT=0 keeps the plain kernel, the control arm of a same-binary measurement.
-    static const bool q4_split = [] {
-        const char* e = std::getenv("HYPER_Q4_SPLIT");
-        return !(e && std::atoi(e) == 0);
-    }();
-    if ((split64 || split128) && window == 0 && ring == 0 && !whole && !kq && !vq && fit > 0 && q4_split &&
-        (!(k4 || v4) || split128)) {
-        for (int first = 0, c = 0; first < rows; first += c) {
-            c = std::min(fit, rows - first);
-            const int blocks = grid(size_t(at ? room : pos + first + c), sk);
-            const dim3 split(blocks, kv_heads, c), join(n_head, c);
-            if (split64) {
-                attn_split_kernel<64, 4><<<split, 4 * WARP, 0, cs(stream)>>>(
-                    q, (const half*) kcache, (const half*) vcache, score, n_head, kv_heads, (long long) pos, first, c,
-                    scale, blocks, sk, at);
-                attn_join_kernel<64><<<join, JOIN_WARPS * WARP, 0, cs(stream)>>>(score, out, n_head, (long long) pos,
-                                                                                 first, c, blocks, sk, at, sinks);
-            } else {
-                attn_split_kernel<128, 8><<<split, 8 * WARP, 0, cs(stream)>>>(
-                    q, (const half*) kcache, (const half*) vcache, score, n_head, kv_heads, (long long) pos, first, c,
-                    scale, blocks, sk, at, kq4.quants, kq4.scales, vq4.quants, vq4.scales);
-                attn_join_kernel<128><<<join, JOIN_WARPS * WARP, 0, cs(stream)>>>(score, out, n_head, (long long) pos,
-                                                                                  first, c, blocks, sk, at, sinks);
-            }
-        }
-        return;
-    }
     for (int first = 0; first < rows; first += chunk) {
         const int c = std::min(chunk, rows - first);
         // the launch's span: from the first row its first token attends to the last its last token does
@@ -2782,23 +2128,10 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         // The queries in registers where a head has 128, 256 or 512 values and a group 4 or 8 heads.  With fewer
         // heads a group the cache is the most of what is read and the other kernel is as fast.  A q8 key cache
         // takes the same kernel the fp16 cache does, which reads it as Q8_0, and a q4 one as Q4_0.
-        if (per % 4 == 0 && dim == 128) {
-            if (k4) reg(attn_score_reg_kernel<4, 1, false, true>);
-            else if (kq) reg(attn_score_reg_kernel<4, 1, true, false>);
-            else reg(attn_score_reg_kernel<4, 1, false, false>);
         } else if (per % 8 == 0 && dim == 256) {
             if (k4) reg(attn_score_reg_kernel<8, 2, false, true>);
             else if (kq) reg(attn_score_reg_kernel<8, 2, true, false>);
             else reg(attn_score_reg_kernel<8, 2, false, false>);
-        } else if (per % 4 == 0 && dim == 256) {
-            if (k4) reg(attn_score_reg_kernel<4, 2, false, true>);
-            else if (kq) reg(attn_score_reg_kernel<4, 2, true, false>);
-            else reg(attn_score_reg_kernel<4, 2, false, false>);
-        } else if (per % 4 == 0 && dim == 512) {
-            if (k4) reg(attn_score_reg_kernel<4, 4, false, true>);
-            else if (kq) reg(attn_score_reg_kernel<4, 4, true, false>);
-            else reg(attn_score_reg_kernel<4, 4, false, false>);
-        } else if (k4)
             attn_score_kernel<false, true><<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
                 q, (const half*) kcache, score, keys, dim, n_head, kv_heads, (long long) pos, first, c, scale,
                 window, ring, last, at, nullptr, nullptr, kq4.quants, kq4.scales);
@@ -2899,573 +2232,7 @@ __global__ void dequant_q4_kernel(const uint8_t* __restrict__ quants, const uint
     out[(size_t) blockIdx.y * width + i] = __float2half((float) ((p < 16 ? (byte & 0xF) : (byte >> 4)) - 8) * d);
 }
 
-size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
-    return size_t(chunk) * n_head * grid(size_t(max_rows), split_keys()) * (dim + 2);
-}
 
-// ---------------------------------------------- the int8 attention caches' readers (--kv int8 / int8k)
-
-namespace {
-
-// A Q8_0 block's delta (its two leading bytes, fp16) and the code at `within` of the 32 that follow.  A block is
-// 34 bytes - not a power of two - so a value's place in the cache is an arithmetic offset and not a pointer step,
-// which is why every reader below computes its block instead of advancing a typed pointer.
-__device__ __forceinline__ float q8_delta(const uint8_t* __restrict__ blk) {
-    return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
-}
-__device__ __forceinline__ const int8_t* q8_codes(const uint8_t* __restrict__ blk, int within) {
-    return reinterpret_cast<const int8_t*>(blk + 2 + within);
-}
-
-// A block's delta, and the four codes at `at` of a row as an int for __dp4a.  One load: the codes of a row are
-// back to back, so every four of them is 4-aligned (kQ8_0Values is a multiple of four and a row is n_kv *
-// head_dim codes).
-__device__ __forceinline__ float q8_half(uint16_t h) { return __half2float(__ushort_as_half(h)); }
-__device__ __forceinline__ int q8_pack4(const int8_t* __restrict__ code, int at) {
-    return *reinterpret_cast<const int*>(code + at);
-}
-
-// attn_scores() with both sides in --kv int8's form.  A lane owns a run of dim / WARP of the head's values, a
-// whole number of dp4a steps and no more than one block of them (PER is a divisor of kQ8_0Values here), so the
-// delta is multiplied in once a run.  That is the difference from the interleaved four-a-lane form of the fp16
-// kernel: a step there crossed blocks and scaled every product.  llama.cpp's vec_dot_q8_0_q8_1 has this shape,
-// and it is why a quantized cache need not be read more slowly than an fp16 one.
-template <int N, int PER>   // PER = dim / WARP, the values a lane owns
-__device__ __forceinline__ void attn_scores_q8(const int8_t* __restrict__ qc, const uint16_t* __restrict__ qd,
-                                               const int8_t* __restrict__ kc, const uint16_t* __restrict__ kd,
-                                               float* __restrict__ score, int n_keys, float scale) {
-    static_assert(SCORE_VALUES == 4, "a dp4a takes four codes");
-    static_assert(PER % SCORE_VALUES == 0, "a lane's run is a whole number of dp4a steps");
-    static_assert(kQ8_0Values % PER == 0, "a lane's run lies inside one block, so one delta scales it");
-    constexpr int dim = PER * WARP, pd = dim / kQ8_0Values;
-    const int lane = threadIdx.x % WARP;
-    const int base = lane * PER, block = base / kQ8_0Values;
-    const float dk = q8_half(kd[block]);
-    const int* k4 = reinterpret_cast<const int*>(kc + base);
-    int sumi[N];
-#pragma unroll
-    for (int i = 0; i < N; ++i) sumi[i] = 0;
-#pragma unroll
-    for (int j = 0; j < PER / SCORE_VALUES; ++j)
-#pragma unroll
-        for (int i = 0; i < N; ++i) sumi[i] = HYPER_DP4A(q8_pack4(qc + (size_t) i * dim, base + SCORE_VALUES * j),
-                                                     k4[j], sumi[i]);
-    float acc[N];
-#pragma unroll
-    for (int i = 0; i < N; ++i) acc[i] = (float) sumi[i] * (dk * q8_half(qd[(size_t) i * pd + block]));
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-        for (int off = WARP / 2; off > 0; off >>= 1) acc[i] += __shfl_down_sync(0xffffffffu, acc[i], off);
-        if (lane == 0) score[size_t(i) * n_keys] = acc[i] * scale;
-    }
-}
-
-// attn_scores_by() with both sides in --kv int8's form.
-template <int N, int PER>
-__device__ __forceinline__ void attn_scores_by_q8(int n, const int8_t* __restrict__ qc,
-                                                  const uint16_t* __restrict__ qd, const int8_t* __restrict__ kc,
-                                                  const uint16_t* __restrict__ kd, float* __restrict__ score,
-                                                  int n_keys, float scale) {
-    constexpr int dim = PER * WARP, pd = dim / kQ8_0Values;
-    for (; n >= N; n -= N, qc += (size_t) N * dim, qd += (size_t) N * pd, score += size_t(N) * n_keys)
-        attn_scores_q8<N, PER>(qc, qd, kc, kd, score, n_keys, scale);
-    if constexpr (N > 1) attn_scores_by_q8<N / 2, PER>(n, qc, qd, kc, kd, score, n_keys, scale);
-}
-
-// attn_scores_q8 for a head NARROWER than a warp: LANES of the warp's lanes own a head (dim = PER * LANES), so its
-// lanes cover WARP / LANES of the group's heads at once and a call walks the queries a round of those at a time.
-// The form above cannot describe such a head, and this is why: a lane must own a whole dp4a step - four codes -
-// and no more than one 32-value block, so PER is 4, 8 or 16 and a head of 64 values needs 4, 8 or 16 lanes.
-// A 24B-A2B model has 32 heads of 64 values, 8 of them holding keys, so PER = 8 over 8 lanes - the group's four
-// queries are exactly one round of a warp.  The products, the deltas and the sums are the form above's, and so is
-// the order they are added in: a lane's run is one delta's, and the tree is the same with LANES for WARP (an XOR
-// by less than LANES never leaves a head's own lanes).
-template <int PER, int LANES>
-__device__ __forceinline__ void attn_scores_q8_sub(const int8_t* __restrict__ qc, const uint16_t* __restrict__ qd,
-                                                   const int8_t* __restrict__ kc, const uint16_t* __restrict__ kd,
-                                                   float* __restrict__ score, int n_keys, float scale, int n_q) {
-    static_assert(SCORE_VALUES == 4, "a dp4a takes four codes");
-    static_assert(PER % SCORE_VALUES == 0, "a lane's run is a whole number of dp4a steps");
-    static_assert(kQ8_0Values % PER == 0, "a lane's run lies inside one block, so one delta scales it");
-    static_assert(WARP % LANES == 0 && LANES < WARP, "a head is whole lanes and narrower than a warp");
-    constexpr int dim = PER * LANES, pd = dim / kQ8_0Values, HPW = WARP / LANES;
-    const int lane = threadIdx.x % LANES, half = threadIdx.x / LANES % HPW;
-    const int base = lane * PER, block = base / kQ8_0Values;
-    const float dk = q8_half(kd[block]);
-    const int* k4 = reinterpret_cast<const int*>(kc + base);
-    // The rounds are the warp's, not a lane's: a lane whose head is past the call's queries takes the last one and
-    // only the first of that head's lanes writes it, so every lane keeps its place in the shuffles below.
-    for (int h0 = 0; h0 < n_q; h0 += HPW) {
-        const int h = h0 + half, at = h < n_q ? h : n_q - 1;
-        const int8_t* qch = qc + (size_t) at * dim;
-        const uint16_t* qdh = qd + (size_t) at * pd;
-        int sumi = 0;
-#pragma unroll
-        for (int j = 0; j < PER / SCORE_VALUES; ++j)
-            sumi = HYPER_DP4A(q8_pack4(qch, base + SCORE_VALUES * j), k4[j], sumi);
-        float acc = (float) sumi * (dk * q8_half(qdh[block]));
-#pragma unroll
-        for (int off = LANES / 2; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-        if (lane == 0 && h < n_q) score[(size_t) at * n_keys] = acc * scale;
-    }
-}
-
-// attn_scores_by_q8 for such a head: the same blocking of the call's queries, one round of a warp the block.
-template <int PER, int LANES>
-__device__ __forceinline__ void attn_scores_by_q8_sub(int n, const int8_t* __restrict__ qc,
-                                                      const uint16_t* __restrict__ qd, const int8_t* __restrict__ kc,
-                                                      const uint16_t* __restrict__ kd, float* __restrict__ score,
-                                                      int n_keys, float scale) {
-    constexpr int dim = PER * LANES, pd = dim / kQ8_0Values;
-    for (; n >= SCORE_QUERIES; n -= SCORE_QUERIES, qc += (size_t) SCORE_QUERIES * dim, qd += (size_t) SCORE_QUERIES * pd,
-                          score += (size_t) SCORE_QUERIES * n_keys)
-        attn_scores_q8_sub<PER, LANES>(qc, qd, kc, kd, score, n_keys, scale, SCORE_QUERIES);
-    if (n > 0) attn_scores_q8_sub<PER, LANES>(qc, qd, kc, kd, score, n_keys, scale, n);
-}
-
-// attn_score_kernel with both sides in --kv int8's form: the same warps, the same rows, the same sums.  PER is
-// the values a lane owns, so a head is PER * LANES wide: LANES = WARP for the 128, 256 and 512-value heads this
-// engine's own models have, and fewer for a narrower one (attn_scores_q8_sub above; 24B-A2B is 64 over 8 lanes).
-template <int PER, int LANES = WARP>
-__global__ void attn_score_int8_kernel(const KvInt8 q8, const KvInt8 kq, float* __restrict__ score, int n_keys,
-                                     int n_head, int kv_heads, long long pos, int first, int tokens, float scale,
-                                     int window, int ring, long long last, const long long* __restrict__ at) {
-    constexpr int dim = PER * LANES, pd = dim / kQ8_0Values;
-    const int unit = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
-    const int key = unit / kv_heads, g = unit % kv_heads, per = n_head / kv_heads;
-    long long lo;
-    if (key >= attn_span((at ? *at : pos) + first, tokens, window, last, &lo)) return;
-    const long long row = ring > 0 ? (lo + key) % ring : lo + key;
-    const int8_t* kc = kq.code + ((size_t) row * kv_heads + g) * dim;
-    const uint16_t* kd = kq.delta + ((size_t) row * kv_heads + g) * pd;
-    const int8_t* qc = q8.code + (size_t)(first * n_head + g * per) * dim;
-    const uint16_t* qd = q8.delta + (size_t)(first * n_head + g * per) * pd;
-    score += size_t(g) * per * n_keys + key;
-    for (int t = 0; t < tokens;
-         ++t, qc += (size_t) n_head * dim, qd += (size_t) n_head * pd, score += size_t(n_head) * n_keys) {
-        if constexpr (LANES == WARP) attn_scores_by_q8<SCORE_QUERIES, PER>(per, qc, qd, kc, kd, score, n_keys, scale);
-        else attn_scores_by_q8_sub<PER, LANES>(per, qc, qd, kc, kd, score, n_keys, scale);
-    }
-}
-
-// attn_score_reg_kernel's counterpart for --kv int8: a warp takes SCORE_KEYS rows of a group and N of the group's
-// heads at a time, and a token's queries - their codes and their deltas - stay in its registers while it walks the
-// rows.  The plain kernel reads each query's codes again for every row; on a prompt batch (8 queries at once, not
-// the 1 of a decode) that re-read is 8x the traffic, which is the case this exists for.
-template <int N, int PER>
-__global__ void __launch_bounds__(SCORE_WARPS * WARP)
-attn_score_reg_int8_kernel(const KvInt8 q8, const KvInt8 kq, float* __restrict__ score, int n_keys, int n_head,
-                         int kv_heads, long long pos, int first, int tokens, float scale, int window, int ring,
-                         long long last, const long long* __restrict__ at) {
-    static_assert(SCORE_VALUES == 4, "a dp4a takes four codes");
-    static_assert(PER % SCORE_VALUES == 0, "a lane's run is a whole number of dp4a steps");
-    static_assert(kQ8_0Values % PER == 0, "a lane's run lies inside one block, so one delta scales it");
-    constexpr int dim = PER * WARP, STEPS = PER / SCORE_VALUES, pd = dim / kQ8_0Values;
-    const int unit = blockIdx.x * SCORE_WARPS + threadIdx.x / WARP;   // a group's block of rows
-    const int g = unit % kv_heads, k0 = unit / kv_heads * SCORE_KEYS, lane = threadIdx.x % WARP;
-    long long lo;
-    const int span = attn_span((at ? *at : pos) + first, tokens, window, last, &lo);
-    if (k0 >= span) return;
-    const int rows = min(SCORE_KEYS, span - k0), per = n_head / kv_heads;
-    const int base = lane * PER, blk = base / kQ8_0Values;
-    for (int th = 0; th < tokens * per; th += N) {
-        const int t = th / per, h = g * per + th % per;
-        const int8_t* qc = q8.code + ((size_t(first) + t) * n_head + h) * dim + base;
-        const uint16_t* qd = q8.delta + ((size_t(first) + t) * n_head + h) * pd + blk;
-        int qcode[N][STEPS];
-        float qdel[N];
-#pragma unroll
-        for (int i = 0; i < N; ++i) {
-#pragma unroll
-            for (int s = 0; s < STEPS; ++s) qcode[i][s] = q8_pack4(qc + (size_t) i * dim, SCORE_VALUES * s);
-            qdel[i] = q8_half(qd[(size_t) i * pd]);
-        }
-        float* st = score + (size_t(t) * n_head + h) * n_keys + k0;
-        long long row = ring > 0 ? (lo + k0) % ring : lo + k0;
-        for (int r = 0; r < rows; ++r) {
-            const int8_t* kc = kq.code + ((size_t) row * kv_heads + g) * dim + base;
-            const float dk = q8_half(kq.delta[((size_t) row * kv_heads + g) * pd + blk]);
-            int kcode[STEPS];   // the row's codes, read once for the N products they take part in
-#pragma unroll
-            for (int s = 0; s < STEPS; ++s) kcode[s] = q8_pack4(kc, SCORE_VALUES * s);
-            float acc[N];
-#pragma unroll
-            for (int i = 0; i < N; ++i) {
-                int sum = 0;
-#pragma unroll
-                for (int s = 0; s < STEPS; ++s) sum = HYPER_DP4A(qcode[i][s], kcode[s], sum);
-                acc[i] = (float) sum * (dk * qdel[i]);
-            }
-            int which;
-            const float sum = scores_sum<N>(acc, lane, &which);
-            if ((lane & (WARP / N - 1)) == 0) st[size_t(which) * n_keys + r] = sum * scale;
-            if (++row == ring) row = 0;
-        }
-    }
-}
-
-// The int8 tensor-core path.  A warp takes 8 keys of a group against 16 of that group's queries, one m16n8k32 a
-// block of 32 channels, so a 256-wide head is 8 instructions where dp4a needs 256 - 3.4x on the arithmetic
-// (measured on the card).  A lane loads the B fragment for key g and the A fragments for query rows g and
-// g+8; the C block comes back as (query g, key 2*tig), (query g, key 2*tig+1), (query g+8, key 2*tig), (query g+8,
-// key 2*tig+1), which is why the deltas of the columns - not of the loaded key - are the ones that scale it.
-// The last key block and the last query block can reach past the end: those lanes read the last valid row instead
-// and their results are dropped, which is cheaper than a second kernel for the tail.
-template <int PER>
-__global__ void __launch_bounds__(SCORE_WARPS * WARP)
-attn_score_mma_int8_kernel(const KvInt8 q8, const KvInt8 kq, float* __restrict__ score, int n_keys, int n_head,
-                         int kv_heads, long long pos, int first, int tokens, float scale, int window, int ring,
-                         long long last, const long long* __restrict__ at) {
-    static_assert(PER == 8, "this path is written for a head of SCORE_KEYS lanes' worth");
-    constexpr int dim = PER * WARP, pd = dim / kQ8_0Values;
-    const int lane = threadIdx.x % WARP, warp = threadIdx.x / WARP;
-    const int g = lane >> 2, tig = lane & 3;
-    long long lo;
-    const int span = attn_span((at ? *at : pos) + first, tokens, window, last, &lo);
-    const int per = n_head / kv_heads, nq = tokens * per;
-    const int kw_all = (span + SCORE_KEYS - 1) / SCORE_KEYS, qw_all = (nq + 15) / 16;
-    const int widx = blockIdx.x * SCORE_WARPS + warp;
-    if (widx >= kw_all * qw_all * kv_heads) return;
-    // the group changes slowest, the key block next: the 16 queries of a block are what the warps around it reuse
-    const int gk = widx % kv_heads, rest = widx / kv_heads;
-    const int kw = rest % kw_all, qw = rest / kw_all;
-    const int key0 = kw * SCORE_KEYS, q0 = qw * 16;
-    const int keys_real = min(SCORE_KEYS, span - key0);
-    const int qa_row = q0 + g, qb_row = q0 + g + 8;   // the rows of the C block this lane owns
-
-    // A: this lane's share of 16 queries x 32 channels, per block
-    const int qa = min(qa_row, nq - 1), qb = min(qb_row, nq - 1);
-    const int8_t* qpa = q8.code + ((size_t) (first + qa / per) * n_head + gk * per + qa % per) * dim;
-    const int8_t* qpb = q8.code + ((size_t) (first + qb / per) * n_head + gk * per + qb % per) * dim;
-    const uint16_t* qda = q8.delta + ((size_t) (first + qa / per) * n_head + gk * per + qa % per) * pd;
-    const uint16_t* qdb = q8.delta + ((size_t) (first + qb / per) * n_head + gk * per + qb % per) * pd;
-    // B: key g of the block; the deltas of the columns (2*tig and 2*tig+1) are read separately
-    const long long krow = lo + min(key0 + g, span - 1);
-    const int8_t* kp = kq.code + ((size_t) (ring > 0 ? krow % ring : krow) * kv_heads + gk) * dim;
-    const long long ka_row = lo + min(key0 + tig * 2, span - 1);
-    const long long kb_row = lo + min(key0 + tig * 2 + 1, span - 1);
-    const uint16_t* kda = kq.delta + ((size_t) (ring > 0 ? ka_row % ring : ka_row) * kv_heads + gk) * pd;
-    const uint16_t* kdb = kq.delta + ((size_t) (ring > 0 ? kb_row % ring : kb_row) * kv_heads + gk) * pd;
-
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-#pragma unroll
-    for (int b = 0; b < pd; ++b) {
-        const unsigned a0 = *reinterpret_cast<const unsigned*>(qpa + b * kQ8_0Values + tig * 4);
-        const unsigned a1 = *reinterpret_cast<const unsigned*>(qpb + b * kQ8_0Values + tig * 4);
-        const unsigned a2 = *reinterpret_cast<const unsigned*>(qpa + b * kQ8_0Values + 16 + tig * 4);
-        const unsigned a3 = *reinterpret_cast<const unsigned*>(qpb + b * kQ8_0Values + 16 + tig * 4);
-        const unsigned b0 = *reinterpret_cast<const unsigned*>(kp + b * kQ8_0Values + tig * 4);
-        const unsigned b1 = *reinterpret_cast<const unsigned*>(kp + b * kQ8_0Values + 16 + tig * 4);
-        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-        mma_s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
-        const float dq0 = q8_half(qda[b]), dq1 = q8_half(qdb[b]);
-        const float dk0 = q8_half(kda[b]), dk1 = q8_half(kdb[b]);
-        acc0 += (float) c0 * (dq0 * dk0);
-        acc1 += (float) c1 * (dq0 * dk1);
-        acc2 += (float) c2 * (dq1 * dk0);
-        acc3 += (float) c3 * (dq1 * dk1);
-    }
-    const int key_hi = key0 + keys_real;
-    const auto put = [&](int qrow, int key, float v) {
-        if (qrow >= nq || key >= key_hi) return;
-        score[(size_t) ((size_t) (qrow / per) * n_head + gk * per + qrow % per) * n_keys + key] = v * scale;
-    };
-    put(qa_row, key0 + tig * 2, acc0);
-    put(qa_row, key0 + tig * 2 + 1, acc1);
-    put(qb_row, key0 + tig * 2, acc2);
-    put(qb_row, key0 + tig * 2 + 1, acc3);
-}
-
-// attn_values() with the values in --kv int8's form: the thread's value is one code and its block's delta.  vc and
-// vd are the cache's two arrays, head_c/head_d the head's start in each, d the value within the head.
-template <int N>
-__device__ __forceinline__ void attn_values_q8(const float* __restrict__ w, const int8_t* __restrict__ vc,
-                                               const uint16_t* __restrict__ vd, size_t row_c, size_t row_d,
-                                               size_t head_c, size_t head_d, long long row, int ring, int d,
-                                               int span, float* sums) {
-    float acc[N];
-#pragma unroll
-    for (int i = 0; i < N; ++i) acc[i] = 0.0f;
-    const int8_t* c = vc + size_t(row) * row_c + head_c + d;
-    const uint16_t* q = vd + size_t(row) * row_d + head_d + d / kQ8_0Values;
-    for (int j = threadIdx.x / VALUE_DIMS; j < span; j += VALUE_SHARES) {
-        const float x = (float) (*c) * q8_half(*q);
-        const float weight = w[j];
-#pragma unroll
-        for (int i = 0; i < N; ++i) acc[i] += __shfl_sync(0xffffffffu, weight, i) * x;
-        c += VALUE_SHARES * row_c;
-        q += VALUE_SHARES * row_d;
-        row += VALUE_SHARES;
-        if (ring > 0 && row >= ring) row -= ring, c -= size_t(ring) * row_c, q -= size_t(ring) * row_d;
-    }
-#pragma unroll
-    for (int i = 0; i < N; ++i) sums[i] = acc[i];
-}
-
-template <int N>
-__device__ __forceinline__ void attn_values_for_int8(int n, const float* __restrict__ w, const int8_t* __restrict__ vc,
-                                                   const uint16_t* __restrict__ vd, size_t row_c, size_t row_d,
-                                                   size_t head_c, size_t head_d, long long row, int ring, int d,
-                                                   int span, float* sums) {
-    if constexpr (N > 1)
-        if (n <= N / 2)
-            return attn_values_for_int8<N / 2>(n, w, vc, vd, row_c, row_d, head_c, head_d, row, ring, d, span, sums);
-    attn_values_q8<N>(w, vc, vd, row_c, row_d, head_c, head_d, row, ring, d, span, sums);
-}
-
-// attn_value_kernel with the values in --kv int8's form: a head's row is dim codes and dim / kQ8_0Values deltas.
-__global__ void attn_value_int8_kernel(const float* __restrict__ score, const KvInt8 v, float* __restrict__ out,
-                                     int n_keys, int dim, int n_head, int kv_heads, long long pos, int first,
-                                     int tokens, int window, int ring, long long last,
-                                     const long long* __restrict__ at) {
-    static_assert(VALUE_DIMS == WARP && VALUE_QUERIES <= WARP, "a warp is a share and reads a query's weight a lane");
-    __shared__ float share[VALUE_QUERIES][VALUE_SHARES][VALUE_DIMS];
-    const int pd = dim / kQ8_0Values;
-    const int per = n_head / kv_heads, dims = (dim + VALUE_DIMS - 1) / VALUE_DIMS;
-    const int g = blockIdx.x / dims, q0 = blockIdx.y * VALUE_QUERIES;
-    const int live = min(VALUE_QUERIES, tokens * per - q0);
-    const int lane = threadIdx.x % VALUE_DIMS, s = threadIdx.x / VALUE_DIMS;
-    const int d = (blockIdx.x % dims) * VALUE_DIMS + lane;
-    const long long p = (at ? *at : pos) + first;
-    long long lo;
-    const int span = attn_span(p, tokens, window, last, &lo);
-    const int mine = q0 + min(lane % VALUE_QUERIES, live - 1);
-    const size_t row_c = (size_t) kv_heads * dim, row_d = (size_t) kv_heads * pd;
-    float sums[VALUE_QUERIES];
-    attn_values_for_int8<VALUE_QUERIES>(live, score + (size_t(mine / per) * n_head + g * per + mine % per) * n_keys,
-                                     v.code, v.delta, row_c, row_d, (size_t) g * dim, (size_t) g * pd,
-                                     ring > 0 ? (lo + s) % ring : lo + s, ring, min(d, dim - 1), span, sums);
-    for (int i = 0; i < live; ++i) {
-        long long own;
-        attn_rows(p + (q0 + i) / per, window, last, &own);
-        share[i][(s + VALUE_SHARES - int((own - lo) % VALUE_SHARES)) % VALUE_SHARES][lane] = sums[i];
-    }
-    __syncthreads();
-    if (s != 0 || d >= dim) return;
-    for (int i = 0; i < live; ++i) {
-        float sum = share[i][0][lane];
-        for (int k = 1; k < VALUE_SHARES; ++k) sum += share[i][k][lane];
-        const int query = q0 + i;
-        out[((size_t(first) + query / per) * n_head + g * per + query % per) * dim + d] = sum;
-    }
-}
-
-}  // namespace
-
-void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int rows, float* score, int chunk,
-               float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window, int ring,
-               bool whole, const long long* at, int room) {
-    if (at && (whole || room < 1)) throw std::invalid_argument("attend_int8: a position on the card needs its room");
-    if (uintptr_t(q) % (SCORE_VALUES * sizeof(float)))
-        throw std::invalid_argument("attend_int8: queries are read four values at a time");
-    const long long last = whole ? pos + rows - 1 : -1;
-    const int per = n_head / kv_heads;
-    for (int first = 0; first < rows; first += chunk) {
-        const int c = std::min(chunk, rows - first);
-        // this chunk's queries in the cache's own form, at the rows the score kernel will look them up at
-        store_int8(q + (size_t) first * n_head * dim, const_cast<int8_t*>(q8.code),
-                   const_cast<uint16_t*>(q8.delta), n_head, dim, first, c, stream);
-        const long long p = pos + first, lo = window > 0 && p >= window ? p - window + 1 : 0;
-        const int keys = at ? room : int((whole ? last : p + c - 1) - lo) + 1;
-        // One warp is a (key, group) pair, so the grid is the pairs over the warps a block holds - the plain
-        // kernel's own sizing.  (The register-blocked fp16 kernel also wrote `grid(units, SCORE_WARPS)` there,
-        // but its `units` was already a warp count; copying that line here sized the grid a quarter too small
-        // and left every key past the fourth without a score at all.)
-        const unsigned threads = SCORE_WARPS * WARP;
-        const auto go = [&](auto kernel) {
-            kernel<<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-        };
-        // The head's size is the template: a lane owns dim / WARP of the head's values, the run the dp4a walks.
-        // go is the plain kernel, kept as the fallback for a group whose heads do not divide by 4.
-        {
-            const auto reg = [&](auto kernel) {   // this one's units are a warp count, not a block count
-                const unsigned units = grid(size_t(keys), SCORE_KEYS) * kv_heads;
-                kernel<<<grid(units, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                    q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-            };
-            // The register-blocked kernel is the default: a warp walks SCORE_KEYS rows while a token's queries (and
-            // their codes and deltas) stay in its registers, which on a prompt batch - 8 queries at once rather than
-            // a decode's 1 - takes q8 from 1.37x of fp16 to 0.99x at 8k keys and from 1.24x to 0.88x at 32k.
-            // (An earlier note here said the plain kernel won; that comparison ran the plain one with a grid a
-            // quarter too small, so it was doing a quarter of the work.  Set HYPER_KV_REG=0 to get it back.)
-            // The tensor-core path is the default up to 16k keys: the A/B has it 5~7% ahead of the register-blocked
-            // one there (the gap is widest on a prompt batch of 8 queries) and level with it past that, where the
-            // register-blocked one also uses fewer registers.  HYPER_KV_MMA=1 forces it everywhere, =0 turns it
-            // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
-            // instead, once that is wired in.
-            static const char* mma_env = std::getenv("HYPER_KV_MMA");
-            const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
-            // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
-            // HYPER_KV_MMA cannot force it there, since the kernel would not load
-            const bool use_mma = int8_tensor_cores() && dim == 256 && mma_choice != 0 &&
-                                     (mma_choice > 0 || keys <= 16384);
-            const auto mgo = [&](auto kernel) {
-                const unsigned warps =
-                    grid(size_t(keys), SCORE_KEYS) * grid(size_t(c * per), 16) * kv_heads;   // a warp: 8 keys x 16
-                kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                    q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-            };
-            static const char* reg_env = std::getenv("HYPER_KV_REG");
-            const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
-            if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
-            else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
-            else if (use_reg && dim == 256 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 256 / WARP>);
-            else if (use_reg && dim == 128 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 128 / WARP>);
-            else if (use_reg && dim == 512 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 512 / WARP>);
-            else if (dim == 128) go(attn_score_int8_kernel<128 / WARP>);
-            else if (dim == 256) go(attn_score_int8_kernel<256 / WARP>);
-            else if (dim == 512) go(attn_score_int8_kernel<512 / WARP>);
-            // a head narrower than a warp: 8 lanes own it, a lane's run is 8 codes (two dp4a steps, inside one
-            // 32-value block), and the warp's 32 lanes cover the group's four queries in one round
-            else if (dim == 64) go(attn_score_int8_kernel<8, 8>);
-            else throw std::invalid_argument("attend_int8: a head is 64, 128, 256 or 512 values");
-        }
-        // the weights in place: attn_value_int8_kernel reads them from the scores' buffer, so no transposed copy
-        attn_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, keys, (long long) pos, first, c,
-                                                                     window, last, at, nullptr, per, nullptr);
-        {
-            const int dims = grid(dim, VALUE_DIMS), blocks = grid(c * per, VALUE_QUERIES);
-            attn_value_int8_kernel<<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0, cs(stream)>>>(
-                score, v, out, keys, dim, n_head, kv_heads, (long long) pos, first, c, window, ring, last, at);
-        }
-    }
-}
-
-// attend_int8 with the values' side left in fp16 (--kv int8k): everything is the one above but the weighted
-// sums, which read the fp16 cache the way attend() does.  `v_h` is `n_kv * dim` halves a row, the ring's.
-void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h, int64_t pos, int rows, float* score, int chunk,
-               float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window, int ring,
-               bool whole, const long long* at, int room) {
-    if (at && (whole || room < 1)) throw std::invalid_argument("attend_int8: a position on the card needs its room");
-    if (uintptr_t(q) % (SCORE_VALUES * sizeof(float)))
-        throw std::invalid_argument("attend_int8: queries are read four values at a time");
-    const long long last = whole ? pos + rows - 1 : -1;
-    const int per = n_head / kv_heads;
-    for (int first = 0; first < rows; first += chunk) {
-        const int c = std::min(chunk, rows - first);
-        // this chunk's queries in the cache's own form, at the rows the score kernel will look them up at
-        store_int8(q + (size_t) first * n_head * dim, const_cast<int8_t*>(q8.code),
-                   const_cast<uint16_t*>(q8.delta), n_head, dim, first, c, stream);
-        const long long p = pos + first, lo = window > 0 && p >= window ? p - window + 1 : 0;
-        const int keys = at ? room : int((whole ? last : p + c - 1) - lo) + 1;
-        // One warp is a (key, group) pair, so the grid is the pairs over the warps a block holds - the plain
-        // kernel's own sizing.  (The register-blocked fp16 kernel also wrote `grid(units, SCORE_WARPS)` there,
-        // but its `units` was already a warp count; copying that line here sized the grid a quarter too small
-        // and left every key past the fourth without a score at all.)
-        const unsigned threads = SCORE_WARPS * WARP;
-        const auto go = [&](auto kernel) {
-            kernel<<<grid(size_t(keys) * kv_heads, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-        };
-        // The head's size is the template: a lane owns dim / WARP of the head's values, the run the dp4a walks.
-        // go is the plain kernel, kept as the fallback for a group whose heads do not divide by 4.
-        {
-            const auto reg = [&](auto kernel) {   // this one's units are a warp count, not a block count
-                const unsigned units = grid(size_t(keys), SCORE_KEYS) * kv_heads;
-                kernel<<<grid(units, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                    q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-            };
-            // The register-blocked kernel is the default: a warp walks SCORE_KEYS rows while a token's queries (and
-            // their codes and deltas) stay in its registers, which on a prompt batch - 8 queries at once rather than
-            // a decode's 1 - takes q8 from 1.37x of fp16 to 0.99x at 8k keys and from 1.24x to 0.88x at 32k.
-            // (An earlier note here said the plain kernel won; that comparison ran the plain one with a grid a
-            // quarter too small, so it was doing a quarter of the work.  Set HYPER_KV_REG=0 to get it back.)
-            // The tensor-core path is the default up to 16k keys: the A/B has it 5~7% ahead of the register-blocked
-            // one there (the gap is widest on a prompt batch of 8 queries) and level with it past that, where the
-            // register-blocked one also uses fewer registers.  HYPER_KV_MMA=1 forces it everywhere, =0 turns it
-            // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
-            // instead, once that is wired in.
-            static const char* mma_env = std::getenv("HYPER_KV_MMA");
-            const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
-            // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
-            // HYPER_KV_MMA cannot force it there, since the kernel would not load
-            const bool use_mma = int8_tensor_cores() && dim == 256 && mma_choice != 0 &&
-                                     (mma_choice > 0 || keys <= 16384);
-            const auto mgo = [&](auto kernel) {
-                const unsigned warps =
-                    grid(size_t(keys), SCORE_KEYS) * grid(size_t(c * per), 16) * kv_heads;   // a warp: 8 keys x 16
-                kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
-                    q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
-            };
-            static const char* reg_env = std::getenv("HYPER_KV_REG");
-            const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
-            if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
-            else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
-            else if (use_reg && dim == 256 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 256 / WARP>);
-            else if (use_reg && dim == 128 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 128 / WARP>);
-            else if (use_reg && dim == 512 && per % 4 == 0) reg(attn_score_reg_int8_kernel<4, 512 / WARP>);
-            else if (dim == 128) go(attn_score_int8_kernel<128 / WARP>);
-            else if (dim == 256) go(attn_score_int8_kernel<256 / WARP>);
-            else if (dim == 512) go(attn_score_int8_kernel<512 / WARP>);
-            // a head narrower than a warp: 8 lanes own it, a lane's run is 8 codes (two dp4a steps, inside one
-            // 32-value block), and the warp's 32 lanes cover the group's four queries in one round
-            else if (dim == 64) go(attn_score_int8_kernel<8, 8>);
-            else throw std::invalid_argument("attend_int8: a head is 64, 128, 256 or 512 values");
-        }
-        // the weights in place: attn_value_kernel reads them from the scores' buffer, so no transposed copy
-        attn_softmax_kernel<<<dim3(n_head, c), 256, 0, cs(stream)>>>(score, keys, (long long) pos, first, c,
-                                                                     window, last, at, nullptr, per, nullptr);
-        {
-            const int dims = grid(dim, VALUE_DIMS), blocks = grid(c * per, VALUE_QUERIES);
-            attn_value_kernel<<<dim3(kv_heads * dims, blocks), VALUE_DIMS * VALUE_SHARES, 0, cs(stream)>>>(
-                score, (const half*) v_h, out, keys, dim, n_head, kv_heads, (long long) pos, first, c, window, ring,
-                last, at);
-        }
-    }
-}
-
-namespace {
-
-__global__ void mma_probe_kernel(const int8_t* __restrict__ A, const int8_t* __restrict__ B, int* __restrict__ C) {
-    const int lane = threadIdx.x % 32, g = lane >> 2, tig = lane & 3;
-    const unsigned a0 = *reinterpret_cast<const unsigned*>(A + g * 32 + tig * 4);
-    const unsigned a1 = *reinterpret_cast<const unsigned*>(A + (g + 8) * 32 + tig * 4);
-    const unsigned a2 = *reinterpret_cast<const unsigned*>(A + g * 32 + 16 + tig * 4);
-    const unsigned a3 = *reinterpret_cast<const unsigned*>(A + (g + 8) * 32 + 16 + tig * 4);
-    const unsigned b0 = *reinterpret_cast<const unsigned*>(B + g * 32 + tig * 4);
-    const unsigned b1 = *reinterpret_cast<const unsigned*>(B + g * 32 + 16 + tig * 4);
-    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-    mma_s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
-    C[g * 8 + tig * 2] = c0;
-    C[g * 8 + tig * 2 + 1] = c1;
-    C[(g + 8) * 8 + tig * 2] = c2;
-    C[(g + 8) * 8 + tig * 2 + 1] = c3;
-}
-
-}  // namespace
-
-bool int8_tensor_cores() { return hyper::core::feature_on(hyper::core::Feature::mma_int8, kernels_ptx(), tier_flags()); }
-
-bool probe_mma_layout() {
-    int8_t A[16 * 32], B[8 * 32];
-    for (int i = 0; i < 16 * 32; ++i) A[i] = (int8_t) ((i % 17) - 8);
-    for (int i = 0; i < 8 * 32; ++i) B[i] = (int8_t) ((i % 13) - 6);
-    int want[16 * 8], got[16 * 8];
-    for (int m = 0; m < 16; ++m)
-        for (int n = 0; n < 8; ++n) {
-            int s = 0;
-            for (int k = 0; k < 32; ++k) s += (int) A[m * 32 + k] * (int) B[n * 32 + k];
-            want[m * 8 + n] = s;
-        }
-    int8_t *dA = nullptr, *dB = nullptr;
-    int* dC = nullptr;
-    cudaMalloc(&dA, sizeof A);
-    cudaMalloc(&dB, sizeof B);
-    cudaMalloc(&dC, sizeof got);
-    cudaMemcpy(dA, A, sizeof A, cudaMemcpyHostToDevice);
-    cudaMemcpy(dB, B, sizeof B, cudaMemcpyHostToDevice);
-    mma_probe_kernel<<<1, 32>>>(dA, dB, dC);
-    cudaMemcpy(got, dC, sizeof got, cudaMemcpyDeviceToHost);   // an implicit sync
-    cudaFree(dA);
-    cudaFree(dB);
-    cudaFree(dC);
-    int bad = 0;
-    for (int i = 0; i < 128; ++i)
-        if (got[i] != want[i]) ++bad;
-    std::fprintf(stderr, "[mma probe] %d of 128 wrong\n", bad);
-    return bad == 0;
-}
 
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
@@ -3474,92 +2241,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const int per = n_head / kv_heads, width = kv_heads * dim;
     if ((kq8.codes && kq4.quants) || (vq8.codes && vq4.quants))
         throw std::invalid_argument("attend_batch: a cache is q8 or q4, never both");
-    // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 or q4 (a quantized cache is
-    // restricted to a row of whole 32-value blocks); guard explicitly so it is provably not taken for either.
-    if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !sinks && kq8.codes == nullptr &&
-        vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr &&
-        tensor_cores()) {
-        attn_flash64_kernel<<<dim3(grid(rows, FLASH_TOKENS), kv_heads), 4 * WARP, 0, cs(stream)>>>(
-            q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
-            scale * 1.44269504f);
-        return;
-    }
-    // The dim==128 fast path reads an fp16 cache's halves where they lie, and a q4_0 or q8_0 row dequantized in
-    // registers by dequant_q4_kernel()/dequant_q8_kernel()'s arithmetic, so a quantized prompt batch skips the
-    // workspace and the cuBLAS products.  The 128-value shape is 32 heads, 4 KV heads, a 513-row window,
-    // a sink a head.  HYPER_FATTN_Q4=0 keeps a quantized batch on the dequant + cuBLAS path for an A/B and a
-    // rollback without a rebuild; read once here.  It is safe to default on: the kernel's blocks, window, ring, sink
-    // and mask are one code for every format, and q4_line()/q8_line() follow dequant_q4_kernel()/dequant_q8_kernel()
-    // value for value (hyper_sink_attend_test compares a q4_0 and a q8_0 batch with attend()'s plain kernels).
-    static const bool flash128_quant = [] {
-        const char* e = std::getenv("HYPER_FATTN_Q4");
-        return !(e && std::atoi(e) == 0);
-    }();
-    const bool f16 = kq8.codes == nullptr && vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr;
-    const bool f4 = kq4.quants != nullptr && vq4.quants != nullptr && kq8.codes == nullptr && vq8.codes == nullptr;
-    const bool f8 = kq8.codes != nullptr && vq8.codes != nullptr && kq4.quants == nullptr && vq4.quants == nullptr;
-    if (dim == 128 && per == 8 && !whole && (f4 || f8)) {   // said once, whichever way it goes
-        static bool said = false;
-        if (!said) {
-            said = true;
-            std::fprintf(stderr, "hyper: HYPER_FATTN_Q4: a q4_0/q8_0 dim-128 prompt batch %s\n",
-                         !flash128_quant ? "through attend_batch() (HYPER_FATTN_Q4=0)"
-                         : flash_kernels()
-                             ? "through attn_flash128_kernel (HYPER_FATTN_Q4=0 keeps attend_batch())"
-                             : "through attend_batch() (this lane's rules give it the portable tier)");
-        }
-    }
-    if (dim == 128 && per == 8 && !whole && flash_kernels() && (f16 || (flash128_quant && (f4 || f8)))) {
-        // The keys a block walks: 32 keeps the two K and V buffers to 34 KiB, two blocks a multiprocessor where 64
-        // takes 68 KiB and one.  HYPER_FATTN_KEYS=64 restores the 64 it always walked; 16 is the third choice.
-        static const int keys = [] {
-            const char* e = std::getenv("HYPER_FATTN_KEYS");
-            if (!e || !*e) return 32;
-            const int v = std::atoi(e);
-            return v == 16 || v == 32 || v == 64 ? v : 32;
-        }();
-        const auto ask_smem = [](auto fn, int bytes) {
-            const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-            if (e != cudaSuccess)
-                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
-            // the whole shared memory, so a 32-key block can sit two to a multiprocessor
-            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        };
-        const dim3 g(grid(rows, FLASH128_TOKENS), kv_heads);
-        const auto call = [&](auto qf, auto kf) {
-            constexpr int QF = decltype(qf)::value, KN = decltype(kf)::value;
-            const int bytes = flash128_smem(KN);
-            auto fn = attn_flash128_kernel<QF, KN>;
-            ask_smem(fn, bytes);
-            const uint8_t* kc = nullptr;
-            const uint16_t* ksc = nullptr;
-            const uint8_t* vc = nullptr;
-            const uint16_t* vsc = nullptr;
-            if constexpr (QF == 1) {
-                kc = kq4.quants;
-                ksc = kq4.scales;
-                vc = vq4.quants;
-                vsc = vq4.scales;
-            } else if constexpr (QF == 2) {
-                kc = (const uint8_t*) kq8.codes;
-                ksc = kq8.scales;
-                vc = (const uint8_t*) vq8.codes;
-                vsc = vq8.scales;
-            }
-            fn<<<g, 4 * WARP, bytes, cs(stream)>>>(
-                q, (const half*) kcache, (const half*) vcache, kc, ksc, vc, vsc, out, rows, n_head, kv_heads,
-                (long long) pos, scale * 1.44269504f, window, ring, sinks);
-        };
-        const auto call3 = [&](auto kf) {
-            if (f16) call(std::integral_constant<int, 0>{}, kf);
-            else if (f4) call(std::integral_constant<int, 1>{}, kf);
-            else call(std::integral_constant<int, 2>{}, kf);
-        };
-        if (keys == 16) call3(std::integral_constant<int, 16>{});
-        else if (keys == 64) call3(std::integral_constant<int, 64>{});
-        else call3(std::integral_constant<int, 32>{});
-        return;
-    }
     const cublasHandle_t h = (cublasHandle_t) blas;
     const float one = 1.0f, zero = 0.0f;
     const long long last = whole ? pos + rows - 1 : -1;
@@ -3681,6 +2362,13 @@ void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool
             acc + size_t(r) * n, g + size_t(r) * g_stride, n, g_stride, one_gate);
 }
 
+// KF-5: the shared expert's epilogue as one launch (see the kernel).  One gate a row, as moe_shared's call.
+void mul_sigmoid_axpy(const float* src, const float* g, float* dst, int n, int rows, void* stream) {
+    for (int r = 0; r < rows; r += 65535)
+        mul_sigmoid_axpy_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            src + size_t(r) * n, g + r, dst + size_t(r) * n, n);
+}
+
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
                 float* snap, size_t stride, unsigned snaps) {
     if (rows <= 0) return;
@@ -3733,21 +2421,29 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
-    gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
-    gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
+    // KF-2: the reg-state march (dim 32/64/128/256 - this model's 128 included) folds the norm and the
+    // gates into its fetch, two launches fewer a layer and the same values to the bit.  The plain-state
+    // march keeps the three-launch form (its kernel reads the normed/gated buffers).
     switch (dim / WARP) {
-    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
-    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
-    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
-    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
-    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
-                                                                  snap, stride, sn);
+    case 1: gdn_state_reg_fused_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, s, out, dim,
+                                                                              n_head, k_heads, rows, norm_eps, snap,
+                                                                              stride, sn); break;
+    case 2: gdn_state_reg_fused_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, s, out, dim,
+                                                                              n_head, k_heads, rows, norm_eps, snap,
+                                                                              stride, sn); break;
+    case 4: gdn_state_reg_fused_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, s, out, dim,
+                                                                              n_head, k_heads, rows, norm_eps, snap,
+                                                                              stride, sn); break;
+    case 8: gdn_state_reg_fused_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, dt, a, s, out, dim,
+                                                                              n_head, k_heads, rows, norm_eps, snap,
+                                                                              stride, sn); break;
+    default:
+        gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
+        gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
+        gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
+                                                              snap, stride, sn);
     }
     gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }

@@ -59,4 +59,37 @@ bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream);
 
+// 3-tier KV range attend (docs/kv-cache-3tier-blueprint-2026-12-11.md §6): a chunked decode that
+// streams key ranges through a small VRAM slab. The range [r0, r0+rows_in_slab) of the logical
+// cache is staged in the slab whose base plane pointer is `slab_base`+plane_offset; the kernel's
+// split index is window-local and every pointer is offset by r0 rows. The causal mask still sees
+// absolute positions. Partials (out-part, max, sum) are written into scratch partitions the caller
+// supplies per chunk call - the merge is the caller's running update (see fdec_merge_range).
+struct FdecRangeScratch {
+    float* part = nullptr;   ///< splits_part floats, layout [split][grp][kDecRows][dim]
+    float* ml = nullptr;     ///< 2 * splits * kv_heads * kDecRows floats (idx*2 = max, sum)
+    int splits = 0;          ///< ceil(rows_in_slab / 1024); rows_in_slab <= splits * 1024
+};
+
+/// Fits when rows_in_slab's splits hold in scratch_floats, same card/predicate as fdec_fits.
+bool fdec_range_fits(int dim, int n_head, int kv_heads, int rows_in_slab, size_t scratch_floats);
+
+/// One chunk of a chunked decode attend over a slab window. rows_in_slab is the number of key
+/// rows staged in the slab (<= splits*1024). acc/max_run/sum_run are the running fold state
+/// (acc n*n_head*dim floats, max/sum n*n_head floats): init=1 starts it from this chunk, init=0
+/// folds this chunk into it. fdec_finalize_range() divides acc by sum_run into out.
+bool fdec_q4_range(const float* q, Kvq4 kq4slab, Kvq4 vq4slab, int64_t pos, int n, int r0, int rows_in_slab,
+                   float* acc, float* max_run, float* sum_run, int init, int dim, int n_head, int kv_heads,
+                   float scale, FdecRangeScratch sc, void* stream);
+bool fdec_q8_range(const float* q, Kvq8 kq8slab, Kvq8 vq8slab, int64_t pos, int n, int r0, int rows_in_slab,
+                   float* acc, float* max_run, float* sum_run, int init, int dim, int n_head, int kv_heads,
+                   float scale, FdecRangeScratch sc, void* stream);
+bool fdec_f16_range(const float* q, const uint16_t* keys_slab, const uint16_t* vals_slab, int64_t pos, int n,
+                    int r0, int rows_in_slab, float* acc, float* max_run, float* sum_run, int init, int dim,
+                    int n_head, int kv_heads, float scale, FdecRangeScratch sc, void* stream);
+
+/// out = acc / sum_run (acc n*n_head*dim, sum_run n*n_head). False when the shape is refused.
+bool fdec_finalize_range(const float* acc, const float* sum_run, int n, float* out, int dim, int n_head,
+                         void* stream);
+
 }  // namespace hyper

@@ -6,6 +6,8 @@
 #include "metadata_gates.hpp"
 
 #include "attention/fattn.hpp"
+#include "cache/kv_host/gather.hpp"
+#include "platform/page_lock.hpp"
 
 #include "runtime/runtime.hpp"
 #include "kernels/fwht.hpp"
@@ -34,6 +36,16 @@ constexpr size_t kScoreFloats = size_t(16) << 20;  // the attention's scores of 
 // into an fp16 workspace of this many rows.  Bounded, so it does not grow with the context: the natural block is
 // about 16/3 * head_dim rows, well under this, so real prompts take the same products the fp16 path takes.
 constexpr size_t kQ8WorkRows = 2048;
+
+// 3-tier KV host allocator (blueprint §6): page-locked arenas so host->VRAM gathers run at PCIe
+// speed with no pageable bounce. A refused lock falls back to pageable memory - correct, just
+// slower - and alloc_caches() reports the pageable span by name.
+void* qwen36_host_alloc(size_t bytes) {
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) return nullptr;
+    return p;
+}
+void qwen36_host_release(void* p) { if (p) cudaFreeHost(p); }
 
 }  // namespace
 
@@ -129,7 +141,13 @@ void Qwen35::load_geometry() {
         sections_ = covered;
     }
     theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) n_rot_);
-    attn_scale_ = 1.f / std::sqrt((float) head_dim_);
+    // llama.cpp reads attention.scale from the file (f_attention_scale), defaulting to
+    // 1/sqrt(head_dim). Published Qwen3.5/3.6 files omit it; a finetune that sets it must be
+    // honoured or every attention score is off by that factor. Absent key -> the default.
+    if (const MetaValue* sc = find("attention.scale"))
+        attn_scale_ = (float) sc->num();
+    else
+        attn_scale_ = 1.f / std::sqrt((float) head_dim_);
 
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -210,6 +228,103 @@ void Qwen35::alloc_caches() {
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
     const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     float* st = state_;
+    // 3-tier KV: HYPER_QWEN36_KV_TIER=1 sizes one slab pool + host arenas for the whole context
+    // (blueprint §6). Arm off keeps the resident kv_alloc() path byte for byte below.
+    // First pass only (kv_tier_.on() false): size, open, allocate the slab, create the rolling
+    // copy stream. take_bound() replays alloc_caches() per sequence (again_ indexing), so the
+    // per-layer binding below must rebind into the bound sequence's own quota range rather
+    // than recreate anything.
+    const bool host_kv = kv_host::kv_tier_armed() && n_attn_ > 0;
+    if (host_kv && kv_tier_.on() == false) {
+        int ord = 0;
+        for (int il = 0; il < (int) blocks_.size(); ++il) {
+            Block& B = blocks_[(size_t) il];
+            if (!runs(il)) continue;
+            B.attn_ord = B.gdn ? -1 : ord++;
+        }
+        const int quota_want = std::max(1, opt_.batch + 1) > 8 ? 8 : std::max(1, opt_.batch + 1);
+        const int sequences = quota_want;
+        size_t pr[4] = {};
+        kv_planes_ = opt_.kv_format == KvFmt::kFp16 ? 2 : 4;
+        if (opt_.kv_format == KvFmt::kQ8_0) {
+            pr[0] = pr[2] = (size_t) n_kv_ * head_dim_;
+            pr[1] = pr[3] = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        } else if (opt_.kv_format == KvFmt::kQ4_0) {
+            pr[0] = pr[2] = (size_t) n_kv_ * head_dim_ / 2;
+            pr[1] = pr[3] = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        } else {
+            pr[0] = pr[1] = row;
+        }
+        const size_t slot_bytes = pr[0] + pr[1] + (kv_planes_ > 2 ? pr[2] + pr[3] : 0);
+        // Slab: 256 MiB a sequence, clamped to the whole context's KV (never more than it holds).
+        size_t slab_bytes = size_t(256) << 20;
+        slab_bytes *= (size_t) sequences;
+        const size_t whole = slot_bytes * (size_t) n_attn_ * (size_t) (opt_.max_context / kv_host::kBlockRows + 1);
+        if (slab_bytes > whole) slab_bytes = whole;
+        kv_slots_ = slot_bytes == 0 ? 0 : (int) (slab_bytes / (slot_bytes * (size_t) n_attn_));
+        // The rolling attend folds in two ping-pong halves of the quota; an odd quota wraps
+        // block->slot off the half grid (ci*half % quota != (ci%2)*half) and the fold would
+        // read the wrong half. Force the per-sequence quota even (drop at most one slot).
+        if (kv_slots_ >= 2 * sequences) kv_slots_ -= (kv_slots_ / sequences) % 2;
+        const int quota = sequences > 0 ? kv_slots_ / sequences : 0;
+        if (quota < 1)
+            throw std::runtime_error("the qwen36 KV tier: " + std::to_string(kv_slots_) +
+                                     " slab slots a layer cannot give each of " + std::to_string(sequences) +
+                                     " sequences even one ring slot; raise the slab or lower --batch");
+        kv_host::set_arena_alloc({&qwen36_host_alloc, &qwen36_host_release});
+        kv_host::Config c;
+        c.max_blocks = (opt_.max_context + kv_host::kBlockRows - 1) / kv_host::kBlockRows;
+        c.layers = n_attn_;
+        for (int pp = 0; pp < 4; ++pp) c.plane_block[pp] = pp < kv_planes_ ? (size_t) kv_host::kBlockRows * pr[pp] : 0;
+        c.slots_per_layer = kv_slots_;
+        c.max_rows = opt_.max_context;
+        c.planes = kv_planes_;
+        c.max_sequences = sequences;
+        std::string err;
+        if (!kv_tier_.open(c, err)) throw std::runtime_error("the host KV tier: " + err);
+        kv_slab_.assign((size_t) kv_planes_, {});
+        for (int pp = 0; pp < kv_planes_; ++pp) {
+            kv_slab_[(size_t) pp].reserve((size_t) n_attn_);
+            for (int o = 0; o < n_attn_; ++o)
+                kv_slab_[(size_t) pp].push_back((uint8_t*) dmalloc((size_t) kv_slots_ * c.plane_block[pp],
+                                                                  "the host KV slab"));
+        }
+        // Rolling KV: the JIT-preload copy stream + ping-pong events (chunk k+1 gathers while
+        // chunk k folds). Non-blocking so the gathers never serialize with st_'s implicit syncs.
+        ck(cudaStreamCreateWithFlags((cudaStream_t*) &kv_copy_st_, cudaStreamNonBlocking), "kv tier copy stream");
+        for (int h = 0; h < 2; ++h) {
+            ck(cudaEventCreateWithFlags((cudaEvent_t*) &kv_ev_gather_[h], cudaEventDisableTiming), "kv tier events");
+            ck(cudaEventCreateWithFlags((cudaEvent_t*) &kv_ev_fold_[h], cudaEventDisableTiming), "kv tier events");
+        }
+        // Chunk scratch: one range window of quota blocks (splits == blocks), plus the fold state.
+        kv_scratch_splits_ = quota;
+        const size_t part_f = (size_t) quota * n_kv_ * 32 * head_dim_;
+        const size_t ml_f = 2u * (size_t) quota * n_kv_ * 32;
+        kv_part_ = (float*) dmalloc(part_f * sizeof(float), "the host KV range scratch");
+        kv_ml_ = (float*) dmalloc(ml_f * sizeof(float), "the host KV range scratch");
+        kv_acc_ = (float*) dmalloc((size_t) rows_ * n_head_ * head_dim_ * sizeof(float), "the host KV fold");
+        kv_max_ = (float*) dmalloc((size_t) rows_ * n_head_ * sizeof(float), "the host KV fold");
+        kv_sum_ = (float*) dmalloc((size_t) rows_ * n_head_ * sizeof(float), "the host KV fold");
+        size_t kv_pageable = 0;
+        for (int sq = 0; sq < sequences; ++sq)
+            for (int l = 0; l < n_attn_; ++l)
+                for (int pp = 0; pp < kv_planes_; ++pp) {
+                    const kv_host::Arena& a = kv_tier_.arena(l, pp, sq);
+                    if (a.blocks() > 0 && !a.pinned()) kv_pageable += a.bytes();
+                }
+        if (kv_pageable != 0)
+            std::fprintf(stderr,
+                         "hyper: qwen36: host KV tier: %.1f MiB could not be page-locked and is pageable; "
+                         "raise the locked-memory limit (Linux ulimit -l, Windows Lock pages in memory) to "
+                         "keep it resident\n",
+                         kv_pageable / 1048576.0);
+        std::fprintf(stderr, "hyper: qwen36: host KV tier: %.1f MiB %s host, %.1f MiB VRAM slab (%d slots a "
+                             "layer, %d blocks, %d sequences)\n",
+                     kv_tier_.host_bytes() / 1048576.0, kv_pageable == 0 ? "pinned" : "pageable",
+                     kv_tier_.vram_bytes() / 1048576.0, kv_slots_, c.max_blocks, sequences);
+        opt_.kv_grow = false;  // the arena is already the whole context; cover() maps nothing
+    }
+    int attn_ord = 0;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
@@ -218,7 +333,33 @@ void Qwen35::alloc_caches() {
             st += past_n;
             B.s = st;
             st += s_n;
+        } else if (host_kv && kv_tier_.on()) {
+            B.attn_ord = attn_ord++;
+            // Rebind, not recreate: take_bound() replays alloc_caches() per sequence, so the slab
+            // base must move to the bound sequence's own quota range (seq * quota). The stores
+            // write rows relative to this base; the ring slots sit inside it.
+            const int base = kv_tier_.seq_slot_base(bound_);
+            const size_t bpb[4] = {(size_t) kv_tier_.arena(B.attn_ord, 0, bound_).bytes_per_block(),
+                                   (size_t) kv_tier_.arena(B.attn_ord, 1, bound_).bytes_per_block(),
+                                   kv_planes_ > 2 ? (size_t) kv_tier_.arena(B.attn_ord, 2, bound_).bytes_per_block() : 0,
+                                   kv_planes_ > 2 ? (size_t) kv_tier_.arena(B.attn_ord, 3, bound_).bytes_per_block() : 0};
+            uint8_t* slab0 = kv_slab_[0][(size_t) B.attn_ord] + (size_t) base * bpb[0];  // plane 0 base
+            if (opt_.kv_format == KvFmt::kQ8_0) {
+                B.k_codes = (int8_t*) slab0;
+                B.k_scales = (uint16_t*) (kv_slab_[1][(size_t) B.attn_ord] + (size_t) base * bpb[1]);
+                B.v_codes = (int8_t*) (kv_slab_[2][(size_t) B.attn_ord] + (size_t) base * bpb[2]);
+                B.v_scales = (uint16_t*) (kv_slab_[3][(size_t) B.attn_ord] + (size_t) base * bpb[3]);
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+                B.k_quants = slab0;
+                B.k_qscales = (uint16_t*) (kv_slab_[1][(size_t) B.attn_ord] + (size_t) base * bpb[1]);
+                B.v_quants = kv_slab_[2][(size_t) B.attn_ord] + (size_t) base * bpb[2];
+                B.v_qscales = (uint16_t*) (kv_slab_[3][(size_t) B.attn_ord] + (size_t) base * bpb[3]);
+            } else {
+                B.keys = (uint16_t*) slab0;
+                B.vals = (uint16_t*) (kv_slab_[1][(size_t) B.attn_ord] + (size_t) base * bpb[1]);
+            }
         } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            B.attn_ord = attn_ord++;
             const size_t codes_row = (size_t) n_kv_ * head_dim_;                            // int8
             const size_t scales_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);  // fp16
             B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
@@ -226,6 +367,7 @@ void Qwen35::alloc_caches() {
             B.v_codes = (int8_t*) kv_alloc(codes_row, 1);
             B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
         } else if (opt_.kv_format == KvFmt::kQ4_0) {
+            B.attn_ord = attn_ord++;
             const size_t quants_row = (size_t) n_kv_ * head_dim_ / 2;                        // packed nibbles
             const size_t scales_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);  // fp16, as q8_0's
             B.k_quants = (uint8_t*) kv_alloc(quants_row, 1);
@@ -233,6 +375,7 @@ void Qwen35::alloc_caches() {
             B.v_quants = (uint8_t*) kv_alloc(quants_row, 1);
             B.v_qscales = (uint16_t*) kv_alloc(scales_row, 1);
         } else {
+            B.attn_ord = attn_ord++;
             B.keys = (uint16_t*) kv_alloc(row, 1);
             B.vals = (uint16_t*) kv_alloc(row, 1);
         }
@@ -247,6 +390,15 @@ void Qwen35::alloc_caches() {
         axes_ = (int32_t*) dmalloc((size_t) read_rows_ * 3 * sizeof(int32_t), "a read's rotary positions");
         axes_rows_ = (size_t) read_rows_;
     }
+}
+
+// Session boundary (Engine::reset): every sequence's page tables go Missing again. The host
+// arena bytes stay (stale by law - nothing reads a Missing block), and load_card_rows rewrites
+// them for a restored prefix. Without this the new conversation reads the old one's slab slots
+// as VRAM-resident and answers from recycled rows.
+void Qwen35::reset_tier() {
+    if (!kv_tier_.on()) return;
+    for (int sq = 0; sq < kv_tier_.max_sequences(); ++sq) kv_tier_.reset(sq);
 }
 
 // Per-token buffers hold rows_ tokens, row after row.
@@ -382,6 +534,37 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    // 3-tier: the arena is authoritative; read the saved range from host (identical bytes).
+    if (kv_tier_.on() && n > 0) {
+        const int seq = bound_;
+        const size_t crow = opt_.kv_format == KvFmt::kQ8_0 ? (size_t) n_kv_ * head_dim_
+                            : opt_.kv_format == KvFmt::kQ4_0 ? (size_t) n_kv_ * head_dim_ / 2
+                                                             : (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        for (const Block& B : blocks_) {
+            if (B.attn_ord < 0) continue;
+            const size_t rb[4] = {crow, kv_planes_ == 4 ? srow : crow, kv_planes_ == 4 ? crow : 0,
+                                  kv_planes_ == 4 ? srow : 0};
+            for (int pp = 0; pp < kv_planes_; ++pp) {
+                const uint8_t* base = kv_tier_.arena(B.attn_ord, pp, seq).block_ptr(0);
+                const size_t brow = rb[pp];
+                int64_t left = n;
+                int64_t at = first;
+                while (left > 0) {
+                    const int64_t blk = at / kv_host::kBlockRows;
+                    const int64_t row = at % kv_host::kBlockRows;
+                    const int64_t take = std::min<int64_t>(left, kv_host::kBlockRows - row);
+                    std::memcpy(dst, base + (size_t) blk * kv_tier_.arena(B.attn_ord, pp, seq).bytes_per_block() +
+                                         (size_t) row * brow,
+                                (size_t) take * brow);
+                    dst += (size_t) take * brow;
+                    at += take;
+                    left -= take;
+                }
+            }
+        }
+        return;
+    }
     if (opt_.kv_format == KvFmt::kQ8_0) {
         // q8_0: each attention block writes k_codes, k_scales, v_codes, v_scales, in that order, so that a load
         // can walk the same runs back.  Same layout as card_row_bytes() sums to (n * card_row_bytes() / n_attn_).
@@ -435,6 +618,37 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
+    // 3-tier: load into the authoritative arena (the slab re-gathers from it on demand).
+    if (kv_tier_.on() && n > 0) {
+        const int seq = bound_;
+        const size_t crow = opt_.kv_format == KvFmt::kQ8_0 ? (size_t) n_kv_ * head_dim_
+                            : opt_.kv_format == KvFmt::kQ4_0 ? (size_t) n_kv_ * head_dim_ / 2
+                                                             : (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        for (const Block& B : blocks_) {
+            if (B.attn_ord < 0) continue;
+            for (int pp = 0; pp < kv_planes_; ++pp) {
+                const size_t brow = pp == 1 || pp == 3 ? (kv_planes_ == 4 ? srow : crow) : crow;
+                uint8_t* base = kv_tier_.arena(B.attn_ord, pp, seq).block_ptr(0);
+                const uint8_t* sp = src + (size_t) (first - from) * brow;
+                int64_t left = n;
+                int64_t at = first;
+                while (left > 0) {
+                    const int64_t blk = at / kv_host::kBlockRows;
+                    const int64_t row = at % kv_host::kBlockRows;
+                    const int64_t take = std::min<int64_t>(left, kv_host::kBlockRows - row);
+                    std::memcpy(base + (size_t) blk * kv_tier_.arena(B.attn_ord, pp, seq).bytes_per_block() +
+                                    (size_t) row * brow,
+                                sp, (size_t) take * brow);
+                    sp += (size_t) take * brow;
+                    at += take;
+                    left -= take;
+                }
+                src += (size_t) count * brow;
+            }
+        }
+        return;
+    }
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (opt_.kv_format == KvFmt::kQ8_0) {
@@ -631,10 +845,88 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64
     // rotates it on the way into the cache, once, with no pass over v_ of its own.  The stores see
     // the same floats either way, so q4_0, q8_0 and fp16 all keep their own layout.
     const int vrot = opt_.kv_rotate ? head_dim_ : 0;
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
-                   nullptr, axes, sections_, at ? at + 1 : nullptr, opt_.kv_rotate);
+    // 3-tier rolling store: split [pos, pos+n) at kBlockRows boundaries; each segment places its
+    // block in the ring (place_ring: VRAM-resident immediately, no gather race) and writes at
+    // slot-relative rows. The flat case is the identity of this mapping (block < quota =>
+    // slot row == pos), so one code path serves both. The store kernels address
+    // cache + pos*stride internally, so they take the RAW slab plane base and the absolute
+    // slot row - never a pre-offset pointer.
+    const bool tiered = kv_tier_.on() && B.attn_ord >= 0 && !recording_;
+    // KF-3 fused K leg covers the q4_0 text case below (tiered segments and the flat store alike:
+    // norm+rope+store from kraw_ in one launch, same values to the bit), so the unfused
+    // head_norm_rope into k_ would be dead work: skip it exactly when the fused leg runs.
+    // Recording keeps today's pair (its rope/store pointers differ by one by design).
+    const bool fused_k = opt_.kv_format == KvFmt::kQ4_0 && !axes && !opt_.kv_rotate && !at;
+    if (!fused_k)
+        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
+                       nullptr, axes, sections_, at ? at + 1 : nullptr, opt_.kv_rotate);
+    const int seq = bound_;
     lin(B.wv, xn_, v_, n, xq_);
-    if (opt_.kv_format == KvFmt::kQ8_0) {
+    if (tiered) {
+        kv_blocks_.clear();
+        kv_slots_h_.clear();
+        int64_t seg_at = pos;
+        int seg_left = n;
+        int seg_done = 0;
+        while (seg_left > 0) {
+            const int block = (int) (seg_at / kv_host::kBlockRows);
+            const int row_in = (int) (seg_at % kv_host::kBlockRows);
+            const int take = seg_left < kv_host::kBlockRows - row_in ? seg_left : kv_host::kBlockRows - row_in;
+            const int slot = kv_tier_.place_ring(B.attn_ord, block, (unsigned long long) kv_epoch_, seq);
+            if (slot < 0)
+                throw std::runtime_error("the qwen36 KV tier: store block " + std::to_string(block) +
+                                         " overflowed the slab ring (slots a layer " + std::to_string(kv_slots_) +
+                                         ")");
+            kv_blocks_.push_back(block);
+            kv_slots_h_.push_back(slot);
+            const int64_t srow = (int64_t) slot * kv_host::kBlockRows + row_in;
+            const float* ks = k_ + (size_t) seg_done * (size_t) n_kv_ * head_dim_;
+            const float* vs = v_ + (size_t) seg_done * (size_t) n_kv_ * head_dim_;
+            // KF-3 fused K leg (q4_0, tiered, text rows only): norm+rope+quantize-store in one
+            // launch straight from kraw_, the same values to the bit as head_norm_rope + store_q4
+            // (the kernel's own guarantee). The fp32 k_ round-trip and one launch per segment go
+            // away. With picture axes the segment's tok must offset into the axes map, which the
+            // fused kernel does not take - those rows keep the two-launch form above.
+            if (fused_k) {
+                head_norm_rope_store_q4(kraw_ + (size_t) seg_done * (size_t) n_kv_ * head_dim_,
+                                        n_kv_ * head_dim_, fp(B.k_norm),
+                                        kv_slab_[0][(size_t) B.attn_ord],
+                                        (uint16_t*) kv_slab_[1][(size_t) B.attn_ord],
+                                        head_dim_, n_kv_, n_rot_, theta_scale_, first + seg_done, take, rms_eps_,
+                                        st_, nullptr, nullptr, sections_, nullptr, nullptr, srow, false);
+                store_q4(vs, kv_slab_[2][(size_t) B.attn_ord],
+                         (uint16_t*) kv_slab_[3][(size_t) B.attn_ord],
+                         n_kv_ * head_dim_, srow, take, st_, vrot);
+                seg_at += take;
+                seg_left -= take;
+                seg_done += take;
+                continue;
+            }
+            if (opt_.kv_format == KvFmt::kQ8_0) {
+                store_q8(ks, (int8_t*) kv_slab_[0][(size_t) B.attn_ord],
+                         (uint16_t*) kv_slab_[1][(size_t) B.attn_ord],
+                         n_kv_ * head_dim_, srow, take, st_);
+                store_q8(vs, (int8_t*) kv_slab_[2][(size_t) B.attn_ord],
+                         (uint16_t*) kv_slab_[3][(size_t) B.attn_ord],
+                         n_kv_ * head_dim_, srow, take, st_, vrot);
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+                store_q4(ks, kv_slab_[0][(size_t) B.attn_ord],
+                         (uint16_t*) kv_slab_[1][(size_t) B.attn_ord],
+                         n_kv_ * head_dim_, srow, take, st_);
+                store_q4(vs, kv_slab_[2][(size_t) B.attn_ord],
+                         (uint16_t*) kv_slab_[3][(size_t) B.attn_ord],
+                         n_kv_ * head_dim_, srow, take, st_, vrot);
+            } else {
+                store_f16(ks, (uint16_t*) kv_slab_[0][(size_t) B.attn_ord],
+                          n_kv_ * head_dim_, srow, take, st_);
+                store_f16(vs, (uint16_t*) kv_slab_[1][(size_t) B.attn_ord],
+                          n_kv_ * head_dim_, srow, take, st_, vrot);
+            }
+            seg_at += take;
+            seg_left -= take;
+            seg_done += take;
+        }
+    } else if (opt_.kv_format == KvFmt::kQ8_0) {
         if (at) {
             store_q8_at(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, at, n, 0, st_);
             store_q8_at(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, at, n, 0, st_, vrot);
@@ -646,6 +938,11 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64
         if (at) {
             store_q4_at(k_, B.k_quants, B.k_qscales, n_kv_ * head_dim_, at, n, 0, st_);
             store_q4_at(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, at, n, 0, st_, vrot);
+        } else if (fused_k) {
+            head_norm_rope_store_q4(kraw_, n_kv_ * head_dim_, fp(B.k_norm), B.k_quants, B.k_qscales,
+                                    head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_, nullptr,
+                                    nullptr, sections_, nullptr, nullptr, pos, false);
+            store_q4(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, pos, n, st_, vrot);
         } else {
             store_q4(k_, B.k_quants, B.k_qscales, n_kv_ * head_dim_, pos, n, st_);
             store_q4(v_, B.v_quants, B.v_qscales, n_kv_ * head_dim_, pos, n, st_, vrot);
@@ -656,6 +953,79 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n, const int32_t* axes, int64
     } else {
         store_f16(k_, B.keys, n_kv_ * head_dim_, pos, n, st_);
         store_f16(v_, B.vals, n_kv_ * head_dim_, pos, n, st_, vrot);
+    }
+    // 3-tier: the host arena is authoritative (append-always-no-invalidation, blueprint §5).
+    // Every row this store wrote - flat or ring - is copied into the arena now: 100% of the
+    // span, from the slot rows it actually landed in. That is the whole prefix-reuse contract:
+    // a later session re-gathers from host and never re-reads a block the slab has recycled.
+    if (kv_tier_.on() && B.attn_ord >= 0 && !recording_) {
+        const int seq2 = bound_;
+        const size_t rowb = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        const size_t crow = opt_.kv_format == KvFmt::kQ8_0 ? (size_t) n_kv_ * head_dim_
+                            : opt_.kv_format == KvFmt::kQ4_0 ? (size_t) n_kv_ * head_dim_ / 2
+                                                             : rowb;
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        const size_t rb[4] = {crow, kv_planes_ == 4 ? srow : rowb, kv_planes_ == 4 ? crow : 0,
+                              kv_planes_ == 4 ? srow : 0};
+        const size_t span_bytes = (size_t) n * (rb[0] + rb[1] + (kv_planes_ == 4 ? rb[2] + rb[3] : 0));
+        if (kv_stage_h_.size() < span_bytes) kv_stage_h_.resize(span_bytes);
+        // Stage layout per plane: the span's rows contiguous (append() block-splits host-side).
+        size_t plane_off[4] = {};
+        for (int pp = 1; pp < kv_planes_; ++pp) plane_off[pp] = plane_off[pp - 1] + (size_t) n * rb[pp - 1];
+        // The D2H copies run on the copy stream, off st_'s back: st_ records an event after the
+        // stores land, the copy stream waits it and copies, and only the copy stream is synced
+        // before the host memcpy below. A sync on st_ here would stall every following launch
+        // once per attention layer per token.
+        ck(cudaEventRecord((cudaEvent_t) kv_ev_gather_[0], cs(st_)), "kv tier append event");
+        ck(cudaStreamWaitEvent(cs(kv_copy_st_), (cudaEvent_t) kv_ev_gather_[0], 0), "kv tier append wait");
+        if (tiered) {
+            // Segments were recorded by the ring store above, in order.
+            int64_t seg_at = pos;
+            int done = 0;
+            for (size_t si = 0; si < kv_blocks_.size(); ++si) {
+                const int slot = kv_slots_h_[si];
+                const int row_in = (int) (seg_at % kv_host::kBlockRows);
+                const int take = std::min<int64_t>(n - done, kv_host::kBlockRows - row_in);
+                const int64_t srow_at = (int64_t) slot * kv_host::kBlockRows + row_in;
+                for (int pp = 0; pp < kv_planes_; ++pp) {
+                    ck(cudaMemcpyAsync(kv_stage_h_.data() + plane_off[pp] + (size_t) done * rb[pp],
+                                       kv_slab_[(size_t) pp][(size_t) B.attn_ord] + (size_t) srow_at * rb[pp],
+                                       (size_t) take * rb[pp], cudaMemcpyDeviceToHost, cs(kv_copy_st_)),
+                       "kv tier append");
+                }
+                seg_at += take;
+                done += take;
+            }
+        } else {
+            const uint8_t* src[4] = {};
+            if (opt_.kv_format == KvFmt::kQ8_0) {
+                src[0] = (const uint8_t*) B.k_codes; src[1] = (const uint8_t*) B.k_scales;
+                src[2] = (const uint8_t*) B.v_codes; src[3] = (const uint8_t*) B.v_scales;
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+                src[0] = B.k_quants; src[1] = (const uint8_t*) B.k_qscales;
+                src[2] = B.v_quants; src[3] = (const uint8_t*) B.v_qscales;
+            } else {
+                src[0] = (const uint8_t*) B.keys; src[1] = (const uint8_t*) B.vals;
+            }
+            for (int pp = 0; pp < kv_planes_; ++pp) {
+                ck(cudaMemcpyAsync(kv_stage_h_.data() + plane_off[pp], src[pp] + (size_t) pos * rb[pp],
+                                   (size_t) n * rb[pp], cudaMemcpyDeviceToHost, cs(kv_copy_st_)),
+                   "kv tier append");
+            }
+        }
+        ck(cudaStreamSynchronize(cs(kv_copy_st_)), "kv tier append");
+        const void* hp[4] = {kv_stage_h_.data(),
+                             kv_planes_ > 1 ? kv_stage_h_.data() + plane_off[1] : nullptr,
+                             kv_planes_ == 4 ? kv_stage_h_.data() + plane_off[2] : nullptr,
+                             kv_planes_ == 4 ? kv_stage_h_.data() + plane_off[3] : nullptr};
+        std::vector<int> rows;
+        if (!kv_tier_.append(B.attn_ord, pos, n, hp, kv_planes_, rows, seq2))
+            throw std::runtime_error("the qwen36 KV tier: append refused for layer " +
+                                     std::to_string(B.attn_ord));
+        // Close the call window this store opened with place_ring (in_use_ marks): the flat
+        // and decode paths never reach the pipelined attend's end_call, so without this the
+        // first rolling attend would refuse every slot a flat store touched.
+        kv_tier_.page_table(B.attn_ord, seq2).end_call();
     }
 }
 
@@ -684,6 +1054,151 @@ void Qwen35::attn(Block& B, int64_t pos, int n) {
     const float scale = attn_scale_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
+    // 3-tier chunked attend (blueprint §6): while the whole prompt fits the slab flat, the
+    // resident kernels below read it exactly as today. Past the slab, stream chunk after chunk
+    // through the ring, folding each chunk's splits into the running state. Never recorded:
+    // a graph capture takes the resident path (not armed here).
+    if (kv_tier_.on() && B.attn_ord >= 0 && !recording_) {
+        const int seq = bound_;
+        const int64_t end = pos + n;
+        const int quota = kv_tier_.slots_per_sequence();
+        const int64_t flat = (int64_t) quota * kv_host::kBlockRows;
+        if (end <= flat) {
+            // fits flat: fall through to the resident dispatch below (slab == cache base)
+        } else {
+            // Rolling KV, JIT-preloaded: the sequence's quota splits into two ping-pong halves.
+            // Chunk k folds on st_ while chunk k+1 gathers host -> VRAM on kv_copy_st_ into the
+            // other half - the PCIe transfer hides under the compute, so reads run at VRAM speed.
+            // Events order the streams (gather done -> fold may read; fold done -> the half may be
+            // overwritten); no host sync inside the loop. Chunk 0 has no predecessor to hide
+            // behind: its gather launches first and st_ waits its event, exactly once.
+            const int64_t total_blocks = (end + kv_host::kBlockRows - 1) / kv_host::kBlockRows;
+            kv_epoch_++;
+            const int half = quota / 2;
+            if (half < 1)
+                throw std::runtime_error("the qwen36 KV tier: slab quota " + std::to_string(quota) +
+                                         " cannot hold two rolling halves; raise the slab");
+            const int64_t chunk_blocks = half;
+            const int64_t nchunks = (total_blocks + chunk_blocks - 1) / chunk_blocks;
+            const size_t bpb[4] = {(size_t) kv_tier_.arena(B.attn_ord, 0, seq).bytes_per_block(),
+                                   (size_t) kv_tier_.arena(B.attn_ord, 1, seq).bytes_per_block(),
+                                   kv_planes_ > 2 ? (size_t) kv_tier_.arena(B.attn_ord, 2, seq).bytes_per_block() : 0,
+                                   kv_planes_ > 2 ? (size_t) kv_tier_.arena(B.attn_ord, 3, seq).bytes_per_block() : 0};
+            const uint8_t* slabp[4];
+            for (int pp = 0; pp < kv_planes_; ++pp) slabp[pp] = kv_slab_[(size_t) pp][(size_t) B.attn_ord];
+            const int seq_base = kv_tier_.seq_slot_base(seq);
+
+            auto claim_chunk = [&](int64_t b0, int nb, std::vector<int32_t>& gblk,
+                                   std::vector<int32_t>& gsl) {
+                gblk.clear();
+                gsl.clear();
+                for (int64_t b = 0; b < nb; ++b) {
+                    const int block = (int) (b0 + b);
+                    const int slot = kv_tier_.ring_claim(B.attn_ord, block,
+                                                          (unsigned long long) kv_epoch_, seq);
+                    if (slot < 0)
+                        throw std::runtime_error(
+                            "the qwen36 KV tier: block " + std::to_string(block) +
+                            " overflowed the slab ring (slots a layer " + std::to_string(kv_slots_) + ")");
+                    if (!kv_tier_.ring_resident(B.attn_ord, block, seq)) {
+                        gblk.push_back(block);
+                        gsl.push_back(slot);
+                    }
+                }
+            };
+
+            auto launch_gather = [&](const std::vector<int32_t>& gblk, const std::vector<int32_t>& gsl,
+                                     bool on_copy) {
+                if (gblk.empty()) return;
+                kv_host::GatherPlan plan;
+                plan.n_blocks = (int) gblk.size();
+                plan.blocks_h = gblk.data();
+                plan.slots_h = gsl.data();
+                plan.n_planes = kv_planes_;
+                for (int pp = 0; pp < kv_planes_; ++pp) {
+                    plan.host_planes[pp] = kv_tier_.arena(B.attn_ord, pp, seq).aligned_base();
+                    plan.slab_planes[pp] = (void*) slabp[pp];
+                    plan.plane_block[pp] = bpb[pp];
+                }
+                cudaStream_t gs = on_copy ? cs(kv_copy_st_) : cs(st_);
+                if (!kv_host::gather_plan_ok(plan) || !kv_host::kv_gather_claims(plan, gs))
+                    throw std::runtime_error("the qwen36 KV tier: gather refused for layer " +
+                                             std::to_string(B.attn_ord));
+                for (int32_t blk : gblk) kv_tier_.mark_resident(B.attn_ord, blk, seq);
+            };
+
+            auto fold_chunk = [&](int64_t b0, int nb, int h, bool init) {
+                const int r0 = (int) (b0 * kv_host::kBlockRows);
+                const int rows_in_slab = (int) (nb * kv_host::kBlockRows);
+                const int splits = kv_scratch_splits_ < nb ? (int) nb : kv_scratch_splits_;
+                FdecRangeScratch sc{kv_part_, kv_ml_, splits};
+                // The ring maps block -> seq_base + block % quota; a chunk starting at
+                // b0 = ci*half occupies locals [ci*half % quota, ...) == half h's range, so the
+                // fold's window is the slab at seq_base + h*half with keys [r0, r0+rows).
+                const size_t half_off = (size_t) (seq_base + h * half);
+                bool ok = false;
+                if (q4)
+                    ok = fdec_q4_range(q_, Kvq4{slabp[0] + half_off * bpb[0],
+                                                 (uint16_t*) (slabp[1] + half_off * bpb[1])},
+                                       Kvq4{slabp[2] + half_off * bpb[2],
+                                            (uint16_t*) (slabp[3] + half_off * bpb[3])},
+                                       pos, n, r0, rows_in_slab, kv_acc_, kv_max_, kv_sum_, init ? 1 : 0,
+                                       head_dim_, n_head_, n_kv_, scale, sc, st_);
+                else if (q8)
+                    ok = fdec_q8_range(q_, Kvq8{(int8_t*) (slabp[0] + half_off * bpb[0]),
+                                                (uint16_t*) (slabp[1] + half_off * bpb[1])},
+                                       Kvq8{(int8_t*) (slabp[2] + half_off * bpb[2]),
+                                            (uint16_t*) (slabp[3] + half_off * bpb[3])},
+                                       pos, n, r0, rows_in_slab, kv_acc_, kv_max_, kv_sum_, init ? 1 : 0,
+                                       head_dim_, n_head_, n_kv_, scale, sc, st_);
+                else
+                    ok = fdec_f16_range(q_, (uint16_t*) (slabp[0] + half_off * bpb[0]),
+                                        (uint16_t*) (slabp[1] + half_off * bpb[1]),
+                                        pos, n, r0, rows_in_slab, kv_acc_, kv_max_, kv_sum_, init ? 1 : 0,
+                                        head_dim_, n_head_, n_kv_, scale, sc, st_);
+                if (!ok)
+                    throw std::runtime_error("the qwen36 KV tier: range attend refused for layer " +
+                                             std::to_string(B.attn_ord));
+            };
+
+            std::vector<int32_t> gblk[2], gsl[2];
+            // Prime: chunk 0 gathers on the copy stream; st_ waits it before the first fold.
+            {
+                const int64_t nb0 = std::min<int64_t>(chunk_blocks, total_blocks);
+                claim_chunk(0, (int) nb0, gblk[0], gsl[0]);
+                launch_gather(gblk[0], gsl[0], true);
+                ck(cudaEventRecord((cudaEvent_t) kv_ev_gather_[0], cs(kv_copy_st_)), "kv tier gather event");
+                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) kv_ev_gather_[0], 0), "kv tier wait gather");
+            }
+            for (int64_t ci = 0; ci < nchunks; ++ci) {
+                const int h = (int) (ci % 2);
+                const int64_t b0 = ci * chunk_blocks;
+                const int nb = (int) std::min<int64_t>(chunk_blocks, total_blocks - b0);
+                if (ci + 1 < nchunks) {
+                    const int nh = 1 - h;
+                    const int64_t nb_next = std::min<int64_t>(chunk_blocks, total_blocks - b0 - chunk_blocks);
+                    claim_chunk(b0 + chunk_blocks, (int) nb_next, gblk[nh], gsl[nh]);
+                    // The next half may be overwritten only once the fold that last used it is
+                    // done: the copy stream waits that half's fold event (chunk ci-1's, for ci>=1).
+                    if (ci >= 1)
+                        ck(cudaStreamWaitEvent(cs(kv_copy_st_), (cudaEvent_t) kv_ev_fold_[nh], 0),
+                           "kv tier wait fold");
+                    launch_gather(gblk[nh], gsl[nh], true);
+                    ck(cudaEventRecord((cudaEvent_t) kv_ev_gather_[nh], cs(kv_copy_st_)), "kv tier gather event");
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) kv_ev_gather_[nh], 0), "kv tier wait gather");
+                }
+                fold_chunk(b0, nb, h, ci == 0);
+                ck(cudaEventRecord((cudaEvent_t) kv_ev_fold_[h], cs(st_)), "kv tier fold event");
+            }
+            kv_tier_.page_table(B.attn_ord, seq).end_call();
+            if (!fdec_finalize_range(kv_acc_, kv_sum_, n, att_, head_dim_, n_head_, st_))
+                throw std::runtime_error("the qwen36 KV tier: finalize refused for layer " +
+                                         std::to_string(B.attn_ord));
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_, opt_.kv_rotate);
+            lin(B.wo, att_, ao_, n);
+            return;
+        }
+    }
     // a prompt batch through the flash-attention kernels (or cuBLAS without one); a few tokens with the kernels that
     // give a token the same bits in any company
     if (n >= kStageRows) {
@@ -767,6 +1282,12 @@ void Qwen35::attn_block_pass(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence: the products for all of them at once, each row's position from at_, and
 // each row's keys and values stored and attended to in its own sequence's caches.
 void Qwen35::attn_rows(Block& B, int n) {
+    // The batched step reads each sequence through seq_buf()'s buffer map, which names slab
+    // buffers the host tier never allocates (its B.* point at the rebased slab). Refuse by
+    // name rather than answer from the wrong sequence's rows: tiered runs take attn().
+    if (kv_tier_.on() && B.attn_ord >= 0)
+        throw std::runtime_error("the qwen36 KV tier: the batched step (attn_rows) is not tiered; "
+                                 "run the sequence through attn()");
     const long long* at = at_;
     lin(B.wq, xn_, qg_, n, xq_);
     lin(B.wk, xn_, kraw_, n, xq_);

@@ -2191,6 +2191,8 @@ int Engine::moe_card_seam(Layer& L, int il, int n) {
         // The list as the host reads it: the count in the first word, then a miss's id, weight and token.
         qwen4::mixed_write_list(g_mixed.h_list, miss, n_miss);
         CpuExpert host[kMaxUsed];
+        uint8_t late[kMaxUsed] = {};
+        bool any_late = false;
         int n_host = 0;
         for (int i = 0; i < n_miss; ++i) {
             const int32_t e = g_mixed.h_list[1 + qwen4::kMixedListPerMiss * i];
@@ -2200,9 +2202,22 @@ int Engine::moe_card_seam(Layer& L, int il, int n) {
             const int row = g_mixed.h_list[3 + qwen4::kMixedListPerMiss * i];
             // NVFP4's down scale goes on the weight, exactly as it does in moe()
             const float we = L.h_s_down.empty() ? w : w * L.h_s_down[(size_t) e];
-            // The pool's copy of the expert when its slot is ready, the mapping otherwise: a slot still being
-            // read is not waited for here, it just falls back, the rule the prompt path's row loop uses.
-            if (const uint8_t* p = pool_has(il, (int) e))
+            // The pool's copy of the expert when its slot is ready; one whose slot is still being read joins the
+            // wait set instead of falling back (moe()'s late[]/wait() discipline), so the RAM read already in
+            // flight is used rather than page-faulting the file mapping on a worker thread.  An expert with no
+            // read in flight (no pool, no slot, a dry/record-only pool) still reads through the mapping.
+            const uint8_t* p = nullptr;
+            if (pool_) {
+                const int32_t s = pool_of_[(size_t) il * n_expert_ + (size_t) e];
+                if (s >= 0) {
+                    p = pool_at((size_t) s);
+                    if (pool_state_[(size_t) s].load(std::memory_order_acquire) != 0) {
+                        late[n_host] = 1;
+                        any_late = true;
+                    }
+                }
+            }
+            if (p != nullptr)
                 host[n_host++] = {p, p + L.gu_bytes, p + L.gu2(), we, row,
                                   L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
                                   L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
@@ -2212,13 +2227,39 @@ int Engine::moe_card_seam(Layer& L, int il, int n) {
                                   L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
                                   L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
         }
+        // moe()'s exact wait: a late expert's slot is polled, a failed read is retried once by the first waiter,
+        // then through the mapping, and the slot is released.  pool_ non-null is what guarantees a reader exists,
+        // which is also where late[] was set, so this wait is bounded exactly as moe()'s is.
+        std::function<void(const uint8_t*)> wait;
+        if (any_late) {
+            wait = std::function<void(const uint8_t*)>([&, il](const uint8_t* gate) {
+                const size_t v = pool_slot_of(il, gate);
+                uint8_t st;
+                while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
+                    if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
+                        const size_t x = (size_t) pool_who_[v], e2 = x % (size_t) n_expert_;
+                        PoolRead r{e2, (int32_t) v, false};
+                        pool_read(L, r);
+                        if (!r.ok) {
+                            uint8_t* q = pool_at(v);
+                            std::memcpy(q, L.exp_gate + e2 * L.gu_stride, L.gu_bytes);
+                            std::memcpy(q + L.gu_bytes, L.exp_up + e2 * L.u_stride, L.u_bytes);
+                            std::memcpy(q + L.gu2(), L.exp_down + e2 * L.d_bytes, L.d_bytes);
+                        }
+                        pool_state_[v].store(0, std::memory_order_release);
+                        break;
+                    }
+                    if (!pool_help()) std::this_thread::yield();
+                }
+            });
+        }
         // A token with no miss contributes nothing: its row of the host sum is cleared, as moe() clears it
         // when nothing of the layer is on the CPU.
         std::fill(h_cpu_, h_cpu_ + (size_t) n * n_embd_, 0.f);
         const Clock::time_point c0 = Clock::now();
         cpu_experts(*workers_, host, n_host, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
-                    n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr,
-                    expert_situ_b_, expert_situ_lb_);
+                    n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr,
+                    any_late ? late : nullptr, any_late ? &wait : nullptr, expert_situ_b_, expert_situ_lb_);
         stats_.cpu_ms += ms_since(c0);
         stats_.cpu_experts += n_host;
     }
@@ -2524,6 +2565,8 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
             // The list as the host reads it: the count in the first word, then a miss's id, weight and token.
             qwen4::mixed_write_list(g_mixed.h_list, miss, n_miss);
             CpuExpert host[kMaxUsed];
+            uint8_t late[kMaxUsed] = {};
+            bool any_late = false;
             int n_host = 0;
             for (int i = 0; i < n_miss; ++i) {
                 const int32_t e = g_mixed.h_list[1 + qwen4::kMixedListPerMiss * i];
@@ -2533,9 +2576,22 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
                 const int row = g_mixed.h_list[3 + qwen4::kMixedListPerMiss * i];
                 // NVFP4's down scale goes on the weight, exactly as it does in moe()
                 const float we = L.h_s_down.empty() ? w : w * L.h_s_down[(size_t) e];
-                // The pool's copy of the expert when its slot is ready, the mapping otherwise: a slot still being
-                // read is not waited for here, it just falls back, the rule the prompt path's row loop uses.
-                if (const uint8_t* p = pool_has(il, (int) e))
+                // The pool's copy of the expert when its slot is ready; one whose slot is still being read joins
+                // the wait set instead of falling back (moe()'s late[]/wait() discipline), so the RAM read already
+                // in flight is used rather than page-faulting the file mapping on a worker thread.  An expert with
+                // no read in flight (no pool, no slot, a dry/record-only pool) still reads through the mapping.
+                const uint8_t* p = nullptr;
+                if (pool_) {
+                    const int32_t s = pool_of_[(size_t) il * n_expert_ + (size_t) e];
+                    if (s >= 0) {
+                        p = pool_at((size_t) s);
+                        if (pool_state_[(size_t) s].load(std::memory_order_acquire) != 0) {
+                            late[n_host] = 1;
+                            any_late = true;
+                        }
+                    }
+                }
+                if (p != nullptr)
                     host[n_host++] = {p, p + L.gu_bytes, p + L.gu2(), we, row,
                                       L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
                                       L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
@@ -2545,13 +2601,39 @@ bool Engine::moe_card_eager(Layer& L, int il, int n) {
                                       L.h_s_gate.empty() ? 1.f : L.h_s_gate[(size_t) e],
                                       L.h_s_up.empty() ? 1.f : L.h_s_up[(size_t) e]};
             }
+            // moe()'s exact wait: a late expert's slot is polled, a failed read is retried once by the first
+            // waiter, then through the mapping, and the slot is released.  pool_ non-null is what guarantees a
+            // reader exists, which is also where late[] was set, so this wait is bounded exactly as moe()'s is.
+            std::function<void(const uint8_t*)> wait;
+            if (any_late) {
+                wait = std::function<void(const uint8_t*)>([&, il](const uint8_t* gate) {
+                    const size_t v = pool_slot_of(il, gate);
+                    uint8_t st;
+                    while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
+                        if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
+                            const size_t x = (size_t) pool_who_[v], e2 = x % (size_t) n_expert_;
+                            PoolRead r{e2, (int32_t) v, false};
+                            pool_read(L, r);
+                            if (!r.ok) {
+                                uint8_t* q = pool_at(v);
+                                std::memcpy(q, L.exp_gate + e2 * L.gu_stride, L.gu_bytes);
+                                std::memcpy(q + L.gu_bytes, L.exp_up + e2 * L.u_stride, L.u_bytes);
+                                std::memcpy(q + L.gu2(), L.exp_down + e2 * L.d_bytes, L.d_bytes);
+                            }
+                            pool_state_[v].store(0, std::memory_order_release);
+                            break;
+                        }
+                        if (!pool_help()) std::this_thread::yield();
+                    }
+                });
+            }
             // A token with no miss contributes nothing: its row of the host sum is cleared, as moe() clears it
             // when nothing of the layer is on the CPU.
             std::fill(h_cpu_, h_cpu_ + (size_t) n * n_embd_, 0.f);
             const Clock::time_point c0 = Clock::now();
             cpu_experts(*workers_, host, n_host, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
-                        n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr,
-                        expert_situ_b_, expert_situ_lb_);
+                        n_ff_exp_, h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr,
+                        any_late ? late : nullptr, any_late ? &wait : nullptr, expert_situ_b_, expert_situ_lb_);
             stats_.cpu_ms += ms_since(c0);
             stats_.cpu_experts += n_host;
             // The same point and the same order as moe()'s: the card's sum is queued, the CPU's joins it here.

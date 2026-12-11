@@ -1043,6 +1043,12 @@ protected:
     void mind_memory();
     void follow(int written);
     void follow_loop();
+    /// HYPER_QWEN4_ROUTER_CACHE=1 lanes (experts.cpp): follow_loop_lanes() is the follower thread in that mode -
+    /// it dispatches each non-prefetch copy's host read to the lane its source class names, then uploads the
+    /// dispatched copies in dispatch order; lane_loop(lane) does one lane's reads into its own pinned buffer.
+    /// Arm off: neither runs, no lane thread or buffer exists, and follow_loop() is today's path unchanged.
+    void follow_loop_lanes();
+    void lane_loop(int lane);
     // R04: the predicted-copy pipeline.  claim_swap() is the one arrival path, called by follow() and by moe()'s
     // point of use; in_flight_swap() finds a copy for (layer, expert); wait_and_claim() waits on that copy's event
     // only where the expert is read and releases its pool entry once; prefetch_collect_stall() reads the trace's
@@ -1639,6 +1645,24 @@ protected:
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
     void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
+    // HYPER_QWEN4_ROUTER_CACHE=1 only (experts.cpp, read in start_swaps()): two host-read lanes feeding the
+    // follower's uploads, so a RAM copy's read starts while an NVMe copy's read is still running instead of
+    // behind it on the one follower thread.  Lane 0 = RAM copies (Swap::from >= 0), lane 1 = NVMe copies
+    // (from < 0: mapping or read_file()); the class is the from/mapped choice the ask already made, never a
+    // new ratio.  Allocated once in start_swaps() beside swap_pin_ (pinned, slot_max_ bytes, one buffer a
+    // lane) and only when the arm is on; the threads are started there too and joined by the follower itself
+    // as it exits, so no lane outlives the pool (the destructor joins follower_ first, engine.cpp).  Copies
+    // the prefetch pool serves (ahead, HYPER_EXPERT_PREFETCH) never enter a lane: the follower reads those
+    // itself exactly as today.
+    static constexpr int kFollowerLanes = 2;   ///< 0 = RAM lane, 1 = NVMe lane
+    bool lanes_on_ = false;                    ///< the router-cache arm, read once in start_swaps()
+    std::thread lane_thr_[kFollowerLanes];
+    uint8_t* lane_pin_[kFollowerLanes] = {};   ///< per lane: the pinned buffer its reads fill
+    void* lane_ev_[kFollowerLanes] = {};       ///< per lane: its last upload has left the buffer
+    Swap* lane_job_[kFollowerLanes] = {};      ///< under swap_m_: the copy this lane reads / has read; null = free
+    int lane_state_[kFollowerLanes] = {};      ///< under swap_m_: 0 free, 1 dispatched (reading), 2 read done (awaiting its upload turn)
+    bool lane_stop_ = false;                   ///< under swap_m_: set by the follower as it joins the lanes
+    std::condition_variable lane_cv_[kFollowerLanes];   ///< one a lane: dispatch and buffer release wake only that lane
     // R04: HYPER_EXPERT_PREFETCH=1, inside v2 only.  A fixed pool of pinned buffers, one copy stream and one event
     // each, so several predicted experts are in flight at once and the main stream waits on one only where the
     // expert is read.  prefetch_book_ is the host-testable in-flight set and its release rules

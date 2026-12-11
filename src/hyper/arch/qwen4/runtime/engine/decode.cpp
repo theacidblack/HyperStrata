@@ -442,7 +442,7 @@ void Engine::follow(int written) {
         if (asked) {
             sched_plan_swaps();   // HYPER_SCHEDULE=1: one window, before the notify that publishes the asks
             { std::lock_guard<std::mutex> l(swap_m_); }
-            swap_cv_.notify_one();
+            swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
         }
         return;
     }
@@ -601,7 +601,7 @@ void Engine::follow(int written) {
     if (asked) {
         sched_plan_swaps();   // HYPER_SCHEDULE=1: one window over every ask this call made
         { std::lock_guard<std::mutex> l(swap_m_); }
-        swap_cv_.notify_one();
+        swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
     }
 }
 
@@ -1051,7 +1051,7 @@ void Engine::window(const int32_t* tokens, int t) {
                         asked = true;
                         --n_free;
                     }
-                    if (asked) swap_cv_.notify_one();
+                    if (asked) swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
                 }
                 if (asked) sched_plan_swaps();
             }

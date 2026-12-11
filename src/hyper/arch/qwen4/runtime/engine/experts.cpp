@@ -116,6 +116,18 @@ size_t free_ram_bytes() {
 #endif
 }
 
+// HYPER_QWEN4_ROUTER_CACHE=1 (exact `1` only, off by default), read once in this file's own spelling (moe.cpp's
+// router_cache_arm() is file-local there).  On: start_swaps() also starts the two host-read lanes below and the
+// follower runs follow_loop_lanes() instead of follow_loop().  Off: no lane thread, no lane buffer, and the
+// follower is today's single thread statement for statement.
+bool router_cache_armed() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_ROUTER_CACHE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // Experts [e0, e1) of L in the mapped file, to f(start, bytes): their gates and ups (one span where the file keeps
 // an expert's two in one tensor), and their downs.
 template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
@@ -275,6 +287,22 @@ void Engine::start_swaps() {
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         swap_pin_ev_[b] = ev;
     }
+    // HYPER_QWEN4_ROUTER_CACHE lanes: one pinned buffer and its last-upload event a lane, allocated once here
+    // beside the rotating pins and only when the arm is on (engine.hpp lane members).  The buffers are freed by
+    // the destructor's host_allocs_ sweep like swap_pin_; the events are destroyed by follow_loop_lanes() after
+    // it joins the lanes, before the follower it runs on returns.
+    lanes_on_ = router_cache_armed();
+    if (lanes_on_) {
+        for (int lane = 0; lane < kFollowerLanes; ++lane) {
+            lane_pin_[lane] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            lane_ev_[lane] = ev;
+            lane_job_[lane] = nullptr;
+            lane_state_[lane] = 0;
+        }
+        lane_stop_ = false;
+    }
     // R04: the predicted-copy pool, inside v2 only and off unless HYPER_EXPERT_PREFETCH=1.  Allocated here, once
     // per cache lifetime; a resize releases the entries before the slots move (resize_card_cache()).  The count is
     // HYPER_EXPERT_PREFETCH_SLOTS, clamped to 1..kPrefetchMaxEntries; the bound is slots * slot_max_ bytes.
@@ -324,7 +352,14 @@ void Engine::start_swaps() {
     init_policy();
     fade_at_ = 0;
     partner_at_ = 0;
-    follower_ = std::thread([this] { follow_loop(); });
+    if (lanes_on_) {   // the lanes first: the dispatcher may hand a lane a copy the moment it starts
+        lane_thr_[0] = std::thread([this] { lane_loop(0); });   // RAM lane: Swap::from >= 0 copies
+        lane_thr_[1] = std::thread([this] { lane_loop(1); });   // NVMe lane: mapping / read_file() copies
+    }
+    follower_ = std::thread([this] {
+        if (lanes_on_) follow_loop_lanes();
+        else follow_loop();   // arm off: today's single-thread follower, statement for statement
+    });
 }
 
 // HYPER_SCHEDULE=1: the planner's clock, its add() with the fields this engine sets, and the two seams that
@@ -531,6 +566,250 @@ void Engine::follow_loop() {
             return;
         }
         s->at.store(Swap::kSent);
+    }
+}
+
+// HYPER_QWEN4_ROUTER_CACHE=1: one host-read lane (engine.hpp: lane 0 RAM, lane 1 NVMe).  It reads the copy the
+// follower dispatched to it - state 1 under swap_m_ - into its own pinned buffer, unlocks for the read exactly as
+// the follower does above, syncs only its own buffer's last upload before rewriting it, and publishes state 2
+// (read done, awaiting its upload turn) under the lock before waking the follower.  The source branch is the
+// follower's own: from >= 0 is the pool slot's memcpy (its slot stays pinned until claim_swap(), so the RAM lane
+// reads the same protection today), else get(): the mapping when mapped, read_file() from the files when not.
+// One NVMe lane means read_file() is never called concurrently here, and the RAM lane never touches the files.
+void Engine::lane_loop(int lane) {
+    cudaSetDevice(device_);   // a thread starts on card 0
+    std::unique_lock<std::mutex> lk(swap_m_);
+    for (;;) {
+        lane_cv_[lane].wait(lk, [&] { return lane_stop_ || lane_state_[lane] == 1; });
+        if (lane_stop_) return;
+        Swap* s = lane_job_[lane];
+        const int32_t from = s->from;
+        const bool mapped = s->mapped;
+        lk.unlock();
+        cudaError_t err = cudaEventSynchronize((cudaEvent_t) lane_ev_[lane]);   // its last upload has left the buffer
+        if (err == cudaSuccess) {
+            const Layer& L = layers_[(size_t) s->il];
+            const size_t e = (size_t) s->e, gu = L.gu_bytes, gu2 = L.gu2();
+            uint8_t* const h = lane_pin_[lane];
+            if (from >= 0) {
+                std::memcpy(h, pool_at((size_t) from), gu2 + L.d_bytes);
+            } else {
+                const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                    if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
+                };
+                get(h, L.exp_gate + e * L.gu_stride, gu);
+                get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
+                get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
+        }
+        lk.lock();
+        if (err != cudaSuccess) {
+            // The error stops the follower and follow() throws it, exactly as a failed follower copy does.
+            swap_error_ = cudaGetErrorString(err);
+            swap_cv_.notify_one();   // in lanes mode the follower is the only waiter on swap_cv_
+            return;
+        }
+        lane_state_[lane] = 2;   // read done: the buffer is the follower's to upload, in fifo order
+        swap_cv_.notify_one();
+    }
+}
+
+// HYPER_QWEN4_ROUTER_CACHE=1: the follower as dispatcher and uploader over the two lanes.  It picks undispatched
+// copies in follow_loop()'s own order (first kAsked by slot, or the scheduler's earliest start when HYPER_SCHEDULE
+// plans them), hands each to the lane its from names when that lane is free, and uploads the dispatched copies
+// from fifo front in dispatch order - a fast RAM read that finishes before an earlier NVMe read waits at the head
+// of the fifo for its upload turn, its bytes safe in its lane's pinned buffer.  Upload order is therefore the
+// slot-claim (dispatch) order, never completion order, and kAsked -> kSent is published here exactly as above:
+// done event recorded on the copy stream before the store, trace counters at the copy, takes jobs queued to the
+// pool readers before the store.  A copy the prefetch pool serves (ahead, pin acquired) never enters a lane: the
+// follower reads and uploads it itself below, today's segment unchanged, and only once the fifo ahead of it has
+// uploaded, so its place in the order does not move either.  swap_m_ is held only to pick, dispatch and publish,
+// never across a host read or an upload enqueue.  On quit or error the follower stops and joins its lanes before
+// returning, so no lane thread outlives the pool: the destructor sets swap_quit_ and joins follower_
+// (engine.cpp), and this join is inside that.
+void Engine::follow_loop_lanes() {
+    cudaSetDevice(device_);
+    struct Queued {
+        Swap* s;
+        int lane;
+    };
+    std::deque<Queued> fifo;   // dispatch order, which is the upload order
+    const auto stop_lanes = [&] {   // called unlocked: set the stop, wake both lanes, join them, free their events
+        {
+            std::lock_guard<std::mutex> l(swap_m_);
+            lane_stop_ = true;
+        }
+        for (int lane = 0; lane < kFollowerLanes; ++lane) lane_cv_[lane].notify_all();
+        swap_cv_.notify_all();
+        for (int lane = 0; lane < kFollowerLanes; ++lane)
+            if (lane_thr_[lane].joinable()) lane_thr_[lane].join();
+        for (int lane = 0; lane < kFollowerLanes; ++lane)
+            if (lane_ev_[lane]) {
+                cudaEventDestroy((cudaEvent_t) lane_ev_[lane]);
+                lane_ev_[lane] = nullptr;
+            }
+    };
+    std::unique_lock<std::mutex> lk(swap_m_);
+    for (;;) {
+        if (swap_quit_ || !swap_error_.empty()) {
+            lk.unlock();
+            stop_lanes();
+            return;
+        }
+        // The fifo head, read done, uploads now: its turn, whatever finished behind it.
+        if (!fifo.empty() && lane_state_[fifo.front().lane] == 2 &&
+            lane_job_[fifo.front().lane] == fifo.front().s) {
+            const Queued q = fifo.front();
+            fifo.pop_front();
+            Swap* s = q.s;
+            const bool refill = s->adds;
+            const int64_t takes = s->takes;
+            lk.unlock();
+            const Layer& L = layers_[(size_t) s->il];
+            const size_t e = (size_t) s->e, gu2 = L.gu2();
+            uint8_t* const h = lane_pin_[q.lane];
+            const cudaStream_t cp = cs(swap_st_);
+            const cudaEvent_t left = (cudaEvent_t) lane_ev_[q.lane];
+            cudaError_t err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+            if (err == cudaSuccess && cache_gen_ >= 2) {
+                if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
+                trace_copy_bytes_.fetch_add((std::uint64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+            }
+            if (err == cudaSuccess && takes >= 0) {
+                const Layer& T = layers_[(size_t) takes / (size_t) n_expert_];
+                const int te = (int) (takes % n_expert_);
+                std::vector<PoolJob> jobs;
+                const auto as = [&](int32_t k) {
+                    return [&jobs, k](const uint8_t* p, size_t n) { jobs.push_back({nullptr, p, n, k}); };
+                };
+                expert_bytes(L, (int) e, (int) e + 1, as(kDrop));
+                expert_bytes(T, te, te + 1, as(kTouch));
+                {
+                    std::lock_guard<std::mutex> l(pool_m_);
+                    pool_pages_.insert(pool_pages_.end(), jobs.begin(), jobs.end());
+                    pool_n_.fetch_add((int) jobs.size(), std::memory_order_release);
+                }
+                pool_cv_.notify_all();
+            }
+            if (err == cudaSuccess) err = cudaEventRecord(s->done, cp);
+            if (err == cudaSuccess) err = cudaEventRecord(left, cp);
+            lk.lock();
+            if (err != cudaSuccess) {
+                swap_error_ = cudaGetErrorString(err);
+                lane_state_[q.lane] = 0;
+                lane_job_[q.lane] = nullptr;
+                lk.unlock();
+                lane_cv_[q.lane].notify_one();
+                stop_lanes();
+                return;
+            }
+            s->at.store(Swap::kSent);
+            lane_state_[q.lane] = 0;   // buffer released: the lane may be dispatched again (it syncs `left` first)
+            lane_job_[q.lane] = nullptr;
+            lk.unlock();
+            lane_cv_[q.lane].notify_one();
+            lk.lock();
+            continue;
+        }
+        // The next undispatched copy, in follow_loop()'s pick order over the copies no lane holds.
+        Swap* pick = nullptr;
+        for (int j = 0; j < n_swap_; ++j) {
+            Swap& c = swap_[(size_t) j];
+            if (c.at.load() != Swap::kAsked) continue;
+            if (lane_job_[0] == &c || lane_job_[1] == &c) continue;
+            if (!pick || (schedule_on_ && c.sched_start < pick->sched_start)) pick = &c;
+        }
+        if (!pick) {
+            swap_cv_.wait(lk);
+            continue;
+        }
+        // A prefetch-pool copy (ahead) keeps today's path whole, and only once the fifo ahead of it has uploaded.
+        int pin = hyper::core::kPrefetchNone;
+        bool prefetch_copy = prefetch_on_ && pick->ahead;
+        if (prefetch_copy && fifo.empty()) {
+            pin = prefetch_book_.acquire(pick->il, pick->e);
+            if (pin < 0) {
+                pin = hyper::core::kPrefetchNone;   // kPrefetchNone or kPrefetchDup: the rotating path, here a lane
+                prefetch_copy = false;
+            }
+        }
+        if (pin >= 0) {
+            pick->pin = pin;
+            Swap* s = pick;
+            const int32_t from = s->from;
+            const bool mapped = s->mapped;
+            const bool refill = s->adds;
+            const int64_t takes = s->takes;
+            lk.unlock();
+            const Layer& L = layers_[(size_t) s->il];
+            const size_t e = (size_t) s->e, gu = L.gu_bytes, gu2 = L.gu2();
+            uint8_t* const h = prefetch_pin_[pin];
+            const cudaStream_t cp = cs(prefetch_st_[pin]);
+            const cudaEvent_t left = (cudaEvent_t) prefetch_ev_[pin];
+            cudaError_t err = cudaEventSynchronize(left);   // h's last upload has left it
+            if (err == cudaSuccess) {
+                const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                    if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
+                };
+                if (from >= 0) {
+                    std::memcpy(h, pool_at((size_t) from), gu2 + L.d_bytes);
+                } else {
+                    get(h, L.exp_gate + e * L.gu_stride, gu);
+                    get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
+                    get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
+                }
+                err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cp);
+                if (err == cudaSuccess && cache_gen_ >= 2) {
+                    if (!refill) trace_swaps_in_.fetch_add(1, std::memory_order_relaxed);
+                    trace_copy_bytes_.fetch_add((std::uint64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                }
+                if (takes >= 0) {
+                    const Layer& T = layers_[(size_t) takes / (size_t) n_expert_];
+                    const int te = (int) (takes % n_expert_);
+                    std::vector<PoolJob> jobs;
+                    const auto as = [&](int32_t k) {
+                        return [&jobs, k](const uint8_t* p, size_t n) { jobs.push_back({nullptr, p, n, k}); };
+                    };
+                    expert_bytes(L, (int) e, (int) e + 1, as(kDrop));
+                    expert_bytes(T, te, te + 1, as(kTouch));
+                    {
+                        std::lock_guard<std::mutex> l(pool_m_);
+                        pool_pages_.insert(pool_pages_.end(), jobs.begin(), jobs.end());
+                        pool_n_.fetch_add((int) jobs.size(), std::memory_order_release);
+                    }
+                    pool_cv_.notify_all();
+                }
+            }
+            if (err == cudaSuccess) err = cudaEventRecord(s->done, cp);
+            if (err == cudaSuccess) err = cudaEventRecord(left, cp);
+            lk.lock();
+            if (err != cudaSuccess) {
+                prefetch_book_.release(pin);
+                s->pin = -1;
+                swap_error_ = cudaGetErrorString(err);
+                lk.unlock();
+                stop_lanes();
+                return;
+            }
+            s->pin = pin;
+            s->at.store(Swap::kSent);
+            continue;
+        }
+        if (prefetch_copy) {   // the fifo ahead of it has not uploaded yet: it waits its turn, undispatched
+            swap_cv_.wait(lk);
+            continue;
+        }
+        const int lane = pick->from >= 0 ? 0 : 1;   // the ask's own source choice names the lane
+        if (lane_state_[lane] != 0) {               // that lane is reading: later copies wait behind this one
+            swap_cv_.wait(lk);
+            continue;
+        }
+        lane_job_[lane] = pick;
+        lane_state_[lane] = 1;
+        fifo.push_back({pick, lane});
+        lk.unlock();
+        lane_cv_[lane].notify_one();   // targeted: only this lane's thread waits on its own cv
+        lk.lock();
     }
 }
 

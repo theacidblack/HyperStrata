@@ -1982,7 +1982,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 s->at.store(Swap::kAsked);
                 asked = true;
             }
-            if (asked) swap_cv_.notify_one();
+            if (asked) swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
         }
         // HYPER_SCHEDULE=1: plan this window with the copies just asked for, so add_checked() counts a copy the
         // lane cannot place.  Arm off it is one false test; nothing reads the plan.

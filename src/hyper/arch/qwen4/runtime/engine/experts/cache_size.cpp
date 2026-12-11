@@ -910,7 +910,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
                     if (moved > 0) {
                         sched_plan_swaps();
                         { std::lock_guard<std::mutex> l(swap_m_); }
-                        swap_cv_.notify_one();
+                        swap_cv_.notify_all();   // lanes mode: wakes the dispatcher, which hands copies to their own lane cv
                     }
                 }
             }

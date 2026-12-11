@@ -232,6 +232,16 @@ decode steps.
   unit, a CPU without AVX2+FMA, or a non-Q8_K dot type keeps ggml's
   `from_float` byte for byte.  Build and same-binary A/B are PENDING.
 
+- `HYPER_QWEN4_ROUTER_CACHE=1` (exact `1`, default off) also arms two follower host-read lanes
+  (`runtime/engine/experts.cpp` `follow_loop_lanes()`/`lane_loop()`, `engine.hpp` lane members): a RAM lane
+  (`Swap::from >= 0`) and an NVMe lane (mapping or `read_file()`), one pinned buffer a lane allocated in
+  `start_swaps()`, read copies the follower dispatches by the ask's own source choice while the follower uploads
+  in dispatch (slot-claim) order, so a fast RAM read waits its upload turn instead of finishing first. Prefetch-pool
+  (ahead) copies keep today's follower-read path behind that fifo. Ask sites `notify_all` the dispatcher, which
+  wakes only the matching lane's cv; pool.cpp's two `notify_one` asks stay (the follower is `swap_cv_`'s only
+  waiter in lanes mode). The follower joins its lanes as it exits at the existing destructor stop. Arm off: no
+  lane thread or buffer, today's single follower byte for byte. Build and same-binary A/B PENDING; test
+  `qwen4_follower_lanes_test.py`.
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token
 must cost 0.5 ms. Recorded stage costs: mask walk 2.0 ms a row at 131072; PLE

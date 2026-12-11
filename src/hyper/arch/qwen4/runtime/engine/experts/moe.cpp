@@ -456,10 +456,10 @@ std::atomic<long long> g_overlap_wait_us{0};
 // HYPER_MOE_TIME=1: the router doorbell poll's outcome over the request (doorbell fence audit 78d9fcdbd: a
 // route_wait/fence near the 65536-poll bound's wall time proves nothing until the giveup/fallback frequency
 // is known).  bell_fences counts fences that ran the bounded poll; of those, bell_ready served the fence from
-// the mapped block, bell_bound exhausted kSpinBound (closing read missed too) and took the event fallback,
+// the mapped block, bell_bound exhausted the spin bound (closing read missed too) and took the event fallback,
 // and bell_giveup took that fallback on the device give-up word (the cut-1 early exit).  A pending fence the
 // block never engaged takes the fallback with no poll and is in none of them (router_fences still counts it).
-// bell_max_poll is the most loop iterations one fence ran (kSpinBound means the bound was reached, ready or
+// bell_max_poll is the most loop iterations one fence ran (the bound means the bound was reached, ready or
 // not).  Plain integers, incremented only under moe()'s timed gate at sites the fence already takes - no
 // atomics, no new syncs - and reset by the per-request print in residency.cpp, which declares them extern the
 // same way it does the overlap book above.  State::giveups still lumps bound and giveup together; this split
@@ -806,7 +806,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 // every iteration (already published costs exactly wait_ready's first read), giveup only every
                 // 16th, and the closing read matches wait_ready's.  Exiting here takes the same event fallback
                 // below, earlier: ev_'s own synchronise still orders the device buffers it copies from.
-                for (unsigned i = 0; i < doorbell::kSpinBound; ++i) {
+                // HYPER_QWEN4_DOORBELL_BOUND (doorbell.hpp): the cut arm.  Unset, spin_bound() is kSpinBound, so
+                // the loop is today's statement for statement; a smaller bound only reaches the closing read and
+                // the single ev_ fallback below sooner - no second spin loop, no new sync, give-up word untouched.
+                const unsigned spin_bound = doorbell::spin_bound();
+                for (unsigned i = 0; i < spin_bound; ++i) {
                     if (timed) polls = i + 1;
                     if (*doorbell_block_.h_ready == want) {
                         got = true;

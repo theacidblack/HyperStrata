@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -42,6 +43,48 @@ constexpr int kMaxRows = 16;
 // is already late (the host consumes before the next layer rings), so the bound only has to outlast a scheduling
 // hiccup: 65536 relaxes are well under a millisecond on the reference rig.
 constexpr unsigned kSpinBound = 1u << 16;
+
+// HYPER_QWEN4_DOORBELL_BOUND=<n>: the host poll's cut arm (the 2026-12-11 A/B: bell_bound 32 of 73 polled
+// fences exhausted the bound and then took the same event fallback, so the full spin was pure wait).  Exact
+// digits 0..kSpinBound only: 0 keeps the closing read and falls back at once, a smaller value reaches that
+// same single ev_ fallback sooner.  Unset or empty is kSpinBound, today's poll statement for statement; junk
+// and a value above kSpinBound are refused by name and keep kSpinBound - this arm only cuts the bound, it
+// never raises it.  Read once, at the first engaged fence.
+inline constexpr const char* kEnvSpinBound = "HYPER_QWEN4_DOORBELL_BOUND";
+
+struct SpinBoundDecision {
+    unsigned bound = kSpinBound;
+    const char* refusal = nullptr;
+};
+
+inline SpinBoundDecision parse_spin_bound(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') return {};
+    unsigned n = 0;
+    bool over = false;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9')
+            return {kSpinBound, "HYPER_QWEN4_DOORBELL_BOUND is refused: an exact poll count 0..65536 "
+                                "(unset keeps 65536)"};
+        if (n > kSpinBound)
+            over = true;   // past the bound already: keep checking digits, never multiply unbounded
+        else
+            n = n * 10u + (unsigned) (*p - '0');
+    }
+    if (over || n > kSpinBound)
+        return {kSpinBound, "HYPER_QWEN4_DOORBELL_BOUND is refused: above 65536 polls; this arm only cuts "
+                            "today's bound, never raises it"};
+    return {n, nullptr};
+}
+
+inline unsigned spin_bound() noexcept {
+    static const unsigned bound = [] {
+        const SpinBoundDecision d = parse_spin_bound(std::getenv(kEnvSpinBound));
+        if (d.refusal != nullptr)
+            std::fprintf(stderr, "hyper: qwen4 doorbell: %s; keeping %u polls\n", d.refusal, d.bound);
+        return d.bound;
+    }();
+    return bound;
+}
 
 // The device's bound, deliberately smaller.  A device read of a mapped host word crosses PCIe (about a microsecond),
 // so a long spin here is a visible stall on the compute stream; the only case it waits at all is the host's own

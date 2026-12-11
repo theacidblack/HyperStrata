@@ -52,8 +52,8 @@ def main() -> int:
     s.check(bool(moe_body), "moe() body found")
 
     # --- 1. the give-up word ends the bounded poll early; the fallback is unchanged.
-    s.has(fence, "for (unsigned i = 0; i < doorbell::kSpinBound; ++i) {",
-          "the poll keeps doorbell::kSpinBound as its bound")
+    s.has(fence, "for (unsigned i = 0; i < spin_bound; ++i) {",
+          "the poll keeps the doorbell spin bound (kSpinBound when HYPER_QWEN4_DOORBELL_BOUND is unset)")
     s.has(fence, "if ((i & 15u) == 15u && *doorbell_block_.h_giveup != 0) break;",
           "a device give-up breaks the poll")
     s.check(fence.find("if (*doorbell_block_.h_ready == want)") <

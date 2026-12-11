@@ -108,8 +108,8 @@ def main() -> int:
             "the split is classified in the fallback arm, before its synchronise")
 
     # --- answers unchanged: bound, reads, closing read, fallback and consumed raise verbatim, no new sync.
-    s.has(fence, "for (unsigned i = 0; i < doorbell::kSpinBound; ++i) {",
-          "the poll bound is doorbell::kSpinBound, unchanged")
+    s.has(fence, "for (unsigned i = 0; i < spin_bound; ++i) {",
+          "the poll bound is doorbell::spin_bound() (kSpinBound when HYPER_QWEN4_DOORBELL_BOUND is unset)")
     s.has(fence, "if (*doorbell_block_.h_ready == want) {", "ready is still read first each round")
     s.has(fence, "if ((i & 15u) == 15u && *doorbell_block_.h_giveup != 0) break;",
           "the give-up word is still read every 16th iteration")

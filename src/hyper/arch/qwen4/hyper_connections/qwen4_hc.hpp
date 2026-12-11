@@ -182,14 +182,15 @@ constexpr bool hc_read_fused_q8(int rows) { return rows > 0 && rows <= kHcFastRo
 
 /// The launches one mix's read issues at `rows`, each lin()'s own quantize counted.  The fused read is five
 /// (norm+image, down, pre+image, up, mean+image); the chain is seven (norm, quantize, down, pre, quantize, up,
-/// mean).  With hc_fast_enabled() off the decode window also takes the chain; this names the default arm.  A
-/// prompt with no MMQ (gpu experts off) is not this plan: its products fall to native_mmvq, a launch an 8 rows.
-/// NOTE: the hc_read_fused arm (HYPER_QWEN4_HC_FUSED, see qwen4_hc.hpp) issues three launches a read
-/// (norm, down+epilogues, up+mean+h0 image), two fewer than this five-launch fast path.  This constant still
-/// names the fast path because that arm stays the default until the fused read wins its same-binary A/B; the
-/// host plan flips with the arm when it lands (qwen4_prefill_rules_test pins the values below).  Inside the fused
-/// arm the two-launch arm (HYPER_QWEN4_HC_TWO_LAUNCH) is two and not three, but an environment arm never moves a
-/// compiled plan, so this stays the default arm's count.
+/// mean).  With hc_fast_enabled() off the decode window also takes the chain; this names the unfused fast path.
+/// A prompt with no MMQ (gpu experts off) is not this plan: its products fall to native_mmvq, a launch an 8 rows.
+/// NOTE: what this constant names is the UNFUSED fast path, not the shipped read.  The hc_read_fused arm
+/// (HYPER_QWEN4_HC_FUSED) is on by default since 2026-12-10 and issues three launches a read (norm,
+/// down+epilogues, up+mean+h0 image), two fewer than the five this returns; with the two-launch arm
+/// (HYPER_QWEN4_HC_TWO_LAUNCH) inside it, two.  So a decode read's shipped plan is 3 and this constant
+/// over-counts it by two: the flip was owed when the arm became the default and is still owed, together with
+/// the values qwen4_prefill_rules_test pins below.  The count is left at the unfused form because it is
+/// pinned there and a wrong estimate is not a wrong launch; nothing reads it on the engine's path.
 constexpr int hc_read_launches(int rows) { return rows <= 0 ? 0 : (hc_read_fused_q8(rows) ? 5 : 7); }
 
 /// The launches one block's hyper-connection path issues: the attention read, the MoE read, and the write-back
@@ -200,9 +201,10 @@ constexpr int hc_block_launches(int rows) {
 }
 
 bool hc_fast_enabled();
-/// The fused read's arm, read once.  OPT IN: HYPER_QWEN4_HC_FUSED=1 takes hc_read_fused when the shape is
-/// served (both weights Q8_0, down_inject n_out == lr + hc, up n_out == hc*e, n <= kHcFastRows).  Unset or 0
-/// keeps the five calls exactly (hc_norm_q8, down lin, hc_pre_q8, up lin, hc_mean_q8) until it wins an A/B.
+/// The fused read's arm, read once.  ON by default (2026-12-10 speed pass): hc_read_fused runs whenever the
+/// shape is served (both weights Q8_0, down_inject n_out == lr + hc, up n_out == hc*e, n <= kHcFastRows).
+/// HYPER_QWEN4_HC_FUSED=0 is the control arm and keeps the five calls exactly (hc_norm_q8, down lin,
+/// hc_pre_q8, up lin, hc_mean_q8); every shape refusal keeps them too.
 /// It is a separate flag from HYPER_HC_FUSED, which arms the older three-launch read without h0's image (and so
 /// cannot serve a call that hands its branch input to a product).
 bool hc_read_fused_enabled();

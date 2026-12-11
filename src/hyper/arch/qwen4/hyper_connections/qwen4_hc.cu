@@ -692,13 +692,14 @@ bool hc_read_fused_enabled() {
 }
 
 bool hc_two_launch_enabled() {
-    // Read once: OFF until it wins a same-binary A/B on this card (x1.145 on a 5090, -4.5 percent on a V100).
+    // Read once: ON by default since the 2026-12-10 speed pass (=0 control); same-binary A/B on this card
+    // still owed (reference: x1.145 on a 5090, -4.5 percent on a V100).
     static const bool on = arms::env_on("HYPER_QWEN4_HC_TWO_LAUNCH");
     return arms::g_two_launch >= 0 ? arms::g_two_launch != 0 : on;
 }
 
 bool hc_rpw1_enabled() {
-    // Read once: OFF until it wins a same-binary A/B on this card.
+    // Read once: ON by default since the 2026-12-10 speed pass (=0 control); same-binary A/B still owed.
     static const bool on = arms::env_on("HYPER_QWEN4_HC_RPW1");
     return arms::g_rpw1 >= 0 ? arms::g_rpw1 != 0 : on;
 }

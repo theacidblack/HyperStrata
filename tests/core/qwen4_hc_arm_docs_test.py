@@ -15,9 +15,9 @@ What this pins, without a card:
   - the launch-count note names the shipped read as three launches and states that the pinned
     five-launch plan still over-counts it (the owed flip), so a later edit cannot quietly re-state
     the old arm as the default;
-  - the two arms that are off stay off and keep saying so: HYPER_QWEN4_HC_TWO_LAUNCH and
-    HYPER_QWEN4_HC_RPW1 read through arms::env_on (off unless set) and the header says each is off
-    until it wins a same-binary A/B on this card;
+  - HYPER_QWEN4_HC_TWO_LAUNCH and HYPER_QWEN4_HC_RPW1 read through arms::env_on (on by
+    default since the 2026-12-10 speed pass, exact word "0" disarms) and the header says the
+    same, with the same-binary A/B on this card still owed;
   - the call site takes the fused read under the header's row rule and the arm, in that order, so the
     documented default is the branch the engine actually takes.
 
@@ -74,14 +74,14 @@ def main() -> int:
     s.has(hc_hpp, "constexpr int hc_read_launches(int rows) { return rows <= 0 ? 0 : (hc_read_fused_q8(rows) ? 5 : 7); }",
           "the pinned five-launch value itself is unchanged by this note")
 
-    # --- the two arms that are off stay off, in code and in the header.
+    # --- the two arms are on by default through env_on (exact word "0" disarms), in code and in the header.
     for arm, symbol in (("HYPER_QWEN4_HC_TWO_LAUNCH", "hc_two_launch_enabled"),
                         ("HYPER_QWEN4_HC_RPW1", "hc_rpw1_enabled")):
         body = slice_fn(hc_cu, f"bool {symbol}()", "\n}\n")
-        s.has(body, f'arms::env_on("{arm}")', f"{symbol} is off unless the arm is set")
-        s.lacks(body, "return !(", f"{symbol} has no default-on form")
-    s.eq(hc_hpp.count("OFF by default"), 2,
-         "both off arms say off: two-launch (the reference's 5090/V100 split) and RPW1")
+        s.has(body, f'arms::env_on("{arm}")', f"{symbol} reads through env_on (on unless disarmed with 0)")
+    s.eq(hc_hpp.count("ON by default (2026-12-10 speed pass"), 2,
+         "both arms say on by default: two-launch (the reference's 5090/V100 split) and RPW1")
+    s.eq(hc_hpp.count("OFF by default"), 0, "no arm still claims to be off by default")
 
     # --- the call site takes the documented default: the row rule first, then the arm.
     mix = slice_fn(block, "void Qwen4::hc_mix(", "void Qwen4::quant_xn(")

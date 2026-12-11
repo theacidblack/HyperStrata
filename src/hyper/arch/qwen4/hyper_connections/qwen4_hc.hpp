@@ -213,15 +213,17 @@ bool hc_read_fused_enabled();
 /// reduction and the normalized row live in the block's shared memory) and drops the separate norm launch, so
 /// hc_read_fused issues two launches where it issues three.  Bit-identical to the three-launch arm: the block is
 /// 256 threads, hc_norm_kernel's own reduction width, and xh, lo, b, h0 and h0's image keep that kernel's
-/// arithmetic and order.  OFF by default; the reference measured x1.145 on a 5090 and a 4.5 percent loss on a
-/// V100, so the arm is decided on the card that runs it, and a shape whose hc*e exceeds 48 KiB of shared memory
+/// arithmetic and order.  ON by default (2026-12-10 speed pass; HYPER_QWEN4_HC_TWO_LAUNCH=0 is the control);
+/// the reference measured x1.145 on a 5090 and a 4.5 percent loss on a V100, so the same-binary A/B on this
+/// card is still owed, and a shape whose hc*e exceeds 48 KiB of shared memory
 /// keeps the three-launch path.
 bool hc_two_launch_enabled();
 
 /// S6, the RPW1 read: HYPER_QWEN4_HC_RPW1=1 makes a down block serve four rows instead of eight inside a decode
 /// window (more blocks at T=1, where 33 blocks do not fill 46 SMs; the rows-per-warp count is one either way) and
 /// issues the four up dots before folding them, so their latency overlaps.  Bit-identical: a row's dot is still
-/// one warp with the same walk, and h0's fold still walks the streams in order.  OFF by default.
+/// one warp with the same walk, and h0's fold still walks the streams in order.  ON by default (2026-12-10
+/// speed pass; HYPER_QWEN4_HC_RPW1=0 is the control); same-binary A/B on this card still owed.
 bool hc_rpw1_enabled();
 
 /// Rows a down block serves for a read of `rows`: eight, or four for the RPW1 arm inside its window.

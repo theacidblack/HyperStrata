@@ -135,9 +135,9 @@ int main() {
                "router-fused is parse_armed's default");
     check_text(value("router-fused"), "off", "router-fused is off by default");
     check_text(value("hc-two-launch"), on_off(hyper::cli::kEnvHcTwoLaunchDefault), "hc-two-launch is its compiled default");
-    check_text(value("hc-two-launch"), "off", "hc-two-launch is off by default");
+    check_text(value("hc-two-launch"), "on", "hc-two-launch is on by default (env_on, 2026-12-10 speed pass)");
     check_text(value("hc-rpw1"), on_off(hyper::cli::kEnvHcRpw1Default), "hc-rpw1 is its compiled default");
-    check_text(value("hc-rpw1"), "off", "hc-rpw1 is off by default");
+    check_text(value("hc-rpw1"), "on", "hc-rpw1 is on by default (env_on, 2026-12-10 speed pass)");
     check_text(value("multi-block-argmax"), on_off(hyper::cli::kEnvMultiBlockArgmaxDefault),
                "multi-block-argmax is its compiled default");
     check_text(value("multi-block-argmax"), "on", "multi-block-argmax is on by default");

@@ -314,6 +314,12 @@ inline std::string default_prompt_event_sync(const Args&) {
     return default_on_off(hyper::qwen4::prompt_event_sync_on());
 }
 
+inline std::string default_decode_event_sync(const Args&) {
+    // runtime/prompt_event_sync.hpp: decode_event_sync_on() over HYPER_QWEN4_DECODE_EVENT_SYNC, ON by default;
+    // only the exact word "0" disarms it.
+    return default_on_off(hyper::qwen4::decode_event_sync_on());
+}
+
 inline std::string default_gemv_group(const Args&) {
     // moe.cpp: gemv_group static defaults to 32 (= kSlots when wide, capped to 8 otherwise); =1 is the control.
     const int n = 32;
@@ -675,6 +681,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"prefill-chunk", default_prefill_chunk, "environment arm: HYPER_QWEN4_PREFILL_CHUNK=N reads prompts in N-token calls, N from 1024 to 4096 (2048 is the prefill S2 A/B point); =0 or unset keeps today's 1024, outside that range is refused by name (default 1024)"},
         {"stage-ring", default_stage_ring, "environment arm: HYPER_QWEN4_STAGE_RING=1 stages a prompt group through the pinned ring on a copy stream (default off)"},
         {"prompt-event-sync", default_prompt_event_sync, "environment arm: HYPER_QWEN4_PROMPT_EVENT_SYNC=0 drains the prompt path's staging stream and rows stream as whole-stream waits; unset waits them on an event ordered against st_ and asks one drain where two stood (default on)"},
+        {"decode-event-sync", default_decode_event_sync, "environment arm: HYPER_QWEN4_DECODE_EVENT_SYNC=0 drains st_ whole-stream at keep/keep_step before follow() exactly as before; unset records the wait on an event and follow() takes it only before handing a slot to the follower, so its host scan overlaps the GPU tail (default on)"},
         {"device-route", default_device_route, "environment arm: HYPER_QWEN4_DEVICE_ROUTE=0 restores the host route and its fence (default on)"},
         {"mixed-route", default_mixed_route, "environment arm: HYPER_QWEN4_MIXED_ROUTE=0 restores the host route and its fence (default on)"},
         {"tier-plan", default_tier_plan, "environment arm: HYPER_QWEN4_TIER_PLAN=1 arms the unified tier planner (plan_tiers, not yet wired into the product path); unset keeps the separate tier subsystems (default off)"},

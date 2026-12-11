@@ -3,6 +3,7 @@
 #include "runtime/engine/guesses_gate.hpp"
 #include "runtime/draft_sync.hpp"
 #include "runtime/env_policy.hpp"
+#include "runtime/prompt_event_sync.hpp"
 #include "runtime/net_load/report.hpp"
 #include "runtime/halves_policy.hpp"
 #include "runtime/read_policy.hpp"
@@ -110,6 +111,19 @@ int qwen4_draft_max_arm() {
 bool qwen4_spec_cost_arm() { return spec::spec_cost_arm(); }
 
 namespace {
+
+// HYPER_QWEN4_DECODE_EVENT_SYNC: the lazy event keep()/keep_step() record on st_ instead of draining it,
+// created on first use exactly as ev_hr_ is (draft_input) and as prompt.cpp's prompt_event() is; the
+// engine's destroy list drops ev_prompt_ with the other events.  follow() waits it (and nulls the slot)
+// only before a slot is handed to the follower thread.
+cudaEvent_t decode_event(void** slot, const char* what) {
+    if (*slot == nullptr) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), what);
+        *slot = ev;
+    }
+    return (cudaEvent_t) *slot;
+}
 
 // Seconds on the steady clock the gear is judged by.  One read a pass, and no allocation: a pass already records
 // rows, so the clock is the only thing this adds to the per-pass path.
@@ -317,6 +331,22 @@ void Engine::follow(int written) {
     // uploads themselves go on: the followers fill their slots, and unfreeze_experts() lets the next request's
     // first token claim them.
     if (freeze_experts_) return;
+    // HYPER_QWEN4_DECODE_EVENT_SYNC: keep()/keep_step() recorded ev_prompt_ on st_ instead of draining it.
+    // Everything above the first quiet() below is host work that reads no card result - the claim loop
+    // (claim_swap writes host pointers only, follow_loop copies only on kAsked), the decay and the victim
+    // scan - so the GPU tail runs under it.  quiet() takes the event at the first point a slot is handed
+    // to the follower (a refill ask, or a chosen swap's kAsked store): before that store no follower copy
+    // can start, and after it the event is complete, so a queued kernel still reading the victim slot has
+    // finished - exactly what keep()/keep_step()'s whole-stream drain ordered, later.  Off: keep() already
+    // drained, and quiet() is a no-op.  The slot is nulled once waited, so no later follow() can take a
+    // stale recording; the next record recreates the event on first use.
+    bool quiet_done = false;
+    const auto quiet = [&] {
+        if (quiet_done || !qwen4::decode_event_sync_on() || ev_prompt_ == nullptr) return;
+        quiet_done = true;
+        ck(cudaEventSynchronize((cudaEvent_t) ev_prompt_), "keep");
+        ev_prompt_ = nullptr;
+    };
     const size_t ne = (size_t) n_expert_;
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
@@ -390,6 +420,7 @@ void Engine::follow(int written) {
     };
     // The empty slots grow_cache() left to the uploads go first.
     bool asked = false;
+    if (!refill_.empty()) quiet();   // the first asks this call publishes: the follower may copy at once
     for (int j = 0; j < n_swap_ && !refill_.empty(); ++j) {
         Swap& s = swap_[(size_t) j];
         if (s.at.load() != Swap::kFree) continue;
@@ -563,6 +594,7 @@ void Engine::follow(int written) {
             kept_[xo] = 1;
             s->takes = (int64_t) xo;
         }
+        quiet();   // the scan above is host work; the stream must be quiet before this store frees the slot
         s->at.store(Swap::kAsked);
         asked = true;
     }
@@ -657,11 +689,19 @@ void Engine::keep_step(const int* kept) {
     spec_rows_ = 0;
     step_seqs_.clear();
     // step()'s follow() skipped the clock: a guess is not a written token.  It slides here, once, by the rows this
-    // step kept, so a rejected guess neither ages the cache nor asks for a swap.  The stream is quiet first, because
-    // follow() gives slots to the follower thread and keep_step() just issued copies onto the same stream.  Under a
-    // freeze follow() returns before it asks, so no slot is handed over and the drain would order nothing.
+    // step kept, so a rejected guess neither ages the cache nor asks for a swap.  The stream must be quiet before
+    // follow() gives a slot to the follower thread, because keep_step() just issued copies onto the same stream:
+    // HYPER_QWEN4_DECODE_EVENT_SYNC records that point on an event here and follow() waits it at its first slot
+    // handover, so follow()'s host scan runs under the tail instead of after it (the off arm drains here, as
+    // before).  Under a freeze follow() returns before it asks, so no slot is handed over and the wait orders
+    // nothing either way.
     if (speculative) {
-        if (!freeze_experts_) ck(cudaStreamSynchronize(cs(st_)), "keep_step");
+        if (!freeze_experts_) {
+            if (qwen4::decode_event_sync_on())
+                ck(cudaEventRecord(decode_event(&ev_prompt_, "keep_step"), cs(st_)), "keep_step");
+            else
+                ck(cudaStreamSynchronize(cs(st_)), "keep_step");
+        }
         follow((int) accepted);
     }
     hold(home);
@@ -1196,12 +1236,19 @@ void Engine::keep(int n) {
         spec_rows_ = 0;
     }
     // The guesses a window threw away did none of this: the clock slides once, by the kept tokens, and their
-    // routing alone asks for a swap.  run()'s follow() returned early for the same reason.  The stream is quiet
-    // first: follow() hands a slot the cache gave up to the follower thread, and a kernel the window or the restore
-    // left reading it would see another expert's weights.  Under a freeze follow() returns before it asks, so no
-    // slot is handed over and the drain would order nothing.
+    // routing alone asks for a swap.  run()'s follow() returned early for the same reason.  The stream must be
+    // quiet before follow() hands a slot the cache gave up to the follower thread, or a kernel the window or the
+    // restore left reading it would see another expert's weights: HYPER_QWEN4_DECODE_EVENT_SYNC records that
+    // point on an event here and follow() waits it at its first slot handover, so follow()'s host scan runs
+    // under the tail instead of after it (the off arm drains here, as before).  Under a freeze follow() returns
+    // before it asks, so no slot is handed over and the wait orders nothing either way.
     if (speculative) {
-        if (!freeze_experts_) ck(cudaStreamSynchronize(cs(st_)), "keep");
+        if (!freeze_experts_) {
+            if (qwen4::decode_event_sync_on())
+                ck(cudaEventRecord(decode_event(&ev_prompt_, "keep"), cs(st_)), "keep");
+            else
+                ck(cudaStreamSynchronize(cs(st_)), "keep");
+        }
         follow(n);
     }
     if (next_) next_->keep(n);

@@ -26,6 +26,20 @@
 
 namespace hyper::qwen4 {
 
+/// The decode arm: read once.  On by default; only the exact word "0" disarms it, keeping today's drains
+/// at keep()/keep_step() statement for statement.  runtime/engine/decode.cpp records the compute stream's
+/// event there and follow() waits it only before handing a slot to the follower, so follow()'s host scan
+/// overlaps the GPU tail the drain used to idle through.  The event is the same member the prompt sites
+/// use (ev_prompt_): the two paths never overlap on one engine's thread, and follow() drops the slot to
+/// null once it has waited it, so a later prompt read recreates it on first use.
+inline bool decode_event_sync_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYPER_QWEN4_DECODE_EVENT_SYNC");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
 /// The arm: read once.  On by default; only the exact word "0" disarms it, keeping today's waits
 /// statement for statement at the three sites, so the control arm reproduces the pre-port sequence.
 inline bool prompt_event_sync_on() {

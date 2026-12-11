@@ -181,6 +181,14 @@ decode steps.
   dependencies and stay, each named in the code - including the two pinned embed refills, because `h_r_`
   has writers outside a read and so its last copy is not provable from that file. `=0` is the control:
   today's path statement for statement. Identity and the lab A/B are PENDING.
+- `HYPER_QWEN4_DECODE_EVENT_SYNC` (`runtime/prompt_event_sync.hpp`, same arm family) is on by default
+  (2026-12-11): `keep()`/`keep_step()` record `ev_prompt_` on `st_` instead of draining it, and
+  `follow()` waits that event only before handing a slot to the follower (a refill ask or a chosen
+  swap's `kAsked` store), so follow()'s claim, decay and victim scan - host work that reads no card
+  result - run under the GPU tail the drain used to idle through. The other decode drains stay: the
+  draft/window drains guard host reads of the pick and logits right after them. `=0` is the control:
+  today's drains statement for statement. Identity and the lab A/B are PENDING; test
+  `qwen4_decode_event_sync_test.py`.
 - `HYPER_QWEN4_PREFILL_CHUNK` is numeric: 0/unset = the 1024 default (design S2
   A/B, not a flip), >1024..4096 widens `rows_` and wins over prompt-batch and
   chunk-auto, >4096 is refused by name. Control = unset. The gate is token

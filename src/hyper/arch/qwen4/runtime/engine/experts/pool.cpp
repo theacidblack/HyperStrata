@@ -151,6 +151,16 @@ void brain_slot_probe(int il) {
     std::fprintf(stderr, "brain: slot fill refused L%d (%s); host pool instead\n", il,
                  hyper::qwen4::brain_slot_refusal_reason());
 }
+
+// Round 3 (2026-12-11): the first refusal of the brain's RAM-pool listing, one line a process, beside the
+// card-fill probe above.  Same reason string, so a run names one law for both tiers.
+void brain_pool_probe(int il) {
+    static bool told = false;
+    if (told) return;
+    told = true;
+    std::fprintf(stderr, "brain: pool claim/evict refused L%d (%s); tick predicts only\n", il,
+                 hyper::qwen4::brain_slot_refusal_reason());
+}
 }  // namespace
 
 // One expert on its way into the cache.  The definition is repeated from runtime/engine/experts.cpp
@@ -602,7 +612,23 @@ void Engine::brain_netload(int il, int n, const int* ids, int per_row, const hyp
         return Home::Nvme;
     };
     netload_moves_.clear();
-    for (int i = 0; i < na; ++i) {
+    // Round 3 (2026-12-11): the pass gate reaches the RAM pool.  Round 2 closed the VRAM slot
+    // (ask_vram's gate, the claim loop's gate), but a refused card fill falls back in apply() to
+    // pool_claim() -- a RAM slot reassigned, its bytes queued for overwrite -- and an Evict move
+    // reaches brain_evict(), which frees a RAM slot and drops its pages.  Both ran here at every
+    // tick, mid-pass, for the tick's own layer (decay intents), the view layer (planner preloads)
+    // and any layer an adapt intent named.  Their safety rested on join timing and on
+    // pool_victim()'s trial rule, which clears a protected slot's ref, then its prot mark under
+    // pressure, then returns it inside one three-wrap search; brain_evict() never checked
+    // pool_tick_ at all, so a slot claimed this pass (tick = pool_now_ + 4, prot untouched) was
+    // freed the moment its read completed.  That is the mutation class round 2 proved for VRAM,
+    // one tier down.  So no move is listed while a pass is open: apply()'s fallbacks stay the
+    // boundary path (tick_layer < 0), the tick predicts and counts, and execute() below still
+    // runs on an empty listing, draining stale queue entries.  follow() at the eval boundary
+    // still promotes by its own ratings; the demand pool_take still claims on a miss.
+    const bool pass_open = !hyper::qwen4::brain_slot_mutation_allowed(il);
+    if (pass_open) brain_pool_probe(il);
+    for (int i = 0; !pass_open && i < na; ++i) {
         const hyper::expert_brain::Action& a = acts[i];
         if (a.layer < 0 || a.layer >= n_layer_ || a.expert < 0 || a.expert >= n_expert_) continue;
         netload_rec_[(std::size_t) a.layer * ne + (std::size_t) a.expert].tier = tier_now(a.layer, a.expert);

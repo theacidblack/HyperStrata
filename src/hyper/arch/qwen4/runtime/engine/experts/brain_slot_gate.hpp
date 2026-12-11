@@ -18,6 +18,12 @@
 // arrived copy itself (decode.cpp:322-331).  A tick may predict, evict host tiers and ask for a
 // host-pool claim; it may not change a VRAM slot.
 //
+// Round 3 (2026-12-11): the same law at the RAM tier.  Round 2 left apply()'s fallbacks live at every
+// tick - pool_claim() reassigning a RAM slot mid-pass, brain_evict() freeing one without ever checking
+// pool_tick_ - whose safety rested on join timing and pool_victim()'s trial rule, not on the boundary.
+// brain_netload() now lists no move while a pass is open, so the tick changes no slot in either tier;
+// the port's RAM fallbacks remain the boundary path, unreachable from a real tick.
+//
 // Pure: no CUDA, no engine state, no allocation, so the host lane holds it to a truth table without a
 // card or a model (tests/core/qwen4_brain_fill_after_plan_test.py, section 5).
 #pragma once

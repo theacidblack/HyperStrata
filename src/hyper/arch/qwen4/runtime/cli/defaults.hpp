@@ -31,6 +31,7 @@
 #include "experts/cpu_iq8.hpp"
 #include "experts/cpu_q5k.hpp"
 #include "experts/cpu_silu.hpp"
+#include "experts/cpu_quant.hpp"
 #include "gdn/qwen4_gdn.hpp"
 #include "experts/brain/brain_stats.hpp"
 #include "experts/brain/conductor.hpp"
@@ -550,6 +551,7 @@ inline std::string default_cpu_down(const Args&) { return default_arm(hyper::cpu
 inline std::string default_cpu_q4k8(const Args&) { return default_arm(hyper::cpu_q4k8::kEnvCpuQ4k8Default); }
 inline std::string default_cpu_q5k(const Args&) { return default_arm(hyper::cpu_q5k::kEnvCpuQ5kDefault); }
 inline std::string default_cpu_silu(const Args&) { return default_arm(hyper::cpu_silu::kEnvCpuSiluVecDefault); }
+inline std::string default_cpu_quant_vec(const Args&) { return default_arm(hyper::cpu_quant::kEnvCpuQuantVecDefault); }
 inline std::string default_host_path(const Args&) { return default_arm(kEnvHostPathDefault); }
 inline std::string default_attn_fast(const Args&) { return default_arm(hyper::qwen4::kEnvAttnFastDefault); }
 inline std::string default_qsa_multi(const Args&) {
@@ -697,6 +699,7 @@ inline const DefaultRow* launcher_defaults(int& count) {
         {"cpu-q4k8", default_cpu_q4k8, "environment arm: HYPER_QWEN4_CPU_Q4K8=1 runs the 8-row Q4_K host expert kernel at the gate/up dot (default off)"},
         {"cpu-q5k", default_cpu_q5k, "environment arm: HYPER_QWEN4_CPU_Q5K_AVX2=0 keeps ggml vec_dot at the down dot; unset runs the 8-row Q5_K kernel (default on, the file's down is Q5_K)"},
         {"cpu-silu-vec", default_cpu_silu, "environment arm: HYPER_QWEN4_CPU_SILU_VEC=1 (exact word only) runs the AVX2 vector silu in the CPU experts' gate/up epilogue on a CPU with AVX2+FMA - polynomial exp, reciprocal division; the scalar std::exp epilogue is kept byte for byte otherwise, and the kernel's error bound is measured by qwen4_cpu_silu_test (default off, owner tolerance call pending)"},
+        {"cpu-quant-vec", default_cpu_quant_vec, "environment arm: HYPER_QWEN4_CPU_QUANT_VEC=1 (exact word only) runs the AVX2 vector Q8_K quantizer for the CPU experts' activation rows (gate/up and h, both expert paths) on a CPU with AVX2+FMA; ggml's from_float is kept byte for byte otherwise, and the code diff against it is measured by qwen4_cpu_quant_test (bit-identical on the swept rows, default off, owner tolerance call pending)"},
         {"host-path", default_host_path, "environment arm: HYPER_QWEN4_HOST_PATH=0 restores the heap of the k best (default on)"},
         {"attn-fast", default_attn_fast, "environment arm: HYPER_QWEN4_ATTN_FAST=0 keeps the two-CTA merge and the scratch round trip (default on)"},
         {"step-drain", default_step_drain, "environment arm: HYPER_QWEN4_STEP_DRAIN=0 restores the three full stream drains (default on)"},

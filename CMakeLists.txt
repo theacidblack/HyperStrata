@@ -684,6 +684,18 @@ if(HYPER_BUILD_TESTS)
   endif()
   add_test(NAME qwen4_cpu_silu_test COMMAND qwen4_cpu_silu_test)
 
+  # the vector Q8_K quantizer against ggml's scalar reference: the arm's exact-1 rule, the dispatch
+  # refusals, and the measured code diff printed over swept rows (zero blocks, .5 ties, extremes)
+  add_executable(qwen4_cpu_quant_test tests/engines/qwen4/host/cpu_quant_test.cpp src/hyper/arch/qwen4/experts/cpu_quant.cpp)
+  target_include_directories(qwen4_cpu_quant_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
+  target_link_libraries(qwen4_cpu_quant_test PRIVATE llama hyper_kernels_cpu)
+  if(MSVC)
+    target_compile_options(qwen4_cpu_quant_test PRIVATE /arch:AVX2)
+  else()
+    target_compile_options(qwen4_cpu_quant_test PRIVATE -mavx2 -mfma)
+  endif()
+  add_test(NAME qwen4_cpu_quant_test COMMAND qwen4_cpu_quant_test)
+
   # the ported Qwen4 units (2026-12-10): each pins its own arm, its fallback and its arithmetic
   hyper_add_suite_test(moe_fused_iq_test tests/engines/qwen4/host/moe_fused_iq_test.cpp)
   target_include_directories(moe_fused_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper ${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/arch/qwen4)
@@ -2926,18 +2938,22 @@ if(HYPER_NATIVE_EXPERTS AND (HYPER_ENABLE_CUDA OR HYPER_ENABLE_HIP) AND NOT HYPE
       # The 8-row Q4_K host expert kernel (experts/cpu_iq8.cpp) checks AVX2/FMA/F16C at run time.
       # The TU that includes it must be built with that ISA, or the check can only ever fall back.
       # The vector silu epilogue (experts/cpu_silu.cpp) is the same shape: its own TU `/arch:AVX2`,
-      # CPUID-dispatched, returning false to keep the scalar std::exp byte for byte.
+      # CPUID-dispatched, returning false to keep the scalar std::exp byte for byte.  The vector Q8_K
+      # quantizer (experts/cpu_quant.cpp) is the same shape again: returning false keeps ggml's
+      # from_float byte for byte.
       if(MSVC)
         set_source_files_properties(
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_iq8.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_q5k.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_silu.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_quant.cpp"
           PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
         set_source_files_properties(
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_iq8.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_q5k.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_silu.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/hyper/shell/gen/qwen4/w_cpu_quant.cpp"
           PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       endif()
     endif()

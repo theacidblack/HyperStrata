@@ -27,7 +27,7 @@ $folders = @("core", "gpu", "isa", "arch", "quality", "speed", "overload", "edge
 # The compiled tests, by the name CMake gives them.  They are found in the usual build folders so a
 # developer who built in a different one only has to pass -Full or copy the exe.
 $compiled = @(
-    "qwen4_cpu_q5k_test", "qwen4_cpu_silu_test", "moe_fused_iq_test", "moe_persistent_test", "hc_gr_fused_test", "hc_plan72_test",
+    "qwen4_cpu_q5k_test", "qwen4_cpu_silu_test", "qwen4_cpu_quant_test", "moe_fused_iq_test", "moe_persistent_test", "hc_gr_fused_test", "hc_plan72_test",
     "attend_two_cells_test", "gdn_wide64_test", "prefill_mmq_down_test", "fat_build_lanes_test",
     "qsa_select_radix_test", "qwen4_seq_state_test", "hc_merge1_test",
     "qwen4_ple_ahead_test", "qwen4_mapped_tier_test", "qwen4_video_frames_test",

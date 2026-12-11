@@ -212,6 +212,25 @@ decode steps.
   the `/arch:AVX2` unit, or a CPU without AVX2+FMA keeps the scalar expression
   byte for byte; GELU and SiTU keep their own expressions either way. Build
   and same-binary A/B are PENDING.
+- `HYPER_QWEN4_CPU_QUANT_VEC` (`experts/cpu_quant.{hpp,cpp}`, audit bc38a312b) is
+  exact `1` only and OFF by default: armed, the CPU experts' activation rows
+  (the gate/up rows from x and the h rows before the down product, in both
+  `cpu_experts()` and `cpu_experts_post()`) whose dot type is Q8_K go through
+  one AVX2 pass that mirrors ggml's `quantize_row_q8_K_ref` step for step (the
+  first element of the largest magnitude carries the sign, `iscale = -127/max`
+  by the same scalar division, ggml's magic-add `nearest_int` after one IEEE
+  multiply, `min(127, v)` into int8, the per-16 bsums, `d = 1/iscale`, and a
+  zero block's `d = 0` with zero qs and bsums unwritten).  `qwen4_cpu_quant_test`
+  MEASURES the codes against a scalar transcription of the reference: 47,872
+  swept finite codes (all-zero rows, exact .5 ties, first-max sign ties,
+  denormals, a 3e38 spike, at widths 256/512/2048) - the codes are
+  bit-identical, max abs code diff 0 and whole blocks byte-identical, the same
+  under MSVC `/arch:AVX2` and Clang `-mavx2 -mfma` scratch builds (2026-12-11);
+  the NaN/Inf rows print 0 differing codes too but are not asserted (the call
+  sites' rows are finite).  The default stays off until the owner makes the
+  tolerance call.  Unset, any other word, a build without the `/arch:AVX2`
+  unit, a CPU without AVX2+FMA, or a non-Q8_K dot type keeps ggml's
+  `from_float` byte for byte.  Build and same-binary A/B are PENDING.
 
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token

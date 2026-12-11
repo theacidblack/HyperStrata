@@ -2,6 +2,7 @@
 #include "cpu_experts.hpp"
 #include "cpu_iq8.hpp"
 #include "cpu_q5k.hpp"
+#include "cpu_quant.hpp"
 #include "cpu_silu.hpp"
 
 #include "ggml.h"
@@ -378,6 +379,15 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
+/// One activation row to its vec_dot image.  Armed (HYPER_QWEN4_CPU_QUANT_VEC, exact "1", default off)
+/// and the dot's type is Q8_K, the AVX2 quantizer in experts/cpu_quant.cpp writes the row (its codes
+/// are measured bit-identical to ggml's by qwen4_cpu_quant_test); a false return, any other type, or
+/// the unset arm keeps ggml's from_float, byte for byte.
+void quantize_activation(bool vec, ggml_from_float_t from, int vec_type, const float* x, uint8_t* y, int n) {
+    if (vec && vec_type == GGML_TYPE_Q8_K && cpu_quant::quantize_q8k_avx2(x, y, n)) return;
+    from(x, y, n);
+}
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late,
@@ -398,6 +408,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // at a time; off, or a build/CPU without AVX2+FMA, every site below is the scalar std::exp
     // expression, byte for byte.  GELU and SiTU keep their own expressions either way.
     const bool vec_silu = cpu_silu::enabled() && cpu_silu::supported() && !gelu && situ_beta <= 0;
+    // The vector Q8_K quantizer (HYPER_QWEN4_CPU_QUANT_VEC, exact "1", default off): armed, every
+    // activation row below whose dot type is Q8_K goes through experts/cpu_quant.cpp; off, a build/CPU
+    // without AVX2+FMA, or a non-Q8_K dot type keeps ggml's from_float, byte for byte.
+    const bool vec_quant = cpu_quant::enabled() && cpu_quant::supported();
 
     // The workers get these through the pointers below: a thread_local named in their code would be their own.
     static thread_local std::vector<uint8_t> act, act_u, hq;
@@ -421,8 +435,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const auto act_from = traits(tg->vec_dot_type)->from_float;
     const auto au_from = traits(tu->vec_dot_type)->from_float;
     workers.run(rows, [&](int t) {
-        act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
-        if (own_act) au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
+        quantize_activation(vec_quant, act_from, tg->vec_dot_type, x + (size_t) t * n_embd,
+                            actp + (size_t) t * a_bytes, n_embd);
+        if (own_act)
+            quantize_activation(vec_quant, au_from, tu->vec_dot_type, x + (size_t) t * n_embd,
+                                actup + (size_t) t * au_bytes, n_embd);
     });
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
@@ -491,8 +508,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
         if (native_q4k8) {
             // Q4_K gate/up on the 8-row kernel: one decode of a weight block for up to eight uses' activations,
-            // then the same activation.  The Q8_K activation bytes are still ggml's from_float above; only the dot
-            // moved, and each pair is the arithmetic vec_dot would do for that pair.
+            // then the same activation.  The Q8_K activation bytes are still the ones quantized above (ggml's,
+            // or the armed vector quantizer's); only the dot moved, and each pair is the arithmetic vec_dot
+            // would do for that pair.
             static thread_local std::vector<const void*> taps, tups;
             static thread_local std::vector<float> gv, uv;
             const int nt = i1 - i0;
@@ -541,7 +559,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         } else if (native_gu) {
             // IQ4_XS gate/up on our runtime-dispatched iq256_rows: ggml-cpu's vec_dot is fixed at compile
             // time by the build host's instruction set, this kernel is chosen by a CPUID probe at run time.
-            // The Q8_K activation bytes are still ggml's from_float above; only the dot moved.
+            // The Q8_K activation bytes are still the ones quantized above (ggml's, or the armed vector
+            // quantizer's); only the dot moved.
             static thread_local std::vector<const void*> taps, tups;
             static thread_local std::vector<float> gv, uv;
             static thread_local std::vector<float*> gops, uops;
@@ -627,7 +646,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (counted && cpu_run_tile::finishes_last(run_done, run_done_ints, u, gu_tasks))
             for (int q = i0; q < i1; ++q) {
                 const int j = byp[q];
-                hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                quantize_activation(vec_quant, hq_from, td->vec_dot_type, hp + (size_t) j * n_ff,
+                                    hqp + (size_t) j * h_bytes, n_ff);
             }
     });
 
@@ -651,7 +671,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (!counted)
         workers.run(n, [&](int q) {
             const int j = byp[q];
-            hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+            quantize_activation(vec_quant, hq_from, td->vec_dot_type, hp + (size_t) j * n_ff,
+                                hqp + (size_t) j * h_bytes, n_ff);
         });
 
     const int d_tasks = (n_embd + kRowsPerDownTask - 1) / kRowsPerDownTask;
@@ -788,6 +809,9 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     // see cpu_experts(): the vector silu arm buffers the clamped rows here and forms h in its own
     // stage; off keeps every site the scalar std::exp expression, byte for byte.
     const bool vec_silu = cpu_silu::enabled() && cpu_silu::supported() && !gelu && situ_beta <= 0;
+    // The vector Q8_K quantizer, as in cpu_experts(): armed, every Q8_K activation row below goes
+    // through experts/cpu_quant.cpp; off or unsupported keeps ggml's from_float, byte for byte.
+    const bool vec_quant = cpu_quant::enabled() && cpu_quant::supported();
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
     s->act.resize((size_t) rows * a_bytes);
@@ -834,9 +858,13 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     std::vector<Workers::Step> steps;
     steps.reserve(4);
     // Gate's and up's quantizations share one region: same x rows, different bytes, nothing between them.
-    steps.push_back({rows, [actp, actup, act_from, au_from, own_act, x, n_embd, a_bytes, au_bytes](int t) {
-                         act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
-                         if (own_act) au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
+    steps.push_back({rows, [actp, actup, act_from, au_from, own_act, x, n_embd, a_bytes, au_bytes, tg, tu,
+                             vec_quant](int t) {
+                         quantize_activation(vec_quant, act_from, tg->vec_dot_type, x + (size_t) t * n_embd,
+                                             actp + (size_t) t * a_bytes, n_embd);
+                         if (own_act)
+                             quantize_activation(vec_quant, au_from, tu->vec_dot_type,
+                                                 x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
                      }});
     // The counters are the job's own, so every stage's threads index the one store the post sized (cpu_run_tile).
     // assign into the reused job's store: a make() here allocated a fresh vector a post only to move it in.
@@ -846,7 +874,7 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     const bool counted = !vec_silu && cpu_run_tile::counted(s->run_done.size(), n_run);
     steps.push_back({n_run * gu_tasks, [s, counted, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd,
                                         gu_row, u_row, limit, gelu, situ_beta, situ_lb, gu_tasks, native_gu, hp,
-                                        hqp, hq_from, h_bytes, vec_silu, hgp, hup](int t) {
+                                        hqp, hq_from, h_bytes, vec_silu, hgp, hup, td, vec_quant](int t) {
                          const int u = s->order[(size_t) (t / gu_tasks)], i0 = s->run[(size_t) u],
                                    i1 = s->run[(size_t) u + 1];
                          if (latep && latep[s->by[(size_t) i0]]) s->wait(s->experts[(size_t) s->by[(size_t) i0]].gate);
@@ -941,7 +969,8 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                          if (counted && cpu_run_tile::finishes_last(s->run_done, u, gu_tasks))
                              for (int q = i0; q < i1; ++q) {
                                  const int j = s->by[(size_t) q];
-                                 hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                                 quantize_activation(vec_quant, hq_from, td->vec_dot_type, hp + (size_t) j * n_ff,
+                                                      hqp + (size_t) j * h_bytes, n_ff);
                              }
                      }});
     // The vector silu stage (see cpu_experts()): one use a task over the buffered clamped rows, forming
@@ -960,9 +989,10 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     // The barrier arm, reachable when the job's counters are not one a run: the same hq_from over the same h rows
     // one stage later.  An empty use list quantizes nothing because it has no use.
     if (!counted)
-        steps.push_back({n, [s, hqp, hp, hq_from, h_bytes, n_ff](int q) {
+        steps.push_back({n, [s, hqp, hp, hq_from, h_bytes, n_ff, td, vec_quant](int q) {
                              const int j = s->by[(size_t) q];
-                             hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                             quantize_activation(vec_quant, hq_from, td->vec_dot_type, hp + (size_t) j * n_ff,
+                                                 hqp + (size_t) j * h_bytes, n_ff);
                          }});
     steps.push_back({d_tasks, [s, td, hqp, d_row, h_bytes, n_embd, n_ff, rows, n, n_run, out, native_down,
                                native_q5k](int t) {

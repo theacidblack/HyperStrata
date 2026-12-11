@@ -149,7 +149,7 @@ About 30,000 assertions run in under four seconds.
 | overload | the capacity matrix, the refusal path, GB10's shared pool |
 | edge cases | corrupt GGUF, foreign locale, maximum context, the watchdog budget |
 | production | docs drift, dead tests, local paths, staged binaries |
-| qwen4 ports (2026-12-10) | `cpu_q5k_test` Q5_K 8-row parity, `moe_fused_iq_test`, `moe_persistent_test`, `hc_gr_fused_test`, `hc_plan72_test`, `hc_merge1_test`, `attend_two_cells_test`, `gdn_wide64_test`, `prefill_mmq_down_test`, `qsa_select_radix_test`, `qwen4_seq_state_test` per-sequence sizing and admission, `qwen4_ple_ahead_test`, `qwen4_mapped_tier_test`, `qwen4_video_frames_test` (video frame sampling and its refusals), `fat_build_lanes_test` the two fat-build lane lists |
+| qwen4 ports (2026-12-10) | `cpu_path_layout_test` CPU expert tile counters a cache line apart, stack store at decode shapes, `cpu_q5k_test` Q5_K 8-row parity, `moe_fused_iq_test`, `moe_persistent_test`, `hc_gr_fused_test`, `hc_plan72_test`, `hc_merge1_test`, `attend_two_cells_test`, `gdn_wide64_test`, `prefill_mmq_down_test`, `qsa_select_radix_test`, `qwen4_seq_state_test` per-sequence sizing and admission, `qwen4_ple_ahead_test`, `qwen4_mapped_tier_test`, `qwen4_video_frames_test` (video frame sampling and its refusals), `fat_build_lanes_test` the two fat-build lane lists |
 
 ## Adding a test
 

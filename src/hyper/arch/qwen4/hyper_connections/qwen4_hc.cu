@@ -73,12 +73,19 @@ __global__ void hc_norm_kernel(const float* __restrict__ x, const float* __restr
     for (int i = threadIdx.x; i < e; i += blockDim.x) out[i] = xs[i] * inv * g[i];
 }
 
+/// One block a (row, channel segment): segment 0 also writes the inject weights.  The segment split is the
+/// decode widening (hc_pre_threads): each element keeps its own silu expression, and the inject loop keeps
+/// one element an iteration on the same float, so lo and b are the one-block kernel's bit for bit.
 __global__ void hc_pre_kernel(const float* __restrict__ u, float* __restrict__ lo, float* __restrict__ b,
                               int hc, int lr, int stride) {
-    const int t = blockIdx.x;
+    const int t = blockIdx.y;
+    const int seg = blockIdx.x;
+    const int i = seg * (int) blockDim.x + (int) threadIdx.x;
     const float* row = u + (size_t) t * stride;
-    if (threadIdx.x < lr) lo[(size_t) t * lr + threadIdx.x] = hc_silu_scaled(row[threadIdx.x], hc);
-    if (b && threadIdx.x < hc) b[(size_t) t * hc + threadIdx.x] = hc_inject_weight(row[lr + threadIdx.x], hc);
+    if (i < lr) lo[(size_t) t * lr + i] = hc_silu_scaled(row[i], hc);
+    if (b && seg == 0)
+        for (int j = (int) threadIdx.x; j < hc; j += (int) blockDim.x)
+            b[(size_t) t * hc + j] = hc_inject_weight(row[lr + j], hc);
 }
 
 // One block a (row, 256-channel group): every output channel is independent, so the group split changes no sum
@@ -435,19 +442,31 @@ __global__ void hc_mean_q8_kernel(const float* __restrict__ gate, const float* _
 }
 
 /// hc_pre_kernel's SiLU and inject epilogues, then the Q8_1 image of lo.  lr a whole 32-blocks, at most 256.
+/// One block a (row, channel segment) under the decode widening (hc_pre_threads): a segment's warps
+/// quantize only that segment's 32-blocks, with the same lane-to-element map hc_q8_block always used, so
+/// lo, b and the image are the one-block kernel's bit for bit; the sync still orders the segment's own lo
+/// writes before its warps read them back, and no block reads another segment's lo.
 __global__ void hc_pre_q8_kernel(const float* __restrict__ u, float* __restrict__ lo, float* __restrict__ b,
                                  unsigned char* __restrict__ lo_q8, int hc, int lr, int stride) {
-    const int t = blockIdx.x;
+    const int t = blockIdx.y;
+    const int seg = blockIdx.x;
+    const int base = seg * (int) blockDim.x;
     const float* row = u + (size_t) t * stride;
     float* lr_row = lo + (size_t) t * lr;
-    if (threadIdx.x < lr) lr_row[threadIdx.x] = hc_silu_scaled(row[threadIdx.x], hc);
-    if (b && threadIdx.x < hc) b[(size_t) t * hc + threadIdx.x] = hc_inject_weight(row[lr + threadIdx.x], hc);
+    const int i = base + (int) threadIdx.x;
+    if (i < lr) lr_row[i] = hc_silu_scaled(row[i], hc);
+    if (b && seg == 0)
+        for (int j = (int) threadIdx.x; j < hc; j += (int) blockDim.x)
+            b[(size_t) t * hc + j] = hc_inject_weight(row[lr + j], hc);
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = (int) (threadIdx.x >> 5), warps = (int) (blockDim.x >> 5);
-    const int nb = lr >> 5;
-    unsigned char* qs = lo_q8 + (size_t) t * (size_t) nb * kHcQ8_1Bytes;
+    int span = lr - base;
+    if (span > (int) blockDim.x) span = (int) blockDim.x;
+    if (span < 0) span = 0;
+    const int nb = span >> 5;
+    unsigned char* qs = lo_q8 + ((size_t) t * lr + (size_t) base) / 32 * kHcQ8_1Bytes;
     for (int blk_i = warp; blk_i < nb; blk_i += warps)
-        hc_q8_block(lr_row[(size_t) blk_i * 32 + lane], qs + (size_t) blk_i * kHcQ8_1Bytes, lane);
+        hc_q8_block(lr_row[(size_t) base + (size_t) blk_i * 32 + lane], qs + (size_t) blk_i * kHcQ8_1Bytes, lane);
 }
 
 /// hc_combine_norm_kernel's write-back and grouped RMS, then the Q8_1 image of xh.  One block a (row, stream), the
@@ -540,13 +559,17 @@ void hc_norm(const float* x, const float* gamma, float* xh, int hc, int e, int r
 
 void hc_pre(const float* u, float* lo, float* b, int hc, int lr, int stride, int rows, void* stream) {
     if (rows <= 0) return;
-    hc_pre_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(u, lo, b, hc, lr, stride);
+    const int th = hc_pre_threads(rows);
+    const int per_row = lr > 0 ? (lr + th - 1) / th : 1;
+    hc_pre_kernel<<<dim3((unsigned) per_row, (unsigned) rows), th, 0, (cudaStream_t) stream>>>(u, lo, b, hc, lr,
+                                                                                                stride);
 }
 
 void hc_mean(const float* gate, const float* xh, float* h0, int hc, int e, int rows, void* stream) {
     if (rows <= 0 || e <= 0) return;
-    const int per_row = (e + 255) / 256;
-    hc_mean_kernel<<<rows * per_row, 256, 0, (cudaStream_t) stream>>>(gate, xh, h0, hc, e, per_row);
+    const int th = hc_mean_threads(rows);
+    const int per_row = (e + th - 1) / th;
+    hc_mean_kernel<<<rows * per_row, th, 0, (cudaStream_t) stream>>>(gate, xh, h0, hc, e, per_row);
 }
 
 void hc_combine(float* r, const float* h, const float* b, int hc, int e, int rows, void* stream) {
@@ -558,8 +581,9 @@ void hc_combine(float* r, const float* h, const float* b, int hc, int e, int row
     if (gr_fast_on() && hc > 0 && (e & 3) == 0 && r != nullptr && h != nullptr && b != nullptr &&
         (((std::uintptr_t) r | (std::uintptr_t) h) & 15u) == 0) {
         const int e4 = e >> 2;
-        const dim3 grid((unsigned) ((e4 + 255) / 256), (unsigned) rows);
-        hc_combine_vec4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const int th = hc_combine_threads(rows);
+        const dim3 grid((unsigned) ((e4 + th - 1) / th), (unsigned) rows);
+        hc_combine_vec4_kernel<<<grid, th, 0, (cudaStream_t) stream>>>(
             reinterpret_cast<float4*>(r), reinterpret_cast<const float4*>(h), b, hc, e4);
         return;
     }
@@ -573,8 +597,9 @@ void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, 
     if (rows <= 0 || hc <= 0 || e <= 0 || lr_stored <= hc || lo == nullptr) return;
     const int d = hc * e, lr = lr_stored - hc;
     if (d % kHcQ8BlockValues != 0 || lr % kHcQ8BlockValues != 0) return;   // both rows must be whole Q8_0 blocks
-    // h0's image is a flat rows*e Q8_1 layout, one 32-block a warp lane.  e a whole 128 channels keeps every
-    // up-kernel block full, so no warp in hc_q8_block's shuffle is ever missing a lane that early-returned.
+    // h0's image is a flat rows*e Q8_1 layout, one 32-block a warp lane.  e a whole block of
+    // kHcReadUpThreads channels keeps every up-kernel block full, so no warp in hc_q8_block's shuffle is
+    // ever missing a lane that early-returned.
     if (h0_q8 != nullptr && (e % kHcReadUpThreads) != 0) return;
     cudaStream_t s = (cudaStream_t) stream;
     const int warps = hc_down_warps(rows);
@@ -638,8 +663,9 @@ bool hc_combine_norm_q8(float* r, const float* h, const float* b, const float* g
 
 void hc_mean_q8(const float* gate, const float* xh, float* h0, void* h0_q8, int hc, int e, int rows, void* stream) {
     if (rows <= 0 || e <= 0 || (e & 31) != 0 || h0_q8 == nullptr) return;
-    const int per_row = (e + 255) / 256;
-    hc_mean_q8_kernel<<<rows * per_row, 256, 0, (cudaStream_t) stream>>>(
+    const int th = hc_mean_threads(rows);
+    const int per_row = (e + th - 1) / th;
+    hc_mean_q8_kernel<<<rows * per_row, th, 0, (cudaStream_t) stream>>>(
         gate, xh, h0, (unsigned char*) h0_q8, hc, e, per_row);
 }
 
@@ -726,7 +752,10 @@ bool hc_norm_q8(const float* x, const float* gamma, float* xh, void* xh_q8, int 
 bool hc_pre_q8(const float* u, float* lo, float* b, void* lo_q8, int hc, int lr, int stride, int rows,
                void* stream) {
     if (rows <= 0 || hc <= 0 || lr <= 0 || lr > 256 || (lr & 31) != 0 || lo_q8 == nullptr) return false;
-    hc_pre_q8_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(u, lo, b, (unsigned char*) lo_q8, hc, lr, stride);
+    const int th = hc_pre_threads(rows);
+    const int per_row = (lr + th - 1) / th;
+    hc_pre_q8_kernel<<<dim3((unsigned) per_row, (unsigned) rows), th, 0, (cudaStream_t) stream>>>(
+        u, lo, b, (unsigned char*) lo_q8, hc, lr, stride);
     return true;
 }
 

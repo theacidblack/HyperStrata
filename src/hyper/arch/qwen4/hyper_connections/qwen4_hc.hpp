@@ -80,15 +80,19 @@ void hc_combine(float* r, const float* h, const float* b, int hc, int e, int row
 /// what the ordinary path's quantize would leave.  e must be a whole 32-blocks for that image, else this is a
 /// no-op.  rows <= 0, a shape whose d = hc*e or lr is not whole Q8_0 blocks, or a null lo is a no-op.  The
 /// launches tile their output rows instead of putting the whole read on one block: the down product is one warp
-/// an output row and eight rows a block, the folded mean one thread an output channel and 128 channels a block.
+/// an output row and eight rows a block, the folded mean one thread an output channel and 64 channels a block.
 void hc_read_fused(const float* resid, const float* gamma, const void* down_q8, const void* up_q8, float* xh,
                    float* lo, float* b, float* h0, void* h0_q8, int hc, int e, int lr_stored, int rows,
                    float eps, void* stream);
 
 /// The tiling hc_read_fused launches with, exposed so a host test can hold the geometry without a card: warps
 /// (output rows) a down block serves and output channels a folded-mean block serves, and the block counts.
+/// The folded mean's block is 64 channels (32 blocks a decode row, was 128/16): a channel's four stream dots
+/// are still walked by its one thread in the same order, so h0 and its image are unchanged to the bit; the
+/// smaller block only puts more of those threads on more SMs.  The h0 image's shape gate follows the block:
+/// e a whole 64 channels keeps every launched warp full inside hc_q8_block's shuffle (e = 2048 here).
 constexpr int kHcReadDownWarps = 8;
-constexpr int kHcReadUpThreads = 128;
+constexpr int kHcReadUpThreads = 64;
 constexpr int hc_read_down_blocks(int rows, int lr_stored) {
     return rows > 0 && lr_stored > 0 ? rows * ((lr_stored + kHcReadDownWarps - 1) / kHcReadDownWarps) : 0;
 }
@@ -179,6 +183,42 @@ constexpr int kHcPromptRows = 32;
 /// True for the read whose norm and epilogue hand their Q8_1 image straight to the product: a decode window
 /// (kHcFastRows rows or fewer).  A prompt chunk keeps the five-call chain, and so does the band between.
 constexpr bool hc_read_fused_q8(int rows) { return rows > 0 && rows <= kHcFastRows; }
+
+/// The decode-window widening (rows <= kHcFastRows): the small elementwise and quantize kernels spread one
+/// row over more blocks so a one-row call reaches more SMs, without touching any per-row sum.  Every output
+/// element keeps its own expression and its own walk - a channel's stream fold in stream order, a 32-block's
+/// warp quantizer with the same lane-to-element map, the same silu/inject expressions - only the block a warp
+/// sits in changes.  Past the window every launch keeps its old 256-thread block, so a prompt chunk's
+/// geometry is the old one.  At the shipped shape (rows 1, lr 256, e 2048): hc_pre_q8 goes 1 block to 8 (one
+/// warp a 32-block, the quantizer's own warp), hc_mean_q8 8 blocks to 32, the float4 tail write 2 blocks to 8.
+/// Refused by name: widening hc_norm, hc_norm_q8, hc_combine_norm, hc_combine_norm_q8 or
+/// hc_merge_inject_norm across blocks.  A split of their grouped RMS sum would add per-block partials in a
+/// different tree than the pinned 256-partial pairwise order, and the fused write-backs read and write the
+/// same stream in place, so a channel-sliced tile could read a neighbour tile's written values for its sum;
+/// splitting that sum is the only widening those kernels admit, and it changes the reduction order.
+constexpr int kHcWidePreThreads = 32;
+constexpr int kHcWideMeanThreads = 64;
+constexpr int kHcWideCombineThreads = 64;
+
+/// Block threads hc_pre / hc_pre_q8 launch with at `rows`: one warp a 32-block inside the decode window.
+constexpr int hc_pre_threads(int rows) { return rows > 0 && rows <= kHcFastRows ? kHcWidePreThreads : 256; }
+constexpr int hc_pre_blocks(int rows, int lr) {
+    return rows > 0 && lr > 0 ? rows * ((lr + hc_pre_threads(rows) - 1) / hc_pre_threads(rows)) : 0;
+}
+
+/// Block threads hc_mean / hc_mean_q8 launch with at `rows`.
+constexpr int hc_mean_threads(int rows) { return rows > 0 && rows <= kHcFastRows ? kHcWideMeanThreads : 256; }
+constexpr int hc_mean_blocks(int rows, int e) {
+    return rows > 0 && e > 0 ? rows * ((e + hc_mean_threads(rows) - 1) / hc_mean_threads(rows)) : 0;
+}
+
+/// Block threads hc_combine's float4 tail write launches with at `rows` (the scalar fallback stays 256).
+constexpr int hc_combine_threads(int rows) {
+    return rows > 0 && rows <= kHcFastRows ? kHcWideCombineThreads : 256;
+}
+constexpr int hc_combine_vec4_blocks(int rows, int e) {
+    return rows > 0 && e > 0 ? rows * (((e >> 2) + hc_combine_threads(rows) - 1) / hc_combine_threads(rows)) : 0;
+}
 
 /// The launches one mix's read issues at `rows`, each lin()'s own quantize counted.  The fused read is five
 /// (norm+image, down, pre+image, up, mean+image); the chain is seven (norm, quantize, down, pre, quantize, up,

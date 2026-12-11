@@ -143,9 +143,14 @@ def main() -> int:
           "the follower is woken under swap_m_, as the demand path wakes it")
     s.has(pool_cpp, "std::lock_guard<std::mutex> l(g.swap_m_);",
           "the ask is made under swap_m_, the same discipline as the promo ask")
-    # A copy that has already arrived is claimed at the predicted layer's tick, before its router reads.
-    s.has(pool_cpp, "if (s.at.load() != Swap::kSent || s.il != il) continue;",
-          "an arrived copy for this very layer is claimed at the tick, before the router reads it")
+    # A copy that has already arrived is claimed at the tick, but only for a layer this call has not planned
+    # yet: the mixed lane's plan and its host miss list are both read from layers_[].slot in one call, so the
+    # tick's own layer (and every layer behind it) keeps the table its plan was made from
+    # (qwen4_brain_fill_after_plan_test.py pins why; the arrived copy is claimed by follow() a token later).
+    s.has(pool_cpp, "if (s.il <= il || s.at.load() != Swap::kSent) continue;",
+          "the tick claims an arrived copy only for a layer ahead of it")
+    s.has(pool_cpp, "if (il <= cur_il) return false;",
+          "a card fill is refused for the tick's own layer, so the plan's slot table is never moved under it")
     s.has(pool_cpp, "for (int j = 0; j < n_swap_ && !freeze_experts_; ++j) {",
           "a frozen run claims no arrival, so an identity arm keeps its card/CPU split")
     s.has(pool_cpp, "const cudaError_t arrived = cudaEventQuery(s.done);",

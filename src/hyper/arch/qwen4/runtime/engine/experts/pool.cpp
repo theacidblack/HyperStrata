@@ -294,6 +294,15 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
     // exactly like the promo ask; the follower does the copy, so nothing here touches CUDA.
     bool ask_vram(int il, int ex, const uint8_t* used, unsigned long long* bytes) {
         Engine& g = *e;
+        // A card slot is taken only for a layer AHEAD of the tick's own.  On the mixed lane the layer on the
+        // stack has its plan fixed before this call: moe_card_plan() uploads its slot row and its d_scale,
+        // moe_card_pre() launches the picks, and the host seam then derives the CPU's miss list from
+        // layers_[].slot.  Handing over one of its slots here would either drop a pick from the layer's sum (a
+        // resident the host stops counting as a miss is also zeroed on the card) or add one the card already
+        // computed (a detached victim), and the follower's copy would overwrite that slot under launches the
+        // seam never waits for.  Refuse: the caller falls back to the host-pool claim (Ram), which cannot move
+        // the card's plan.  A Preload for such a layer is still useful; it is not worth a wrong token.
+        if (il <= cur_il) return false;
         const size_t ne = (size_t) g.n_expert_;
         const size_t x = (size_t) il * ne + (size_t) ex;
         const Layer& L = g.layers_[(size_t) il];
@@ -429,17 +438,24 @@ struct BrainCopyPort final : hyper::net_load::CopyPort {
 void Engine::brain_prefetch(int il, int n, size_t part) {
     if (!brain_on_ || !conductor_ || !pool_ || block_pass_ || n <= 0 || n > 16) return;
     if (n_used_ <= 0 || n_used_ > kMaxUsed) return;
-    // A card slot this lane asked for at an earlier layer, whose upload has already finished, is claimed here,
-    // before this layer's router reads the cache.  The owner's promise is that a predicted expert is in VRAM
-    // when the router asks: without this the upload would wait for the next eval's follow() and this layer's
-    // routing would still be a CPU miss.  Only a completed upload is taken (cudaEventQuery, never a wait), so
-    // no token blocks here and no copy runs on this thread; the follower still does every copy, and follow()
-    // claims whatever is left at the eval boundary.  It is the same arrival path, claim_swap().  A frozen run
+    // A card slot asked for at an earlier layer, whose upload has already finished, is claimed here, ahead of
+    // the layers still to come.  Only a completed upload is taken (cudaEventQuery, never a wait), so no token
+    // blocks here and no copy runs on this thread; the follower still does every copy, and follow() claims
+    // whatever is left at the eval boundary.  It is the same arrival path, claim_swap().  A frozen run
     // (HYPER_FREEZE_EXPERTS / HYPER_SPEC_FIXED) claims nothing, exactly as follow() claims nothing: the split
-    // between the card's experts and the CPU's is that request's first token's, so an identity arm keeps its bits.
+    // between the card's experts and the CPU's is that request's first token's, so an identity arm keeps its
+    // bits.
+    // Only a copy for a layer THIS CALL HAS NOT PLANNED YET is claimed here.  The mixed lane's plan is already
+    // fixed when this tick runs (moe_card_plan() uploads the slot row and d_scale, moe_card_pre() launches the
+    // picks, and moe_card_seam() reads the picks back and then derives the CPU's miss list from
+    // layers_[].slot).  A claim that set a slot for the layer on the stack would make the card's zeroed misses
+    // and the host's miss list disagree, so that expert would be computed by neither; a fill that detached one
+    // would be computed twice.  So this layer, and every layer behind it, keeps the slot table its plan was
+    // made from: follow() claims an arrived copy at the next eval boundary, where no launch is queued to read
+    // it, and the prediction lands one token later instead of corrupting this one.
     for (int j = 0; j < n_swap_ && !freeze_experts_; ++j) {
         Swap& s = swap_[(size_t) j];
-        if (s.at.load() != Swap::kSent || s.il != il) continue;
+        if (s.il <= il || s.at.load() != Swap::kSent) continue;
         const cudaError_t arrived = cudaEventQuery(s.done);
         if (arrived == cudaErrorNotReady) continue;
         ck(arrived, "expert upload");

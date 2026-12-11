@@ -2,6 +2,7 @@
 #include "cpu_experts.hpp"
 #include "cpu_iq8.hpp"
 #include "cpu_q5k.hpp"
+#include "cpu_silu.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -392,15 +393,25 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const size_t au_bytes = ggml_row_size(tu->vec_dot_type, n_embd);
     const size_t h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
     const bool own_act = tu->vec_dot_type != tg->vec_dot_type;   // up's dot product takes another quantization
+    // The vector silu epilogue (HYPER_QWEN4_CPU_SILU_VEC, exact "1", default off): armed, the gate/up
+    // region buffers the clamped gate/up rows (hg/hu below) and one pass after it forms h eight floats
+    // at a time; off, or a build/CPU without AVX2+FMA, every site below is the scalar std::exp
+    // expression, byte for byte.  GELU and SiTU keep their own expressions either way.
+    const bool vec_silu = cpu_silu::enabled() && cpu_silu::supported() && !gelu && situ_beta <= 0;
 
     // The workers get these through the pointers below: a thread_local named in their code would be their own.
     static thread_local std::vector<uint8_t> act, act_u, hq;
     static thread_local std::vector<float> h;
+    static thread_local std::vector<float> hg, hu;   // the clamped gate/up rows the vector silu pass reads
     static thread_local std::vector<int> by, run;
     act.resize((size_t) rows * a_bytes);
     if (own_act) act_u.resize((size_t) rows * au_bytes);
     hq.resize((size_t) n * h_bytes);
     h.resize((size_t) n * n_ff);
+    if (vec_silu) {
+        hg.resize((size_t) n * n_ff);
+        hu.resize((size_t) n * n_ff);
+    }
     // ggml's quantizers for the activations are scalar: microseconds a row, which on one thread kept the others
     // waiting, here and before the down products.  Gate's and up's quantizations are one region: they read the
     // same x rows and write different bytes, so nothing orders them against each other.
@@ -432,6 +443,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         std::stable_partition(order.begin(), order.end(), [&](int u) { return !late[by[(size_t) run[(size_t) u]]]; });
 
     float* hp = h.data();
+    float* hgp = vec_silu ? hg.data() : nullptr;   // the vector silu pass's inputs, null when unarmed
+    float* hup = vec_silu ? hu.data() : nullptr;
     const int* byp = by.data();
     const int* runp = run.data();
     const int* orderp = order.data();
@@ -466,7 +479,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     } else {
         std::fill(run_done_stack, run_done_stack + run_done_ints, 0);
     }
-    const bool counted = cpu_run_tile::counted(run_done_ints, n_run);
+    // Armed, h is formed by the silu pass after this region, so no tile may quantize on the counted
+    // path: the barrier below quantizes after that pass, the same hq_from over the same h rows.
+    const bool counted = !vec_silu && cpu_run_tile::counted(run_done_ints, n_run);
     workers.run(first + n_run * gu_tasks, [&, native_gu, native_q4k8](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
@@ -516,7 +531,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                     g = std::min(g, limit);
                     u = std::clamp(u, -limit, limit);
-                    hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                    if (vec_silu) {
+                        hgp[(size_t) j * n_ff + r] = g;
+                        hup[(size_t) j * n_ff + r] = u;
+                    } else
+                        hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
                 }
             }
         } else if (native_gu) {
@@ -563,7 +582,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                     g = std::min(g, limit);
                     u = std::clamp(u, -limit, limit);
-                    hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                    if (vec_silu) {
+                        hgp[(size_t) j * n_ff + r] = g;
+                        hup[(size_t) j * n_ff + r] = u;
+                    } else
+                        hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
                 }
             }
         } else {
@@ -592,7 +615,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                     g = std::min(g, limit);
                     u = std::clamp(u, -limit, limit);
-                    hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                    if (vec_silu) {
+                        hgp[(size_t) j * n_ff + r] = g;
+                        hup[(size_t) j * n_ff + r] = u;
+                    } else
+                        hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
                 }
             }
         }
@@ -603,6 +630,21 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
             }
     });
+
+    // The vector silu pass (see vec_silu above): one use a task, a whole buffered row at a time, forming
+    // h before the quantization barrier below reads it.  A false return keeps the scalar expression over
+    // the buffered row, so an armed call can never write a row the scalar path would not have written
+    // in form - only the exp/division rounding differs, which is the arm's measured bound.
+    if (vec_silu) {
+        workers.run(n, [&](int q) {
+            const int j = byp[q];
+            float* dst = hp + (size_t) j * n_ff;
+            const float* gg = hgp + (size_t) j * n_ff;
+            const float* uu = hup + (size_t) j * n_ff;
+            if (cpu_silu::silu_mul_avx2(gg, uu, dst, n_ff)) return;
+            for (int i = 0; i < n_ff; ++i) dst[i] = gg[i] / (1.f + std::exp(-gg[i])) * uu[i];
+        });
+    }
 
     // A call whose counters are not one a run keeps the barrier after the region: the same hq_from over the same h
     // rows, so the bytes are the region's, only one barrier later.  An empty use list has no run to quantize.
@@ -694,6 +736,7 @@ namespace {
 struct PostedExperts {
     std::vector<uint8_t> act, act_u, hq;
     std::vector<float> h;
+    std::vector<float> hg, hu;   // the clamped gate/up rows the vector silu pass reads
     std::vector<int> by, run, order;
     std::vector<CpuExpert> experts;
     std::vector<uint8_t> late;
@@ -742,16 +785,25 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     const size_t au_bytes = ggml_row_size(tu->vec_dot_type, n_embd);
     const size_t h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
     const bool own_act = tu->vec_dot_type != tg->vec_dot_type;
+    // see cpu_experts(): the vector silu arm buffers the clamped rows here and forms h in its own
+    // stage; off keeps every site the scalar std::exp expression, byte for byte.
+    const bool vec_silu = cpu_silu::enabled() && cpu_silu::supported() && !gelu && situ_beta <= 0;
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
     s->act.resize((size_t) rows * a_bytes);
     if (own_act) s->act_u.resize((size_t) rows * au_bytes);
     s->hq.resize((size_t) n * h_bytes);
     s->h.resize((size_t) n * n_ff);
+    if (vec_silu) {
+        s->hg.resize((size_t) n * n_ff);
+        s->hu.resize((size_t) n * n_ff);
+    }
     uint8_t* const actp = s->act.data();
     uint8_t* const actup = own_act ? s->act_u.data() : actp;
     float* const hp = s->h.data();
     uint8_t* const hqp = s->hq.data();
+    float* const hgp = vec_silu ? s->hg.data() : nullptr;   // the vector silu stage's inputs
+    float* const hup = vec_silu ? s->hu.data() : nullptr;
 
     s->by.resize((size_t) n);
     std::iota(s->by.begin(), s->by.end(), 0);
@@ -789,10 +841,12 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
     // The counters are the job's own, so every stage's threads index the one store the post sized (cpu_run_tile).
     // assign into the reused job's store: a make() here allocated a fresh vector a post only to move it in.
     s->run_done.assign(cpu_run_tile::store_size(n_run), 0);
-    const bool counted = cpu_run_tile::counted(s->run_done.size(), n_run);
+    // Armed, h is formed by the silu stage after the gate/up stage, so the counted in-stage
+    // quantization is off exactly then and the barrier stage below quantizes after it.
+    const bool counted = !vec_silu && cpu_run_tile::counted(s->run_done.size(), n_run);
     steps.push_back({n_run * gu_tasks, [s, counted, latep, tg, tu, actp, actup, au_step, a_bytes, n_ff, n_embd,
                                         gu_row, u_row, limit, gelu, situ_beta, situ_lb, gu_tasks, native_gu, hp,
-                                        hqp, hq_from, h_bytes](int t) {
+                                        hqp, hq_from, h_bytes, vec_silu, hgp, hup](int t) {
                          const int u = s->order[(size_t) (t / gu_tasks)], i0 = s->run[(size_t) u],
                                    i1 = s->run[(size_t) u + 1];
                          if (latep && latep[s->by[(size_t) i0]]) s->wait(s->experts[(size_t) s->by[(size_t) i0]].gate);
@@ -841,7 +895,11 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                                      }
                                      g = std::min(g, limit);
                                      uu = std::clamp(uu, -limit, limit);
-                                     s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
+                                     if (vec_silu) {
+                                         hgp[(size_t) j * n_ff + r] = g;
+                                         hup[(size_t) j * n_ff + r] = uu;
+                                     } else
+                                         s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
                                  }
                              }
                          } else {
@@ -871,7 +929,11 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                                  }
                                  g = std::min(g, limit);
                                  uu = std::clamp(uu, -limit, limit);
-                                 s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
+                                 if (vec_silu) {
+                                     hgp[(size_t) j * n_ff + r] = g;
+                                     hup[(size_t) j * n_ff + r] = uu;
+                                 } else
+                                     s->h[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uu;
                              }
                          }
                          }
@@ -882,6 +944,19 @@ Workers::Job cpu_experts_post(Workers& workers, const CpuExpert* experts, int n,
                                  hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
                              }
                      }});
+    // The vector silu stage (see cpu_experts()): one use a task over the buffered clamped rows, forming
+    // h before the quantization stage below.  counted is off exactly when armed, so the barrier stage
+    // is the one that quantizes.  A false return keeps the scalar expression over the buffered row.
+    if (vec_silu) {
+        steps.push_back({n, [s, hgp, hup, hp, n_ff](int q) {
+                             const int j = s->by[(size_t) q];
+                             float* dst = hp + (size_t) j * n_ff;
+                             const float* gg = hgp + (size_t) j * n_ff;
+                             const float* uu = hup + (size_t) j * n_ff;
+                             if (cpu_silu::silu_mul_avx2(gg, uu, dst, n_ff)) return;
+                             for (int i = 0; i < n_ff; ++i) dst[i] = gg[i] / (1.f + std::exp(-gg[i])) * uu[i];
+                         }});
+    }
     // The barrier arm, reachable when the job's counters are not one a run: the same hq_from over the same h rows
     // one stage later.  An empty use list quantizes nothing because it has no use.
     if (!counted)

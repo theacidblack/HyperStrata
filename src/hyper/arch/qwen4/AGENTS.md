@@ -194,6 +194,18 @@ decode steps.
   chunk-auto, >4096 is refused by name. Control = unset. The gate is token
   parity, not bit-equal logits. Build and same-binary A/B are PENDING;
   test `qwen4_prefill_chunk_test.py`.
+- `HYPER_QWEN4_CPU_SILU_VEC` (`experts/cpu_silu.{hpp,cpp}`, audit bc38a312b) is
+  exact `1` only and OFF by default: armed, the CPU experts' gate/up epilogue
+  buffers the clamped gate/up rows and one AVX2+FMA pass forms
+  `silu(g) * u` (degree-9 polynomial exp after ln2 range reduction, reciprocal
+  division) instead of a scalar `std::exp` per element. The vector form is not
+  bit-identical to the reference; `qwen4_cpu_silu_test` MEASURES and prints
+  the max abs/rel error over a swept range (both saturations included) - the
+  measured bound is the test's output line, and the owner tolerance call is
+  pending, so the default stays off. Unset, any other word, a build without
+  the `/arch:AVX2` unit, or a CPU without AVX2+FMA keeps the scalar expression
+  byte for byte; GELU and SiTU keep their own expressions either way. Build
+  and same-binary A/B are PENDING.
 
 Prefill is a separate bar: 2000 t/s or better (owner order, 2026-12-04). Measured
 warm prefill is 1,056 t/s at 12,252 tokens, up from 763. At 2000 t/s a token
